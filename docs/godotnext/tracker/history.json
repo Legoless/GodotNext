@@ -241,8 +241,8 @@
  },
  {
   "day": "2026-11-29",
-  "build_total": 254,
-  "build_done": 227,
+  "build_total": 256,
+  "build_done": 229,
   "in_progress": 7,
   "ready": 17,
   "blocked": 3,
