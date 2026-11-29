@@ -1961,4 +1961,123 @@ TEST_CASE("[NextGeo][MultiMaterial] 8-surface seam kit meets root-cut and DAG de
 	CHECK_LE(dag.dag_depth, depth_limit);
 }
 
+TEST_CASE("[NextGeo] Faceted normals, unwelded indexed, and disconnected scatter meshes reduce to compact root cuts") {
+	// 1. Faceted (per-face hard-normal) sphere: every vertex position has 4-6 distinct normals
+	//    (3+ wedges per position), which previously stalled standard simplification into dozens of root pages.
+	{
+		const NextGeoSurfaceInput smooth = make_sphere(80, 41); // 6,400 triangles.
+		NextGeoSurfaceInput faceted;
+		faceted.eligible = true;
+		for (int i = 0; i < smooth.indices.size(); i += 3) {
+			const int i0 = smooth.indices[i + 0];
+			const int i1 = smooth.indices[i + 1];
+			const int i2 = smooth.indices[i + 2];
+			const Vector3 p0 = smooth.positions[i0];
+			const Vector3 p1 = smooth.positions[i1];
+			const Vector3 p2 = smooth.positions[i2];
+			const Vector3 fn = (p1 - p0).cross(p2 - p0).normalized();
+			const int base = faceted.positions.size();
+			const int src[3] = { i0, i1, i2 };
+			for (int c = 0; c < 3; c++) {
+				faceted.positions.push_back(smooth.positions[src[c]]);
+				faceted.normals.push_back(fn);
+				for (int k = 0; k < 4; k++) {
+					faceted.tangents.push_back(smooth.tangents[src[c] * 4 + k]);
+				}
+				faceted.uv0.push_back(smooth.uv0[src[c]]);
+				faceted.indices.push_back(base + c);
+			}
+		}
+		NextGeoBuildInput input;
+		input.surfaces.push_back(faceted);
+		input.page_size = TEST_PAGE_SIZE;
+
+		NextGeoBuildOutput dag;
+		REQUIRE_EQ(nextgeo_build_dag(input, dag), OK);
+		check_dag_invariants(input, dag);
+		CHECK_EQ(dag.root_page_count, 1u);
+		CHECK_GT(dag.dag_depth, 3u);
+		LocalVector<uint32_t> cut;
+		nextgeo_select_cut(dag, far_view(dag), nullptr, cut);
+		CHECK(nextgeo_check_cut(dag, cut).is_valid_partition());
+		CHECK_LE(cut_triangles(dag, cut), NEXTGEO_MAX_CLUSTER_TRIANGLES);
+	}
+
+	// 2. Unwelded indexed surface (duplicate identical vertices referenced by sequential indices).
+	{
+		NextGeoSurfaceInput indexed;
+		append_grid_block(indexed, 0, 32, 0, 32, 1.0f, 1.0f, HEIGHT_TERRAIN);
+		NextGeoSurfaceInput unwelded;
+		unwelded.eligible = true;
+		for (int i = 0; i < indexed.indices.size(); i++) {
+			const int v = indexed.indices[i];
+			unwelded.positions.push_back(indexed.positions[v]);
+			unwelded.normals.push_back(indexed.normals[v]);
+			for (int k = 0; k < 4; k++) {
+				unwelded.tangents.push_back(indexed.tangents[v * 4 + k]);
+			}
+			unwelded.uv0.push_back(indexed.uv0[v]);
+			unwelded.indices.push_back(i);
+		}
+		NextGeoBuildInput input;
+		input.surfaces.push_back(unwelded);
+		input.page_size = TEST_PAGE_SIZE;
+
+		NextGeoBuildOutput dag;
+		REQUIRE_EQ(nextgeo_build_dag(input, dag), OK);
+		check_dag_invariants(input, dag);
+		CHECK_EQ(dag.root_page_count, 1u);
+		CHECK_GT(dag.dag_depth, 2u);
+		LocalVector<uint32_t> cut;
+		nextgeo_select_cut(dag, far_view(dag), nullptr, cut);
+		CHECK(nextgeo_check_cut(dag, cut).is_valid_partition());
+		CHECK_LT(cut_triangles(dag, cut), dag.source_triangle_count / 4u);
+	}
+
+	// 3. Many tiny disconnected sub-shells (e.g. photogrammetry rock scatter): sloppy fallback reduces
+	//    the root cut to a single page instead of leaving every island pinned at root.
+	{
+		NextGeoSurfaceInput scatter;
+		scatter.eligible = true;
+		for (int ix = 0; ix < 24; ix++) {
+			for (int iz = 0; iz < 24; iz++) {
+				const Vector3 o(float(ix) * 0.5f, 0.0f, float(iz) * 0.5f);
+				const int base = scatter.positions.size();
+				const Vector3 pts[4] = {
+					o + Vector3(0.0f, 0.0f, 0.0f),
+					o + Vector3(0.2f, 0.0f, 0.0f),
+					o + Vector3(0.1f, 0.0f, 0.2f),
+					o + Vector3(0.1f, 0.2f, 0.1f),
+				};
+				for (int k = 0; k < 4; k++) {
+					scatter.positions.push_back(pts[k]);
+					scatter.normals.push_back(Vector3(0, 1, 0));
+					scatter.tangents.push_back(1.0f);
+					scatter.tangents.push_back(0.0f);
+					scatter.tangents.push_back(0.0f);
+					scatter.tangents.push_back(1.0f);
+					scatter.uv0.push_back(Vector2(0.5f, 0.5f));
+				}
+				const int tet[12] = { 0, 1, 2, 0, 3, 1, 1, 3, 2, 2, 3, 0 };
+				for (int t = 0; t < 12; t++) {
+					scatter.indices.push_back(base + tet[t]);
+				}
+			}
+		}
+		NextGeoBuildInput input;
+		input.surfaces.push_back(scatter);
+		input.page_size = TEST_PAGE_SIZE;
+
+		NextGeoBuildOutput dag;
+		REQUIRE_EQ(nextgeo_build_dag(input, dag), OK);
+		check_dag_invariants(input, dag);
+		CHECK_EQ(dag.root_page_count, 1u);
+		CHECK_GT(dag.dag_depth, 1u);
+		LocalVector<uint32_t> cut;
+		nextgeo_select_cut(dag, far_view(dag), nullptr, cut);
+		CHECK(nextgeo_check_cut(dag, cut).is_valid_partition());
+		CHECK_LT(cut_triangles(dag, cut), dag.source_triangle_count / 4u);
+	}
+}
+
 } // namespace TestNextGeo

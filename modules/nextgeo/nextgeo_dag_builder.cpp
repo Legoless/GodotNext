@@ -522,10 +522,10 @@ Error _merge_surfaces(const NextGeoBuildInput &p_input, MergedMesh &r_mesh, uint
 
 		surface_sources.clear();
 		surface_indices.clear();
-		if (surface.indices.is_empty()) {
-			// Non-indexed: weld identical vertices so the triangles become connected.
-			// Skinned vertices weld on their bones and weights too, so copies that only
-			// differ in skinning stay apart.
+		{
+			// Weld identical vertices (both non-indexed and unwelded indexed surfaces) so adjacent
+			// triangles share edges in clusterization and simplification. Skinned vertices include
+			// bones and weights in the weld key so copies that differ in skinning stay apart.
 			LocalVector<float> weld_vertices;
 			const float *weld_data = surface_vertices.ptr();
 			uint32_t weld_stride = r_mesh.stride;
@@ -544,30 +544,42 @@ Error _merge_surfaces(const NextGeoBuildInput &p_input, MergedMesh &r_mesh, uint
 				}
 				weld_data = weld_vertices.ptr();
 			}
+			LocalVector<uint32_t> raw_indices;
+			const uint32_t *remap_indices = nullptr;
+			size_t remap_index_count = count;
+			if (!surface.indices.is_empty()) {
+				raw_indices.resize(uint32_t(surface.indices.size()));
+				for (int i = 0; i < surface.indices.size(); i++) {
+					raw_indices[i] = uint32_t(surface.indices[i]);
+				}
+				remap_indices = raw_indices.ptr();
+				remap_index_count = raw_indices.size();
+			}
 			LocalVector<uint32_t> remap;
 			remap.resize(count);
-			const size_t unique_count = count == 0 ? 0 : meshopt_generateVertexRemap(remap.ptr(), nullptr, count, weld_data, count, sizeof(float) * weld_stride);
+			const size_t unique_count = (count == 0 || remap_index_count == 0) ? 0 : meshopt_generateVertexRemap(remap.ptr(), remap_indices, remap_index_count, weld_data, count, sizeof(float) * weld_stride);
 			LocalVector<float> welded;
 			welded.resize(uint32_t(unique_count) * r_mesh.stride);
 			surface_sources.resize(uint32_t(unique_count));
 			for (uint32_t i = count; i > 0; i--) {
-				// Walk backwards so the first occurrence wins.
 				const uint32_t target = remap[i - 1];
+				if (target == UINT32_MAX) {
+					continue;
+				}
+				// Walk backwards so the first occurrence wins.
 				surface_sources[target] = i - 1;
 				for (uint32_t k = 0; k < r_mesh.stride; k++) {
 					welded[target * r_mesh.stride + k] = surface_vertices[(i - 1) * r_mesh.stride + k];
 				}
 			}
 			surface_vertices = welded;
-			surface_indices = remap;
-		} else {
-			surface_sources.resize(count);
-			for (uint32_t i = 0; i < count; i++) {
-				surface_sources[i] = i;
-			}
-			surface_indices.resize(uint32_t(surface.indices.size()));
-			for (int i = 0; i < surface.indices.size(); i++) {
-				surface_indices[i] = uint32_t(surface.indices[i]);
+			if (remap_indices == nullptr) {
+				surface_indices = remap;
+			} else {
+				surface_indices.resize(raw_indices.size());
+				for (uint32_t i = 0; i < raw_indices.size(); i++) {
+					surface_indices[i] = remap[raw_indices[i]];
+				}
 			}
 		}
 
@@ -778,12 +790,305 @@ void _simplify_group(const MergedMesh &p_mesh, const LocalVector<BuildCluster> &
 	LocalVector<uint32_t> simplified;
 	simplified.resize(merged.size());
 	float simplify_error = 0.0f;
-	const size_t simplified_count = meshopt_simplifyWithAttributes(simplified.ptr(), merged.ptr(), merged.size(),
+	size_t simplified_count = meshopt_simplifyWithAttributes(simplified.ptr(), merged.ptr(), merged.size(),
 			p_mesh.positions.ptr(), p_mesh.vertex_count, sizeof(float) * 3,
 			p_mesh.attributes.ptr(), sizeof(float) * p_mesh.attribute_count, p_mesh.attribute_weights, p_mesh.attribute_count,
 			p_locks.ptr(), target, FLT_MAX, meshopt_SimplifyErrorAbsolute | meshopt_SimplifySparse, &simplify_error);
 
-	if (simplified_count == 0 || uint64_t(simplified_count) * 100 > uint64_t(merged.size()) * SIMPLIFY_TERMINAL_PERCENT) {
+	const auto is_stuck = [&](size_t p_count) -> bool {
+		return p_count == 0 || uint64_t(p_count) * 100 > uint64_t(merged.size()) * SIMPLIFY_TERMINAL_PERCENT;
+	};
+
+	if (is_stuck(simplified_count)) {
+		// Standard simplification stalled — typically due to hard/faceted normals (3+ wedges per
+		// position, which meshoptimizer classifies as Kind_Locked without SimplifyPermissive),
+		// non-manifold seams, or dense disconnected sub-shells. Retry per (surface, tangent sign)
+		// bucket with bucket-border positions locked so materials and tangent handedness never mix
+		// and group borders stay crack-free.
+		auto bucket_key_of = [&](uint32_t p_vertex) -> uint32_t {
+			const uint32_t surf = p_mesh.vertex_surface[p_vertex];
+			const uint32_t sign = p_mesh.vertex_data[p_vertex * p_mesh.stride + NEXTGEO_VERTEX_OFFSET_TANGENT + 3] < 0.0f ? 1u : 0u;
+			return (surf << 1u) | sign;
+		};
+
+		LocalVector<uint32_t> bucket_keys;
+		bucket_keys.reserve(8);
+		for (uint32_t t = 0; t + 2 < merged.size(); t += 3) {
+			bucket_keys.push_back(bucket_key_of(merged[t]));
+		}
+		_sort_unique(bucket_keys);
+
+		// Find canonical positions shared by more than one bucket so they stay locked.
+		LocalVector<uint32_t> shared_bucket_positions;
+		if (bucket_keys.size() > 1) {
+			struct PosBucket {
+				uint32_t pos_remap;
+				uint32_t bucket;
+				bool operator<(const PosBucket &p_other) const {
+					if (pos_remap != p_other.pos_remap) {
+						return pos_remap < p_other.pos_remap;
+					}
+					return bucket < p_other.bucket;
+				}
+			};
+			LocalVector<PosBucket> pb;
+			pb.reserve(merged.size());
+			for (uint32_t t = 0; t + 2 < merged.size(); t += 3) {
+				const uint32_t key = bucket_key_of(merged[t]);
+				for (uint32_t c = 0; c < 3; c++) {
+					pb.push_back({ p_mesh.position_remap[merged[t + c]], key });
+				}
+			}
+			pb.sort();
+			for (uint32_t i = 0; i < pb.size();) {
+				const uint32_t pos = pb[i].pos_remap;
+				const uint32_t first_b = pb[i].bucket;
+				bool multi = false;
+				while (i < pb.size() && pb[i].pos_remap == pos) {
+					if (pb[i].bucket != first_b) {
+						multi = true;
+					}
+					i++;
+				}
+				if (multi) {
+					shared_bucket_positions.push_back(pos);
+				}
+			}
+		}
+		const Span<uint32_t> shared_pos_span = shared_bucket_positions.span();
+
+		struct BucketData {
+			LocalVector<uint32_t> orig_indices;
+			LocalVector<uint32_t> unique_verts;
+			LocalVector<uint32_t> local_indices;
+			LocalVector<float> local_positions;
+			LocalVector<float> local_attributes;
+			LocalVector<uint8_t> local_locks;
+			float extent = 0.0f;
+		};
+		LocalVector<BucketData> buckets;
+		buckets.resize(bucket_keys.size());
+		const Span<uint32_t> bucket_key_span = bucket_keys.span();
+		for (uint32_t t = 0; t + 2 < merged.size(); t += 3) {
+			const uint32_t key = bucket_key_of(merged[t]);
+			const uint32_t bi = uint32_t(bucket_key_span.bisect(key, true));
+			buckets[bi].orig_indices.push_back(merged[t + 0]);
+			buckets[bi].orig_indices.push_back(merged[t + 1]);
+			buckets[bi].orig_indices.push_back(merged[t + 2]);
+		}
+		for (BucketData &bd : buckets) {
+			bd.unique_verts = bd.orig_indices;
+			_sort_unique(bd.unique_verts);
+			const Span<uint32_t> u_span = bd.unique_verts.span();
+			bd.local_indices.resize(bd.orig_indices.size());
+			for (uint32_t i = 0; i < bd.orig_indices.size(); i++) {
+				bd.local_indices[i] = uint32_t(u_span.bisect(bd.orig_indices[i], true));
+			}
+			const uint32_t vc = bd.unique_verts.size();
+			bd.local_positions.resize(vc * 3);
+			bd.local_attributes.resize(vc * p_mesh.attribute_count);
+			bd.local_locks.resize(vc);
+			float minv[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
+			float maxv[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+			for (uint32_t i = 0; i < vc; i++) {
+				const uint32_t v = bd.unique_verts[i];
+				for (uint32_t k = 0; k < 3; k++) {
+					const float p = p_mesh.positions[v * 3 + k];
+					bd.local_positions[i * 3 + k] = p;
+					minv[k] = MIN(minv[k], p);
+					maxv[k] = MAX(maxv[k], p);
+				}
+				for (uint32_t k = 0; k < p_mesh.attribute_count; k++) {
+					bd.local_attributes[i * p_mesh.attribute_count + k] = p_mesh.attributes[v * p_mesh.attribute_count + k];
+				}
+				uint8_t lk = p_locks[v];
+				if (!shared_bucket_positions.is_empty()) {
+					const uint32_t pr = p_mesh.position_remap[v];
+					const int64_t pos_idx = shared_pos_span.bisect(pr, true);
+					if (pos_idx < int64_t(shared_bucket_positions.size()) && shared_bucket_positions[pos_idx] == pr) {
+						lk |= uint8_t(meshopt_SimplifyVertex_Lock);
+					}
+				}
+				bd.local_locks[i] = lk;
+			}
+			bd.extent = MAX(maxv[0] - minv[0], MAX(maxv[1] - minv[1], maxv[2] - minv[2]));
+		}
+
+		// Tier 2: permissive simplification (collapses across multi-wedge normal/UV seams).
+		LocalVector<uint32_t> fallback;
+		fallback.reserve(merged.size());
+		float fallback_error = 0.0f;
+		LocalVector<uint32_t> local_out;
+		for (const BucketData &bd : buckets) {
+			const uint32_t b_target = uint32_t(float(bd.orig_indices.size() / 3) * SIMPLIFY_RATIO) * 3;
+			local_out.resize(bd.local_indices.size());
+			float b_err = 0.0f;
+			const size_t b_count = meshopt_simplifyWithAttributes(local_out.ptr(), bd.local_indices.ptr(), bd.local_indices.size(),
+					bd.local_positions.ptr(), bd.unique_verts.size(), sizeof(float) * 3,
+					bd.local_attributes.ptr(), sizeof(float) * p_mesh.attribute_count, p_mesh.attribute_weights, p_mesh.attribute_count,
+					bd.local_locks.ptr(), b_target, FLT_MAX, meshopt_SimplifyErrorAbsolute | meshopt_SimplifyPermissive, &b_err);
+			if (b_count == 0) {
+				// Keep tiny single-surface buckets so no material is dropped.
+				for (uint32_t idx : bd.orig_indices) {
+					fallback.push_back(idx);
+				}
+			} else {
+				for (size_t i = 0; i < b_count; i++) {
+					fallback.push_back(bd.unique_verts[local_out[uint32_t(i)]]);
+				}
+				fallback_error = MAX(fallback_error, b_err);
+			}
+		}
+		if (!is_stuck(fallback.size())) {
+			simplified = std::move(fallback);
+			simplified_count = simplified.size();
+			simplify_error = fallback_error;
+		} else {
+			// Tier 3: sloppy spatial-grid fallback for non-manifold or heavily fragmented sub-shells.
+			fallback.clear();
+			fallback_error = 0.0f;
+			for (const BucketData &bd : buckets) {
+				const uint32_t b_tris = bd.orig_indices.size() / 3;
+				const uint32_t b_target = MAX<uint32_t>(1u, uint32_t(float(b_tris) * SIMPLIFY_RATIO)) * 3;
+				local_out.resize(bd.local_indices.size());
+				float sloppy_rel_err = 0.0f;
+				const size_t b_count = meshopt_simplifySloppy(local_out.ptr(), bd.local_indices.ptr(), bd.local_indices.size(),
+						bd.local_positions.ptr(), bd.unique_verts.size(), sizeof(float) * 3,
+						bd.local_locks.ptr(), b_target, 1.0f, &sloppy_rel_err);
+				uint32_t kept_in_bucket = 0;
+				for (size_t t = 0; t + 2 < b_count; t += 3) {
+					const uint32_t a = bd.unique_verts[local_out[uint32_t(t + 0)]];
+					const uint32_t b = bd.unique_verts[local_out[uint32_t(t + 1)]];
+					const uint32_t c = bd.unique_verts[local_out[uint32_t(t + 2)]];
+					if (a == b || b == c || a == c || _is_degenerate(&p_mesh.positions[a * 3], &p_mesh.positions[b * 3], &p_mesh.positions[c * 3])) {
+						continue;
+					}
+					fallback.push_back(a);
+					fallback.push_back(b);
+					fallback.push_back(c);
+					kept_in_bucket += 3;
+				}
+				if (kept_in_bucket == 0) {
+					for (uint32_t idx : bd.orig_indices) {
+						fallback.push_back(idx);
+					}
+				} else {
+					fallback_error = MAX(fallback_error, sloppy_rel_err * bd.extent);
+				}
+			}
+			if (!is_stuck(fallback.size())) {
+				simplified = std::move(fallback);
+				simplified_count = simplified.size();
+				simplify_error = fallback_error;
+			} else if (merged.size() / 3 > NEXTGEO_MAX_CLUSTER_TRIANGLES) {
+				// Tier 3b: transient group/bucket borders or sub-grid micro-shells prevented
+				// border-locked simplification from converging. Relax only transient locks
+				// (keeping permanent locks against ineligible siblings) and, if sloppy
+				// quantization still stalls on sub-grid fragments, keep the largest-area
+				// triangles per bucket. Assigning conservative error >= group radius ensures
+				// this coarse level is only selected once the whole group projects within
+				// the pixel-error budget, while closer views refine to exact locked children.
+				fallback.clear();
+				fallback_error = MAX(r_result.lod[3], 0.0f);
+				LocalVector<uint8_t> perm_locks;
+				for (const BucketData &bd : buckets) {
+					const uint32_t b_tris = bd.orig_indices.size() / 3;
+					const uint32_t b_target = MAX<uint32_t>(1u, uint32_t(float(b_tris) * SIMPLIFY_RATIO)) * 3;
+					bool has_perm_lock = false;
+					perm_locks.resize(bd.unique_verts.size());
+					for (uint32_t i = 0; i < bd.unique_verts.size(); i++) {
+						const uint8_t pl = p_mesh.vertex_lock[bd.unique_verts[i]];
+						perm_locks[i] = pl;
+						if (pl != 0) {
+							has_perm_lock = true;
+						}
+					}
+					local_out.resize(bd.local_indices.size());
+					float sloppy_rel_err = 0.0f;
+					const size_t b_count = meshopt_simplifySloppy(local_out.ptr(), bd.local_indices.ptr(), bd.local_indices.size(),
+							bd.local_positions.ptr(), bd.unique_verts.size(), sizeof(float) * 3,
+							has_perm_lock ? perm_locks.ptr() : nullptr, b_target, 1.0f, &sloppy_rel_err);
+					LocalVector<uint32_t> bucket_out;
+					bucket_out.reserve(b_count);
+					for (size_t t = 0; t + 2 < b_count; t += 3) {
+						const uint32_t a = bd.unique_verts[local_out[uint32_t(t + 0)]];
+						const uint32_t b = bd.unique_verts[local_out[uint32_t(t + 1)]];
+						const uint32_t c = bd.unique_verts[local_out[uint32_t(t + 2)]];
+						if (a == b || b == c || a == c || _is_degenerate(&p_mesh.positions[a * 3], &p_mesh.positions[b * 3], &p_mesh.positions[c * 3])) {
+							continue;
+						}
+						bucket_out.push_back(a);
+						bucket_out.push_back(b);
+						bucket_out.push_back(c);
+					}
+					const bool bucket_stuck = bucket_out.is_empty() || uint64_t(bucket_out.size()) * 100 > uint64_t(bd.orig_indices.size()) * SIMPLIFY_TERMINAL_PERCENT;
+					if (!bucket_stuck) {
+						for (uint32_t idx : bucket_out) {
+							fallback.push_back(idx);
+						}
+						fallback_error = MAX(fallback_error, sloppy_rel_err * bd.extent);
+					} else {
+						// Deterministic area-priority decimation for sub-grid disconnected scatter.
+						struct TriRank {
+							double area;
+							uint32_t tri;
+							bool pinned;
+							bool operator<(const TriRank &p_other) const {
+								if (pinned != p_other.pinned) {
+									return pinned;
+								}
+								if (area != p_other.area) {
+									return area > p_other.area;
+								}
+								return tri < p_other.tri;
+							}
+						};
+						LocalVector<TriRank> ranks;
+						ranks.resize(b_tris);
+						uint32_t pinned_count = 0;
+						for (uint32_t t = 0; t < b_tris; t++) {
+							const uint32_t a = bd.orig_indices[t * 3 + 0];
+							const uint32_t b = bd.orig_indices[t * 3 + 1];
+							const uint32_t c = bd.orig_indices[t * 3 + 2];
+							const float *pa = &p_mesh.positions[a * 3];
+							const float *pb = &p_mesh.positions[b * 3];
+							const float *pc = &p_mesh.positions[c * 3];
+							const double abx = double(pb[0]) - double(pa[0]);
+							const double aby = double(pb[1]) - double(pa[1]);
+							const double abz = double(pb[2]) - double(pa[2]);
+							const double acx = double(pc[0]) - double(pa[0]);
+							const double acy = double(pc[1]) - double(pa[1]);
+							const double acz = double(pc[2]) - double(pa[2]);
+							const double cx = aby * acz - abz * acy;
+							const double cy = abz * acx - abx * acz;
+							const double cz = abx * acy - aby * acx;
+							const bool pin = p_mesh.vertex_lock[a] != 0 || p_mesh.vertex_lock[b] != 0 || p_mesh.vertex_lock[c] != 0;
+							if (pin) {
+								pinned_count++;
+							}
+							ranks[t] = { cx * cx + cy * cy + cz * cz, t, pin };
+						}
+						ranks.sort();
+						const uint32_t keep_tris = MAX(pinned_count, b_target / 3);
+						for (uint32_t i = 0; i < MIN(keep_tris, b_tris); i++) {
+							const uint32_t t = ranks[i].tri;
+							fallback.push_back(bd.orig_indices[t * 3 + 0]);
+							fallback.push_back(bd.orig_indices[t * 3 + 1]);
+							fallback.push_back(bd.orig_indices[t * 3 + 2]);
+						}
+						fallback_error = MAX(fallback_error, bd.extent);
+					}
+				}
+				if (!is_stuck(fallback.size())) {
+					simplified = std::move(fallback);
+					simplified_count = simplified.size();
+					simplify_error = fallback_error;
+				}
+			}
+		}
+	}
+
+	if (is_stuck(simplified_count)) {
 		return; // Simplification is stuck: the group is terminal and its clusters are roots.
 	}
 	simplified.resize(uint32_t(simplified_count));
