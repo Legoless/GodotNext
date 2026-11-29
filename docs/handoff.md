@@ -2,7 +2,15 @@
 
 The current state of the build and what to do next. It is written for any agent: Claude, Gemini or another. Update this file whenever work stops and after each landing, in the same change set as the landing or the tracker refresh. Machine-specific details (exact local paths, VM names and zones, private library folders, saved lane results) are in the git-ignored companion `local/handoff-private.md`.
 
-**Last updated:** 2026-11-28 (clean-up after the Antigravity and Grok sessions, plan v3.9.25). Master was `5b8b2c29` before today's clean-up commit.
+**Last updated:** 2026-11-29 (14 performance and timing-attribution issues `#310`–`#323` filed under PQ `#224`, tracker refreshed). Master was `fe3a309ca7` before today's tracker and handoff update.
+- **Read-only performance review and issue filing (`#310`–`#323`):** following the pre-PQ RTX 5090 evidence runs and the lead's 2026-11-29 direction ("We'll finish the quality first", "turn them into github issues"), a code-only review of NextGI, VSM, NextGeo resolve and timing attribution produced 14 verified `type:task`, `phase:PQ` issues in milestone `MQ - Final test and v1 sign-off`, linked as sub-issues of `#224` (with `#318` blocked by `#317` and `#322` blocked by `#321`):
+  - **Timing attribution:** `#310` (boundary stamps, end-marker columns, profile-flagged per-dispatch stamps, async VSM/NextGI counters, unified comparison groups; no pixel change, starts now, first in this set).
+  - **NextGI:** `#311` (HWRT WRC wall-visibility rays; Part A now, Part B after quality sign-off), `#312` (rough reflections from screen probes; after quality sign-off), `#313` (per-probe integration mean and probe-resolution denoise; Part A now, Part B after quality sign-off), `#314` (specular denoise history rotation and tile classification; Part A now, Part B after quality sign-off), `#315` (SWRT level tracking, 3D brick atlas and reflection march cap; Part A now, Part B after quality sign-off), `#316` (NextGI per-frame overhead: TLAS, uniform sets, feedback buffer, clears, counter atomics, HWRT voxel lighting, visibility queries and relight budget; items 1–7 now, item 8 after quality sign-off).
+  - **VSM:** `#317` (footprint-seeded culling with dirty-page mask; now), `#318` (non-Nanite caster cache, batched sub-records, page-routed draw; steps 1–2 now, step 3 after quality sign-off, blocked by `#317`), `#319` (SMRT dynamic-layer skip now; tile-classified shadow-mask pass, adaptive rays and facing test after quality sign-off, with a plan revision of contract S6), `#320` (indirect allocation grids, empty chain skip, marking atomics; now).
+  - **NextGeo resolve:** `#321` (stored material bucket + depth-equal test now; masked materials in compute bins after quality sign-off), `#322` (Stage A compact G-buffer + material-free Stage B; after D7 plan revision with lead's OK and quality sign-off, blocked by `#321`), `#323` (per-pixel instance/view matrices and vector corner loads; now, any rounding-changing part waits for quality sign-off).
+- **Tracker:** 227 of 254 build tasks done (224 of 226 outside PQ/test prep, 3 of 28 in PQ/test prep), 0 of 18 gates passed, 64 open issues.
+
+**Earlier 2026-11-28 (clean-up after the Antigravity and Grok sessions, plan v3.9.25).** Master was `5b8b2c29` before that clean-up commit.
 - **Sessions since the last handoff:** Antigravity (Gemini) ran from 2026-11-23 to 2026-11-27 16:03 and stopped on a quota error without answering the lead's last prompt. A Grok session (2026-11-27, 16:03 to 23:15) upgraded Epic's Electric Dreams and Valley of the Ancient samples to UE 5.9, built them and captured one 4K frame of each. It committed `a096b375` (the entry below) and `5b8b2c29` (the comparison scripts in `tools/`), and moved the UE bench and the comparison data into the git-ignored `local/` folder. `a096b375` was built and passed 690/690 doctests before it was committed, but it was not rebuilt at the commit, and no CI ran. The session's last request, eight more UE views, failed; they were captured on 2026-11-28 (next bullet).
 - **UE 5.9 sample reference views:** all eight extra views were captured on 2026-11-28 at native 3840×2160 on the RTX 5090 (UE 5.9 Cinematic scalability, TSR, Lumen hardware ray tracing with hit lighting, VSM, Nanite), four from Electric Dreams and four from Valley of the Ancient, with no HUD or help overlay. Two Valley views use nearby authored cameras, because the planned ones framed a near-black slot canyon or repeated the campfire frame. The 2026-11-27 failures were `dlopen` errors: after the move into `local/`, the projects' plugin libraries were no longer on the library path. The comparison page's Electric Dreams and Valley of the Ancient tabs are now UE 5.9 reference galleries with five views each and no GodotNext partner, because both samples are Fab "UE-Only" content (plan v3.9.25).
 - **`tools/` is portable:** the scripts hold no machine paths, host names or user names now. "Paths" in `tools/README.md` lists the variables (`GODOTNEXT_ROOT`, `GODOTNEXT_TOOLS_DIR`, `UE_ROOT`, `UE_EDITOR`, `UE_EDITOR_CMD`, `GODOTNEXT_DROP_DIR`). `UE_ROOT` has no default, and every Unreal step stops before it starts without it. The viewers write their pages into `local/comparison-page` unless `GODOTNEXT_DROP_DIR` is set, and the runners use the tracked scripts and scene specs in `tools/`. The fix is forward-only: `5b8b2c29` still has the old paths in history.
@@ -330,9 +338,9 @@ The lead does not want questions. Take the recommended option, or follow UE 5.9,
 
 ## State at the handover
 
-- **Master:** see `git log`; today's clean-up commit follows `5b8b2c29`. Plan v3.9.25.
+- **Master:** see `git log`; today's tracker and handoff update follows `fe3a309ca7`. Plan v3.9.25.
 - **CI:** none. The "GHA" and "Static Checks" workflows are disabled (manually), and the last runs on master, on 2026-11-03, were cancelled. No commit since then has a CI run.
-- **Tracker:** 227 of 240 build tasks done. That is 224 of 226 outside test prep (#273 and #309 are open) and 3 of 14 test-prep tasks. 0 of 18 gates have passed, and 50 issues are open.
+- **Tracker:** 227 of 254 build tasks done. That is 224 of 226 outside PQ/test prep (#273 and #309 are open) and 3 of 28 PQ/test-prep tasks (including the 14 performance/attribution tasks #310 to #323). 0 of 18 gates have passed, and 64 issues are open.
 - **Phase epics:** all are closed except PD #107 (held by #273 and #309), PQ #224 and the post-v1 PX #117.
 - **PQ entry #225** waits on #107, #227 and #228 to #236. It also needs a code-complete master SHA with a green CI run.
 - **Pre-PQ evidence on the RTX 5090:** these are not gate results (§22.4, v3.9.25). Over the 1.20× bar are the SWRT gather (5.86 to 8.05×), the NextGeo resolve Stage A+B (7.86 to 10.20×), NextGI HWRT (G3-1: Epic 2.106×, High 1.404×) and GM-2 (1.303×, #144). G1a's courtyard Q1 is 31.33% against a bar of 20% or less.
@@ -340,19 +348,21 @@ The lead does not want questions. Take the recommended option, or follow UE 5.9,
 ## Open work
 
 - **#309** (PD, size S): the DXIL validator rejects 1 of 2,436 blobs (`PathTracerHitShaderRD:0` raygen, flag 0x2000), so every validated D3D12 run logs an `ERROR:` line.
+- **Performance and timing attribution (PQ, #310 to #323):** 14 read-only-review tasks under #224 covering timing attribution (#310), NextGI (#311 to #316), VSM (#317 to #320) and NextGeo resolve (#321 to #323). No-pixel-change work can start now alongside quality work; pixel-changing parts wait for the lead's quality sign-off (#319 step 2 also needs an S6 plan revision, and #322 needs a D7 plan revision with the lead's OK).
 - **Test prep (MQ):**
   - #227: UE 5.9 in the Windows VM, and PresentMon.
   - #228 to #232 and #235 have landed progress. Their fairness captures, strict #229 reports and sign-offs wait for the RTX 4080 SUPER.
   - #233 and #234 are not started.
   - #236 waits on #231.
   - #280 waits on cloud spending.
-- **Rendering quality and speed:** the lead's "still not good enough" stands. The 4K recapture (16 camera pairs, FLIP 0.21 to 0.48) is unreviewed. The pre-PQ ratios above are the speed work.
+- **Rendering quality and speed:** the lead's "still not good enough" stands. The 4K recapture (16 camera pairs, FLIP 0.21 to 0.48) is unreviewed. The pre-PQ ratios above are tracked in #310 to #323.
 - **4K viewer script:** `tools/ue59-real-scenes/build_comparison_viewer_4k.py` does not generate the UE-only gallery tabs (Electric Dreams and Valley of the Ancient) yet, so rebuilding the comparison page with it would drop them. Add the gallery mode before the next rebuild.
 - **Stale `gn4` text:** `docs/godotnext/clean-room.md` and the help text of `misc/scripts/install_d3d12_sdk_windows.py` still name `25.3.1-gn4` as the current library.
 
 ## Ready to start (phase order)
 
-- **#309** is the only open build task that can start now. It runs on D3D12 in the Windows 11 VM.
+- **#309** is the only open pre-PQ build task that can start now. It runs on D3D12 in the Windows 11 VM.
+- **No-pixel-change performance and attribution tasks (PQ):** `#310` (timing attribution, land first in this set), `#317`, `#320`, `#321` Part 1, `#323`, and the no-pixel-change parts of `#311`, `#313`, `#314`, `#315`, `#316`, `#318` (steps 1–2; full issue blocked by `#317`) and `#319` (step 1). Pixel-changing items (`#312`, `#322` — also blocked by `#321` and D7 revision — and Part B / later steps of the mixed issues) wait for the lead's quality sign-off.
 - **Check the master build** on the RTX 5090 machine, because no CI covers it: build with `dev_mode=yes`, then run the full doctests and the phase smoke scene.
 - The tracker also shows #233, #234, #273 and #280 as ready, but none of them can start:
   - #273 waits on the lead's go-ahead to publish.
