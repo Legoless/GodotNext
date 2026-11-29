@@ -236,3 +236,38 @@ TEST_CASE("[NextGeo][Cull] Mirrored instance transforms keep positive projected 
 	CHECK((out_rec.flags & RendererVirtualMeshStorage::RECORD_VISIBLE) != 0u);
 	CHECK(Math::is_equal_approx(out_rec.world_aabb_min[3], 3.0f));
 }
+
+TEST_CASE("[NextGeo][Cull] Adaptive overflow error backoff and recovery") {
+	uint32_t calm = 0;
+	float scale = 1.0f;
+
+	// Normal frames with zero overflow stay strictly at 1.0.
+	scale = nextgeo_update_adaptive_error_scale(scale, calm, 0u, 0.80f);
+	CHECK(Math::is_equal_approx(scale, 1.0f));
+	CHECK_EQ(calm, 0u);
+
+	// Queue overflow backs off multiplicatively and resets calm counter.
+	scale = nextgeo_update_adaptive_error_scale(scale, calm, 128u, 1.0f);
+	CHECK(Math::is_equal_approx(scale, 1.5f));
+	CHECK_EQ(calm, 0u);
+	scale = nextgeo_update_adaptive_error_scale(scale, calm, 4u, 1.0f);
+	CHECK(Math::is_equal_approx(scale, 2.25f));
+
+	// High utilization without overflow holds the backed-off scale steady (no oscillation).
+	for (int i = 0; i < 12; i++) {
+		scale = nextgeo_update_adaptive_error_scale(scale, calm, 0u, 0.75f);
+	}
+	CHECK(Math::is_equal_approx(scale, 2.25f));
+	CHECK_EQ(calm, 0u);
+
+	// Low utilization (< 0.45) recovers smoothly back down to 1.0.
+	for (int i = 0; i < 64; i++) {
+		scale = nextgeo_update_adaptive_error_scale(scale, calm, 0u, 0.30f);
+	}
+	CHECK(Math::is_equal_approx(scale, 1.0f));
+
+	// Scale is clamped at the upper safety bound (32.0).
+	scale = 30.0f;
+	scale = nextgeo_update_adaptive_error_scale(scale, calm, 1u, 1.0f);
+	CHECK(Math::is_equal_approx(scale, 32.0f));
+}

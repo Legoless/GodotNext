@@ -375,7 +375,8 @@ bool hiz_occluded(vec4 world_min, vec4 world_max, mat4 proj_mat) {
 #ifdef PHASE2
 void main() {
 	uint index = gl_GlobalInvocationID.x;
-	if (index >= counters.phase2_count) {
+	uint phase2_limit = min(counters.phase2_count, cull.cull.z);
+	if (index >= phase2_limit) {
 		return;
 	}
 	uvec2 entry = phase2_nodes.data[index];
@@ -399,8 +400,12 @@ void main() {
 	if (hiz_occluded(w_min, w_max, cull.view_proj)) {
 		return;
 	}
-	atomicAdd(counters.phase1_count, 1u);
 	uint slot = atomicAdd(counters.phase2_visible_count, 1u);
+	if (slot >= cull.cull.z) {
+		atomicAdd(counters.overflow, 1u);
+		return;
+	}
+	atomicAdd(counters.phase1_count, 1u);
 	atomicMax(bvh_args.data[9].x, (slot + 64u) / 64u);
 	nodes.data[slot] = uvec2(entry.x, 0u);
 }
@@ -441,10 +446,18 @@ void main() {
 	if (hiz_occluded(prev_min, prev_max, cull.prev_view_proj)) {
 		atomicAdd(counters.pad[1], 1u); // hiz_hit
 		uint slot = atomicAdd(counters.phase2_count, 1u);
+		if (slot >= cull.cull.z) {
+			atomicAdd(counters.overflow, 1u);
+			return;
+		}
 		phase2_nodes.data[slot] = uvec2(index, record.virtual_mesh);
 		return;
 	}
 	uint slot = atomicAdd(counters.phase1_count, 1u);
+	if (slot >= cull.cull.z) {
+		atomicAdd(counters.overflow, 1u);
+		return;
+	}
 	atomicMax(bvh_args.data[0].x, (slot + 64u) / 64u);
 	// Level 0 always starts at the mesh's BVH root (node 0).
 	nodes.data[slot] = uvec2(index, 0u);

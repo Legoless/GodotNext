@@ -362,6 +362,52 @@ static uint64_t CPU_cut_hash(const RendererVirtualMeshStorage *p_storage, const 
 			}
 			return true;
 		};
+		auto local_aabb_visible = [&](const Vector3 &p_lmin, const Vector3 &p_lmax) {
+			if (p_lmin.x > p_lmax.x || p_lmin.y > p_lmax.y || p_lmin.z > p_lmax.z) {
+				return true;
+			}
+			const float expand = MAX(record.prev_world_aabb_max[3], 0.0f) + wpo_bound + wind_sway;
+			const Vector3 lmin = p_lmin - Vector3(expand, expand, expand);
+			const Vector3 lmax = p_lmax + Vector3(expand, expand, expand);
+			const Vector3 center = (lmin + lmax) * 0.5f;
+			const Vector3 extent = (lmax - lmin) * 0.5f;
+			const Vector3 wc(
+					record.transform[0][0] * center.x + record.transform[0][1] * center.y + record.transform[0][2] * center.z + record.transform[0][3],
+					record.transform[1][0] * center.x + record.transform[1][1] * center.y + record.transform[1][2] * center.z + record.transform[1][3],
+					record.transform[2][0] * center.x + record.transform[2][1] * center.y + record.transform[2][2] * center.z + record.transform[2][3]);
+			const Vector3 we(
+					Math::abs(record.transform[0][0]) * extent.x + Math::abs(record.transform[0][1]) * extent.y + Math::abs(record.transform[0][2]) * extent.z,
+					Math::abs(record.transform[1][0]) * extent.x + Math::abs(record.transform[1][1]) * extent.y + Math::abs(record.transform[1][2]) * extent.z,
+					Math::abs(record.transform[2][0]) * extent.x + Math::abs(record.transform[2][1]) * extent.y + Math::abs(record.transform[2][2]) * extent.z);
+			const Vector3 wlo = wc - we;
+			const Vector3 whi = wc + we;
+			for (int plane = 0; plane < 6; plane++) {
+				const float nx = p_cut.frustum[plane][0];
+				const float ny = p_cut.frustum[plane][1];
+				const float nz = p_cut.frustum[plane][2];
+				const float fx = nx >= 0.0f ? whi.x : wlo.x;
+				const float fy = ny >= 0.0f ? whi.y : wlo.y;
+				const float fz = nz >= 0.0f ? whi.z : wlo.z;
+				if (nx * fx + ny * fy + nz * fz + p_cut.frustum[plane][3] < 0.0f) {
+					return false;
+				}
+			}
+			return true;
+		};
+		auto cluster_sphere_visible = [&](const float p_bounds[4]) {
+			const float expand = MAX(record.prev_world_aabb_max[3], 0.0f) + wpo_bound + wind_sway;
+			const Vector3 center(
+					record.transform[0][0] * p_bounds[0] + record.transform[0][1] * p_bounds[1] + record.transform[0][2] * p_bounds[2] + record.transform[0][3],
+					record.transform[1][0] * p_bounds[0] + record.transform[1][1] * p_bounds[1] + record.transform[1][2] * p_bounds[2] + record.transform[1][3],
+					record.transform[2][0] * p_bounds[0] + record.transform[2][1] * p_bounds[1] + record.transform[2][2] * p_bounds[2] + record.transform[2][3]);
+			const float radius = (p_bounds[3] + expand) * scale;
+			for (int plane = 0; plane < 6; plane++) {
+				if (plane_distance(p_cut.frustum[plane], center) < -radius) {
+					return false;
+				}
+			}
+			return true;
+		};
 		r_instances++;
 		LocalVector<uint32_t> stack;
 		stack.push_back(0);
@@ -379,9 +425,39 @@ static uint64_t CPU_cut_hash(const RendererVirtualMeshStorage *p_storage, const 
 			for (uint32_t child = 0; child < child_count; child++) {
 				const uint32_t value = read_u32(dag, base + 48 + child * 4);
 				if ((value & 0x80000000u) != 0) {
-					groups.push_back(value & ~0x80000000u);
+					const uint32_t group_idx = value & ~0x80000000u;
+					if (group_idx >= group_count || !p_storage->mesh_is_group_refine_ok(mesh_index, group_idx)) {
+						continue;
+					}
+					const uint32_t gbase = 8 + group_idx * 60;
+					const float gsphere[4] = { read_f32(dag, gbase + 16), read_f32(dag, gbase + 20), read_f32(dag, gbase + 24), read_f32(dag, gbase + 28) };
+					const float gerr = read_f32(dag, gbase + 32);
+					if (projected(gsphere, gerr, inst_bone_scale, is_skinned) <= tau) {
+						continue;
+					}
+					if (!is_skinned && !has_spline) {
+						const Vector3 g_min(read_f32(dag, gbase + 36), read_f32(dag, gbase + 40), read_f32(dag, gbase + 44));
+						const Vector3 g_max(read_f32(dag, gbase + 48), read_f32(dag, gbase + 52), read_f32(dag, gbase + 56));
+						if (!local_aabb_visible(g_min, g_max)) {
+							continue;
+						}
+					}
+					groups.push_back(group_idx);
 					r_groups++;
 				} else if (value < bvh_count) {
+					const uint32_t cbase = node_base + value * 80;
+					const float csphere[4] = { read_f32(dag, cbase), read_f32(dag, cbase + 4), read_f32(dag, cbase + 8), read_f32(dag, cbase + 12) };
+					const float cerr = read_f32(dag, cbase + 16);
+					if (projected(csphere, cerr, inst_bone_scale, is_skinned) <= tau) {
+						continue;
+					}
+					if (!is_skinned && !has_spline) {
+						const Vector3 c_min(read_f32(dag, cbase + 20), read_f32(dag, cbase + 24), read_f32(dag, cbase + 28));
+						const Vector3 c_max(read_f32(dag, cbase + 32), read_f32(dag, cbase + 36), read_f32(dag, cbase + 40));
+						if (!local_aabb_visible(c_min, c_max)) {
+							continue;
+						}
+					}
 					stack.push_back(value);
 				}
 			}
@@ -438,6 +514,9 @@ static uint64_t CPU_cut_hash(const RendererVirtualMeshStorage *p_storage, const 
 					const uint32_t local_cluster = global_cluster - mesh->record.cluster_offset;
 					if (local_cluster < mesh->cluster_refine.size() && mesh->cluster_refine[local_cluster].valid) {
 						const RendererVirtualMeshStorage::ClusterRefineInfo &ref = mesh->cluster_refine[local_cluster];
+						if (!is_skinned && !has_spline && !cluster_sphere_visible(ref.bounds)) {
+							continue;
+						}
 						if (ref.refined_group >= 0 && uint32_t(ref.refined_group) < group_count) {
 							const float child_err = has_skin_bounds
 									? projected(skin_sphere, ref.group_error, cluster_bone_scale, false)
@@ -2042,56 +2121,61 @@ void NextGeoCut::_harvest_shadow_timestamps() {
 	}
 }
 
-void NextGeoCut::_request_stats(uint32_t p_ring_slot, RID p_counters_buf, uint32_t p_record_count, uint32_t p_max_levels, const void *p_cut, bool p_occlusion, bool p_have_prev, uint32_t p_raster_draws) {
+void NextGeoCut::_request_stats(uint32_t p_ring_slot, RID p_counters_buf, uint32_t p_record_count, uint32_t p_max_levels, const void *p_cut, bool p_occlusion, bool p_have_prev, uint32_t p_raster_draws, bool p_publish_stats) {
 	RenderingDevice *rd = RD::get_singleton();
 	if (rd == nullptr || p_ring_slot >= 3 || !p_counters_buf.is_valid()) {
 		return;
 	}
+	stats_ring_publish[p_ring_slot] = p_publish_stats;
 	Dictionary &info = stats_ring_info[p_ring_slot];
 	info.clear();
-	info["render_frame"] = int64_t(Engine::get_singleton()->get_frames_drawn());
-	info["record_count"] = int64_t(p_record_count);
-	info["bvh_levels"] = int64_t(p_max_levels);
-	info["occlusion"] = p_occlusion;
-	info["hiz"] = p_have_prev;
-	info["hiz_mips"] = int64_t(hiz_mips);
-	info["cluster_capacity"] = int64_t(CLUSTER_CAPACITY);
-	info["raster_indirect_draws"] = int64_t(p_raster_draws);
-	{
-		MutexLock lock(s_stats_mutex);
-		info["raster_mode"] = s_raster_mode;
-		info["vis64_storage"] = s_vis64_storage;
-		info["sw_raster_max_edge_px"] = s_sw_raster_max_edge_px;
-		info["hw_raster_path"] = s_hw_raster_path;
-		info["hw_raster_reason"] = s_hw_raster_reason;
-	}
-	info["nextgeo_double_dispatch"] = int64_t(RSG::virtual_mesh_storage->nextgeo_get_double_dispatch());
-	info["nextgeo_missing"] = int64_t(RSG::virtual_mesh_storage->nextgeo_get_missing());
+	if (p_publish_stats) {
+		info["render_frame"] = int64_t(Engine::get_singleton()->get_frames_drawn());
+		info["record_count"] = int64_t(p_record_count);
+		info["bvh_levels"] = int64_t(p_max_levels);
+		info["occlusion"] = p_occlusion;
+		info["hiz"] = p_have_prev;
+		info["hiz_mips"] = int64_t(hiz_mips);
+		info["cluster_capacity"] = int64_t(CLUSTER_CAPACITY);
+		info["raster_indirect_draws"] = int64_t(p_raster_draws);
+		{
+			MutexLock lock(s_stats_mutex);
+			info["raster_mode"] = s_raster_mode;
+			info["vis64_storage"] = s_vis64_storage;
+			info["sw_raster_max_edge_px"] = s_sw_raster_max_edge_px;
+			info["hw_raster_path"] = s_hw_raster_path;
+			info["hw_raster_reason"] = s_hw_raster_reason;
+		}
+		info["nextgeo_double_dispatch"] = int64_t(RSG::virtual_mesh_storage->nextgeo_get_double_dispatch());
+		info["nextgeo_missing"] = int64_t(RSG::virtual_mesh_storage->nextgeo_get_missing());
 
-	uint32_t cpu_instances = 0;
-	uint32_t cpu_groups = 0;
-	uint32_t cpu_clusters = 0;
-	stats_ring_cpu_hash[p_ring_slot] = CPU_cut_hash(RSG::virtual_mesh_storage, *static_cast<const CutParams *>(p_cut), p_record_count, p_max_levels, cpu_instances, cpu_groups, cpu_clusters);
-	info["cpu_instances"] = int64_t(cpu_instances);
-	info["cpu_groups"] = int64_t(cpu_groups);
-	info["cpu_clusters"] = int64_t(cpu_clusters);
-	if (bool(GLOBAL_GET("rendering/nextgeo/hiz_debug")) && hiz_texture[0].is_valid() && hiz_texture[1].is_valid()) {
-		for (int texture = 0; texture < 2; texture++) {
-			const Vector<uint8_t> raw = rd->texture_get_data(hiz_texture[texture], 0);
-			float center = -1.0f;
-			if (raw.size() >= int(hiz_size.x * hiz_size.y * 4)) {
-				const int index = ((hiz_size.y / 2) * hiz_size.x + hiz_size.x / 2) * 4;
-				memcpy(&center, raw.ptr() + index, sizeof(float));
+		uint32_t cpu_instances = 0;
+		uint32_t cpu_groups = 0;
+		uint32_t cpu_clusters = 0;
+		stats_ring_cpu_hash[p_ring_slot] = CPU_cut_hash(RSG::virtual_mesh_storage, *static_cast<const CutParams *>(p_cut), p_record_count, p_max_levels, cpu_instances, cpu_groups, cpu_clusters);
+		info["cpu_instances"] = int64_t(cpu_instances);
+		info["cpu_groups"] = int64_t(cpu_groups);
+		info["cpu_clusters"] = int64_t(cpu_clusters);
+		if (bool(GLOBAL_GET("rendering/nextgeo/hiz_debug")) && hiz_texture[0].is_valid() && hiz_texture[1].is_valid()) {
+			for (int texture = 0; texture < 2; texture++) {
+				const Vector<uint8_t> raw = rd->texture_get_data(hiz_texture[texture], 0);
+				float center = -1.0f;
+				if (raw.size() >= int(hiz_size.x * hiz_size.y * 4)) {
+					const int index = ((hiz_size.y / 2) * hiz_size.x + hiz_size.x / 2) * 4;
+					memcpy(&center, raw.ptr() + index, sizeof(float));
+				}
+				info[texture == 0 ? "hiz_prev_center" : "hiz_cur_center"] = center;
 			}
-			info[texture == 0 ? "hiz_prev_center" : "hiz_cur_center"] = center;
 		}
-	}
 
-	{
-		MutexLock lock(s_stats_mutex);
-		if (!s_last_stats.has("raster_indirect_draws")) {
-			s_last_stats["raster_indirect_draws"] = int64_t(p_raster_draws);
+		{
+			MutexLock lock(s_stats_mutex);
+			if (!s_last_stats.has("raster_indirect_draws")) {
+				s_last_stats["raster_indirect_draws"] = int64_t(p_raster_draws);
+			}
 		}
+	} else {
+		stats_ring_cpu_hash[p_ring_slot] = 0;
 	}
 
 	uint64_t token = 0;
@@ -2137,7 +2221,22 @@ void NextGeoCut::_publish_stats(const PackedByteArray &p_data, uint32_t p_ring_s
 		return;
 	}
 	const CutCounters *stats = reinterpret_cast<const CutCounters *>(p_data.ptr());
+	uint32_t max_nodes = MAX(stats->phase1, MAX(stats->phase2, stats->phase2_visible_count));
+	for (uint32_t lv = 0; lv < 8; lv++) {
+		max_nodes = MAX(max_nodes, MAX(stats->level_counts[lv], stats->phase2_level_counts[lv]));
+	}
+	const uint32_t max_groups = MAX(stats->group_count, stats->phase2_group_count);
+	const uint32_t max_phase_clusters = MAX(stats->phase1_clusters, stats->phase2_clusters);
+	const float peak_util = MAX(
+			float(max_phase_clusters) / float(PHASE2_CLUSTER_BASE),
+			MAX(float(max_groups) / float(GROUP_CAPACITY), float(max_nodes) / float(NODE_CAPACITY)));
+	adaptive_error_scale = RendererRD::nextgeo_update_adaptive_error_scale(adaptive_error_scale, adaptive_calm_frames, stats->overflow, peak_util);
+	if (!stats_ring_publish[p_ring_slot]) {
+		stats_ring_info[p_ring_slot].clear();
+		return;
+	}
 	Dictionary info = stats_ring_info[p_ring_slot];
+	info["adaptive_error_scale"] = double(adaptive_error_scale);
 	const uint64_t cpu_hash = stats_ring_cpu_hash[p_ring_slot];
 	info["phase1_instances"] = int64_t(stats->phase1);
 	info["phase2_instances"] = int64_t(stats->phase2);
@@ -2761,6 +2860,10 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	const uint32_t record_count = RSG::virtual_mesh_storage->get_active_record_count();
 	if (record_count == 0 || !RSG::virtual_mesh_storage->get_record_buffer().is_valid() || !RSG::virtual_mesh_storage->get_mesh_record_buffer().is_valid() || !RSG::virtual_mesh_storage->get_dag_buffer().is_valid()) {
+		if (p_is_main_view) {
+			adaptive_error_scale = 1.0f;
+			adaptive_calm_frames = 0;
+		}
 		return false;
 	}
 	uint32_t max_levels = RSG::virtual_mesh_storage->get_max_bvh_levels();
@@ -2930,7 +3033,7 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 	cut.camera[0] = p_camera.x;
 	cut.camera[1] = p_camera.y;
 	cut.camera[2] = p_camera.z;
-	cut.camera[3] = p_max_pixel_error;
+	cut.camera[3] = p_max_pixel_error * (p_is_main_view ? adaptive_error_scale : 1.0f);
 	cut.view[0] = float(p_internal_size.x);
 	cut.view[1] = float(p_internal_size.y);
 	cut.view[2] = 0.001f;
@@ -2994,17 +3097,17 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 	rd->buffer_update(params, 0, sizeof(CutParams), &cut);
 
 	bool capture_stats = false;
+	bool capture_counters = false;
 	uint32_t stats_slot = 0;
 	RID active_counters = p_is_main_view ? counters : aux_counters;
-	if (p_is_main_view && p_debug_stats) {
-		const uint32_t stats_interval = MAX(uint32_t(GLOBAL_GET("rendering/nextgeo/debug_stats_interval")), 1u);
-		if ((stats_counter++ % stats_interval) == 0) {
-			stats_slot = counters_ring_cursor % 3u;
+	if (p_is_main_view) {
+		const bool want_debug_stats = p_debug_stats && ((stats_counter++ % MAX(uint32_t(GLOBAL_GET("rendering/nextgeo/debug_stats_interval")), 1u)) == 0);
+		stats_slot = counters_ring_cursor % 3u;
+		if (!counters_ring_pending[stats_slot] && counters_ring[stats_slot].is_valid()) {
 			counters_ring_cursor++;
-			if (!counters_ring_pending[stats_slot] && counters_ring[stats_slot].is_valid()) {
-				active_counters = counters_ring[stats_slot];
-				capture_stats = true;
-			}
+			active_counters = counters_ring[stats_slot];
+			capture_counters = true;
+			capture_stats = want_debug_stats;
 		}
 	}
 	CutCounters zero;
@@ -3173,7 +3276,7 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 			const RID args_in = bvh_args[level & 1u];
 			const RID args_out = bvh_args[(level + 1u) & 1u];
 			LocalVector<RD::Uniform> uniforms;
-			_set_common_uniforms(uniforms, active_counters, prev_hiz_tex, phase2_input, output, groups, clusters, args_out, request_buf);
+			_set_common_uniforms(uniforms, active_counters, hiz_texture[1], phase2_input, output, groups, clusters, args_out, request_buf);
 			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 24, skin_inst_buf));
 			RID set = _uniform_set(uniforms, 0);
 			if (!set.is_valid()) {
@@ -3245,19 +3348,21 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 			s_tessellation_dicing_dispatches = tess_dispatches_last_frame;
 			s_voxel_raster_dispatches = voxel_dispatches_last_frame;
 		}
-		if (capture_stats) {
-			LocalVector<RD::Uniform> uniforms;
-			_set_common_uniforms(uniforms, active_counters, prev_hiz_tex, level_b, level_a, groups, clusters, bvh_args[0], dummy_page_buf, false);
-			RID set = _uniform_set(uniforms, 2);
-			if (set.is_valid()) {
-				list = rd->compute_list_begin();
-				rd->compute_list_bind_compute_pipeline(list, cluster_hash);
-				rd->compute_list_bind_uniform_set(list, set, 0);
-				rd->compute_list_dispatch(list, (PHASE2_CLUSTER_BASE + 63) / 64, 1, 1);
-				rd->compute_list_end();
+		if (capture_counters) {
+			if (capture_stats) {
+				LocalVector<RD::Uniform> uniforms;
+				_set_common_uniforms(uniforms, active_counters, prev_hiz_tex, level_b, level_a, groups, clusters, bvh_args[0], dummy_page_buf, false);
+				RID set = _uniform_set(uniforms, 2);
+				if (set.is_valid()) {
+					list = rd->compute_list_begin();
+					rd->compute_list_bind_compute_pipeline(list, cluster_hash);
+					rd->compute_list_bind_uniform_set(list, set, 0);
+					rd->compute_list_dispatch(list, (PHASE2_CLUSTER_BASE + 63) / 64, 1, 1);
+					rd->compute_list_end();
+				}
 			}
-			_request_stats(stats_slot, active_counters, record_count, max_levels, &cut, use_occlusion, have_prev, raster_draws);
-			if (tess_active) {
+			_request_stats(stats_slot, active_counters, record_count, max_levels, &cut, use_occlusion, have_prev, raster_draws, capture_stats);
+			if (capture_stats && tess_active) {
 				_request_tess_stats(tess_stats_ring_cursor++ % 3u);
 			}
 		}
@@ -5123,10 +5228,13 @@ void NextGeoCut::free_resources() {
 		counters_ring_pending[ring] = false;
 		stats_ring_cpu_hash[ring] = 0;
 		stats_ring_info[ring].clear();
+		stats_ring_publish[ring] = false;
 		shadow_counters_ring_pending[ring] = false;
 		shadow_stats_ring_meta[ring].view_count = 0;
 		request_ring_pending[ring] = false;
 	}
+	adaptive_error_scale = 1.0f;
+	adaptive_calm_frames = 0;
 	shadow_active_view_count = 0;
 	shadow_capture_timestamps = false;
 	RenderingDevice *rd = RD::get_singleton();

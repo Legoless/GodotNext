@@ -559,6 +559,7 @@ public:
 	// GodotNext: nextgeo_residency (#78). CPU mirror of resident cluster
 	// refinement metadata so CPU_cut_hash matches cluster_cull.glsl bit-for-bit.
 	struct ClusterRefineInfo {
+		float bounds[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 		float group_lod[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 		float group_error = 0.0f;
 		int32_t refined_group = -1;

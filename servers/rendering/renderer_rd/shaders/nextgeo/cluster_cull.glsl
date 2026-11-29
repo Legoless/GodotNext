@@ -1634,6 +1634,48 @@ bool mesh_group_refine_ok(uint p_mesh_idx, uint p_group_idx) {
 	return (word & (1u << (p_group_idx & 31u))) != 0u;
 }
 
+bool local_aabb_visible_planes(NextGeoInstanceRecord p_record, vec3 p_lmin, vec3 p_lmax, vec4 p_frustum[6]) {
+	if (p_lmin.x > p_lmax.x || p_lmin.y > p_lmax.y || p_lmin.z > p_lmax.z) {
+		return true;
+	}
+	float expand = max(p_record.prev_world_aabb_max.w, 0.0) + nextgeo_record_vertex_offset_bound(p_record) + nextgeo_wind_mesh_max_sway(p_record.virtual_mesh);
+	vec3 lmin = p_lmin - vec3(expand);
+	vec3 lmax = p_lmax + vec3(expand);
+	vec3 center = 0.5 * (lmin + lmax);
+	vec3 extent = 0.5 * (lmax - lmin);
+	vec3 wc = instance_point(p_record, center);
+	vec3 we = vec3(
+			abs(p_record.transform[0].x) * extent.x + abs(p_record.transform[0].y) * extent.y + abs(p_record.transform[0].z) * extent.z,
+			abs(p_record.transform[1].x) * extent.x + abs(p_record.transform[1].y) * extent.y + abs(p_record.transform[1].z) * extent.z,
+			abs(p_record.transform[2].x) * extent.x + abs(p_record.transform[2].y) * extent.y + abs(p_record.transform[2].z) * extent.z);
+	vec3 lo = wc - we;
+	vec3 hi = wc + we;
+	for (uint plane = 0u; plane < 6u; plane++) {
+		vec3 normal = p_frustum[plane].xyz;
+		vec3 farthest = vec3(
+				normal.x >= 0.0 ? hi.x : lo.x,
+				normal.y >= 0.0 ? hi.y : lo.y,
+				normal.z >= 0.0 ? hi.z : lo.z);
+		if (dot(normal, farthest) + p_frustum[plane].w < 0.0) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool cluster_sphere_visible_planes(NextGeoInstanceRecord p_record, vec4 p_bounds, vec4 p_frustum[6]) {
+	float scale = abs(p_record.world_aabb_min.w);
+	float expand = max(p_record.prev_world_aabb_max.w, 0.0) + nextgeo_record_vertex_offset_bound(p_record) + nextgeo_wind_mesh_max_sway(p_record.virtual_mesh);
+	vec3 center = instance_point(p_record, p_bounds.xyz);
+	float radius = (p_bounds.w + expand) * scale;
+	for (uint plane = 0u; plane < 6u; plane++) {
+		if (dot(p_frustum[plane].xyz, center) + p_frustum[plane].w < -radius) {
+			return false;
+		}
+	}
+	return true;
+}
+
 #ifdef CLUSTER_CULL
 // GodotNext: nextgeo_skinned_runtime (#160). Frustum and Phase-2 Hi-Z culling of skinned
 // cluster bone-bound union AABBs transformed to world space.
@@ -1863,6 +1905,16 @@ void main() {
 			if (local_cluster >= page_first_cluster && (local_cluster - page_first_cluster) < page_cluster_hdr) {
 				uint in_page = local_cluster - page_first_cluster;
 				uint rec_word = ((page_slot * slot_page_size) >> 2u) + 4u + in_page * 20u;
+				if (!is_skinned && (record.flags & NEXTGEO_RECORD_HAS_SPLINE) == 0u) {
+					vec4 bounds = vec4(
+							uintBitsToFloat(pages.data[rec_word + 0u]),
+							uintBitsToFloat(pages.data[rec_word + 1u]),
+							uintBitsToFloat(pages.data[rec_word + 2u]),
+							uintBitsToFloat(pages.data[rec_word + 3u]));
+					if (!cluster_sphere_visible_planes(record, bounds, sc.frustum)) {
+						continue;
+					}
+				}
 				int refined_group = int(pages.data[rec_word + 15u]);
 				if (refined_group >= 0 && uint(refined_group) < group_count) {
 					vec4 own_lod = vec4(
@@ -1898,7 +1950,7 @@ void main() {
 #else
 void main() {
 	uint index = gl_GlobalInvocationID.x;
-	uint input_count = params.phase == 0u ? counters.group_count : counters.phase2_group_count;
+	uint input_count = min(params.phase == 0u ? counters.group_count : counters.phase2_group_count, cull.cull.z);
 	if (index >= input_count) {
 		return;
 	}
@@ -2063,6 +2115,16 @@ void main() {
 				uint in_page = local_cluster - page_first_cluster;
 				uint rec_word = ((page_slot * slot_page_size) >> 2u) + 4u + in_page * 20u;
 				route_rec_word = rec_word;
+				if (!is_skinned && (record.flags & NEXTGEO_RECORD_HAS_SPLINE) == 0u) {
+					vec4 c_bounds = vec4(
+							uintBitsToFloat(pages.data[rec_word + 0u]),
+							uintBitsToFloat(pages.data[rec_word + 1u]),
+							uintBitsToFloat(pages.data[rec_word + 2u]),
+							uintBitsToFloat(pages.data[rec_word + 3u]));
+					if (!cluster_sphere_visible_planes(record, c_bounds, cull.frustum)) {
+						continue;
+					}
+				}
 				int refined_group = int(pages.data[rec_word + 15u]);
 				if (refined_group >= 0 && uint(refined_group) < group_count) {
 					vec4 own_lod = vec4(
@@ -2230,16 +2292,48 @@ void main() {
 	if (projected_error_params_skinned(record, lod_sphere, max_parent_error, inst_bone_scale, is_skinned, sc.camera, sc.view, sc.view_proj, sc.cull.w) <= sc.camera.w) {
 		return;
 	}
+	bool has_spline = (record.flags & NEXTGEO_RECORD_HAS_SPLINE) != 0u;
+	uint mesh_group_count = (mesh.bvh_node_offset > mesh.group_offset) ? ((mesh.bvh_node_offset - mesh.group_offset) / 60u) : 0u;
 	for (uint child = 0u; child < child_count; child++) {
 		uint value = dag_uint(base + 48u + child * 4u);
 		if ((value & NEXTGEO_BVH_LEAF_BIT) != 0u) {
+			uint group_idx = value & ~NEXTGEO_BVH_LEAF_BIT;
+			if (group_idx >= mesh_group_count || !mesh_group_refine_ok(record.virtual_mesh, group_idx)) {
+				continue;
+			}
+			uint gbase = mesh.group_offset + group_idx * 60u;
+			vec4 parent_lod = vec4(dag_float(gbase + 16u), dag_float(gbase + 20u), dag_float(gbase + 24u), dag_float(gbase + 28u));
+			float parent_error = dag_float(gbase + 32u);
+			if (projected_error_params_skinned(record, parent_lod, parent_error, inst_bone_scale, is_skinned, sc.camera, sc.view, sc.view_proj, sc.cull.w) <= sc.camera.w) {
+				continue;
+			}
+			if (!is_skinned && !has_spline) {
+				vec3 g_min = vec3(dag_float(gbase + 36u), dag_float(gbase + 40u), dag_float(gbase + 44u));
+				vec3 g_max = vec3(dag_float(gbase + 48u), dag_float(gbase + 52u), dag_float(gbase + 56u));
+				if (!local_aabb_visible_planes(record, g_min, g_max, sc.frustum)) {
+					continue;
+				}
+			}
 			uint slot = atomicAdd(shadow_counters.data[view_idx].group_count, 1u);
 			if (slot >= group_cap) {
 				atomicAdd(shadow_counters.data[view_idx].overflow, 1u);
 				continue;
 			}
-			groups_out.data[view_idx * group_cap + slot] = uvec2(entry.x, value & ~NEXTGEO_BVH_LEAF_BIT);
+			groups_out.data[view_idx * group_cap + slot] = uvec2(entry.x, group_idx);
 		} else {
+			uint cbase = mesh.bvh_node_offset + value * 80u;
+			vec4 child_lod = vec4(dag_float(cbase), dag_float(cbase + 4u), dag_float(cbase + 8u), dag_float(cbase + 12u));
+			float child_err = dag_float(cbase + 16u);
+			if (projected_error_params_skinned(record, child_lod, child_err, inst_bone_scale, is_skinned, sc.camera, sc.view, sc.view_proj, sc.cull.w) <= sc.camera.w) {
+				continue;
+			}
+			if (!is_skinned && !has_spline) {
+				vec3 c_min = vec3(dag_float(cbase + 20u), dag_float(cbase + 24u), dag_float(cbase + 28u));
+				vec3 c_max = vec3(dag_float(cbase + 32u), dag_float(cbase + 36u), dag_float(cbase + 40u));
+				if (!local_aabb_visible_planes(record, c_min, c_max, sc.frustum)) {
+					continue;
+				}
+			}
 			uint slot = atomicAdd(shadow_counters.data[view_idx].level_counts[params.level], 1u);
 			if (slot >= node_cap) {
 				atomicAdd(shadow_counters.data[view_idx].overflow, 1u);
@@ -2260,6 +2354,7 @@ void main() {
 	} else {
 		input_count = params.level == 0u ? counters.phase2_visible_count : counters.phase2_level_counts[params.level - 1u];
 	}
+	input_count = min(input_count, params.output_capacity);
 	if (index >= input_count) {
 		return;
 	}
@@ -2277,13 +2372,32 @@ void main() {
 	float max_parent_error = dag_float(base + 16u);
 	uint child_count = min(dag_uint(base + 44u), 8u);
 	bool is_skinned = (record.flags & NEXTGEO_RECORD_SKINNED_PALETTE) != 0u;
+	bool has_spline = (record.flags & NEXTGEO_RECORD_HAS_SPLINE) != 0u;
 	float inst_bone_scale = is_skinned ? skin_instance_max_scale(entry.x) : 1.0;
 	if (projected_error_skinned(record, lod_sphere, max_parent_error, inst_bone_scale, is_skinned) <= cull.camera.w) {
 		return;
 	}
+	uint mesh_group_count = (mesh.bvh_node_offset > mesh.group_offset) ? ((mesh.bvh_node_offset - mesh.group_offset) / 60u) : 0u;
 	for (uint child = 0u; child < child_count; child++) {
 		uint value = dag_uint(base + 48u + child * 4u);
 		if ((value & NEXTGEO_BVH_LEAF_BIT) != 0u) {
+			uint group_idx = value & ~NEXTGEO_BVH_LEAF_BIT;
+			if (group_idx >= mesh_group_count || !mesh_group_refine_ok(record.virtual_mesh, group_idx)) {
+				continue;
+			}
+			uint gbase = mesh.group_offset + group_idx * 60u;
+			vec4 parent_lod = vec4(dag_float(gbase + 16u), dag_float(gbase + 20u), dag_float(gbase + 24u), dag_float(gbase + 28u));
+			float parent_error = dag_float(gbase + 32u);
+			if (projected_error_skinned(record, parent_lod, parent_error, inst_bone_scale, is_skinned) <= cull.camera.w) {
+				continue;
+			}
+			if (!is_skinned && !has_spline) {
+				vec3 g_min = vec3(dag_float(gbase + 36u), dag_float(gbase + 40u), dag_float(gbase + 44u));
+				vec3 g_max = vec3(dag_float(gbase + 48u), dag_float(gbase + 52u), dag_float(gbase + 56u));
+				if (!local_aabb_visible_planes(record, g_min, g_max, cull.frustum)) {
+					continue;
+				}
+			}
 			uint slot = 0u;
 			if (params.phase == 0u) {
 				slot = atomicAdd(counters.group_count, 1u);
@@ -2295,8 +2409,21 @@ void main() {
 				atomicAdd(counters.overflow, 1u);
 				continue;
 			}
-			groups_out.data[slot] = uvec2(entry.x, value & ~NEXTGEO_BVH_LEAF_BIT);
+			groups_out.data[slot] = uvec2(entry.x, group_idx);
 		} else {
+			uint cbase = mesh.bvh_node_offset + value * 80u;
+			vec4 child_lod = vec4(dag_float(cbase), dag_float(cbase + 4u), dag_float(cbase + 8u), dag_float(cbase + 12u));
+			float child_err = dag_float(cbase + 16u);
+			if (projected_error_skinned(record, child_lod, child_err, inst_bone_scale, is_skinned) <= cull.camera.w) {
+				continue;
+			}
+			if (!is_skinned && !has_spline) {
+				vec3 c_min = vec3(dag_float(cbase + 20u), dag_float(cbase + 24u), dag_float(cbase + 28u));
+				vec3 c_max = vec3(dag_float(cbase + 32u), dag_float(cbase + 36u), dag_float(cbase + 40u));
+				if (!local_aabb_visible_planes(record, c_min, c_max, cull.frustum)) {
+					continue;
+				}
+			}
 			uint slot = params.phase == 0u ? atomicAdd(counters.level_counts[params.level], 1u) : atomicAdd(counters.phase2_level_counts[params.level], 1u);
 			if (slot >= params.output_capacity) {
 				atomicAdd(counters.overflow, 1u);

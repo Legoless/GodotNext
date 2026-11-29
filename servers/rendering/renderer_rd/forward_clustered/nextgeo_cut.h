@@ -228,8 +228,8 @@ struct NextGeoRasterInputs {
 // per phase per view.
 class NextGeoCut {
 public:
-	static constexpr uint32_t NODE_CAPACITY = 1u << 20;
-	static constexpr uint32_t GROUP_CAPACITY = 1u << 20;
+	static constexpr uint32_t NODE_CAPACITY = 1u << 21;
+	static constexpr uint32_t GROUP_CAPACITY = 1u << 21;
 	static constexpr uint32_t CLUSTER_CAPACITY = 1u << 21;
 	static constexpr uint32_t PHASE2_CLUSTER_BASE = CLUSTER_CAPACITY / 2;
 	static constexpr uint32_t HIZ_MAX_MIPS = 16;
@@ -346,7 +346,7 @@ private:
 	void _set_shadow_uniforms(LocalVector<RD::Uniform> &r_uniforms, RID p_counters, RID p_input, RID p_output, RID p_groups, RID p_clusters, RID p_bvh_args_out, bool p_include_splines = true);
 	void _set_raster_bin_uniforms(LocalVector<RD::Uniform> &r_uniforms);
 	void _harvest_shadow_timestamps();
-	void _request_stats(uint32_t p_ring_slot, RID p_counters_buf, uint32_t p_record_count, uint32_t p_max_levels, const void *p_cut, bool p_occlusion, bool p_have_prev, uint32_t p_raster_draws);
+	void _request_stats(uint32_t p_ring_slot, RID p_counters_buf, uint32_t p_record_count, uint32_t p_max_levels, const void *p_cut, bool p_occlusion, bool p_have_prev, uint32_t p_raster_draws, bool p_publish_stats = true);
 	void _publish_stats(const PackedByteArray &p_data, uint32_t p_ring_slot);
 	void _request_shadow_stats(uint32_t p_ring_slot, RID p_counters_buf, uint32_t p_view_count, uint32_t p_record_count, uint32_t p_max_levels, const void *p_cuts, const NextGeoShadowViewDesc *p_views);
 	void _publish_shadow_stats(const PackedByteArray &p_data, uint32_t p_ring_slot);
@@ -484,6 +484,9 @@ private:
 	uint32_t stats_counter = 0;
 	uint64_t stats_ring_cpu_hash[3] = { 0, 0, 0 };
 	Dictionary stats_ring_info[3];
+	bool stats_ring_publish[3] = { false, false, false };
+	float adaptive_error_scale = 1.0f;
+	uint32_t adaptive_calm_frames = 0;
 
 	struct ShadowStatsMeta {
 		uint32_t view_count = 0;

@@ -2730,6 +2730,7 @@ bool RendererVirtualMeshStorage::_install_page_in_slot(MeshInfo &r_info, uint32_
 
 			if (base_cluster + i < r_info.cluster_refine.size()) {
 				ClusterRefineInfo ref_info;
+				memcpy(ref_info.bounds, rec + 0, sizeof(float) * 4);
 				memcpy(ref_info.group_lod, rec + 20, sizeof(float) * 4);
 				memcpy(&ref_info.group_error, rec + 36, sizeof(float));
 				memcpy(&ref_info.refined_group, rec + 60, sizeof(int32_t));
