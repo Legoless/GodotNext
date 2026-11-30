@@ -73,6 +73,9 @@ struct NextGeoGroupVoxels {
 	float group_error = 0.0f;
 };
 
+// Per-group cap on generated 4^3 voxel bricks so dense small shrubs cannot blow up scene brick budgets.
+inline constexpr uint32_t NEXTGEO_VOXEL_MAX_BRICKS_PER_GROUP = 32u;
+
 // Serialized byte count of a brick set (each brick: 32-byte header + occupied_count * 8 bytes).
 uint32_t nextgeo_voxel_bricks_bytes(const NextGeoVoxelBrick *p_bricks, uint32_t p_brick_count);
 
@@ -83,4 +86,6 @@ uint32_t nextgeo_voxel_page_section_max_bytes(uint32_t p_page_group_count, uint3
 // Deterministic clean-room voxelizer: clips each triangle against overlapped cubic cells of edge
 // `p_voxel_size`, accumulates area-weighted normals, UVs, surface IDs, and axis-projected coverage,
 // and packs occupied cells into sparse 4^3 bricks sorted lexicographically by brick coordinate.
-void nextgeo_voxelize_triangles(const LocalVector<NextGeoVoxelTriInput> &p_tris, float p_voxel_size, LocalVector<NextGeoVoxelBrick> &r_bricks, LocalVector<NextGeoVoxelData> &r_voxels);
+// When `p_foliage_mode` is true (Preserve Area foliage meshes), applies Beer-Lambert volumetric
+// density, outward crown bent-normals, and dominant-leaf UV selection across the canopy.
+void nextgeo_voxelize_triangles(const LocalVector<NextGeoVoxelTriInput> &p_tris, float p_voxel_size, LocalVector<NextGeoVoxelBrick> &r_bricks, LocalVector<NextGeoVoxelData> &r_voxels, bool p_foliage_mode = false);

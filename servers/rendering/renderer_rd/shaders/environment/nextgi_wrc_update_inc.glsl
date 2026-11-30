@@ -669,34 +669,24 @@ void nextgi_wrc_project() {
 	uint probe = (params.dispatch.x + gl_WorkGroupID.x) % 16384u;
 #endif
 	vec3 sum = vec3(0.0);
-#ifdef MODE_TRANSLUCENCY_PROJECT
 	vec3 l1r = vec3(0.0);
 	vec3 l1g = vec3(0.0);
 	vec3 l1b = vec3(0.0);
-#endif
 	for (uint y = 0u; y < 8u; y++) {
 		for (uint x = 0u; x < 8u; x++) {
 			vec3 sample_radiance = imageLoad(radiance_image, nextgi_wrc_radiance_texel(probe, ivec2(x, y))).rgb;
 			sum += sample_radiance;
-#ifdef MODE_TRANSLUCENCY_PROJECT
 			vec3 direction = nextgi_wrc_oct_dir(ivec2(x, y));
 			l1r += direction * sample_radiance.r;
 			l1g += direction * sample_radiance.g;
 			l1b += direction * sample_radiance.b;
-#endif
 		}
 	}
 	sum /= 64.0;
 	ivec3 cell = nextgi_wrc_probe_cell(probe);
-#ifdef MODE_TRANSLUCENCY_PROJECT
 	imageStore(sh_r_image, cell, vec4(sum.r, l1r / 64.0));
 	imageStore(sh_g_image, cell, vec4(sum.g, l1g / 64.0));
 	imageStore(sh_b_image, cell, vec4(sum.b, l1b / 64.0));
-#else
-	imageStore(sh_r_image, cell, vec4(sum.r, 0.0, 0.0, 0.0));
-	imageStore(sh_g_image, cell, vec4(sum.g, 0.0, 0.0, 0.0));
-	imageStore(sh_b_image, cell, vec4(sum.b, 0.0, 0.0, 0.0));
-#endif
 	uvec2 tile = uvec2(probe % 128u, probe / 128u);
 	// GodotNext: ps_lumen_lite (#183). Each mip texel averages the four texels it covers, so
 	// mip 2 is a box filter of mip 4 (Lite's rough specular reads both).
@@ -796,9 +786,9 @@ void nextgi_translucency_volume_main() {
 		blue = imageLoad(translucency_sh_b_image, cell);
 	} else {
 		cell.z += int(level) * 16;
-		red = vec4(imageLoad(sh_r_image, cell).r, 0.0, 0.0, 0.0);
-		green = vec4(imageLoad(sh_g_image, cell).r, 0.0, 0.0, 0.0);
-		blue = vec4(imageLoad(sh_b_image, cell).r, 0.0, 0.0, 0.0);
+		red = imageLoad(sh_r_image, cell);
+		green = imageLoad(sh_g_image, cell);
+		blue = imageLoad(sh_b_image, cell);
 	}
 	vec3 previous_screen = nextgi_view_project(params.previous_view_proj, world);
 	vec3 history_coord = vec3(0.0);

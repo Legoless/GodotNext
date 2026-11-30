@@ -230,8 +230,10 @@ class NextGeoCut {
 public:
 	static constexpr uint32_t NODE_CAPACITY = 1u << 21;
 	static constexpr uint32_t GROUP_CAPACITY = 1u << 21;
-	static constexpr uint32_t CLUSTER_CAPACITY = 1u << 21;
-	static constexpr uint32_t PHASE2_CLUSTER_BASE = CLUSTER_CAPACITY / 2;
+	// 1,966,080 clusters per phase (61,440 mesh task groups <= portable 65,535 limit) so dense
+	// 4K foliage scenes stay near adaptive_error_scale=1.0 instead of throttling at 1M clusters.
+	static constexpr uint32_t PHASE2_CLUSTER_BASE = 1966080u;
+	static constexpr uint32_t CLUSTER_CAPACITY = PHASE2_CLUSTER_BASE * 2u;
 	static constexpr uint32_t HIZ_MAX_MIPS = 16;
 	static constexpr uint32_t REQUEST_CAPACITY = 16384;
 	static constexpr uint32_t REQUEST_USED_WORDS = 2048;

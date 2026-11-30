@@ -193,18 +193,29 @@ struct VoxelAccum {
 	// Track up to 4 surfaces per voxel cleanly; surfaces in NextGeo are < 32.
 	uint16_t surf_ids[4] = { 0, 0, 0, 0 };
 	double surf_areas[4] = { 0.0, 0.0, 0.0, 0.0 };
+	double surf_best_area[4] = { 0.0, 0.0, 0.0, 0.0 };
+	double surf_best_u[4] = { 0.0, 0.0, 0.0, 0.0 };
+	double surf_best_v[4] = { 0.0, 0.0, 0.0, 0.0 };
 	uint32_t surf_count = 0;
 
-	void add_surface_area(uint16_t p_surface_id, double p_area) {
+	void add_surface_sample(uint16_t p_surface_id, double p_area, double p_u, double p_v) {
 		for (uint32_t i = 0; i < surf_count; i++) {
 			if (surf_ids[i] == p_surface_id) {
 				surf_areas[i] += p_area;
+				if (p_area > surf_best_area[i]) {
+					surf_best_area[i] = p_area;
+					surf_best_u[i] = p_u;
+					surf_best_v[i] = p_v;
+				}
 				return;
 			}
 		}
 		if (surf_count < 4u) {
 			surf_ids[surf_count] = p_surface_id;
 			surf_areas[surf_count] = p_area;
+			surf_best_area[surf_count] = p_area;
+			surf_best_u[surf_count] = p_u;
+			surf_best_v[surf_count] = p_v;
 			surf_count++;
 		} else {
 			uint32_t min_idx = 0;
@@ -216,11 +227,14 @@ struct VoxelAccum {
 			if (p_area > surf_areas[min_idx]) {
 				surf_ids[min_idx] = p_surface_id;
 				surf_areas[min_idx] = p_area;
+				surf_best_area[min_idx] = p_area;
+				surf_best_u[min_idx] = p_u;
+				surf_best_v[min_idx] = p_v;
 			}
 		}
 	}
 
-	uint16_t dominant_surface() const {
+	uint32_t dominant_surface_slot() const {
 		if (surf_count == 0u) {
 			return 0u;
 		}
@@ -230,7 +244,7 @@ struct VoxelAccum {
 				best = i;
 			}
 		}
-		return surf_ids[best];
+		return best;
 	}
 };
 
@@ -295,7 +309,7 @@ uint32_t nextgeo_voxel_page_section_max_bytes(uint32_t p_page_group_count, uint3
 	return 3u + 16u + p_page_group_count * 16u + p_bricks_bytes + 8u;
 }
 
-void nextgeo_voxelize_triangles(const LocalVector<NextGeoVoxelTriInput> &p_tris, float p_voxel_size, LocalVector<NextGeoVoxelBrick> &r_bricks, LocalVector<NextGeoVoxelData> &r_voxels) {
+void nextgeo_voxelize_triangles(const LocalVector<NextGeoVoxelTriInput> &p_tris, float p_voxel_size, LocalVector<NextGeoVoxelBrick> &r_bricks, LocalVector<NextGeoVoxelData> &r_voxels, bool p_foliage_mode) {
 	r_bricks.clear();
 	r_voxels.clear();
 	if (p_tris.is_empty() || !std::isfinite(p_voxel_size) || !(p_voxel_size > 1.0e-6f)) {
@@ -332,6 +346,14 @@ void nextgeo_voxelize_triangles(const LocalVector<NextGeoVoxelTriInput> &p_tris,
 	const double cell_area = s * s;
 	const double clip_eps = 1.0e-5 * s;
 	const double grid_origin[3] = { aabb_min[0], aabb_min[1], aabb_min[2] };
+	const Vector3 group_center(
+			float(0.5 * (aabb_min[0] + aabb_max[0])),
+			float(0.5 * (aabb_min[1] + aabb_max[1])),
+			float(0.5 * (aabb_min[2] + aabb_max[2])));
+	const Vector3 group_extent(
+			float(MAX(aabb_max[0] - aabb_min[0], s)),
+			float(MAX(aabb_max[1] - aabb_min[1], s)),
+			float(MAX(aabb_max[2] - aabb_min[2], s)));
 
 	HashMap<VoxelCoordKey, BrickAccum, VoxelCoordKeyHasher> brick_map;
 
@@ -435,7 +457,7 @@ void nextgeo_voxelize_triangles(const LocalVector<NextGeoVoxelTriInput> &p_tris,
 					acc.u += double(uv_interp.x) * area;
 					acc.v += double(uv_interp.y) * area;
 					acc.uv_grad_sum += uv_grad * area;
-					acc.add_surface_area(tri.surface_id, area);
+					acc.add_surface_sample(tri.surface_id, area, double(uv_interp.x), double(uv_interp.y));
 				}
 			}
 		}
@@ -477,10 +499,30 @@ void nextgeo_voxelize_triangles(const LocalVector<NextGeoVoxelTriInput> &p_tris,
 			if (!(acc.area_sum > 1.0e-12)) {
 				continue;
 			}
-			// Axis-projected fractional coverage preserves exact surface fraction for both axis-aligned
-			// and oblique planes (clamped to [1/255, 1]).
+			// Measure normal coherence inside the cell: coherent solid surfaces (planes, boxes, smooth spheres)
+			// have coherence >= 0.68 and keep exact axis-projected coverage, mean normal, and mean UV.
+			// Multi-orientation volumetric foliage clusters have low normal coherence and blend smoothly toward
+			// Beer-Lambert optical coverage, outward crown bent-normal, and dominant-leaf UV so distant tree
+			// crowns stay dense, coherently lit, and hit real leaf texels rather than transparent gaps.
+			const double n_vec_len = std::sqrt(acc.nx * acc.nx + acc.ny * acc.ny + acc.nz * acc.nz);
+			const double coherence = CLAMP(n_vec_len / acc.area_sum, 0.0, 1.0);
+			const double coherence_w = CLAMP((0.68 - coherence) / 0.48, 0.0, 1.0);
+			// On Preserve Area foliage meshes, even outer-crown cells with 1-2 leaf cards are volumetric
+			// foliage rather than flat solid walls, so enforce a minimum volumetric blend while keeping
+			// non-foliage meshes strictly gated on low normal coherence.
+			const double foliage_w = p_foliage_mode ? MAX(0.70, coherence_w) : coherence_w;
+
 			const double max_proj = MAX(acc.proj_area[0], MAX(acc.proj_area[1], acc.proj_area[2]));
-			const double cov_f = CLAMP(max_proj / cell_area, 0.0, 1.0);
+			const double base_cov = CLAMP(max_proj / cell_area, 0.0, 1.0);
+			double cov_f = base_cov;
+			if (foliage_w > 0.0) {
+				// Volumetric Beer-Lambert optical coverage: for foliage mode, two-sided leaf cards scatter
+				// across the full cell cross-section so outer crowns reach dense canopy coverage while
+				// preserving soft feathery silhouette edges on very sparse tips.
+				const double optical_depth = (p_foliage_mode ? 1.0 : 0.5) * acc.area_sum / cell_area;
+				const double vol_cov = CLAMP(1.0 - std::exp(-2.8 * optical_depth), base_cov, 1.0);
+				cov_f = Math::lerp(base_cov, vol_cov, foliage_w);
+			}
 			const uint8_t cov_u8 = uint8_t(CLAMP(int(std::lround(cov_f * 255.0)), 1, 255));
 
 			Vector3 mean_n(float(acc.nx / acc.area_sum), float(acc.ny / acc.area_sum), float(acc.nz / acc.area_sum));
@@ -490,9 +532,40 @@ void nextgeo_voxelize_triangles(const LocalVector<NextGeoVoxelTriInput> &p_tris,
 			} else {
 				mean_n = Vector3(0.0f, 1.0f, 0.0f);
 			}
-			const Vector2 mean_uv(float(acc.u / acc.area_sum), float(acc.v / acc.area_sum));
-			const uint16_t surf_id = acc.dominant_surface();
+			if (foliage_w > 0.0) {
+				const uint32_t lx = v & 3u;
+				const uint32_t ly = (v >> 2u) & 3u;
+				const uint32_t lz = (v >> 4u) & 3u;
+				const Vector3 vox_pos(
+						float(grid_origin[0] + (double(key.x * 4 + int32_t(lx)) + 0.5) * s),
+						float(grid_origin[1] + (double(key.y * 4 + int32_t(ly)) + 0.5) * s),
+						float(grid_origin[2] + (double(key.z * 4 + int32_t(lz)) + 0.5) * s));
+				Vector3 radial = vox_pos - group_center;
+				radial.x /= group_extent.x;
+				radial.y = (radial.y + 0.15f * group_extent.y) / group_extent.y;
+				radial.z /= group_extent.z;
+				const float rlen = float(radial.length());
+				if (rlen > 1.0e-5f && std::isfinite(rlen)) {
+					radial /= rlen;
+				} else {
+					radial = Vector3(0.0f, 1.0f, 0.0f);
+				}
+				const float blend = float(0.75 * foliage_w);
+				mean_n = mean_n * (1.0f - blend) + radial * blend;
+				const float blen = float(mean_n.length());
+				if (blen > 1.0e-6f && std::isfinite(blen)) {
+					mean_n /= blen;
+				} else {
+					mean_n = radial;
+				}
+			}
+
+			const uint32_t dom_slot = acc.dominant_surface_slot();
+			const uint16_t surf_id = acc.surf_count > 0u ? acc.surf_ids[dom_slot] : 0u;
 			const uint8_t surf_u8 = uint8_t(MIN<uint16_t>(surf_id, 255u));
+			const Vector2 mean_uv = (foliage_w > 0.25 && acc.surf_count > 0u && acc.surf_best_area[dom_slot] > 0.0)
+					? Vector2(float(acc.surf_best_u[dom_slot]), float(acc.surf_best_v[dom_slot]))
+					: Vector2(float(acc.u / acc.area_sum), float(acc.v / acc.area_sum));
 
 			if (occ_count == 0u) {
 				first_surface = surf_id;

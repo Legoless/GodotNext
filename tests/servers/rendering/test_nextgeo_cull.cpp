@@ -253,14 +253,21 @@ TEST_CASE("[NextGeo][Cull] Adaptive overflow error backoff and recovery") {
 	scale = nextgeo_update_adaptive_error_scale(scale, calm, 4u, 1.0f);
 	CHECK(Math::is_equal_approx(scale, 2.25f));
 
-	// High utilization without overflow holds the backed-off scale steady (no oscillation).
+	// Near-saturation utilization (>= 0.85) without overflow holds the backed-off scale steady (no oscillation).
 	for (int i = 0; i < 12; i++) {
-		scale = nextgeo_update_adaptive_error_scale(scale, calm, 0u, 0.75f);
+		scale = nextgeo_update_adaptive_error_scale(scale, calm, 0u, 0.90f);
 	}
 	CHECK(Math::is_equal_approx(scale, 2.25f));
 	CHECK_EQ(calm, 0u);
 
-	// Low utilization (< 0.45) recovers smoothly back down to 1.0.
+	// Moderate-high utilization (< 0.85, e.g. dense forests after cold-start backoff) recovers smoothly.
+	const float before_mod = scale;
+	for (int i = 0; i < 12; i++) {
+		scale = nextgeo_update_adaptive_error_scale(scale, calm, 0u, 0.78f);
+	}
+	CHECK_LT(scale, before_mod);
+
+	// Low utilization (< 0.60) recovers smoothly all the way back down to 1.0.
 	for (int i = 0; i < 64; i++) {
 		scale = nextgeo_update_adaptive_error_scale(scale, calm, 0u, 0.30f);
 	}

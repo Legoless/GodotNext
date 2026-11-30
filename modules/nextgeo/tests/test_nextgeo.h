@@ -2080,4 +2080,186 @@ TEST_CASE("[NextGeo] Faceted normals, unwelded indexed, and disconnected scatter
 	}
 }
 
+TEST_CASE("[NextGeo][Foliage] Multi-surface preserve_area keeps leaves to root, caps shrub bricks, and improves foliage voxelization") {
+	// 1. Multi-surface tree (Surface 0 = disconnected 2-tri leaf quads, Surface 1 = connected trunk cylinder/grid)
+	//    with preserve_area=true must retain leaf triangles all the way to the root cut instead of collapsing
+	//    cheap leaf quads to 0 before simplifying the trunk, and must scale leaves independently of the trunk.
+	{
+		NextGeoSurfaceInput leaves;
+		leaves.eligible = true;
+		RandomPCG rng(TEST_SEED + 327);
+		for (int i = 0; i < 640; i++) {
+			const float cx = float(rng.randd() * 4.0 - 2.0);
+			const float cy = float(2.5 + rng.randd() * 3.5);
+			const float cz = float(rng.randd() * 4.0 - 2.0);
+			const Vector3 n = Vector3(float(rng.randd() * 2.0 - 1.0), float(rng.randd() * 2.0 - 1.0), float(rng.randd() * 2.0 - 1.0)).normalized();
+			const Vector3 up = std::abs(n.y) < 0.9f ? Vector3(0, 1, 0) : Vector3(1, 0, 0);
+			const Vector3 t = n.cross(up).normalized() * 0.16f;
+			const Vector3 b = n.cross(t).normalized() * 0.16f;
+			const int base = leaves.positions.size();
+			const Vector3 pts[4] = { Vector3(cx, cy, cz) - t - b, Vector3(cx, cy, cz) + t - b, Vector3(cx, cy, cz) + t + b, Vector3(cx, cy, cz) - t + b };
+			const Vector2 uvs[4] = { Vector2(0.1f, 0.1f), Vector2(0.4f, 0.1f), Vector2(0.4f, 0.4f), Vector2(0.1f, 0.4f) };
+			for (int k = 0; k < 4; k++) {
+				leaves.positions.push_back(pts[k]);
+				leaves.normals.push_back(n);
+				leaves.tangents.push_back(1.0f);
+				leaves.tangents.push_back(0.0f);
+				leaves.tangents.push_back(0.0f);
+				leaves.tangents.push_back(1.0f);
+				leaves.uv0.push_back(uvs[k]);
+			}
+			leaves.indices.push_back(base + 0);
+			leaves.indices.push_back(base + 1);
+			leaves.indices.push_back(base + 2);
+			leaves.indices.push_back(base + 0);
+			leaves.indices.push_back(base + 2);
+			leaves.indices.push_back(base + 3);
+		}
+
+		NextGeoSurfaceInput trunk;
+		trunk.eligible = true;
+		const int rings = 20;
+		const int segs = 12;
+		for (int r = 0; r <= rings; r++) {
+			const float y = float(r) / float(rings) * 3.5f;
+			const float rad = 0.25f * (1.0f - 0.5f * float(r) / float(rings));
+			for (int s = 0; s <= segs; s++) {
+				const float a = float(s) / float(segs) * float(Math::TAU);
+				const Vector3 p(std::cos(a) * rad, y, std::sin(a) * rad);
+				const Vector3 n(std::cos(a), 0.0f, std::sin(a));
+				trunk.positions.push_back(p);
+				trunk.normals.push_back(n);
+				trunk.tangents.push_back(-std::sin(a));
+				trunk.tangents.push_back(0.0f);
+				trunk.tangents.push_back(std::cos(a));
+				trunk.tangents.push_back(1.0f);
+				trunk.uv0.push_back(Vector2(float(s) / float(segs), float(r) / float(rings)));
+			}
+		}
+		for (int r = 0; r < rings; r++) {
+			for (int s = 0; s < segs; s++) {
+				const int i0 = r * (segs + 1) + s;
+				const int i1 = i0 + 1;
+				const int i2 = i0 + (segs + 1);
+				const int i3 = i2 + 1;
+				trunk.indices.push_back(i0);
+				trunk.indices.push_back(i1);
+				trunk.indices.push_back(i2);
+				trunk.indices.push_back(i1);
+				trunk.indices.push_back(i3);
+				trunk.indices.push_back(i2);
+			}
+		}
+
+		NextGeoBuildInput input;
+		input.surfaces.push_back(leaves);
+		input.surfaces.push_back(trunk);
+		input.page_size = TEST_PAGE_SIZE;
+		input.preserve_area = true;
+		input.voxels = true;
+
+		NextGeoBuildOutput dag;
+		REQUIRE_EQ(nextgeo_build_dag(input, dag), OK);
+		check_dag_invariants(input, dag);
+
+		LocalVector<uint32_t> cut;
+		nextgeo_select_cut(dag, far_view(dag), nullptr, cut);
+		CHECK(nextgeo_check_cut(dag, cut).is_valid_partition());
+		uint32_t leaf_tris_root = 0u;
+		uint32_t trunk_tris_root = 0u;
+		for (uint32_t ci : cut) {
+			if (dag.clusters[ci].surface_id == 0u) {
+				leaf_tris_root += dag.clusters[ci].triangle_count;
+			} else if (dag.clusters[ci].surface_id == 1u) {
+				trunk_tris_root += dag.clusters[ci].triangle_count;
+			}
+		}
+		CHECK_GT(leaf_tris_root, 0u);
+		CHECK_GT(trunk_tris_root, 0u);
+
+		// Every voxelized group must stay within the per-group brick cap.
+		for (uint32_t g = 0; g < dag.group_voxels.size(); g++) {
+			CHECK_LE(dag.group_voxels[g].brick_count, NEXTGEO_VOXEL_MAX_BRICKS_PER_GROUP);
+		}
+	}
+
+	// 2. Chaotic multi-orientation foliage cluster in voxelizer boosts Beer-Lambert volumetric coverage,
+	//    bends normals outward around the crown center, and picks the dominant leaf card's UV instead of
+	//    averaging across unrelated cards into an empty gap.
+	{
+		LocalVector<NextGeoVoxelTriInput> tris;
+		// Place a dense cluster of 12 crossed cards in the upper-right octant of a 2m crown at (0.75, 0.75, 0.75)
+		// plus a matching anchor card at (-0.75, -0.75, -0.75) so group_center is (0, 0, 0).
+		auto add_card = [&](const Vector3 &p_center, const Vector3 &p_u, const Vector3 &p_v, const Vector3 &p_n, const Vector2 &p_uv) {
+			NextGeoVoxelTriInput t0;
+			t0.p[0] = p_center - p_u - p_v;
+			t0.p[1] = p_center + p_u - p_v;
+			t0.p[2] = p_center + p_u + p_v;
+			t0.n[0] = t0.n[1] = t0.n[2] = p_n;
+			t0.uv[0] = t0.uv[1] = t0.uv[2] = p_uv;
+			t0.surface_id = 0u;
+			tris.push_back(t0);
+
+			NextGeoVoxelTriInput t1;
+			t1.p[0] = p_center - p_u - p_v;
+			t1.p[1] = p_center + p_u + p_v;
+			t1.p[2] = p_center - p_u + p_v;
+			t1.n[0] = t1.n[1] = t1.n[2] = p_n;
+			t1.uv[0] = t1.uv[1] = t1.uv[2] = p_uv;
+			t1.surface_id = 0u;
+			tris.push_back(t1);
+		};
+		// Anchor cards at (-1, -1, -1) and (+1, +1, +1) establish exact grid_origin = (-1, -1, -1) and crown center (0, 0, 0).
+		add_card(Vector3(-0.95f, -0.95f, -1.0f), Vector3(0.05f, 0, 0), Vector3(0, 0.05f, 0), Vector3(0, 0, -1), Vector2(0.1f, 0.1f));
+		add_card(Vector3(0.95f, 0.95f, 1.0f), Vector3(0.05f, 0, 0), Vector3(0, 0.05f, 0), Vector3(0, 0, 1), Vector2(0.1f, 0.1f));
+
+		// Chaotic foliage cell strictly inside [0.5, 1.0]^3 (center = (0.75, 0.75, 0.75)) with opposing normals:
+		// largest card (0.20x0.20) has UV (0.15, 0.15); five smaller orthogonal cards (0.18x0.18) have UV (0.85, 0.85).
+		// Naive max_proj coverage would be ~0.29 (74/255), whereas volumetric Beer-Lambert reaches ~170/255.
+		const Vector3 c(0.75f, 0.75f, 0.75f);
+		add_card(c, Vector3(0.10f, 0, 0), Vector3(0, 0.10f, 0), Vector3(0, 0, 1), Vector2(0.15f, 0.15f));
+		add_card(c, Vector3(0.09f, 0, 0), Vector3(0, 0.09f, 0), Vector3(0, 0, -1), Vector2(0.85f, 0.85f));
+		add_card(c, Vector3(0, 0.09f, 0), Vector3(0, 0, 0.09f), Vector3(1, 0, 0), Vector2(0.85f, 0.85f));
+		add_card(c, Vector3(0, 0.09f, 0), Vector3(0, 0, 0.09f), Vector3(-1, 0, 0), Vector2(0.85f, 0.85f));
+		add_card(c, Vector3(0.09f, 0, 0), Vector3(0, 0, 0.09f), Vector3(0, 1, 0), Vector2(0.85f, 0.85f));
+		add_card(c, Vector3(0.09f, 0, 0), Vector3(0, 0, 0.09f), Vector3(0, -1, 0), Vector2(0.85f, 0.85f));
+
+		LocalVector<NextGeoVoxelBrick> bricks;
+		LocalVector<NextGeoVoxelData> voxels;
+		nextgeo_voxelize_triangles(tris, 0.5f, bricks, voxels);
+		REQUIRE_GT(bricks.size(), 0u);
+
+		// Find the single voxel centered at (+0.75, +0.75, +0.75).
+		bool found_crown_cell = false;
+		for (uint32_t b = 0; b < bricks.size(); b++) {
+			const NextGeoVoxelBrick &br = bricks[b];
+			for (uint32_t v = 0; v < 64u; v++) {
+				if (!RendererRD::nextgeo_voxel_is_occupied(br.occ_lo, br.occ_hi, v)) {
+					continue;
+				}
+				const Vector3 vp(
+						br.origin[0] + (float(v & 3u) + 0.5f) * br.voxel_size,
+						br.origin[1] + (float((v >> 2u) & 3u) + 0.5f) * br.voxel_size,
+						br.origin[2] + (float((v >> 4u) & 3u) + 0.5f) * br.voxel_size);
+				if (vp.distance_to(c) < 0.05f) {
+					const uint32_t rank = RendererRD::nextgeo_voxel_rank(br.occ_lo, br.occ_hi, v);
+					const NextGeoVoxelData &vd = voxels[br.voxel_offset + rank];
+					const uint8_t cov = RendererRD::nextgeo_voxel_unpack_coverage(vd.word1);
+					const Vector3 n = RendererRD::nextgeo_voxel_decode_oct16(RendererRD::nextgeo_voxel_unpack_oct16(vd.word1));
+					const Vector2 uv = RendererRD::nextgeo_voxel_unpack_uv_half2(vd.uv_half2);
+					// Volumetric Beer-Lambert coverage should be substantially denser than naive single-axis max_proj (~74).
+					CHECK_GT(cov, uint8_t(145u));
+					// Outward crown bent normal points generally toward (+1, +1, +1).
+					CHECK_GT(n.dot(Vector3(1.0f, 1.0f, 1.0f).normalized()), 0.70f);
+					// Dominant leaf card UV (0.15, 0.15) is preserved instead of averaging toward (0.5, 0.5).
+					CHECK_LT(uv.x, 0.25f);
+					CHECK_LT(uv.y, 0.25f);
+					found_crown_cell = true;
+				}
+			}
+		}
+		CHECK(found_crown_cell);
+	}
+}
+
 } // namespace TestNextGeo

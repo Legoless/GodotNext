@@ -5846,3 +5846,19 @@ TEST_CASE("[NextGI] SRC card atlas budgeting and directional-light alignment on 
 	}
 	CHECK_LE(total, 17500u);
 }
+
+TEST_CASE("[NextGI][WRC] Full L1-SH projection feeds directional translucency volume for opaque-scene foliage backlight") {
+	// Both HWRT and SWRT WRC projection passes store directional L1 SH bands in sh_{r,g,b}_image
+	// and forward the full vec4 into the translucency irradiance volume so two-sided foliage
+	// indirect transmission resolves directional sky/canopy light on the back side (-normal).
+	const String sources[2] = { RendererRD::NextGIWRC::build_update_shader_source(0), RendererRD::NextGIWRC::build_update_swrt_shader_source(0) };
+	for (const String &source : sources) {
+		REQUIRE_FALSE(source.is_empty());
+		CHECK(source.contains("imageStore(sh_r_image, cell, vec4(sum.r, l1r / 64.0));"));
+		CHECK(source.contains("imageStore(sh_g_image, cell, vec4(sum.g, l1g / 64.0));"));
+		CHECK(source.contains("imageStore(sh_b_image, cell, vec4(sum.b, l1b / 64.0));"));
+		CHECK(source.contains("red = imageLoad(sh_r_image, cell);"));
+		CHECK(source.contains("green = imageLoad(sh_g_image, cell);"));
+		CHECK(source.contains("blue = imageLoad(sh_b_image, cell);"));
+	}
+}

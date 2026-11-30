@@ -39,6 +39,7 @@
 
 #include "core/math/math_funcs.h"
 #include "core/object/worker_thread_pool.h"
+#include "core/templates/hash_map.h"
 #include "core/templates/hash_set.h"
 #include "core/templates/span.h"
 #include "servers/rendering/renderer_rd/forward_clustered/nextgeo_voxels.h"
@@ -774,15 +775,32 @@ void _simplify_group(const MergedMesh &p_mesh, const LocalVector<BuildCluster> &
 	r_result.error = FLT_MAX;
 
 	LocalVector<uint32_t> merged;
-	double source_area = 0.0;
+	HashMap<uint32_t, double> surf_source_area;
+	uint32_t first_surface = UINT32_MAX;
+	bool multi_surface = false;
 	for (uint32_t member : p_members) {
 		const BuildCluster &mc = p_clusters[member];
+		if (!mc.indices.is_empty()) {
+			const uint32_t s_id = p_mesh.vertex_surface[mc.indices[0]];
+			if (first_surface == UINT32_MAX) {
+				first_surface = s_id;
+			} else if (s_id != first_surface) {
+				multi_surface = true;
+			}
+		}
 		for (uint32_t index : mc.indices) {
 			merged.push_back(index);
 		}
-		if (p_preserve_area) {
+		if (p_preserve_area && !mc.indices.is_empty()) {
 			const double s = double(mc.area_scale);
-			source_area += _triangles_area(p_mesh, mc.indices) * s * s;
+			const double tri_a = _triangles_area(p_mesh, mc.indices) * s * s;
+			const uint32_t s_id = p_mesh.vertex_surface[mc.indices[0]];
+			double *acc = surf_source_area.getptr(s_id);
+			if (acc != nullptr) {
+				*acc += tri_a;
+			} else {
+				surf_source_area[s_id] = tri_a;
+			}
 		}
 	}
 
@@ -790,10 +808,16 @@ void _simplify_group(const MergedMesh &p_mesh, const LocalVector<BuildCluster> &
 	LocalVector<uint32_t> simplified;
 	simplified.resize(merged.size());
 	float simplify_error = 0.0f;
-	size_t simplified_count = meshopt_simplifyWithAttributes(simplified.ptr(), merged.ptr(), merged.size(),
-			p_mesh.positions.ptr(), p_mesh.vertex_count, sizeof(float) * 3,
-			p_mesh.attributes.ptr(), sizeof(float) * p_mesh.attribute_count, p_mesh.attribute_weights, p_mesh.attribute_count,
-			p_locks.ptr(), target, FLT_MAX, meshopt_SimplifyErrorAbsolute | meshopt_SimplifySparse, &simplify_error);
+	// When Preserve Area is enabled on a multi-surface foliage mesh (e.g. disconnected leaf cards
+	// combined with a connected trunk), skip the combined Tier 1 pass so low-QEM leaf quads cannot
+	// be annihilated to 0 triangles before the trunk simplifies; simplify per surface bucket instead.
+	size_t simplified_count = 0;
+	if (!(p_preserve_area && multi_surface)) {
+		simplified_count = meshopt_simplifyWithAttributes(simplified.ptr(), merged.ptr(), merged.size(),
+				p_mesh.positions.ptr(), p_mesh.vertex_count, sizeof(float) * 3,
+				p_mesh.attributes.ptr(), sizeof(float) * p_mesh.attribute_count, p_mesh.attribute_weights, p_mesh.attribute_count,
+				p_locks.ptr(), target, FLT_MAX, meshopt_SimplifyErrorAbsolute | meshopt_SimplifySparse, &simplify_error);
+	}
 
 	const auto is_stuck = [&](size_t p_count) -> bool {
 		return p_count == 0 || uint64_t(p_count) * 100 > uint64_t(merged.size()) * SIMPLIFY_TERMINAL_PERCENT;
@@ -914,19 +938,31 @@ void _simplify_group(const MergedMesh &p_mesh, const LocalVector<BuildCluster> &
 			bd.extent = MAX(maxv[0] - minv[0], MAX(maxv[1] - minv[1], maxv[2] - minv[2]));
 		}
 
-		// Tier 2: permissive simplification (collapses across multi-wedge normal/UV seams).
+		// Tier 2: per-(surface, tangent sign) simplification. When preserve_area split a multi-surface
+		// group proactively, try strict attribute-aware simplification per bucket first and fall back
+		// to SimplifyPermissive if a bucket stalls.
 		LocalVector<uint32_t> fallback;
 		fallback.reserve(merged.size());
 		float fallback_error = 0.0f;
 		LocalVector<uint32_t> local_out;
 		for (const BucketData &bd : buckets) {
-			const uint32_t b_target = uint32_t(float(bd.orig_indices.size() / 3) * SIMPLIFY_RATIO) * 3;
+			const uint32_t b_tris = bd.orig_indices.size() / 3;
+			const uint32_t b_target = MAX<uint32_t>(1u, uint32_t(float(b_tris) * SIMPLIFY_RATIO)) * 3;
 			local_out.resize(bd.local_indices.size());
 			float b_err = 0.0f;
-			const size_t b_count = meshopt_simplifyWithAttributes(local_out.ptr(), bd.local_indices.ptr(), bd.local_indices.size(),
-					bd.local_positions.ptr(), bd.unique_verts.size(), sizeof(float) * 3,
-					bd.local_attributes.ptr(), sizeof(float) * p_mesh.attribute_count, p_mesh.attribute_weights, p_mesh.attribute_count,
-					bd.local_locks.ptr(), b_target, FLT_MAX, meshopt_SimplifyErrorAbsolute | meshopt_SimplifyPermissive, &b_err);
+			size_t b_count = 0;
+			if (p_preserve_area && multi_surface) {
+				b_count = meshopt_simplifyWithAttributes(local_out.ptr(), bd.local_indices.ptr(), bd.local_indices.size(),
+						bd.local_positions.ptr(), bd.unique_verts.size(), sizeof(float) * 3,
+						bd.local_attributes.ptr(), sizeof(float) * p_mesh.attribute_count, p_mesh.attribute_weights, p_mesh.attribute_count,
+						bd.local_locks.ptr(), b_target, FLT_MAX, meshopt_SimplifyErrorAbsolute, &b_err);
+			}
+			if (b_count == 0 || uint64_t(b_count) * 100 > uint64_t(bd.orig_indices.size()) * SIMPLIFY_TERMINAL_PERCENT) {
+				b_count = meshopt_simplifyWithAttributes(local_out.ptr(), bd.local_indices.ptr(), bd.local_indices.size(),
+						bd.local_positions.ptr(), bd.unique_verts.size(), sizeof(float) * 3,
+						bd.local_attributes.ptr(), sizeof(float) * p_mesh.attribute_count, p_mesh.attribute_weights, p_mesh.attribute_count,
+						bd.local_locks.ptr(), b_target, FLT_MAX, meshopt_SimplifyErrorAbsolute | meshopt_SimplifyPermissive, &b_err);
+			}
 			if (b_count == 0) {
 				// Keep tiny single-surface buckets so no material is dropped.
 				for (uint32_t idx : bd.orig_indices) {
@@ -1098,13 +1134,8 @@ void _simplify_group(const MergedMesh &p_mesh, const LocalVector<BuildCluster> &
 	r_result.terminal = false;
 
 	// GodotNext: nextgeo_foliage_instancing (#151). Preserve Area scales each simplified
-	// triangle about its centroid so the group's surface area matches the source group, clamped at 1.5x.
-	float area_scale = 1.0f;
-	if (p_preserve_area) {
-		const double simplified_area = _triangles_area(p_mesh, simplified);
-		area_scale = nextgeo_preserve_area_scale(source_area, simplified_area);
-	}
-
+	// triangle about its centroid per surface so leaf surfaces keep their area without
+	// inflating connected trunk surfaces, clamped at 1.5x.
 	// Re-clusterize per surface so every cluster stays single-material.
 	LocalVector<uint32_t> surfaces;
 	for (uint32_t t = 0; t < simplified.size(); t += 3) {
@@ -1125,6 +1156,14 @@ void _simplify_group(const MergedMesh &p_mesh, const LocalVector<BuildCluster> &
 				surface_indices.push_back(simplified[t + 0]);
 				surface_indices.push_back(simplified[t + 1]);
 				surface_indices.push_back(simplified[t + 2]);
+			}
+		}
+		float area_scale = 1.0f;
+		if (p_preserve_area) {
+			const double *src_a = surf_source_area.getptr(surface);
+			if (src_a != nullptr && *src_a > 0.0) {
+				const double simplified_area = _triangles_area(p_mesh, surface_indices);
+				area_scale = nextgeo_preserve_area_scale(*src_a, simplified_area);
 			}
 		}
 		_clusterize(p_mesh, surface_indices.ptr(), surface_indices.size(), uint16_t(surface), r_result.clusters, area_scale);
@@ -1464,10 +1503,10 @@ Error nextgeo_build_dag(const NextGeoBuildInput &p_input, NextGeoBuildOutput &r_
 			}
 
 			GroupVoxelBuild &out_v = built_voxels[p_i];
-			for (int attempt = 0; attempt < 6; attempt++) {
-				nextgeo_voxelize_triangles(tris, voxel_size, out_v.bricks, out_v.voxels);
+			for (int attempt = 0; attempt < 8; attempt++) {
+				nextgeo_voxelize_triangles(tris, voxel_size, out_v.bricks, out_v.voxels, p_input.preserve_area);
 				const uint32_t bbytes = nextgeo_voxel_bricks_bytes(out_v.bricks.ptr(), out_v.bricks.size());
-				if (!out_v.bricks.is_empty() && nextgeo_voxel_page_section_max_bytes(1u, bbytes) <= max_section_bytes) {
+				if (!out_v.bricks.is_empty() && out_v.bricks.size() <= NEXTGEO_VOXEL_MAX_BRICKS_PER_GROUP && nextgeo_voxel_page_section_max_bytes(1u, bbytes) <= max_section_bytes) {
 					out_v.bricks_bytes = bbytes;
 					out_v.voxel_size = voxel_size;
 					out_v.group_error = effective_error;

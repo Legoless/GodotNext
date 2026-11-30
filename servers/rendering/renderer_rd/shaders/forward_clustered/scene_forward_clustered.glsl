@@ -1204,6 +1204,7 @@ vec4 _ng_fragcoord_ddy = vec4(0.0, 1.0, 0.0, 0.0);
 bool _ng_front_facing = true;
 bool _ng_skip_masked_discard = false;
 bool _ng_skip_vertex_offset = false;
+float _ng_voxel_ao = 1.0;
 uint instance_index_interp = 0u;
 
 int _ng_vertex_id = 0;
@@ -2042,6 +2043,9 @@ void fragment_shader(in SceneData scene_data) {
 	vec3 geo_normal_ddy = _ng_d_normalize(normal, geo_normal, normal_interp_ddy);
 #endif
 #endif // NORMAL_USED
+#ifdef MODE_VISIBILITY_RESOLVE
+	ao *= _ng_voxel_ao;
+#endif
 
 #ifndef USE_SHADOW_TO_OPACITY
 
@@ -3120,6 +3124,34 @@ void fragment_shader(in SceneData scene_data) {
 #endif // BENT_NORMAL_MAP_USED
 #endif // SPECULAR_OCCLUSION_DISABLED
 		ambient_light *= albedo.rgb;
+#ifdef LIGHT_BACKLIGHT_USED
+		// Two-sided foliage indirect transmission: sample directional indirect irradiance arriving on
+		// the back side (-normal) via the NextGI WRC L1-SH volume (or sky octmap fallback) and weight
+		// by single-pass thin-leaf transmittance sqrt(albedo) * backlight so dark emerald fronds lit
+		// from behind by sky or sunlit canopy retain natural subsurface translucency without crushing.
+		{
+			vec3 back_ambient = vec3(0.0);
+			if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_NEXTGI)) {
+				vec3 back_world_normal = normalize(mat3(inv_view_matrix) * (-normal));
+				back_ambient = nextgi_translucency_volume(screen_uv, -vertex_interp.z, back_world_normal);
+			} else if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
+				back_ambient = scene_data.ambient_light_color_energy.rgb;
+				if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_CUBEMAP)) {
+					vec3 back_ambient_dir = scene_data.radiance_inverse_xform * (-normal);
+					vec2 back_ambient_uv = vec3_to_oct_with_border(back_ambient_dir, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+					vec3 back_cubemap = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(back_ambient_uv, MAX_ROUGHNESS_LOD), 0.0).rgb;
+#else
+					vec3 back_cubemap = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), back_ambient_uv, MAX_ROUGHNESS_LOD).rgb;
+#endif
+					back_cubemap *= scene_data.IBL_exposure_normalization;
+					back_ambient = mix(back_ambient, back_cubemap * scene_data.ambient_light_color_energy.a, scene_data.ambient_color_sky_mix);
+				}
+			}
+			vec3 leaf_chroma = albedo.rgb / max(max(albedo.r, max(albedo.g, albedo.b)), 0.08);
+			ambient_light += back_ambient * backlight * leaf_chroma * mix(ao, 1.0, 0.65);
+		}
+#endif // LIGHT_BACKLIGHT_USED
 
 		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSIL)) {
 #ifdef USE_MULTIVIEW
@@ -4532,6 +4564,46 @@ void main() {
 		nextgeo_voxel_tangent_basis(_ng_vox_nrm, _ng_vox_tan, _ng_vox_bin);
 		vec2 _ng_vox_uv = unpackHalf2x16(_ng_w0);
 
+		// Hemisphere-aware 6-neighbor brick self-AO: only neighbors in front of the voxel normal
+		// occlude it, keeping flat planes and convex hulls at 1.0 while shading interior crown voxels.
+		float _ng_occ_sum = 0.0;
+		float _ng_occ_max = 0.0;
+		if (_ng_vox_nrm.x > 0.1) {
+			_ng_occ_max += _ng_vox_nrm.x;
+			if (_ng_vc.x < 3u && nextgeo_voxel_is_occupied(_ng_occ_lo, _ng_occ_hi, _ng_voxel_idx + 1u)) {
+				_ng_occ_sum += _ng_vox_nrm.x;
+			}
+		} else if (_ng_vox_nrm.x < -0.1) {
+			_ng_occ_max += -_ng_vox_nrm.x;
+			if (_ng_vc.x > 0u && nextgeo_voxel_is_occupied(_ng_occ_lo, _ng_occ_hi, _ng_voxel_idx - 1u)) {
+				_ng_occ_sum += -_ng_vox_nrm.x;
+			}
+		}
+		if (_ng_vox_nrm.y > 0.1) {
+			_ng_occ_max += _ng_vox_nrm.y;
+			if (_ng_vc.y < 3u && nextgeo_voxel_is_occupied(_ng_occ_lo, _ng_occ_hi, _ng_voxel_idx + 4u)) {
+				_ng_occ_sum += _ng_vox_nrm.y;
+			}
+		} else if (_ng_vox_nrm.y < -0.1) {
+			_ng_occ_max += -_ng_vox_nrm.y;
+			if (_ng_vc.y > 0u && nextgeo_voxel_is_occupied(_ng_occ_lo, _ng_occ_hi, _ng_voxel_idx - 4u)) {
+				_ng_occ_sum += -_ng_vox_nrm.y;
+			}
+		}
+		if (_ng_vox_nrm.z > 0.1) {
+			_ng_occ_max += _ng_vox_nrm.z;
+			if (_ng_vc.z < 3u && nextgeo_voxel_is_occupied(_ng_occ_lo, _ng_occ_hi, _ng_voxel_idx + 16u)) {
+				_ng_occ_sum += _ng_vox_nrm.z;
+			}
+		} else if (_ng_vox_nrm.z < -0.1) {
+			_ng_occ_max += -_ng_vox_nrm.z;
+			if (_ng_vc.z > 0u && nextgeo_voxel_is_occupied(_ng_occ_lo, _ng_occ_hi, _ng_voxel_idx - 16u)) {
+				_ng_occ_sum += -_ng_vox_nrm.z;
+			}
+		}
+		float _ng_hemi_occ = (_ng_occ_max > 1e-4) ? clamp(_ng_occ_sum / _ng_occ_max, 0.0, 1.0) : 0.0;
+		_ng_voxel_ao = mix(1.0, 0.55, _ng_hemi_occ);
+
 		_ng_record_index = _ng_brick_entry.x;
 		NextGeoInstanceAttributes _ng_attr = nextgeo_instance_attrs.data[_ng_brick_entry.x];
 		instance_index_interp = _ng_record.bucket_base >> 5u;
@@ -4605,7 +4677,9 @@ void main() {
 		}
 		float _ng_voxel_world = max(_ng_voxel_size * max(abs(_ng_record.world_aabb_min.w), 1e-6), 1e-6);
 		float _ng_footprint_world = max(_ng_voxel_world, max(_ng_view_per_px.x, _ng_view_per_px.y));
-		float _ng_uv_deriv = max(_ng_uv_footprint, 1.0 / 256.0) * (_ng_footprint_world / _ng_voxel_world);
+		// Clamp UV derivative so distant multi-leaf voxels sample crisp mid-level atlas mips rather
+		// than collapsing to the 1x1 mip where leaf color averages with background padding.
+		float _ng_uv_deriv = min(max(_ng_uv_footprint, 1.0 / 256.0) * (_ng_footprint_world / _ng_voxel_world), 0.03125);
 
 		vertex_interp_ddx = vec3(_ng_view_per_px.x, 0.0, 0.0);
 		vertex_interp_ddy = vec3(0.0, -_ng_view_per_px.y, 0.0);
@@ -4712,6 +4786,7 @@ void main() {
 		// skip masked discards or WPO in resolve so distant surfaces stay consistent with raster.
 		_ng_skip_masked_discard = false;
 		_ng_skip_vertex_offset = false;
+		_ng_voxel_ao = 1.0;
 		float _ng_wpo_disable_dist = uintBitsToFloat(_ng_record.page_table_offset);
 		if (_ng_record.prev_world_aabb_min.w > 0.0 || _ng_wpo_disable_dist > 0.0) {
 			vec3 _ng_cam_pos = vec3(

@@ -2199,7 +2199,7 @@ float Image::_alpha_test_coverage(const uint8_t *p_dst, uint32_t p_width, uint32
 
 	for (uint32_t y = 0; y < cell_h; y++) {
 		for (uint32_t x = 0; x < cell_w; x++) {
-			uint32_t i = y * cell_w + x;
+			uint32_t i = y * p_width + x;
 
 			float alpha00 = CLAMP(_get_color_at_ofs(p_dst, i).a * p_alpha_scale, 0.0, 1.0);
 			float alpha10 = CLAMP(_get_color_at_ofs(p_dst, i + right_step).a * p_alpha_scale, 0.0, 1.0);
@@ -2225,13 +2225,13 @@ float Image::_alpha_test_coverage(const uint8_t *p_dst, uint32_t p_width, uint32
 
 void Image::_scale_alpha_to_coverage(uint8_t *p_dst, uint32_t p_width, uint32_t p_height, float p_desired_coverage, float p_alpha_ref) {
 	float min_alpha_scale = 0.0f;
-	float max_alpha_scale = 4.0f;
+	float max_alpha_scale = 8.0f;
 	float alpha_scale = 1.0f;
 	float best_alpha_scale = 1.0f;
 	float best_error = 999999.9f;
 
-	// Determine desired scale using a binary search. Hardcoded to 10 steps max.
-	for (int i = 0; i < 10; i++) {
+	// Determine desired scale using a binary search.
+	for (int i = 0; i < 12; i++) {
 		float current_coverage = _alpha_test_coverage(p_dst, p_width, p_height, p_alpha_ref, alpha_scale);
 
 		float error = Math::abs(current_coverage - p_desired_coverage);
@@ -2286,7 +2286,78 @@ Error Image::generate_mipmaps(bool p_renormalize, bool p_preserve_alpha_test_cov
 		int w, h;
 		_get_mipmap_offset_and_size(i, ofs, w, h);
 
-		_generate_mipmap_from_format(format, wp + prev_ofs, wp + ofs, prev_w, prev_h, p_renormalize);
+		if (p_preserve_alpha_test_coverage && !p_renormalize && format == FORMAT_RGBA8) {
+			// Alpha-weighted RGB downsampling prevents transparent background padding from bleeding into
+			// opaque foliage/cutout mip levels while keeping standard box-filtered alpha for coverage scaling.
+			const uint8_t *src = wp + prev_ofs;
+			uint8_t *dst = wp + ofs;
+			const uint32_t right_step = (prev_w == 1) ? 0u : 4u;
+			const uint32_t down_step = (prev_h == 1) ? 0u : (uint32_t(prev_w) * 4u);
+			for (int y = 0; y < h; y++) {
+				const uint8_t *rup = src + uint64_t(y) * 2u * down_step;
+				const uint8_t *rdown = rup + down_step;
+				uint8_t *drow = dst + uint64_t(y) * uint64_t(w) * 4u;
+				for (int x = 0; x < w; x++) {
+					const uint8_t *p00 = rup;
+					const uint8_t *p10 = rup + right_step;
+					const uint8_t *p01 = rdown;
+					const uint8_t *p11 = rdown + right_step;
+					const uint32_t a00 = p00[3];
+					const uint32_t a10 = p10[3];
+					const uint32_t a01 = p01[3];
+					const uint32_t a11 = p11[3];
+					const uint32_t wsum = a00 + a10 + a01 + a11;
+					if (wsum > 0u) {
+						const uint32_t half_w = wsum >> 1u;
+						drow[0] = uint8_t((uint32_t(p00[0]) * a00 + uint32_t(p10[0]) * a10 + uint32_t(p01[0]) * a01 + uint32_t(p11[0]) * a11 + half_w) / wsum);
+						drow[1] = uint8_t((uint32_t(p00[1]) * a00 + uint32_t(p10[1]) * a10 + uint32_t(p01[1]) * a01 + uint32_t(p11[1]) * a11 + half_w) / wsum);
+						drow[2] = uint8_t((uint32_t(p00[2]) * a00 + uint32_t(p10[2]) * a10 + uint32_t(p01[2]) * a01 + uint32_t(p11[2]) * a11 + half_w) / wsum);
+					} else {
+						drow[0] = uint8_t((uint32_t(p00[0]) + uint32_t(p10[0]) + uint32_t(p01[0]) + uint32_t(p11[0]) + 2u) >> 2u);
+						drow[1] = uint8_t((uint32_t(p00[1]) + uint32_t(p10[1]) + uint32_t(p01[1]) + uint32_t(p11[1]) + 2u) >> 2u);
+						drow[2] = uint8_t((uint32_t(p00[2]) + uint32_t(p10[2]) + uint32_t(p01[2]) + uint32_t(p11[2]) + 2u) >> 2u);
+					}
+					drow[3] = uint8_t((wsum + 2u) >> 2u);
+					drow += 4;
+					rup += right_step * 2u;
+					rdown += right_step * 2u;
+				}
+			}
+		} else if (p_preserve_alpha_test_coverage && !p_renormalize && (format == FORMAT_RGBAF || format == FORMAT_RGBAH || format == FORMAT_RGBA16)) {
+			const uint8_t *src = wp + prev_ofs;
+			uint8_t *dst = wp + ofs;
+			for (int y = 0; y < h; y++) {
+				const uint32_t y0 = uint32_t(y) * 2u;
+				const uint32_t y1 = MIN(y0 + 1u, uint32_t(prev_h - 1));
+				for (int x = 0; x < w; x++) {
+					const uint32_t x0 = uint32_t(x) * 2u;
+					const uint32_t x1 = MIN(x0 + 1u, uint32_t(prev_w - 1));
+					const Color c00 = _get_color_at_ofs(src, y0 * uint32_t(prev_w) + x0);
+					const Color c10 = _get_color_at_ofs(src, y0 * uint32_t(prev_w) + x1);
+					const Color c01 = _get_color_at_ofs(src, y1 * uint32_t(prev_w) + x0);
+					const Color c11 = _get_color_at_ofs(src, y1 * uint32_t(prev_w) + x1);
+					const float a00 = MAX(c00.a, 0.0f);
+					const float a10 = MAX(c10.a, 0.0f);
+					const float a01 = MAX(c01.a, 0.0f);
+					const float a11 = MAX(c11.a, 0.0f);
+					const float wsum = a00 + a10 + a01 + a11;
+					Color out;
+					if (wsum > 1e-5f) {
+						out.r = (c00.r * a00 + c10.r * a10 + c01.r * a01 + c11.r * a11) / wsum;
+						out.g = (c00.g * a00 + c10.g * a10 + c01.g * a01 + c11.g * a11) / wsum;
+						out.b = (c00.b * a00 + c10.b * a10 + c01.b * a01 + c11.b * a11) / wsum;
+					} else {
+						out.r = 0.25f * (c00.r + c10.r + c01.r + c11.r);
+						out.g = 0.25f * (c00.g + c10.g + c01.g + c11.g);
+						out.b = 0.25f * (c00.b + c10.b + c01.b + c11.b);
+					}
+					out.a = 0.25f * (c00.a + c10.a + c01.a + c11.a);
+					_set_color_at_ofs(dst, uint32_t(y) * uint32_t(w) + uint32_t(x), out);
+				}
+			}
+		} else {
+			_generate_mipmap_from_format(format, wp + prev_ofs, wp + ofs, prev_w, prev_h, p_renormalize);
+		}
 
 		if (p_preserve_alpha_test_coverage) {
 			_scale_alpha_to_coverage(wp + ofs, w, h, desired_atc, p_alpha_test_threshold);

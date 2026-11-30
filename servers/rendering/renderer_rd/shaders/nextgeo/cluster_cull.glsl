@@ -1401,7 +1401,7 @@ clusters_out;
 #ifdef CUT_HASH
 // Matches RendererRD::nextgeo_cut_pair_hash, split into two 32-bit words so
 // the Metal backend never sees a 64-bit integer type.
-const uint PHASE2_CLUSTER_BASE = 1u << 20u;
+const uint PHASE2_CLUSTER_BASE = 1966080u;
 
 uint mix32(uint x) {
 	x ^= x >> 16;

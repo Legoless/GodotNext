@@ -544,4 +544,79 @@ TEST_CASE("[Image] Convert image") {
 	CHECK_MESSAGE(image2->get_data() == image_data, "Image conversion to invalid type (Image::FORMAT_MAX + 1) should not alter image.");
 }
 
+TEST_CASE("[Image] Alpha-test coverage preserving mipmaps keep foliage coverage and RGB chroma") {
+	// Foliage-style 64x64 RGBA8 atlas with clustered multi-scale leaves (~25% opaque green leaves,
+	// ~75% transparent dark-brown padding) so coarse mips retain non-uniform branch/leaf density.
+	Ref<Image> image = Image::create_empty(64, 64, false, Image::FORMAT_RGBA8);
+	const Color leaf_col(0.35f, 0.75f, 0.20f, 1.0f);
+	const Color pad_col(0.15f, 0.12f, 0.08f, 0.0f);
+	for (int y = 0; y < 64; y++) {
+		for (int x = 0; x < 64; x++) {
+			// Two leaf clusters (dense branch in top-left quadrant + smaller cluster in bottom-right).
+			const bool in_branch_a = (x >= 4 && x < 34 && y >= 4 && y < 34) && (((x + y) & 3) != 0);
+			const bool in_branch_b = (x >= 40 && x < 56 && y >= 38 && y < 56) && (((x * 3 + y) & 3) < 2);
+			image->set_pixel(x, y, (in_branch_a || in_branch_b) ? leaf_col : pad_col);
+		}
+	}
+
+	const float threshold = 0.333f;
+	REQUIRE_EQ(image->generate_mipmaps(false, true, threshold), OK);
+	REQUIRE(image->has_mipmaps());
+
+	auto mip_coverage_and_green = [&](int p_mip, float &r_cov, float &r_min_green) {
+		Ref<Image> m = image->get_image_from_mipmap(p_mip);
+		int pass = 0;
+		const int total = m->get_width() * m->get_height();
+		r_min_green = 1.0f;
+		for (int y = 0; y < m->get_height(); y++) {
+			for (int x = 0; x < m->get_width(); x++) {
+				const Color c = m->get_pixel(x, y);
+				if (c.a >= threshold) {
+					pass++;
+					r_min_green = MIN(r_min_green, c.g);
+				}
+			}
+		}
+		r_cov = float(pass) / float(total);
+	};
+
+	float ref_cov = 0.0f;
+	float ref_g = 0.0f;
+	mip_coverage_and_green(0, ref_cov, ref_g);
+	REQUIRE_GT(ref_cov, 0.18f);
+	REQUIRE_LT(ref_cov, 0.35f);
+
+	// Across mips 1..4 (32x32 down to 4x4), alpha coverage stays close to mip 0 instead of eroding to 0,
+	// and alpha-weighted RGB filtering keeps pure leaf green (~0.75) without bleeding dark-brown transparent padding.
+	for (int mip = 1; mip <= 4; mip++) {
+		float cov = 0.0f;
+		float min_g = 0.0f;
+		mip_coverage_and_green(mip, cov, min_g);
+		CHECK_GT(cov, 0.12f);
+		CHECK_LT(cov, 0.45f);
+		CHECK_GT(min_g, 0.65f);
+	}
+
+	// Vertical split pattern catches row-stride indexing bugs in _alpha_test_coverage.
+	Ref<Image> split = Image::create_empty(32, 32, false, Image::FORMAT_RGBA8);
+	for (int y = 0; y < 32; y++) {
+		for (int x = 0; x < 32; x++) {
+			split->set_pixel(x, y, (x < 8) ? leaf_col : pad_col);
+		}
+	}
+	REQUIRE_EQ(split->generate_mipmaps(false, true, 0.5f), OK);
+	Ref<Image> split_m2 = split->get_image_from_mipmap(2); // 8x8 -> first 2 columns opaque (25%).
+	int split_pass = 0;
+	for (int y = 0; y < split_m2->get_height(); y++) {
+		for (int x = 0; x < split_m2->get_width(); x++) {
+			if (split_m2->get_pixel(x, y).a >= 0.5f) {
+				split_pass++;
+			}
+		}
+	}
+	const float split_cov = float(split_pass) / float(split_m2->get_width() * split_m2->get_height());
+	CHECK_GE(split_cov, 0.20f);
+	CHECK_LE(split_cov, 0.35f);
+}
+
 } // namespace TestImage

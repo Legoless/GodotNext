@@ -174,10 +174,10 @@ inline uint64_t nextgeo_cut_hash(const LocalVector<uint64_t> &p_pairs) {
 inline float nextgeo_update_adaptive_error_scale(float p_current_scale, uint32_t &r_calm_frames, uint32_t p_overflow, float p_peak_utilization) {
 	constexpr float MAX_SCALE = 32.0f;
 	constexpr float BACKOFF_FACTOR = 1.5f;
-	constexpr float RECOVER_UTIL_THRESHOLD = 0.65f;
-	constexpr float FAST_RECOVER_UTIL_THRESHOLD = 0.45f;
-	constexpr uint32_t RECOVER_CALM_FRAMES = 8u;
-	constexpr uint32_t FAST_RECOVER_CALM_FRAMES = 4u;
+	constexpr float RECOVER_UTIL_THRESHOLD = 0.85f;
+	constexpr float FAST_RECOVER_UTIL_THRESHOLD = 0.60f;
+	constexpr uint32_t RECOVER_CALM_FRAMES = 6u;
+	constexpr uint32_t FAST_RECOVER_CALM_FRAMES = 3u;
 
 	const float clamped = CLAMP(p_current_scale, 1.0f, MAX_SCALE);
 	if (p_overflow > 0u) {
@@ -194,7 +194,7 @@ inline float nextgeo_update_adaptive_error_scale(float p_current_scale, uint32_t
 		const uint32_t needed = fast ? FAST_RECOVER_CALM_FRAMES : RECOVER_CALM_FRAMES;
 		if (r_calm_frames >= needed) {
 			r_calm_frames = 0u;
-			return MAX(1.0f, clamped * (fast ? 0.85f : 0.90f));
+			return MAX(1.0f, clamped * (fast ? 0.82f : 0.88f));
 		}
 	} else {
 		r_calm_frames = 0u;
