@@ -1015,6 +1015,8 @@ void main() {
 							if (group_error_passes) {
 								uint layer = vsm_instance_layer(record, vsm_params.cull_flags, false);
 								uint req_dirty = layer != 0u ? VSM_ENTRY_DIRTY_DYNAMIC : VSM_ENTRY_DIRTY_STATIC;
+								uint vsm_emitted_bricks = 0u;
+								bool vsm_overflowed_empty = false;
 								if ((rec.w & req_dirty) != 0u) {
 									uint cursor = voxel_base + brick_rel_word;
 									for (uint b = 0u; b < brick_count; b++) {
@@ -1025,14 +1027,20 @@ void main() {
 											vsm_voxel_bricks_out.data[vslot] = uvec4(record_idx, cursor, dirty_idx, layer & 1u);
 											vsm_ng_sink(atomicMax(vsm_voxel_args.data[0], min(vslot + 1u, NEXTGEO_SW_DISPATCH_WIDTH)));
 											vsm_ng_sink(atomicMax(vsm_voxel_args.data[1], vslot / NEXTGEO_SW_DISPATCH_WIDTH + 1u));
+											vsm_emitted_bricks++;
 										} else {
 											vsm_ng_mark_overflow(rec);
+											if (vsm_emitted_bricks == 0u) {
+												vsm_overflowed_empty = true;
+											}
 											break;
 										}
 										cursor += NEXTGEO_VOXEL_BRICK_HEADER_WORDS + occ_count * NEXTGEO_VOXEL_DATA_WORDS;
 									}
 								}
-								return;
+								if (!vsm_overflowed_empty) {
+									return;
+								}
 							}
 						}
 					}
@@ -2062,6 +2070,7 @@ void main() {
 								uint phase_base = params.phase == 0u ? 0u : phase_cap;
 								uint arg_base = params.phase * 4u;
 								uint cursor = voxel_base + brick_rel_word;
+								uint emitted_bricks = 0u;
 								for (uint b = 0u; b < brick_count; b++) {
 									uint meta = pages.data[cursor + 6u];
 									uint occ_count = meta & 0xFFu;
@@ -2070,14 +2079,17 @@ void main() {
 										visible_voxel_bricks.data[phase_base + vslot] = uvec4(entry.x, cursor, entry.y, meta);
 										atomicMax(voxel_raster_args.data[arg_base + 0u], min(vslot + 1u, NEXTGEO_SW_DISPATCH_WIDTH));
 										atomicMax(voxel_raster_args.data[arg_base + 1u], vslot / NEXTGEO_SW_DISPATCH_WIDTH + 1u);
+										emitted_bricks++;
 									} else {
 										atomicAdd(counters.overflow, 1u);
 										break;
 									}
 									cursor += NEXTGEO_VOXEL_BRICK_HEADER_WORDS + occ_count * NEXTGEO_VOXEL_DATA_WORDS;
 								}
-								emitted_any = true;
-								voxels_swapped = true;
+								if (emitted_bricks > 0u) {
+									emitted_any = true;
+									voxels_swapped = true;
+								}
 							}
 						}
 					}

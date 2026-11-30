@@ -68,10 +68,18 @@ static constexpr float NEXTGEO_VOXEL_PROVISIONAL_ERROR_RATIO = 0.005f;
 static constexpr float NEXTGEO_VOXEL_TERMINAL_ERROR_FRACTION = 0.04f;
 static constexpr float NEXTGEO_VOXEL_ERROR_TO_SIZE_SCALE = 1.0f;
 static constexpr float NEXTGEO_VOXEL_PROVISIONAL_SCREEN_THRESHOLD_PX = 8.0f;
+static constexpr float NEXTGEO_VOXEL_MAX_ADAPTIVE_SCREEN_THRESHOLD_PX = 36.0f;
+
+// Scales the voxel swap threshold with effective pixel error (4.5x) so foliage groups that stop refining
+// under larger MPE or adaptive backoff do not fall into a dead zone between the triangle cut and voxel swap,
+// while capping at 36 px so close-up trees remain triangles.
+inline float nextgeo_voxel_effective_screen_threshold_px(float p_effective_pixel_error) {
+	return CLAMP(p_effective_pixel_error * 4.5f, NEXTGEO_VOXEL_PROVISIONAL_SCREEN_THRESHOLD_PX, NEXTGEO_VOXEL_MAX_ADAPTIVE_SCREEN_THRESHOLD_PX);
+}
 
 // Runtime visible-brick list capacities (allocated lazily ONLY when rendering/nextgeo/experimental/voxels == true).
-static constexpr uint32_t NEXTGEO_VOXEL_BRICK_CAPACITY = 1u << 19u; // 524,288 bricks (262,144 per phase; 8 MiB)
-static constexpr uint32_t NEXTGEO_VSM_VOXEL_BRICK_CAPACITY = 1u << 18u; // 262,144 VSM (brick, page) pairs (4 MiB)
+static constexpr uint32_t NEXTGEO_VOXEL_BRICK_CAPACITY = 4194300u; // 4,194,300 bricks (2,097,150 per phase; 64 MiB; < NEXTGEO_VIS_VOXEL_MAX_COUNT)
+static constexpr uint32_t NEXTGEO_VSM_VOXEL_BRICK_CAPACITY = 1u << 21u; // 2,097,152 VSM (brick, page) pairs (32 MiB)
 
 static_assert(NEXTGEO_VOXEL_BRICK_CAPACITY <= NEXTGEO_VIS_VOXEL_MAX_COUNT, "Visible voxel brick capacity must fit inside the reserved voxel visibility ID range.");
 static_assert(NEXTGEO_VOXEL_BRICK_VOXELS == 64u, "Voxel brick must be 4^3 = 64 voxels to fit in 6-bit visibility element slot.");

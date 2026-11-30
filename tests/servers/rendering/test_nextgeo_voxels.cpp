@@ -67,6 +67,11 @@ TEST_CASE("[NextGeo][Voxels] Reserved 25-bit VIS_VOXEL_BASE ID encoding and disj
 	CHECK_EQ(NEXTGEO_VIS_VOXEL_INDEX_MASK, 0x003FFFFFu);
 	CHECK_EQ(NEXTGEO_VIS_VOXEL_MAX_COUNT, 0x003FFFFFu);
 	CHECK_LT(NEXTGEO_VOXEL_BRICK_CAPACITY, NEXTGEO_VIS_VOXEL_MAX_COUNT);
+	CHECK_GE(NEXTGEO_VOXEL_BRICK_CAPACITY, 1u << 21u);
+	CHECK_GE(NEXTGEO_VSM_VOXEL_BRICK_CAPACITY, 1u << 20u);
+	CHECK_EQ(nextgeo_voxel_effective_screen_threshold_px(1.0f), doctest::Approx(NEXTGEO_VOXEL_PROVISIONAL_SCREEN_THRESHOLD_PX));
+	CHECK_EQ(nextgeo_voxel_effective_screen_threshold_px(4.0f), doctest::Approx(18.0f));
+	CHECK_EQ(nextgeo_voxel_effective_screen_threshold_px(50.0f), doctest::Approx(NEXTGEO_VOXEL_MAX_ADAPTIVE_SCREEN_THRESHOLD_PX));
 
 	const uint32_t brick_samples[] = {
 		0u,

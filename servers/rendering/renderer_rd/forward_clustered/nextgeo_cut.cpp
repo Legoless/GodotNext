@@ -3087,9 +3087,11 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 			}
 		}
 		// GodotNext: nextgeo_voxels (#165). Provisional brick screen threshold V px and visible-brick capacity.
+		// Scale threshold with effective pixel error (4.5x) so foliage groups that stop refining under larger MPE
+		// or adaptive backoff never fall into a dead zone between triangle cut and voxel swap.
 		if (voxels_active) {
 			cut.cull[3] |= RendererRD::NEXTGEO_CUT_FLAG_VOXELS;
-			const float vthresh = RendererRD::NEXTGEO_VOXEL_PROVISIONAL_SCREEN_THRESHOLD_PX;
+			const float vthresh = RendererRD::nextgeo_voxel_effective_screen_threshold_px(cut.camera[3]);
 			memcpy(&cut.raster_bin_tess_mask[2], &vthresh, sizeof(uint32_t));
 			cut.raster_bin_tess_mask[3] = RendererRD::NEXTGEO_VOXEL_BRICK_CAPACITY;
 		}
@@ -4803,7 +4805,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 			}
 		}
 		if (vsm_voxels_active) {
-			const float vthresh = RendererRD::NEXTGEO_VOXEL_PROVISIONAL_SCREEN_THRESHOLD_PX;
+			const float vthresh = MAX(RendererRD::NEXTGEO_VOXEL_PROVISIONAL_SCREEN_THRESHOLD_PX, MAX(p_inputs.max_texel_error, 1.0f) * 16.0f);
 			memcpy(&vp.bin_features[65], &vthresh, sizeof(uint32_t));
 			vp.bin_features[66] = RendererRD::NEXTGEO_VSM_VOXEL_BRICK_CAPACITY;
 		}

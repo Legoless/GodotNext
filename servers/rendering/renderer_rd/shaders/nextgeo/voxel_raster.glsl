@@ -169,15 +169,24 @@ void main() {
 					float px_scale = 0.5 * float(params.size.y) * abs(raster.proj[1][1]);
 					float diam_px = voxel_size * inst_scale * px_scale / (is_ortho ? 1.0 : max(clip.w, 1e-4));
 
-					// Clamp splat strictly to <= 2x2 pixels.
+					// Match splat footprint to projected voxel diameter (bit-exact <= 2x2 at default MPE, circular disk <= 8x8 under backoff).
 					ivec2 p0;
 					ivec2 p1;
+					bool use_disk = false;
+					float disk_r2 = 0.0;
 					if (diam_px <= 1.0) {
 						p0 = ivec2(floor(px_center));
 						p1 = p0;
-					} else {
+					} else if (diam_px <= 2.0) {
 						p0 = ivec2(floor(px_center - 0.5));
 						p1 = p0 + ivec2(1, 1);
+					} else {
+						int span = clamp(int(ceil(diam_px)), 2, 4);
+						p0 = ivec2(floor(px_center - 0.5 * float(span - 1)));
+						p1 = p0 + ivec2(span - 1, span - 1);
+						use_disk = true;
+						float rad = 0.5 * float(span);
+						disk_r2 = rad * rad;
 					}
 					p0 = max(p0, ivec2(0));
 					p1 = min(p1, params.size - ivec2(1));
@@ -187,6 +196,12 @@ void main() {
 						uint64_t packed = (uint64_t(floatBitsToUint(min(depth, 1.0))) << 32u) | uint64_t(vis_id);
 						for (int py = p0.y; py <= p1.y; py++) {
 							for (int px = p0.x; px <= p1.x; px++) {
+								if (use_disk) {
+									vec2 dp = (vec2(float(px), float(py)) + 0.5) - px_center;
+									if (dot(dp, dp) > disk_r2) {
+										continue;
+									}
+								}
 								if (nextgeo_voxel_coverage_pass(ivec2(px, py), record_idx, brick_word, v, coverage_u8)) {
 									vis64_max(ivec2(px, py), packed);
 									writes++;
