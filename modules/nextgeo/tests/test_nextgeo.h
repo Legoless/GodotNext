@@ -2260,6 +2260,164 @@ TEST_CASE("[NextGeo][Foliage] Multi-surface preserve_area keeps leaves to root, 
 		}
 		CHECK(found_crown_cell);
 	}
+
+	// 3. Disconnected multi-shell geometry (many small detached rock/pebble shells) coalesces
+	//    undersized partitions spatially and reduces all the way to a single root page.
+	{
+		NextGeoSurfaceInput surf;
+		surf.eligible = true;
+		auto append_box = [&](const Vector3 &p_center, float p_half) {
+			static const float vpos[8][3] = {
+				{ -1, -1, -1 }, { 1, -1, -1 }, { 1, 1, -1 }, { -1, 1, -1 },
+				{ -1, -1, 1 }, { 1, -1, 1 }, { 1, 1, 1 }, { -1, 1, 1 }
+			};
+			static const int tris[12][3] = {
+				{ 0, 2, 1 }, { 0, 3, 2 }, { 4, 5, 6 }, { 4, 6, 7 },
+				{ 0, 1, 5 }, { 0, 5, 4 }, { 2, 3, 7 }, { 2, 7, 6 },
+				{ 0, 4, 7 }, { 0, 7, 3 }, { 1, 2, 6 }, { 1, 6, 5 }
+			};
+			const int base = surf.positions.size();
+			for (int i = 0; i < 8; i++) {
+				const Vector3 p = p_center + Vector3(vpos[i][0], vpos[i][1], vpos[i][2]) * p_half;
+				const Vector3 n = Vector3(vpos[i][0], vpos[i][1], vpos[i][2]).normalized();
+				surf.positions.push_back(p);
+				surf.normals.push_back(n);
+				surf.uv0.push_back(Vector2(0.5f, 0.5f));
+				surf.tangents.push_back(1.0f);
+				surf.tangents.push_back(0.0f);
+				surf.tangents.push_back(0.0f);
+				surf.tangents.push_back(1.0f);
+			}
+			for (int t = 0; t < 12; t++) {
+				surf.indices.push_back(base + tris[t][0]);
+				surf.indices.push_back(base + tris[t][1]);
+				surf.indices.push_back(base + tris[t][2]);
+			}
+		};
+		// 128 spatially separated small rock shells (12 tris each = 1,536 tris total).
+		for (int ix = 0; ix < 8; ix++) {
+			for (int iy = 0; iy < 4; iy++) {
+				for (int iz = 0; iz < 4; iz++) {
+					append_box(Vector3(ix * 2.0f, iy * 2.0f, iz * 2.0f), 0.15f);
+				}
+			}
+		}
+
+		NextGeoBuildInput input;
+		input.surfaces.push_back(surf);
+		input.page_size = TEST_PAGE_SIZE;
+		input.preserve_area = false;
+		input.voxels = false;
+		input.use_threads = false;
+		NextGeoBuildOutput dag;
+		REQUIRE_EQ(nextgeo_build_dag(input, dag), OK);
+		check_dag_invariants(input, dag);
+		CHECK_EQ(dag.root_page_count, 1u);
+		LocalVector<uint32_t> cut;
+		nextgeo_select_cut(dag, far_view(dag), nullptr, cut);
+		CHECK(nextgeo_check_cut(dag, cut).is_valid_partition());
+		uint32_t root_tris = 0u;
+		for (uint32_t ci : cut) {
+			root_tris += dag.clusters[ci].triangle_count;
+		}
+		CHECK_LE(root_tris, NEXTGEO_MAX_CLUSTER_TRIANGLES * 2u);
+	}
+
+	// 4. Single-surface preserve_area shrub (480 disconnected leaf quads on one surface)
+	//    prevents foliage over-collapse and retains substantial root triangles without losing the canopy.
+	{
+		NextGeoSurfaceInput shrub;
+		shrub.eligible = true;
+		auto push_v = [&](const Vector3 &p_pos, const Vector3 &p_n, const Vector2 &p_uv) {
+			shrub.positions.push_back(p_pos);
+			shrub.normals.push_back(p_n);
+			shrub.uv0.push_back(p_uv);
+			shrub.tangents.push_back(1.0f);
+			shrub.tangents.push_back(0.0f);
+			shrub.tangents.push_back(0.0f);
+			shrub.tangents.push_back(1.0f);
+		};
+		// 480 disconnected leaf quads arranged in a shrub crown.
+		for (uint32_t i = 0; i < 480u; i++) {
+			const float a = float(i) * 2.399963f;
+			const float r = 0.25f + 0.75f * std::sqrt(float(i + 1u) / 480.0f);
+			const float y = 0.15f + 1.1f * (float(i % 24u) / 23.0f);
+			const Vector3 center(r * std::cos(a), y, r * std::sin(a));
+			const Vector3 u(0.09f * std::cos(a + 0.5f), 0.03f, 0.09f * std::sin(a + 0.5f));
+			const Vector3 v(-0.04f * std::sin(a), 0.08f, 0.04f * std::cos(a));
+			const Vector3 n = u.cross(v).normalized();
+			const int base = shrub.positions.size();
+			push_v(center - u - v, n, Vector2(0.1f, 0.1f));
+			push_v(center + u - v, n, Vector2(0.9f, 0.1f));
+			push_v(center + u + v, n, Vector2(0.9f, 0.9f));
+			push_v(center - u + v, n, Vector2(0.1f, 0.9f));
+			shrub.indices.push_back(base + 0);
+			shrub.indices.push_back(base + 1);
+			shrub.indices.push_back(base + 2);
+			shrub.indices.push_back(base + 0);
+			shrub.indices.push_back(base + 2);
+			shrub.indices.push_back(base + 3);
+		}
+		NextGeoBuildInput input;
+		input.surfaces.push_back(shrub);
+		input.page_size = TEST_PAGE_SIZE;
+		input.preserve_area = true;
+		input.voxels = true;
+		input.use_threads = false;
+		NextGeoBuildOutput dag;
+		REQUIRE_EQ(nextgeo_build_dag(input, dag), OK);
+		check_dag_invariants(input, dag);
+		CHECK_EQ(dag.root_page_count, 1u);
+		LocalVector<uint32_t> cut;
+		nextgeo_select_cut(dag, far_view(dag), nullptr, cut);
+		CHECK(nextgeo_check_cut(dag, cut).is_valid_partition());
+		uint32_t root_tris = 0u;
+		for (uint32_t ci : cut) {
+			root_tris += dag.clusters[ci].triangle_count;
+		}
+		CHECK_GE(root_tris, 32u);
+		for (uint32_t g = 0; g < dag.group_voxels.size(); g++) {
+			CHECK_LE(dag.group_voxels[g].brick_count, 32u);
+		}
+	}
+
+	// 5) Tiny low-triangle foliage patches (< 128 source tris) skip voxelization so single-cluster
+	// ground moss/leaf cards never expand into dozens of voxel bricks.
+	{
+		NextGeoSurfaceInput moss;
+		moss.eligible = true;
+		for (uint32_t i = 0; i < 12u; i++) {
+			const float a = float(i) * 0.523599f;
+			const Vector3 c(0.25f * std::cos(a), 0.02f * float(i % 3u), 0.25f * std::sin(a));
+			const int base = moss.positions.size();
+			const Vector3 n(0.0f, 1.0f, 0.0f);
+			for (int k = 0; k < 4; k++) {
+				moss.positions.push_back(c + Vector3((k == 1 || k == 2) ? 0.08f : -0.08f, 0.0f, (k >= 2) ? 0.08f : -0.08f));
+				moss.normals.push_back(n);
+				moss.uv0.push_back(Vector2((k == 1 || k == 2) ? 1.0f : 0.0f, (k >= 2) ? 1.0f : 0.0f));
+				moss.tangents.push_back(1.0f);
+				moss.tangents.push_back(0.0f);
+				moss.tangents.push_back(0.0f);
+				moss.tangents.push_back(1.0f);
+			}
+			moss.indices.push_back(base + 0);
+			moss.indices.push_back(base + 1);
+			moss.indices.push_back(base + 2);
+			moss.indices.push_back(base + 0);
+			moss.indices.push_back(base + 2);
+			moss.indices.push_back(base + 3);
+		}
+		NextGeoBuildInput input;
+		input.surfaces.push_back(moss);
+		input.page_size = TEST_PAGE_SIZE;
+		input.preserve_area = true;
+		input.voxels = true;
+		input.use_threads = false;
+		NextGeoBuildOutput dag;
+		REQUIRE_EQ(nextgeo_build_dag(input, dag), OK);
+		check_dag_invariants(input, dag);
+		CHECK_EQ(dag.voxel_bricks.size(), 0u);
+	}
 }
 
 } // namespace TestNextGeo

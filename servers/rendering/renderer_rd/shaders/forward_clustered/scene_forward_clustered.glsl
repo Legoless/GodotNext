@@ -1483,6 +1483,7 @@ vec4 fog_process(vec3 vertex) {
 		vec2 cube_uv = vec3_to_oct_with_border(cube_view, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
 		sky_fog_color = textureLod(sampler2D(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), cube_uv, roughness_lod).rgb;
 #endif //USE_RADIANCE_OCTMAP_ARRAY
+		sky_fog_color *= scene_data_block.data.IBL_exposure_normalization;
 		fog_color = mix(fog_color, sky_fog_color, scene_data_block.data.fog_aerial_perspective);
 	}
 
@@ -2045,6 +2046,15 @@ void fragment_shader(in SceneData scene_data) {
 #endif // NORMAL_USED
 #ifdef MODE_VISIBILITY_RESOLVE
 	ao *= _ng_voxel_ao;
+#if defined(LIGHT_BACKLIGHT_USED) || defined(ALPHA_SCISSOR_USED)
+	if (_ng_skip_masked_discard) {
+		// Multi-leaf volumetric foliage voxels integrate many leaf orientations per cell;
+		// broaden effective microfacet roughness to suppress sub-texel mirror fireflies
+		// and damp specular inside occluded interior crown voxels.
+		roughness = max(roughness, 0.62);
+		specular *= _ng_voxel_ao;
+	}
+#endif
 #endif
 
 #ifndef USE_SHADOW_TO_OPACITY

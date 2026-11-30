@@ -2067,28 +2067,34 @@ void main() {
 								}
 							}
 							if (group_error_passes) {
-								uint phase_base = params.phase == 0u ? 0u : phase_cap;
-								uint arg_base = params.phase * 4u;
-								uint cursor = voxel_base + brick_rel_word;
-								uint emitted_bricks = 0u;
-								for (uint b = 0u; b < brick_count; b++) {
-									uint meta = pages.data[cursor + 6u];
-									uint occ_count = meta & 0xFFu;
-									uint vslot = atomicAdd(counters.voxel_bricks[params.phase], 1u);
-									if (vslot < phase_cap) {
-										visible_voxel_bricks.data[phase_base + vslot] = uvec4(entry.x, cursor, entry.y, meta);
-										atomicMax(voxel_raster_args.data[arg_base + 0u], min(vslot + 1u, NEXTGEO_SW_DISPATCH_WIDTH));
-										atomicMax(voxel_raster_args.data[arg_base + 1u], vslot / NEXTGEO_SW_DISPATCH_WIDTH + 1u);
-										emitted_bricks++;
-									} else {
-										atomicAdd(counters.overflow, 1u);
-										break;
+								// Reserve the whole group's brick span atomically so a full voxel buffer never
+								// tears a canopy in half or triggers cluster adaptive_error_scale overflow backoff
+								// (which would widen voxel_thresh_px and worsen voxel saturation). When full,
+								// fall back cleanly to the group's coarse triangle clusters below.
+								uint cur_bricks = counters.voxel_bricks[params.phase];
+								if (cur_bricks + brick_count <= phase_cap) {
+									uint vbase = atomicAdd(counters.voxel_bricks[params.phase], brick_count);
+									uint phase_base = params.phase == 0u ? 0u : phase_cap;
+									uint arg_base = params.phase * 4u;
+									if (vbase + brick_count <= phase_cap) {
+										uint cursor = voxel_base + brick_rel_word;
+										for (uint b = 0u; b < brick_count; b++) {
+											uint meta = pages.data[cursor + 6u];
+											uint occ_count = meta & 0xFFu;
+											visible_voxel_bricks.data[phase_base + vbase + b] = uvec4(entry.x, cursor, entry.y, meta);
+											cursor += NEXTGEO_VOXEL_BRICK_HEADER_WORDS + occ_count * NEXTGEO_VOXEL_DATA_WORDS;
+										}
+										uint last_slot = vbase + brick_count - 1u;
+										atomicMax(voxel_raster_args.data[arg_base + 0u], min(last_slot + 1u, NEXTGEO_SW_DISPATCH_WIDTH));
+										atomicMax(voxel_raster_args.data[arg_base + 1u], last_slot / NEXTGEO_SW_DISPATCH_WIDTH + 1u);
+										emitted_any = true;
+										voxels_swapped = true;
+									} else if (vbase < phase_cap) {
+										// Clear any partial tail slots inside phase_cap so voxel_raster skips them cleanly.
+										for (uint s = vbase; s < phase_cap; s++) {
+											visible_voxel_bricks.data[phase_base + s] = uvec4(0u);
+										}
 									}
-									cursor += NEXTGEO_VOXEL_BRICK_HEADER_WORDS + occ_count * NEXTGEO_VOXEL_DATA_WORDS;
-								}
-								if (emitted_bricks > 0u) {
-									emitted_any = true;
-									voxels_swapped = true;
 								}
 							}
 						}

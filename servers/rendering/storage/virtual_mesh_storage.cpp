@@ -170,11 +170,20 @@ struct StagedPagePriorityComparator {
 
 static constexpr uint32_t MAX_ACTIVE_IO_BATCHES = 8;
 static constexpr uint32_t MAX_ITEMS_PER_IO_BATCH = 32;
-static constexpr uint32_t MAX_DAG_SCAN_PAGES_PER_BATCH = 256;
+static constexpr uint32_t MAX_DAG_SCAN_PAGES_PER_BATCH = 1024;
 
-struct IODagScanPageCountComparator {
+struct IODagScanPriorityComparator {
 	template <typename T>
 	_FORCE_INLINE_ bool operator()(const T &p_a, const T &p_b) const {
+		if (p_a.visible != p_b.visible) {
+			return p_a.visible; // Visible meshes first.
+		}
+		if (p_a.min_distance != p_b.min_distance) {
+			return p_a.min_distance < p_b.min_distance; // Closest foreground hero meshes before distant clutter.
+		}
+		if (p_a.max_px_error != p_b.max_px_error) {
+			return p_a.max_px_error > p_b.max_px_error; // Highest projected pixel error first.
+		}
 		if (p_a.total_page_count != p_b.total_page_count) {
 			return p_a.total_page_count < p_b.total_page_count;
 		}
@@ -3355,9 +3364,10 @@ void RendererVirtualMeshStorage::_dispatch_worker_batches() {
 		return;
 	}
 
-	// Collect any meshes needing an initial .ngm cluster-header scan.
+	// Collect any meshes needing an initial .ngm cluster-header scan, tracking the highest-priority
+	// pending request per mesh so close foreground cliffs/trees scan before distant small clutter.
 	LocalVector<IODagScanItem> dag_scans;
-	HashSet<RID> scan_queued;
+	HashMap<RID, uint32_t> scan_index;
 	LocalVector<PrioritizedPageRequest> ready_requests;
 	for (KeyValue<QueuedPageKey, PrioritizedPageRequest> &E : pending_requests) {
 		MeshInfo *info = meshes.getptr(E.key.mesh);
@@ -3368,17 +3378,28 @@ void RendererVirtualMeshStorage::_dispatch_worker_batches() {
 			continue;
 		}
 		if (!info->page_dag_ready) {
-			if (!info->page_dag_scanning && !scan_queued.has(info->mesh) && !info->desc.ngm_path.is_empty()) {
-				info->page_dag_scanning = true;
-				scan_queued.insert(info->mesh);
-				IODagScanItem scan;
-				scan.mesh = info->mesh;
-				scan.generation = info->generation;
-				scan.ngm_path = info->desc.ngm_path;
-				scan.total_page_count = info->total_page_count;
-				scan.group_count = info->group_count;
-				scan.group_page_ids = info->group_page_ids;
-				dag_scans.push_back(scan);
+			if (!info->desc.ngm_path.is_empty()) {
+				uint32_t *existing_idx = scan_index.getptr(info->mesh);
+				if (existing_idx != nullptr) {
+					IODagScanItem &scan = dag_scans[*existing_idx];
+					scan.visible = scan.visible || E.value.visible;
+					scan.min_distance = MIN(scan.min_distance, E.value.distance);
+					scan.max_px_error = MAX(scan.max_px_error, E.value.px_error);
+				} else if (!info->page_dag_scanning) {
+					info->page_dag_scanning = true;
+					IODagScanItem scan;
+					scan.mesh = info->mesh;
+					scan.generation = info->generation;
+					scan.ngm_path = info->desc.ngm_path;
+					scan.total_page_count = info->total_page_count;
+					scan.group_count = info->group_count;
+					scan.visible = E.value.visible;
+					scan.min_distance = E.value.distance;
+					scan.max_px_error = E.value.px_error;
+					scan.group_page_ids = info->group_page_ids;
+					scan_index.insert(info->mesh, dag_scans.size());
+					dag_scans.push_back(scan);
+				}
 			}
 			continue;
 		}
@@ -3393,9 +3414,9 @@ void RendererVirtualMeshStorage::_dispatch_worker_batches() {
 	SortArray<PrioritizedPageRequest, StagedPagePriorityComparator> sorter;
 	sorter.sort(ready_requests.ptr(), ready_requests.size());
 
-	// Scan smallest .ngm meshes first and split huge scans across independent batches so a
-	// multi-thousand-page mesh never blocks smaller meshes or ready page reads.
-	SortArray<IODagScanItem, IODagScanPageCountComparator> scan_sorter;
+	// Scan visible, closest, highest-error foreground meshes first so large foreground cliffs and
+	// hero trees never starve behind hundreds of distant small clutter meshes.
+	SortArray<IODagScanItem, IODagScanPriorityComparator> scan_sorter;
 	scan_sorter.sort(dag_scans.ptr(), dag_scans.size());
 
 	Vector2 delay_ms;
@@ -3404,9 +3425,13 @@ void RendererVirtualMeshStorage::_dispatch_worker_batches() {
 	}
 	const bool serialized_delay = delay_ms.x > 0.0f || delay_ms.y > 0.0f;
 	uint32_t active_read_batches = 0;
+	uint32_t active_scan_batches = 0;
 	for (uint32_t i = 0; i < active_batches.size(); i++) {
 		if (!active_batches[i]->items.is_empty()) {
 			active_read_batches++;
+		}
+		if (!active_batches[i]->dag_scans.is_empty()) {
+			active_scan_batches++;
 		}
 	}
 
@@ -3420,9 +3445,10 @@ void RendererVirtualMeshStorage::_dispatch_worker_batches() {
 		IOWorkerBatch *batch = memnew(IOWorkerBatch);
 		batch->owner = this;
 
-		// Prefer dispatching ready page reads in dedicated batches (when available) alongside
-		// independent DAG scan batches so streaming never stalls behind a large .ngm header scan.
-		if (can_read_pages && (scan_cursor >= dag_scans.size() || active_batches.size() + 1 < MAX_ACTIVE_IO_BATCHES || active_read_batches == 0)) {
+		// Reserve up to 2 worker batches for pending DAG scans while keeping the remaining batches
+		// dedicated to ready page reads so foreground meshes become streamable immediately.
+		const bool reserve_for_scan = scan_cursor < dag_scans.size() && active_scan_batches < 2u && (active_read_batches > 0u || !can_read_pages || active_batches.size() + 2u >= MAX_ACTIVE_IO_BATCHES);
+		if (can_read_pages && !reserve_for_scan) {
 			while (req_cursor < ready_requests.size() && batch->items.size() < MAX_ITEMS_PER_IO_BATCH) {
 				const PrioritizedPageRequest &req = ready_requests[req_cursor++];
 				const QueuedPageKey key = { req.mesh, req.page_id };
@@ -3467,6 +3493,9 @@ void RendererVirtualMeshStorage::_dispatch_worker_batches() {
 				if (scan_pages >= MAX_DAG_SCAN_PAGES_PER_BATCH) {
 					break;
 				}
+			}
+			if (!batch->dag_scans.is_empty()) {
+				active_scan_batches++;
 			}
 		}
 

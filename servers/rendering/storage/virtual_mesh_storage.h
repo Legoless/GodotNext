@@ -1117,6 +1117,9 @@ protected:
 		String ngm_path;
 		uint32_t total_page_count = 0;
 		uint32_t group_count = 0;
+		bool visible = false;
+		float min_distance = FLT_MAX;
+		float max_px_error = 0.0f;
 		LocalVector<uint32_t> group_page_ids;
 		LocalVector<LocalVector<uint32_t>> page_parents;
 		bool ok = false;

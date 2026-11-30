@@ -709,6 +709,81 @@ void _partition(const MergedMesh &p_mesh, const LocalVector<BuildCluster> &p_clu
 		}
 	}
 
+	// Coalesce singleton partitions (1-cluster detached shells isolated by meshopt_partitionClusters
+	// that cannot exceed NEXTGEO_MAX_CLUSTER_TRIANGLES on their own and would otherwise freeze at root)
+	// into spatially sorted groups so disconnected sub-shells reduce cleanly to a single root page.
+	if (partitions.size() > 1) {
+		LocalVector<LocalVector<uint32_t>> merged_partitions;
+		merged_partitions.reserve(partitions.size());
+		struct OrphanCluster {
+			uint32_t cluster = 0;
+			uint32_t morton = 0;
+			bool operator<(const OrphanCluster &p_other) const {
+				if (morton != p_other.morton) {
+					return morton < p_other.morton;
+				}
+				return cluster < p_other.cluster;
+			}
+		};
+		LocalVector<uint32_t> orphan_ids;
+		for (LocalVector<uint32_t> &partition : partitions) {
+			if (partition.is_empty()) {
+				continue;
+			}
+			if (partition.size() == 1) {
+				orphan_ids.push_back(partition[0]);
+			} else {
+				merged_partitions.push_back(std::move(partition));
+			}
+		}
+		if (orphan_ids.size() == 1) {
+			LocalVector<uint32_t> single;
+			single.push_back(orphan_ids[0]);
+			merged_partitions.push_back(std::move(single));
+		} else if (orphan_ids.size() > 1) {
+			float bmin[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
+			float bmax[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+			for (uint32_t cid : orphan_ids) {
+				const float *c = p_clusters[cid].own_lod;
+				for (uint32_t k = 0; k < 3; k++) {
+					bmin[k] = MIN(bmin[k], c[k]);
+					bmax[k] = MAX(bmax[k], c[k]);
+				}
+			}
+			auto expand_bits = [](uint32_t v) -> uint32_t {
+				v = (v * 0x00010001u) & 0xFF0000FFu;
+				v = (v * 0x00000101u) & 0x0F00F00Fu;
+				v = (v * 0x00000011u) & 0xC30C30C3u;
+				v = (v * 0x00000005u) & 0x49249249u;
+				return v;
+			};
+			LocalVector<OrphanCluster> orphans;
+			orphans.resize(orphan_ids.size());
+			for (uint32_t i = 0; i < orphan_ids.size(); i++) {
+				const uint32_t cid = orphan_ids[i];
+				const float *c = p_clusters[cid].own_lod;
+				uint32_t q[3] = { 0, 0, 0 };
+				for (uint32_t k = 0; k < 3; k++) {
+					const float span = bmax[k] - bmin[k];
+					const float n = span > 1e-6f ? CLAMP((c[k] - bmin[k]) / span, 0.0f, 1.0f) : 0.0f;
+					q[k] = uint32_t(n * 1023.0f + 0.5f);
+				}
+				orphans[i] = { cid, (expand_bits(q[0]) << 2u) | (expand_bits(q[1]) << 1u) | expand_bits(q[2]) };
+			}
+			orphans.sort();
+			for (uint32_t i = 0; i < orphans.size(); i += NEXTGEO_GROUP_CLUSTERS) {
+				LocalVector<uint32_t> batch;
+				const uint32_t end = MIN(i + NEXTGEO_GROUP_CLUSTERS, orphans.size());
+				batch.reserve(end - i);
+				for (uint32_t j = i; j < end; j++) {
+					batch.push_back(orphans[j].cluster);
+				}
+				merged_partitions.push_back(std::move(batch));
+			}
+		}
+		partitions = std::move(merged_partitions);
+	}
+
 	for (const LocalVector<uint32_t> &partition : partitions) {
 		if (!partition.is_empty()) {
 			_append_page_sized(p_clusters, partition, p_mesh.stride, p_mesh.skin_influences, p_page_size, r_groups);
@@ -822,8 +897,12 @@ void _simplify_group(const MergedMesh &p_mesh, const LocalVector<BuildCluster> &
 	const auto is_stuck = [&](size_t p_count) -> bool {
 		return p_count == 0 || uint64_t(p_count) * 100 > uint64_t(merged.size()) * SIMPLIFY_TERMINAL_PERCENT;
 	};
+	// On preserve_area foliage (single-surface shrubs or multi-surface trees), disconnected leaf cards
+	// have near-zero QEM cost so unconstrained meshopt simplification can annihilate 70-95% of leaves
+	// in a single DAG level. Route over-collapsed foliage through the per-bucket foliage path.
+	const bool foliage_overshot = p_preserve_area && (merged.size() / 3 >= 16u) && (simplified_count * 4 < size_t(target) * 3);
 
-	if (is_stuck(simplified_count)) {
+	if (is_stuck(simplified_count) || foliage_overshot) {
 		// Standard simplification stalled — typically due to hard/faceted normals (3+ wedges per
 		// position, which meshoptimizer classifies as Kind_Locked without SimplifyPermissive),
 		// non-manifold seams, or dense disconnected sub-shells. Retry per (surface, tangent sign)
@@ -939,8 +1018,9 @@ void _simplify_group(const MergedMesh &p_mesh, const LocalVector<BuildCluster> &
 		}
 
 		// Tier 2: per-(surface, tangent sign) simplification. When preserve_area split a multi-surface
-		// group proactively, try strict attribute-aware simplification per bucket first and fall back
-		// to SimplifyPermissive if a bucket stalls.
+		// group proactively (or caught an over-collapsed single-surface foliage shrub), try strict
+		// attribute-aware simplification per bucket first, fall back to SimplifyPermissive if stuck,
+		// and prevent disconnected leaf cards from collapsing far below b_target via area-priority thinning.
 		LocalVector<uint32_t> fallback;
 		fallback.reserve(merged.size());
 		float fallback_error = 0.0f;
@@ -951,7 +1031,7 @@ void _simplify_group(const MergedMesh &p_mesh, const LocalVector<BuildCluster> &
 			local_out.resize(bd.local_indices.size());
 			float b_err = 0.0f;
 			size_t b_count = 0;
-			if (p_preserve_area && multi_surface) {
+			if (p_preserve_area) {
 				b_count = meshopt_simplifyWithAttributes(local_out.ptr(), bd.local_indices.ptr(), bd.local_indices.size(),
 						bd.local_positions.ptr(), bd.unique_verts.size(), sizeof(float) * 3,
 						bd.local_attributes.ptr(), sizeof(float) * p_mesh.attribute_count, p_mesh.attribute_weights, p_mesh.attribute_count,
@@ -963,7 +1043,66 @@ void _simplify_group(const MergedMesh &p_mesh, const LocalVector<BuildCluster> &
 						bd.local_attributes.ptr(), sizeof(float) * p_mesh.attribute_count, p_mesh.attribute_weights, p_mesh.attribute_count,
 						bd.local_locks.ptr(), b_target, FLT_MAX, meshopt_SimplifyErrorAbsolute | meshopt_SimplifyPermissive, &b_err);
 			}
-			if (b_count == 0) {
+			if (p_preserve_area && b_tris >= 8u && b_count * 4 < size_t(b_target) * 3) {
+				// Disconnected foliage quads/blades collapsed far past the 50% target. Preserve proportional
+				// leaf density evenly via deterministic area-priority thinning instead of losing the canopy.
+				struct FoliageTriRank {
+					double area;
+					uint32_t tri;
+					bool pinned;
+					bool operator<(const FoliageTriRank &p_other) const {
+						if (pinned != p_other.pinned) {
+							return pinned;
+						}
+						if (area != p_other.area) {
+							return area > p_other.area;
+						}
+						return tri < p_other.tri;
+					}
+				};
+				LocalVector<FoliageTriRank> ranks;
+				ranks.resize(b_tris);
+				uint32_t pinned_count = 0;
+				for (uint32_t t = 0; t < b_tris; t++) {
+					const uint32_t a = bd.orig_indices[t * 3 + 0];
+					const uint32_t b = bd.orig_indices[t * 3 + 1];
+					const uint32_t c = bd.orig_indices[t * 3 + 2];
+					const float *pa = &p_mesh.positions[a * 3];
+					const float *pb = &p_mesh.positions[b * 3];
+					const float *pc = &p_mesh.positions[c * 3];
+					const double abx = double(pb[0]) - double(pa[0]);
+					const double aby = double(pb[1]) - double(pa[1]);
+					const double abz = double(pb[2]) - double(pa[2]);
+					const double acx = double(pc[0]) - double(pa[0]);
+					const double acy = double(pc[1]) - double(pa[1]);
+					const double acz = double(pc[2]) - double(pa[2]);
+					const double cx = aby * acz - abz * acy;
+					const double cy = abz * acx - abx * acz;
+					const double cz = abx * acy - aby * acx;
+					const bool pin = p_mesh.vertex_lock[a] != 0 || p_mesh.vertex_lock[b] != 0 || p_mesh.vertex_lock[c] != 0;
+					if (pin) {
+						pinned_count++;
+					}
+					ranks[t] = { cx * cx + cy * cy + cz * cz, t, pin };
+				}
+				ranks.sort();
+				const uint32_t keep_tris = MIN(b_tris, MAX(pinned_count, b_target / 3));
+				double dropped_area_sum = 0.0;
+				uint32_t dropped_count = 0u;
+				for (uint32_t i = 0; i < b_tris; i++) {
+					const uint32_t t = ranks[i].tri;
+					if (i < keep_tris) {
+						fallback.push_back(bd.orig_indices[t * 3 + 0]);
+						fallback.push_back(bd.orig_indices[t * 3 + 1]);
+						fallback.push_back(bd.orig_indices[t * 3 + 2]);
+					} else {
+						dropped_area_sum += 0.5 * std::sqrt(ranks[i].area);
+						dropped_count++;
+					}
+				}
+				const float leaf_err = dropped_count > 0u ? float(std::sqrt(dropped_area_sum / double(dropped_count))) : 0.0f;
+				fallback_error = MAX(fallback_error, MAX(b_err, MIN(leaf_err, bd.extent * 0.05f)));
+			} else if (b_count == 0) {
 				// Keep tiny single-surface buckets so no material is dropped.
 				for (uint32_t idx : bd.orig_indices) {
 					fallback.push_back(idx);
@@ -1486,7 +1625,9 @@ Error nextgeo_build_dag(const NextGeoBuildInput &p_input, NextGeoBuildOutput &r_
 					tris.push_back(tri);
 				}
 			}
-			if (tris.is_empty()) {
+			if (tris.size() < 128u) {
+				// Tiny low-triangle groups (e.g. 23-tri moss tufts or single leaf cards) already fit in a single
+				// cluster; voxelizing them would emit far more bricks than triangles.
 				return;
 			}
 
@@ -1502,17 +1643,23 @@ Error nextgeo_build_dag(const NextGeoBuildInput &p_input, NextGeoBuildOutput &r_
 				return;
 			}
 
+			// Scale foliage brick cap with descendant triangle count so dense ground cover stays within
+			// 8..32 bricks per group while non-foliage builds retain the full 128-brick ceiling.
+			const uint32_t max_group_bricks = p_input.preserve_area
+					? CLAMP(uint32_t(tris.size() / 64u), 8u, 32u)
+					: NEXTGEO_VOXEL_MAX_BRICKS_PER_GROUP;
+
 			GroupVoxelBuild &out_v = built_voxels[p_i];
-			for (int attempt = 0; attempt < 8; attempt++) {
+			for (int attempt = 0; attempt < 12; attempt++) {
 				nextgeo_voxelize_triangles(tris, voxel_size, out_v.bricks, out_v.voxels, p_input.preserve_area);
 				const uint32_t bbytes = nextgeo_voxel_bricks_bytes(out_v.bricks.ptr(), out_v.bricks.size());
-				if (!out_v.bricks.is_empty() && out_v.bricks.size() <= NEXTGEO_VOXEL_MAX_BRICKS_PER_GROUP && nextgeo_voxel_page_section_max_bytes(1u, bbytes) <= max_section_bytes) {
+				if (!out_v.bricks.is_empty() && out_v.bricks.size() <= max_group_bricks && nextgeo_voxel_page_section_max_bytes(1u, bbytes) <= max_section_bytes) {
 					out_v.bricks_bytes = bbytes;
 					out_v.voxel_size = voxel_size;
 					out_v.group_error = effective_error;
 					return;
 				}
-				voxel_size *= 1.5f;
+				voxel_size *= 1.25f;
 			}
 			out_v.bricks.clear();
 			out_v.voxels.clear();

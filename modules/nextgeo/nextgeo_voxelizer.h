@@ -73,8 +73,9 @@ struct NextGeoGroupVoxels {
 	float group_error = 0.0f;
 };
 
-// Per-group cap on generated 4^3 voxel bricks so dense small shrubs cannot blow up scene brick budgets.
-inline constexpr uint32_t NEXTGEO_VOXEL_MAX_BRICKS_PER_GROUP = 32u;
+// Per-group cap on generated 4^3 voxel bricks so dense foliage cannot blow up scene brick budgets
+// while keeping brick_size fine enough to satisfy the runtime brick screen threshold cleanly.
+inline constexpr uint32_t NEXTGEO_VOXEL_MAX_BRICKS_PER_GROUP = 128u;
 
 // Serialized byte count of a brick set (each brick: 32-byte header + occupied_count * 8 bytes).
 uint32_t nextgeo_voxel_bricks_bytes(const NextGeoVoxelBrick *p_bricks, uint32_t p_brick_count);

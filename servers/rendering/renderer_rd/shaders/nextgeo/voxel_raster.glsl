@@ -113,6 +113,9 @@ void main() {
 	}
 
 	uvec4 brick_entry = visible_voxel_bricks.data[global_brick_idx];
+	if ((brick_entry.w & 0xFFu) == 0u) {
+		return;
+	}
 	uint record_idx = brick_entry.x;
 	uint brick_word = brick_entry.y;
 
