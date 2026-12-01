@@ -400,6 +400,9 @@ public:
 			// GodotNext: avboit (#295). The AVBOIT composite's blend and depth state. A key field and not
 			// only a specialization bit, because the ubershader key clears the specialization.
 			uint32_t avboit = false;
+			// GodotNext: nextgeo_resolve (#321). Stage A/B tile quads use EQUAL early-Z against the
+			// material-depth target when present, falling back to depth-disabled bucket compare otherwise.
+			uint32_t use_material_depth = false;
 
 			uint32_t hash() const {
 				uint32_t h = hash_murmur3_one_64(vertex_format_id);
@@ -417,6 +420,10 @@ public:
 				// GodotNext: avboit (#295). Mixed in only when set, so every other key hashes as before.
 				if (avboit) {
 					h = hash_murmur3_one_32(avboit, h);
+				}
+				// GodotNext: nextgeo_resolve (#321). Mixed in only when set.
+				if (use_material_depth) {
+					h = hash_murmur3_one_32(use_material_depth, h);
 				}
 				return hash_fmix32(h);
 			}

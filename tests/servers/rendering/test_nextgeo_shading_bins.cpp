@@ -835,3 +835,192 @@ TEST_CASE("[NextGeo][ShadingBins] Subgroup ballot tile classify and binning matc
 		}
 	}
 }
+
+TEST_CASE("[NextGeo] Material-depth encoding, format choice, and mixed-tile classify stats (#321)") {
+	using Resolve = RendererSceneRenderImplementation::NextGeoResolve;
+
+	// Format selection: D16_UNORM while bucket_count <= 65534, D32_SFLOAT otherwise, DATA_FORMAT_MAX on unsupported/overflow.
+	CHECK_EQ(Resolve::choose_material_depth_format(0u, true, true), RD::DATA_FORMAT_MAX);
+	CHECK_EQ(Resolve::choose_material_depth_format(1u, true, true), RD::DATA_FORMAT_D16_UNORM);
+	CHECK_EQ(Resolve::choose_material_depth_format(Resolve::MATERIAL_DEPTH_D16_MAX_BUCKETS, true, true), RD::DATA_FORMAT_D16_UNORM);
+	CHECK_EQ(Resolve::choose_material_depth_format(Resolve::MATERIAL_DEPTH_D16_MAX_BUCKETS + 1u, true, true), RD::DATA_FORMAT_D32_SFLOAT);
+	CHECK_EQ(Resolve::choose_material_depth_format(16u, false, true), RD::DATA_FORMAT_D32_SFLOAT);
+	CHECK_EQ(Resolve::choose_material_depth_format(Resolve::MATERIAL_DEPTH_D32_MAX_BUCKETS, false, true), RD::DATA_FORMAT_D32_SFLOAT);
+	CHECK_EQ(Resolve::choose_material_depth_format(Resolve::MATERIAL_DEPTH_D32_MAX_BUCKETS + 1u, true, true), RD::DATA_FORMAT_MAX);
+	CHECK_EQ(Resolve::choose_material_depth_format(16u, false, false), RD::DATA_FORMAT_MAX);
+
+	// D16_UNORM encoding: every valid bucket [0..65533] rounds back to exact uint16 (bucket + 1), strictly inside (0, 1).
+	float prev_d16 = 0.0f;
+	for (uint32_t b = 0u; b < Resolve::MATERIAL_DEPTH_D16_MAX_BUCKETS; b++) {
+		const float d = Resolve::bucket_to_depth(b, true);
+		REQUIRE(d > prev_d16);
+		REQUIRE(d < 1.0f);
+		const uint32_t q = uint32_t(Math::round(d * 65535.0f));
+		REQUIRE_EQ(q, b + 1u);
+		prev_d16 = d;
+	}
+
+	// D32_SFLOAT encoding: exact dyadic rational (bucket + 1) / 2^24, strictly inside (0, 1), never collides with 0.0 empty sentinel.
+	const uint32_t d32_samples[] = { 0u, 1u, 2u, 255u, 65533u, 65534u, 65535u, 1000000u, Resolve::MATERIAL_DEPTH_D32_MAX_BUCKETS - 1u };
+	float prev_d32 = 0.0f;
+	for (uint32_t b : d32_samples) {
+		const float d = Resolve::bucket_to_depth(b, false);
+		CHECK(d > prev_d32);
+		CHECK(d < 1.0f);
+		CHECK_EQ(uint32_t(d * 16777216.0f), b + 1u);
+		prev_d32 = d;
+	}
+
+	// Mixed-tile and (tile, bucket) pair counters agree across fallback, Wave32 (multi_sg), and Wave64 (!multi_sg).
+	const uint32_t EMPTY = 0xFFFFFFFFu;
+	struct TileCase {
+		uint32_t pixels[64];
+		uint32_t expect_active;
+		uint32_t expect_mixed;
+		uint32_t expect_pairs;
+	};
+	LocalVector<TileCase> cases;
+	// 1. All empty -> 0 active, 0 mixed, 0 pairs.
+	{
+		TileCase tc = {};
+		for (uint32_t i = 0; i < 64u; i++) {
+			tc.pixels[i] = EMPTY;
+		}
+		tc.expect_active = 0u;
+		tc.expect_mixed = 0u;
+		tc.expect_pairs = 0u;
+		cases.push_back(tc);
+	}
+	// 2. Uniform single bucket -> 1 active, 0 mixed, 1 pair.
+	{
+		TileCase tc = {};
+		for (uint32_t i = 0; i < 64u; i++) {
+			tc.pixels[i] = 7u;
+		}
+		tc.expect_active = 1u;
+		tc.expect_mixed = 0u;
+		tc.expect_pairs = 1u;
+		cases.push_back(tc);
+	}
+	// 3. Single bucket + empty pixels -> 1 active, 1 mixed, 1 pair (depth-equal rejects empty pixels).
+	{
+		TileCase tc = {};
+		for (uint32_t i = 0; i < 64u; i++) {
+			tc.pixels[i] = (i < 40u) ? 3u : EMPTY;
+		}
+		tc.expect_active = 1u;
+		tc.expect_mixed = 1u;
+		tc.expect_pairs = 1u;
+		cases.push_back(tc);
+	}
+	// 4. Two buckets spanning subgroups (first 32 = bucket 1, last 32 = bucket 2) -> 1 active, 1 mixed, 2 pairs.
+	{
+		TileCase tc = {};
+		for (uint32_t i = 0; i < 64u; i++) {
+			tc.pixels[i] = (i < 32u) ? 1u : 2u;
+		}
+		tc.expect_active = 1u;
+		tc.expect_mixed = 1u;
+		tc.expect_pairs = 2u;
+		cases.push_back(tc);
+	}
+	// 5. Three buckets + empty -> 1 active, 1 mixed, 3 pairs.
+	{
+		TileCase tc = {};
+		for (uint32_t i = 0; i < 64u; i++) {
+			tc.pixels[i] = (i % 4u == 0u) ? EMPTY : (i % 4u);
+		}
+		tc.expect_active = 1u;
+		tc.expect_mixed = 1u;
+		tc.expect_pairs = 3u;
+		cases.push_back(tc);
+	}
+
+	for (const TileCase &tc : cases) {
+		for (uint32_t sg_width : { 0u, 32u, 64u }) {
+			uint32_t active = 0u;
+			uint32_t mixed = 0u;
+			uint32_t pairs = 0u;
+			bool any_diff = false;
+			for (uint32_t i = 0; i < 64u; i++) {
+				if (tc.pixels[i] != tc.pixels[0]) {
+					any_diff = true;
+				}
+			}
+			if (sg_width == 0u) {
+				// Fallback path in resolve_classify.glsl.
+				if (!any_diff) {
+					if (tc.pixels[0] != EMPTY) {
+						active = 1u;
+						pairs = 1u;
+					}
+				} else {
+					for (uint32_t tid = 0; tid < 64u; tid++) {
+						if (tc.pixels[tid] == EMPTY) {
+							continue;
+						}
+						bool first = true;
+						for (uint32_t p = 0; p < tid; p++) {
+							if (tc.pixels[p] == tc.pixels[tid]) {
+								first = false;
+								break;
+							}
+						}
+						if (first) {
+							pairs++;
+						}
+					}
+					if (pairs > 0u) {
+						active = 1u;
+						mixed = 1u;
+					}
+				}
+			} else {
+				// Subgroup-ballot path (multi_sg for 32, single subgroup for 64).
+				bool sg_first[64] = {};
+				for (uint32_t sg = 0; sg < 64u; sg += sg_width) {
+					for (uint32_t l = 0; l < sg_width; l++) {
+						const uint32_t tid = sg + l;
+						if (tc.pixels[tid] == EMPTY) {
+							continue;
+						}
+						bool first = true;
+						for (uint32_t p = sg; p < tid; p++) {
+							if (tc.pixels[p] == tc.pixels[tid]) {
+								first = false;
+								break;
+							}
+						}
+						sg_first[tid] = first;
+					}
+				}
+				LocalVector<uint32_t> unique_sm;
+				for (uint32_t tid = 0; tid < 64u; tid++) {
+					if (!sg_first[tid]) {
+						continue;
+					}
+					bool dup = false;
+					if (sg_width < 64u) {
+						for (uint32_t prev : unique_sm) {
+							if (prev == tc.pixels[tid]) {
+								dup = true;
+								break;
+							}
+						}
+						unique_sm.push_back(tc.pixels[tid]);
+					}
+					if (!dup) {
+						pairs++;
+					}
+				}
+				if (pairs > 0u) {
+					active = 1u;
+					mixed = any_diff ? 1u : 0u;
+				}
+			}
+			CHECK_EQ(active, tc.expect_active);
+			CHECK_EQ(mixed, tc.expect_mixed);
+			CHECK_EQ(pairs, tc.expect_pairs);
+		}
+	}
+}

@@ -1065,8 +1065,15 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 
 	// GodotNext: vsm_non_nanite (#218). The VSM depth variant has no depth attachment.
 	// GodotNext: avboit (#295). The AVBOIT pre-passes draw into depth-less low-resolution grids.
+	// GodotNext: nextgeo_resolve (#321). Stage A/B tile quads use EQUAL early-Z against the
+	// material-depth target when present, keeping depth writes disabled.
 	const bool is_avboit_prepass = p_pipeline_key.version == PIPELINE_VERSION_AVBOIT_BOUNDS || p_pipeline_key.version == PIPELINE_VERSION_AVBOIT_OCCLUSION;
-	if (p_pipeline_key.version == PIPELINE_VERSION_NEXTGI_TRANSLUCENCY_MARK || p_pipeline_key.version == PIPELINE_VERSION_VSM_DEPTH || is_visibility_resolve || is_avboit_prepass) {
+	if (is_visibility_resolve && p_pipeline_key.use_material_depth) {
+		depth_stencil_state = RD::PipelineDepthStencilState();
+		depth_stencil_state.enable_depth_test = true;
+		depth_stencil_state.enable_depth_write = false;
+		depth_stencil_state.depth_compare_operator = RD::COMPARE_OP_EQUAL;
+	} else if (p_pipeline_key.version == PIPELINE_VERSION_NEXTGI_TRANSLUCENCY_MARK || p_pipeline_key.version == PIPELINE_VERSION_VSM_DEPTH || is_visibility_resolve || is_avboit_prepass) {
 		depth_stencil_state = RD::PipelineDepthStencilState();
 	} else if (p_pipeline_key.version == PIPELINE_VERSION_NEXTGEO_FALLBACK) {
 		depth_stencil_state = RD::PipelineDepthStencilState();

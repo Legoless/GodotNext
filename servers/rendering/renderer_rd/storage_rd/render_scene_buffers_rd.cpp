@@ -1106,6 +1106,54 @@ RID RenderSceneBuffersRD::get_nextgeo_vis64() const {
 	return has_texture(RB_SCOPE_NEXTGEO, RB_TEX_NEXTGEO_VIS64) ? get_texture(RB_SCOPE_NEXTGEO, RB_TEX_NEXTGEO_VIS64) : RID();
 }
 
+// GodotNext: nextgeo_resolve (#321).
+RID RenderSceneBuffersRD::ensure_nextgeo_material_bucket() {
+	RenderingDevice *rd = RD::get_singleton();
+	if (rd == nullptr || !can_be_storage) {
+		return RID();
+	}
+	const uint32_t usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+	if (!rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_R32_UINT, usage_bits)) {
+		return RID();
+	}
+	if (!has_texture(RB_SCOPE_NEXTGEO, RB_TEX_NEXTGEO_MATERIAL_BUCKET)) {
+		create_texture(RB_SCOPE_NEXTGEO, RB_TEX_NEXTGEO_MATERIAL_BUCKET, RD::DATA_FORMAT_R32_UINT, usage_bits, RD::TEXTURE_SAMPLES_1, internal_size, 1, 1);
+	}
+	return get_texture(RB_SCOPE_NEXTGEO, RB_TEX_NEXTGEO_MATERIAL_BUCKET);
+}
+
+RID RenderSceneBuffersRD::get_nextgeo_material_bucket() const {
+	return has_texture(RB_SCOPE_NEXTGEO, RB_TEX_NEXTGEO_MATERIAL_BUCKET) ? get_texture(RB_SCOPE_NEXTGEO, RB_TEX_NEXTGEO_MATERIAL_BUCKET) : RID();
+}
+
+RID RenderSceneBuffersRD::ensure_nextgeo_material_depth(RD::DataFormat p_format, bool p_msaa) {
+	RenderingDevice *rd = RD::get_singleton();
+	if (rd == nullptr || p_format == RD::DATA_FORMAT_MAX) {
+		return RID();
+	}
+	const uint32_t usage_bits = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+	if (!rd->texture_is_format_supported_for_usage(p_format, usage_bits)) {
+		return RID();
+	}
+	const RD::TextureSamples samples = p_msaa ? texture_samples : RD::TEXTURE_SAMPLES_1;
+	const StringName &tex_name = p_msaa ? RB_TEX_NEXTGEO_MATERIAL_DEPTH_MSAA : RB_TEX_NEXTGEO_MATERIAL_DEPTH;
+	if (has_texture(RB_SCOPE_NEXTGEO, tex_name)) {
+		const RD::TextureFormat existing = get_texture_format(RB_SCOPE_NEXTGEO, tex_name);
+		if (existing.format != p_format || existing.samples != samples || existing.width != uint32_t(internal_size.x) || existing.height != uint32_t(internal_size.y)) {
+			free_texture(RB_SCOPE_NEXTGEO, tex_name);
+		}
+	}
+	if (!has_texture(RB_SCOPE_NEXTGEO, tex_name)) {
+		create_texture(RB_SCOPE_NEXTGEO, tex_name, p_format, usage_bits, samples, internal_size, 1, 1);
+	}
+	return get_texture(RB_SCOPE_NEXTGEO, tex_name);
+}
+
+RID RenderSceneBuffersRD::get_nextgeo_material_depth(bool p_msaa) const {
+	const StringName &tex_name = p_msaa ? RB_TEX_NEXTGEO_MATERIAL_DEPTH_MSAA : RB_TEX_NEXTGEO_MATERIAL_DEPTH;
+	return has_texture(RB_SCOPE_NEXTGEO, tex_name) ? get_texture(RB_SCOPE_NEXTGEO, tex_name) : RID();
+}
+
 // GodotNext: megalights_inputs (#136)
 void RenderSceneBuffersRD::ensure_megalights_inputs() {
 	const uint32_t usage_bits = get_color_usage_bits(false, false, can_be_storage);

@@ -37,6 +37,8 @@
 #include "core/templates/rid.h"
 #include "servers/rendering/renderer_rd/forward_clustered/scene_shader_forward_clustered.h"
 #include "servers/rendering/renderer_rd/shaders/nextgeo/resolve_classify.glsl.gen.h"
+// GodotNext: nextgeo_resolve (#321)
+#include "servers/rendering/renderer_rd/shaders/nextgeo/resolve_material_depth.glsl.gen.h"
 // GodotNext: nextgeo_shading_bins (#158)
 #include "servers/rendering/renderer_rd/forward_clustered/nextgeo_shading_bins.h"
 #include "servers/rendering/renderer_rd/shaders/nextgeo/shading_binning.glsl.gen.h"
@@ -56,10 +58,30 @@ public:
 	static constexpr uint32_t BUCKET_CULL_DISABLED = 1u << 29u;
 	static constexpr uint32_t SURFACES_PER_RECORD = 32u;
 
-	// GodotNext: nextgeo_vertex_offset (#164). Flags carried in ResolvePush::flags.
+	// GodotNext: nextgeo_vertex_offset (#164), nextgeo_resolve (#321). Flags carried in ResolvePush::flags.
 	static constexpr uint32_t RESOLVE_FLAG_VERTEX_OFFSET = 1u << 0u;
 	static constexpr uint32_t RESOLVE_FLAG_WRITE_VELOCITY = 1u << 1u;
 	static constexpr uint32_t RESOLVE_FLAG_RESET_VELOCITY = 1u << 2u;
+	static constexpr uint32_t RESOLVE_FLAG_SKIP_BUCKET_CHECK = 1u << 3u;
+
+	// GodotNext: nextgeo_resolve (#321). Exact bucket-ID -> material-depth encoding matching
+	// resolve_material_depth.glsl. Depth 0.0 is reserved for empty/no-bucket pixels; valid buckets
+	// map strictly inside (0, 1) so EQUAL tests never collide with empty pixels or clip planes.
+	static constexpr uint32_t MATERIAL_DEPTH_D16_MAX_BUCKETS = 65534u;
+	static constexpr uint32_t MATERIAL_DEPTH_D32_MAX_BUCKETS = 16777214u;
+	static constexpr float bucket_to_depth(uint32_t p_bucket, bool p_use_d16) {
+		return p_use_d16 ? (float(p_bucket + 1u) / 65535.0f) : (float(p_bucket + 1u) * (1.0f / 16777216.0f));
+	}
+	static RD::DataFormat choose_material_depth_format(uint32_t p_bucket_count, bool p_d16_supported, bool p_d32_supported);
+
+	// GodotNext: nextgeo_resolve (#321). Per-frame classify tile counters (mixed tiles, active tiles, (tile, bucket) pairs).
+	struct ClassifyStats {
+		uint32_t mixed_tiles = 0;
+		uint32_t tile_bucket_pairs = 0;
+		uint32_t active_tiles = 0;
+		uint32_t sink = 0;
+	};
+	static ClassifyStats get_last_published_classify_stats();
 
 	struct ResolvePush {
 		uint32_t bucket_id = 0;
@@ -69,7 +91,7 @@ public:
 		// GodotNext: nextgeo_vertex_offset (#164). Per-bucket WPO clamp bound and mode flags.
 		float vertex_offset_max = 0.0f;
 		uint32_t flags = 0;
-		uint32_t pad0 = 0;
+		float bucket_depth = 0.0f; // GodotNext: nextgeo_resolve (#321).
 		uint32_t pad1 = 0;
 	};
 
@@ -158,13 +180,17 @@ public:
 	// GodotNext: nextgeo_voxels (#165). Visible sparse 4^3 voxel bricks buffer (invalid when voxels are off).
 	void set_voxel_bricks_buffer(RID p_buffer) { voxel_bricks_buffer = p_buffer; }
 
-	bool classify(RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf, const Size2i &p_viewport_size);
+	bool classify(RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf, const Size2i &p_viewport_size, RID p_material_bucket_tex = RID(), bool p_collect_stats = false);
+	// GodotNext: nextgeo_resolve (#321). Full-screen pass turning p_material_bucket_tex (R32_UINT) into
+	// a D16_UNORM or D32_SFLOAT depth target for Stage A / Stage B EQUAL early-Z rejection.
+	bool write_material_depth(RID p_material_bucket_tex, RID p_material_depth_tex, bool p_use_d16);
+	bool is_material_bucket_written() const { return material_bucket_written; }
 
 	// GodotNext: nextgeo_shading_bins (#158, plan §21.4 N7). After classify(), bins every pixel whose bucket
 	// has a compute form (is_bucket_compute()): CLEAR, COUNT, PREFIX and SCATTER of shading_binning.glsl,
-	// over the bucket table upload_tables() took and this frame's per-bucket bin words. Bin i is bucket i.
+	// over the stored material bucket image (#321) when available or visibility decode otherwise.
 	// p_region is the render region (empty: the viewport).
-	bool bin(RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf, const Size2i &p_viewport_size, const Rect2i &p_region);
+	bool bin(RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf, const Size2i &p_viewport_size, const Rect2i &p_region, RID p_material_bucket_tex = RID());
 	bool is_binned() const { return binned; }
 	// Whether the last bin() binned bucket p_bucket; only those shade in compute this frame.
 	bool is_bucket_binned(uint32_t p_bucket) const { return binned && p_bucket < shading_bucket_bins.size() && shading_bucket_bins[p_bucket] == p_bucket; }
@@ -179,9 +205,9 @@ public:
 	// GodotNext: nextgeo_shading_bins (#158). With p_compute (after bin()), every bucket whose material has a
 	// compute form shades through its bin's indirect dispatch, and the rest draw their tile quads in the
 	// same frame; the returned and r_draws counts include both.
-	uint32_t draw_stage_a(RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf, RID p_framebuffer, RID p_render_base_uniform_set, RID p_rp_uniform_set, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization, bool p_using_voxelgi, bool p_reverse_cull, const Rect2 &p_region, bool p_megalights_inputs, bool &r_request_redraw, const ComputeStage *p_compute = nullptr, bool p_with_velocity = false, bool p_reset_velocity = false, float p_vertex_offset_default = 0.5f);
+	uint32_t draw_stage_a(RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf, RID p_framebuffer, RID p_render_base_uniform_set, RID p_rp_uniform_set, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization, bool p_using_voxelgi, bool p_reverse_cull, const Rect2 &p_region, bool p_megalights_inputs, bool &r_request_redraw, const ComputeStage *p_compute = nullptr, bool p_with_velocity = false, bool p_reset_velocity = false, float p_vertex_offset_default = 0.5f, bool p_use_material_depth = false, bool p_material_depth_d16 = false);
 
-	bool draw_stage_b(RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf, RID p_framebuffer, BitField<RD::DrawFlags> p_draw_flags, const Vector<Color> &p_clear_colors, RID p_render_base_uniform_set, RID p_rp_uniform_set, uint32_t p_pipeline_color_pass_flags, bool p_zero_velocity_write, bool p_use_directional_soft_shadow, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization, bool p_reverse_cull, const Rect2 &p_region, bool &r_request_redraw, uint32_t &r_draws, const ComputeStage *p_compute = nullptr, bool p_reset_velocity = false, float p_vertex_offset_default = 0.5f);
+	bool draw_stage_b(RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf, RID p_framebuffer, BitField<RD::DrawFlags> p_draw_flags, const Vector<Color> &p_clear_colors, RID p_render_base_uniform_set, RID p_rp_uniform_set, uint32_t p_pipeline_color_pass_flags, bool p_zero_velocity_write, bool p_use_directional_soft_shadow, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization, bool p_reverse_cull, const Rect2 &p_region, bool &r_request_redraw, uint32_t &r_draws, const ComputeStage *p_compute = nullptr, bool p_reset_velocity = false, float p_vertex_offset_default = 0.5f, bool p_use_material_depth = false, bool p_material_depth_d16 = false);
 
 	void free_resources();
 
@@ -197,7 +223,10 @@ private:
 		RID sets[4];
 	};
 	bool _ensure_binning();
+	bool _ensure_material_depth_shader();
 	void _ensure_bin_buffers(uint32_t p_bin_count, uint32_t p_pixel_capacity);
+	static void _readback_classify_stats_static(const PackedByteArray &p_data, uint64_t p_token, uint32_t p_ring_slot);
+	void _publish_classify_stats(const PackedByteArray &p_data, uint32_t p_ring_slot);
 	void _prepare_compute_buckets(const ComputeStage &p_compute, RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf, SceneShaderForwardClustered::ShaderSpecialization p_stage_a_spec, const SceneShaderForwardClustered::ShaderSpecialization *p_stage_b_spec, bool p_use_directional_soft_shadow, LocalVector<ComputeBucket> &r_compute);
 	uint32_t _dispatch_compute_buckets(const LocalVector<ComputeBucket> &p_compute, bool p_stage_b, uint32_t p_flags, bool p_reverse_cull, bool p_stage_a_motion, bool p_reset_velocity, float p_vertex_offset_default);
 
@@ -205,6 +234,21 @@ private:
 	RID classify_version;
 	RID init_indirect_pipeline;
 	RID classify_pipeline;
+
+	// GodotNext: nextgeo_resolve (#321). Material-depth full-screen shader & per-format pipeline cache.
+	ResolveMaterialDepthShaderRD material_depth_shader;
+	RID material_depth_version;
+	HashMap<RD::FramebufferFormatID, RID> material_depth_pipelines;
+	bool material_depth_initialized = false;
+	bool material_depth_failed = false;
+	bool material_bucket_written = false;
+
+	// GodotNext: nextgeo_resolve (#321). Mixed-tile & (tile, bucket) pair GPU counters + async readback ring.
+	RID resolve_stats_buffer;
+	RID resolve_stats_ring[3];
+	bool resolve_stats_pending[3] = { false, false, false };
+	uint32_t resolve_stats_ring_cursor = 0;
+	LocalVector<uint64_t> pending_stats_tokens;
 
 	RID indirect_args_buffer;
 	uint32_t indirect_bucket_capacity = 0;
@@ -220,6 +264,7 @@ private:
 
 	RID dummy_buffer;
 	RID dummy_vis_tex;
+	RID dummy_bucket_tex;
 	// GodotNext: nextgeo_tessellation (#163). Non-owning handle to NextGeoCut's diced patch buffer for this frame.
 	RID diced_patches_buffer;
 	// GodotNext: nextgeo_voxels (#165). Non-owning handle to NextGeoCut's visible voxel bricks buffer for this frame.

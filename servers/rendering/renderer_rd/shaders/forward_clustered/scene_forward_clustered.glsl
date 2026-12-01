@@ -77,7 +77,7 @@ void main() {
 	vec2 min_px = vec2(tile * 8u);
 	vec2 max_px = min(min_px + vec2(8.0), scene_data_block.data.viewport_size);
 	vec2 px = mix(min_px, max_px, vec2(corner));
-	gl_Position = vec4(px * scene_data_block.data.screen_pixel_size * 2.0 - 1.0, 0.0, 1.0);
+	gl_Position = vec4(px * scene_data_block.data.screen_pixel_size * 2.0 - 1.0, resolve_push.bucket_depth, 1.0);
 }
 
 #else
@@ -1112,6 +1112,14 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(early_fragment_tests) in;
 #endif
 #endif // TEXTURE_STREAMING
+
+// GodotNext: nextgeo_resolve (#321). Stage A/B tile quads never write depth or stencil and test
+// EQUAL against the material-depth target; force early fragment tests so wrong-bucket and empty
+// fragments are rejected before launching the fragment shader (even with material feedback UAVs
+// or masked discard).
+#if defined(MODE_VISIBILITY_RESOLVE) && !defined(NEXTGEO_RESOLVE_COMPUTE) && !defined(DEPTH_USED)
+layout(early_fragment_tests) in;
+#endif
 
 // GodotNext: depth_offset (#149, plan §21.4 contract N6). Conservative depth (depth_less in reversed-Z:
 // pushing away from camera makes depth smaller) preserves early-Z on Vulkan, Metal (depth(less)), and
@@ -4581,9 +4589,11 @@ void main() {
 		if (_ng_surface_id >= 32u || (_ng_record.surface_mask & (1u << _ng_surface_id)) == 0u) {
 			NEXTGEO_RESOLVE_DISCARD;
 		}
-		uint _ng_bucket_entry = nextgeo_bucket_table.data[_ng_record.bucket_base + _ng_surface_id];
-		if ((_ng_bucket_entry & NEXTGEO_BUCKET_ID_MASK) != resolve_push.bucket_id) {
-			NEXTGEO_RESOLVE_DISCARD;
+		if ((resolve_push.flags & NEXTGEO_RESOLVE_FLAG_SKIP_BUCKET_CHECK) == 0u) {
+			uint _ng_bucket_entry = nextgeo_bucket_table.data[_ng_record.bucket_base + _ng_surface_id];
+			if ((_ng_bucket_entry & NEXTGEO_BUCKET_ID_MASK) != resolve_push.bucket_id) {
+				NEXTGEO_RESOLVE_DISCARD;
+			}
 		}
 
 		vec3 _ng_origin = vec3(
@@ -4786,9 +4796,11 @@ void main() {
 			NEXTGEO_RESOLVE_DISCARD;
 		}
 
-		uint _ng_bucket_entry = nextgeo_bucket_table.data[_ng_record.bucket_base + _ng_surface_id];
-		if ((_ng_bucket_entry & NEXTGEO_BUCKET_ID_MASK) != resolve_push.bucket_id) {
-			NEXTGEO_RESOLVE_DISCARD;
+		if ((resolve_push.flags & NEXTGEO_RESOLVE_FLAG_SKIP_BUCKET_CHECK) == 0u) {
+			uint _ng_bucket_entry = nextgeo_bucket_table.data[_ng_record.bucket_base + _ng_surface_id];
+			if ((_ng_bucket_entry & NEXTGEO_BUCKET_ID_MASK) != resolve_push.bucket_id) {
+				NEXTGEO_RESOLVE_DISCARD;
+			}
 		}
 
 		uint _ng_stride = _ng_desc.z & 0xFFu;

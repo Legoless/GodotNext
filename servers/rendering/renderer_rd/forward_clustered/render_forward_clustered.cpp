@@ -488,8 +488,8 @@ RID RenderForwardClustered::RenderBufferDataForwardClustered::get_depth_fb(Depth
 	}
 }
 
-// GodotNext: megalights_inputs (#136), nextgeo_vertex_offset (#164)
-RID RenderForwardClustered::RenderBufferDataForwardClustered::get_nextgeo_stage_a_fb(bool p_voxel_gi, bool p_megalights_inputs, bool p_with_velocity) {
+// GodotNext: megalights_inputs (#136), nextgeo_vertex_offset (#164), nextgeo_resolve (#321)
+RID RenderForwardClustered::RenderBufferDataForwardClustered::get_nextgeo_stage_a_fb(bool p_voxel_gi, bool p_megalights_inputs, bool p_with_velocity, RID p_material_depth) {
 	ERR_FAIL_NULL_V(render_buffers, RID());
 	ensure_normal_roughness_texture();
 	render_buffers->ensure_nextgeo_targets();
@@ -508,27 +508,68 @@ RID RenderForwardClustered::RenderBufferDataForwardClustered::get_nextgeo_stage_
 			ensure_voxelgi();
 			RID voxelgi_buffer = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_VOXEL_GI);
 			if (with_vel) {
-				return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, ml_albedo, ml_material, voxelgi_buffer, instance_id_buffer, velocity_buffer);
+				return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, ml_albedo, ml_material, voxelgi_buffer, instance_id_buffer, velocity_buffer, p_material_depth);
 			}
-			return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, ml_albedo, ml_material, voxelgi_buffer, instance_id_buffer);
+			return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, ml_albedo, ml_material, voxelgi_buffer, instance_id_buffer, p_material_depth);
 		}
 		if (with_vel) {
-			return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, ml_albedo, ml_material, instance_id_buffer, velocity_buffer);
+			return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, ml_albedo, ml_material, instance_id_buffer, velocity_buffer, p_material_depth);
 		}
-		return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, ml_albedo, ml_material, instance_id_buffer);
+		return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, ml_albedo, ml_material, instance_id_buffer, p_material_depth);
 	}
 	if (p_voxel_gi) {
 		ensure_voxelgi();
 		RID voxelgi_buffer = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_VOXEL_GI);
 		if (with_vel) {
-			return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, voxelgi_buffer, instance_id_buffer, velocity_buffer);
+			return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, voxelgi_buffer, instance_id_buffer, velocity_buffer, p_material_depth);
 		}
-		return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, voxelgi_buffer, instance_id_buffer);
+		return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, voxelgi_buffer, instance_id_buffer, p_material_depth);
 	}
 	if (with_vel) {
-		return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, instance_id_buffer, velocity_buffer);
+		return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, instance_id_buffer, velocity_buffer, p_material_depth);
 	}
-	return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, instance_id_buffer);
+	return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, instance_id_buffer, p_material_depth);
+}
+
+// GodotNext: nextgeo_resolve (#321). Stage B colour framebuffer with the material-depth attachment
+// in place of scene depth so EQUAL early-Z rejects wrong-bucket fragments without touching scene depth.
+RID RenderForwardClustered::RenderBufferDataForwardClustered::get_nextgeo_stage_b_fb(uint32_t p_color_pass_flags, RID p_material_depth) {
+	ERR_FAIL_NULL_V(render_buffers, RID());
+	if (!p_material_depth.is_valid()) {
+		return RID();
+	}
+	const int v_count = (p_color_pass_flags & COLOR_PASS_FLAG_MULTIVIEW) ? render_buffers->get_view_count() : 1;
+	if (v_count != 1) {
+		return RID();
+	}
+	const bool use_msaa = render_buffers->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED;
+	RID color = use_msaa ? render_buffers->get_texture(RB_SCOPE_BUFFERS, RB_TEX_COLOR_MSAA) : render_buffers->get_internal_texture();
+	RID specular;
+	if (p_color_pass_flags & COLOR_PASS_FLAG_SEPARATE_SPECULAR) {
+		ensure_specular();
+		specular = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, use_msaa ? RB_TEX_SPECULAR_MSAA : RB_TEX_SPECULAR);
+	}
+	RID velocity_buffer;
+	if (p_color_pass_flags & COLOR_PASS_FLAG_MOTION_VECTORS) {
+		render_buffers->ensure_velocity();
+		velocity_buffer = render_buffers->get_velocity_buffer(use_msaa);
+	}
+	if (p_color_pass_flags & COLOR_PASS_FLAG_RR_GUIDES) {
+		ERR_FAIL_COND_V_MSG(use_msaa, RID(), "The DLSS-RR guides are not allocated when MSAA is enabled.");
+		render_buffers->ensure_rr_guides();
+		RID diffuse_albedo = render_buffers->get_texture(RB_SCOPE_RR_GUIDES, RB_TEX_RR_DIFFUSE_ALBEDO);
+		RID specular_albedo = render_buffers->get_texture(RB_SCOPE_RR_GUIDES, RB_TEX_RR_SPECULAR_ALBEDO);
+		if (render_buffers->has_texture(RB_SCOPE_VRS, RB_TEXTURE)) {
+			RID vrs_texture = render_buffers->get_texture(RB_SCOPE_VRS, RB_TEXTURE);
+			return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, color, specular, velocity_buffer, diffuse_albedo, specular_albedo, p_material_depth, vrs_texture);
+		}
+		return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, color, specular, velocity_buffer, diffuse_albedo, specular_albedo, p_material_depth);
+	}
+	if (render_buffers->has_texture(RB_SCOPE_VRS, RB_TEXTURE)) {
+		RID vrs_texture = render_buffers->get_texture(RB_SCOPE_VRS, RB_TEXTURE);
+		return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, color, specular, velocity_buffer, p_material_depth, vrs_texture);
+	}
+	return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, color, specular, velocity_buffer, p_material_depth);
 }
 
 RID RenderForwardClustered::RenderBufferDataForwardClustered::get_specular_only_fb() {
@@ -7352,9 +7393,13 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// GodotNext: rt_shadows (#141). Standalone HWRT tile-sparse ray-traced shadows.
 	bool using_rt_shadows = false;
 	bool prepass_velocity_consumer = false;
-	// GodotNext: nextgeo_visibility_raster (#83)
+	// GodotNext: nextgeo_visibility_raster (#83), nextgeo_resolve (#321)
 	bool using_nextgeo = false;
 	bool nextgeo_drew = false;
+	RID nextgeo_stage_a_material_depth;
+	RID nextgeo_stage_b_material_depth;
+	RD::DataFormat nextgeo_material_depth_format = RD::DATA_FORMAT_MAX;
+	bool nextgeo_material_depth_d16 = false;
 	// GodotNext: rr_guides (#205). True only when this view writes the DLSS-RR guides.
 	bool rr_guides_active = false;
 	NextGIVelocityMode velocity_mode = NEXTGI_VELOCITY_NONE;
@@ -8158,16 +8203,48 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			nextgeo_resolve.set_diced_patches_buffer(nextgeo_cut.get_diced_patches_buffer());
 			nextgeo_resolve.set_voxel_bricks_buffer(nextgeo_cut.get_voxel_bricks_buffer());
 			if (nextgeo_drew && !visibility_only && nextgeo_resolve.get_bucket_count() > 0) {
+				const bool nextgeo_debug_stats = is_nextgeo_main_view && bool(GLOBAL_GET("rendering/nextgeo/debug_stats"));
+				const RID nextgeo_material_bucket = rb->ensure_nextgeo_material_bucket();
 				RENDER_TIMESTAMP("NextGeo Resolve Classify");
 				RD::get_singleton()->draw_command_begin_label("NextGeo Resolve Classify");
-				const bool nextgeo_classified = nextgeo_resolve.classify(RSG::virtual_mesh_storage, rb->get_nextgeo_visibility(), nextgeo_cut.get_clusters_buffer(), rb->get_internal_size());
+				const bool nextgeo_classified = nextgeo_resolve.classify(RSG::virtual_mesh_storage, rb->get_nextgeo_visibility(), nextgeo_cut.get_clusters_buffer(), rb->get_internal_size(), nextgeo_material_bucket, nextgeo_debug_stats);
 				RD::get_singleton()->draw_command_end_label();
+				// GodotNext: nextgeo_resolve (#321). Convert the stored R32_UINT material bucket image
+				// into a D16_UNORM / D32_SFLOAT depth target for Stage A and Stage B EQUAL early-Z.
+				if (nextgeo_classified && nextgeo_resolve.is_material_bucket_written() && nextgeo_material_bucket.is_valid()) {
+					RenderingDevice *rd = RD::get_singleton();
+					const bool d16_ok = rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_D16_UNORM, RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+					const bool d32_ok = rd->texture_is_format_supported_for_usage(RD::DATA_FORMAT_D32_SFLOAT, RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+					const RD::DataFormat depth_fmt = NextGeoResolve::choose_material_depth_format(nextgeo_resolve.get_bucket_count(), d16_ok, d32_ok);
+					if (depth_fmt != RD::DATA_FORMAT_MAX) {
+						const bool use_d16 = (depth_fmt == RD::DATA_FORMAT_D16_UNORM);
+						const RID mat_depth = rb->ensure_nextgeo_material_depth(depth_fmt, false);
+						if (mat_depth.is_valid()) {
+							RENDER_TIMESTAMP("NextGeo Material Depth");
+							RD::get_singleton()->draw_command_begin_label("NextGeo Material Depth");
+							if (nextgeo_resolve.write_material_depth(nextgeo_material_bucket, mat_depth, use_d16)) {
+								nextgeo_stage_a_material_depth = mat_depth;
+								nextgeo_material_depth_format = depth_fmt;
+								nextgeo_material_depth_d16 = use_d16;
+								if (use_msaa) {
+									const RID mat_depth_msaa = rb->ensure_nextgeo_material_depth(depth_fmt, true);
+									if (mat_depth_msaa.is_valid() && nextgeo_resolve.write_material_depth(nextgeo_material_bucket, mat_depth_msaa, use_d16)) {
+										nextgeo_stage_b_material_depth = mat_depth_msaa;
+									}
+								} else {
+									nextgeo_stage_b_material_depth = mat_depth;
+								}
+							}
+							RD::get_singleton()->draw_command_end_label();
+						}
+					}
+				}
 				// GodotNext: nextgeo_shading_bins (#158, plan §21.4 N7). Per-pixel shading bins for the buckets
 				// whose material has a compute form; classify() still lists every bucket's tiles for the tile quads.
 				if (nextgeo_classified && nextgeo_shading_compute_active && nextgeo_resolve.get_compute_bucket_count() > 0) {
 					RENDER_TIMESTAMP("NextGeo Shading Bins");
 					RD::get_singleton()->draw_command_begin_label("NextGeo Shading Bins");
-					nextgeo_resolve.bin(RSG::virtual_mesh_storage, rb->get_nextgeo_visibility(), nextgeo_cut.get_clusters_buffer(), rb->get_internal_size(), p_render_data->render_region);
+					nextgeo_resolve.bin(RSG::virtual_mesh_storage, rb->get_nextgeo_visibility(), nextgeo_cut.get_clusters_buffer(), rb->get_internal_size(), p_render_data->render_region, nextgeo_material_bucket);
 					RD::get_singleton()->draw_command_end_label();
 				}
 				if (nextgeo_classified) {
@@ -8186,12 +8263,13 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 					NextGeoResolve::ComputeStage stage_a_compute;
 					nextgeo_shading_stage_a_reason = _nextgeo_shading_stage(false, rb, rb_data, using_voxelgi, megalights_inputs_active, 0u, false, nextgeo_stage_a_pass_uniforms, stage_a_compute, stage_a_velocity);
 					nextgeo_shading_stage_a_variant = nextgeo_shading_stage_a_reason == RendererRD::NEXTGEO_SHADING_REASON_NONE ? int32_t(stage_a_compute.variant) : -1;
+					const bool stage_a_use_mat_depth = nextgeo_stage_a_material_depth.is_valid();
 					nextgeo_resolve.draw_stage_a(
 							RSG::virtual_mesh_storage,
 							rb->get_nextgeo_visibility(),
 							nextgeo_cut.get_clusters_buffer(),
-							// GodotNext: megalights_inputs (#136), nextgeo_vertex_offset (#164)
-							rb_data->get_nextgeo_stage_a_fb(using_voxelgi, megalights_inputs_active, stage_a_velocity),
+							// GodotNext: megalights_inputs (#136), nextgeo_vertex_offset (#164), nextgeo_resolve (#321)
+							rb_data->get_nextgeo_stage_a_fb(using_voxelgi, megalights_inputs_active, stage_a_velocity, nextgeo_stage_a_material_depth),
 							render_base_uniform_set,
 							rp_uniform_set,
 							base_specialization,
@@ -8205,7 +8283,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 							nextgeo_shading_stage_a_reason == RendererRD::NEXTGEO_SHADING_REASON_NONE ? &stage_a_compute : nullptr,
 							stage_a_velocity,
 							reset_temporal_history,
-							vertex_offset_max_default);
+							vertex_offset_max_default,
+							stage_a_use_mat_depth,
+							nextgeo_material_depth_d16);
 					if (stage_a_redraw) {
 						RenderingServerDefault::redraw_request();
 					}
@@ -8351,7 +8431,13 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 					stage_b_pipeline_flags |= SceneShaderForwardClustered::PIPELINE_COLOR_PASS_FLAG_RR_GUIDES;
 				}
 				const bool zero_vel = velocity_plan.prepass_writes && (stage_b_pipeline_flags & SceneShaderForwardClustered::PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS);
-				BitField<RD::DrawFlags> stage_b_draw_flags = RendererRD::nextgeo_color_pass_draw_flags(load_color, velocity_plan.color_pass_loads, using_separate_specular, depth_pre_pass);
+				// GodotNext: nextgeo_resolve (#321). Attach material-depth in place of scene depth so Stage B
+				// uses EQUAL early-Z while keeping scene depth intact for the legacy opaque pass.
+				const RID stage_b_mat_fb = (rb_data.is_valid() && nextgeo_stage_b_material_depth.is_valid()) ? rb_data->get_nextgeo_stage_b_fb(opaque_color_pass_flags, nextgeo_stage_b_material_depth) : RID();
+				const bool stage_b_use_mat_depth = stage_b_mat_fb.is_valid();
+				const RID stage_b_framebuffer = stage_b_use_mat_depth ? stage_b_mat_fb : opaque_framebuffer;
+				// Never clear the material-depth attachment on Stage B; preserve all §6.1 colour/velocity clear/load rules.
+				BitField<RD::DrawFlags> stage_b_draw_flags = RendererRD::nextgeo_color_pass_draw_flags(load_color, velocity_plan.color_pass_loads, using_separate_specular, stage_b_use_mat_depth ? true : depth_pre_pass);
 				Vector<Color> stage_b_clear = build_opaque_clear_colors(load_color);
 				if (rr_guides_active) {
 					RendererRD::RRGuides::clear_guides(stage_b_draw_flags, stage_b_clear, rr_has_specular, rr_has_velocity);
@@ -8366,7 +8452,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 						RSG::virtual_mesh_storage,
 						rb->get_nextgeo_visibility(),
 						nextgeo_cut.get_clusters_buffer(),
-						opaque_framebuffer,
+						stage_b_framebuffer,
 						stage_b_draw_flags,
 						stage_b_clear,
 						render_base_uniform_set,
@@ -8382,7 +8468,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 						// GodotNext: nextgeo_shading_bins (#158)
 						nextgeo_shading_stage_b_reason == RendererRD::NEXTGEO_SHADING_REASON_NONE ? &stage_b_compute : nullptr,
 						reset_temporal_history,
-						vertex_offset_max_default);
+						vertex_offset_max_default,
+						stage_b_use_mat_depth,
+						nextgeo_material_depth_d16);
 				if (stage_b_redraw) {
 					RenderingServerDefault::redraw_request();
 				}
@@ -8437,6 +8525,15 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				// SceneShaderForwardClustered::ResolveComputeVariant of each stage's compute bins, -1 for none.
 				shading["shading_stage_a_variant"] = int64_t(resolved ? nextgeo_shading_stage_a_variant : -1);
 				shading["shading_stage_b_variant"] = int64_t(resolved ? nextgeo_shading_stage_b_variant : -1);
+				// GodotNext: nextgeo_resolve (#321). Mixed-tile counts, (tile, bucket) pairs, and material-depth state.
+				const NextGeoResolve::ClassifyStats cstats = resolved ? NextGeoResolve::get_last_published_classify_stats() : NextGeoResolve::ClassifyStats();
+				shading["shading_active_tiles"] = int64_t(cstats.active_tiles);
+				shading["shading_mixed_tiles"] = int64_t(cstats.mixed_tiles);
+				shading["shading_tile_bucket_pairs"] = int64_t(cstats.tile_bucket_pairs);
+				shading["shading_material_depth_active"] = resolved && nextgeo_stage_a_material_depth.is_valid();
+				shading["shading_material_depth_format"] = (resolved && nextgeo_material_depth_format == RD::DATA_FORMAT_D16_UNORM)
+						? "D16_UNORM"
+						: ((resolved && nextgeo_material_depth_format == RD::DATA_FORMAT_D32_SFLOAT) ? "D32_SFLOAT" : "NONE");
 				NextGeoCut::set_shading_stats(shading);
 			}
 		}

@@ -8,6 +8,7 @@
 #if defined(NEXTGEO_USE_SUBGROUP_BALLOT) && !defined(INIT_INDIRECT)
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_vote : enable
 #endif
 
 // GodotNext: nextgeo_resolve (#80, plan §6.1, §7.4).
@@ -26,10 +27,17 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #endif
 
+const uint NEXTGEO_CLASSIFY_FLAG_WRITE_BUCKET_IMG = 1u << 0u;
+const uint NEXTGEO_CLASSIFY_FLAG_COLLECT_STATS = 1u << 1u;
+
 layout(push_constant, std430) uniform PushParams {
 	uvec2 viewport_size;
 	uint bucket_count;
 	uint max_tiles;
+	uint flags;
+	uint pad0;
+	uint pad1;
+	uint pad2;
 }
 push_params;
 
@@ -87,9 +95,35 @@ layout(set = 0, binding = 10, std430) buffer restrict readonly NextGeoVisibleVox
 }
 visible_voxel_bricks;
 
+#ifndef INIT_INDIRECT
+// GodotNext: nextgeo_resolve (#321). Per-pixel material bucket image (0xFFFFFFFFu = empty).
+layout(r32ui, set = 0, binding = 11) uniform restrict writeonly uimage2D material_bucket_img;
+#endif
+
+// GodotNext: nextgeo_resolve (#321). Mixed-tile and (tile, bucket) pair debug counters.
+layout(set = 0, binding = 12, std430) buffer restrict ResolveStats {
+	uint mixed_tiles;
+	uint tile_bucket_pairs;
+	uint active_tiles;
+	uint sink;
+}
+resolve_stats;
+
+// #277: Keep atomic return values live for D3D12 GBV without corrupting counters.
+void classify_sink(uint p_val) {
+	if (p_val == 0xFFFFFFFFu && push_params.max_tiles == 0xFFFFFFFFu) {
+		resolve_stats.sink = p_val;
+	}
+}
+
 #ifdef INIT_INDIRECT
 void main() {
 	uint slot = gl_GlobalInvocationID.x;
+	if (slot == 0u) {
+		resolve_stats.mixed_tiles = 0u;
+		resolve_stats.tile_bucket_pairs = 0u;
+		resolve_stats.active_tiles = 0u;
+	}
 	if (slot >= push_params.bucket_count) {
 		return;
 	}
@@ -98,13 +132,17 @@ void main() {
 }
 #else
 #ifdef NEXTGEO_USE_SUBGROUP_BALLOT
-// GodotNext: nextgeo_resolve (#323). Subgroup-ballot unique-bucket deduplication with shared-memory
+// GodotNext: nextgeo_resolve (#323, #321). Subgroup-ballot unique-bucket deduplication with shared-memory
 // combine only when the subgroup is narrower than the 64-thread tile.
 shared uint sg_unique_buckets[64];
 shared uint sg_unique_count;
+shared uint sg_tile_bucket0;
+shared uint sg_tile_mixed;
+shared uint sg_tile_pairs;
 #else
 shared uint tile_buckets[64];
 shared uint tile_mixed;
+shared uint tile_pairs;
 #endif
 
 void main() {
@@ -112,6 +150,7 @@ void main() {
 #ifndef NEXTGEO_USE_SUBGROUP_BALLOT
 	if (tid == 0u) {
 		tile_mixed = 0u;
+		tile_pairs = 0u;
 	}
 #endif
 	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -171,7 +210,12 @@ void main() {
 				}
 			}
 		}
+		if ((push_params.flags & NEXTGEO_CLASSIFY_FLAG_WRITE_BUCKET_IMG) != 0u) {
+			imageStore(material_bucket_img, px, uvec4(my_bucket, 0u, 0u, 0u));
+		}
 	}
+
+	bool collect_stats = (push_params.flags & NEXTGEO_CLASSIFY_FLAG_COLLECT_STATS) != 0u;
 
 #ifdef NEXTGEO_USE_SUBGROUP_BALLOT
 	// All 64 threads reach this point: subgroupBallotBitCount(subgroupBallot(true)) is the active
@@ -179,6 +223,9 @@ void main() {
 	bool multi_sg = subgroupBallotBitCount(subgroupBallot(true)) < 64u;
 	if (multi_sg && tid == 0u) {
 		sg_unique_count = 0u;
+		sg_tile_bucket0 = my_bucket;
+		sg_tile_mixed = 0u;
+		sg_tile_pairs = 0u;
 	}
 	bool sg_first = false;
 	if (my_bucket != 0xFFFFFFFFu) {
@@ -196,6 +243,12 @@ void main() {
 	bool tile_first = sg_first;
 	if (multi_sg) {
 		barrier();
+		if (collect_stats) {
+			bool sg_diff = subgroupAny(my_bucket != sg_tile_bucket0);
+			if (subgroupElect() && sg_diff) {
+				atomicOr(sg_tile_mixed, 1u);
+			}
+		}
 		uint my_slot = 0u;
 		if (sg_first) {
 			my_slot = atomicAdd(sg_unique_count, 1u);
@@ -217,6 +270,33 @@ void main() {
 			tile_list.data[my_bucket * push_params.max_tiles + slot] = (gl_WorkGroupID.x & 0xFFFFu) | (gl_WorkGroupID.y << 16u);
 		}
 	}
+	if (collect_stats) {
+		if (multi_sg) {
+			uint sg_pairs = subgroupBallotBitCount(subgroupBallot(tile_first));
+			if (subgroupElect() && sg_pairs > 0u) {
+				atomicAdd(sg_tile_pairs, sg_pairs);
+			}
+			barrier();
+			if (tid == 0u && sg_tile_pairs > 0u) {
+				classify_sink(atomicAdd(resolve_stats.active_tiles, 1u));
+				classify_sink(atomicAdd(resolve_stats.tile_bucket_pairs, sg_tile_pairs));
+				if (sg_tile_mixed != 0u) {
+					classify_sink(atomicAdd(resolve_stats.mixed_tiles, 1u));
+				}
+			}
+		} else {
+			uint pairs = subgroupBallotBitCount(subgroupBallot(tile_first));
+			uint b0 = subgroupBroadcastFirst(my_bucket);
+			bool is_mixed = !subgroupAll(my_bucket == b0);
+			if (subgroupElect() && pairs > 0u) {
+				classify_sink(atomicAdd(resolve_stats.active_tiles, 1u));
+				classify_sink(atomicAdd(resolve_stats.tile_bucket_pairs, pairs));
+				if (is_mixed) {
+					classify_sink(atomicAdd(resolve_stats.mixed_tiles, 1u));
+				}
+			}
+		}
+	}
 #else
 	tile_buckets[tid] = my_bucket;
 	barrier();
@@ -231,6 +311,10 @@ void main() {
 			uint slot = atomicAdd(indirect_args.data[my_bucket].y, 1u);
 			if (slot < push_params.max_tiles) {
 				tile_list.data[my_bucket * push_params.max_tiles + slot] = (gl_WorkGroupID.x & 0xFFFFu) | (gl_WorkGroupID.y << 16u);
+			}
+			if (collect_stats) {
+				classify_sink(atomicAdd(resolve_stats.active_tiles, 1u));
+				classify_sink(atomicAdd(resolve_stats.tile_bucket_pairs, 1u));
 			}
 		}
 		return;
@@ -249,6 +333,17 @@ void main() {
 			if (slot < push_params.max_tiles) {
 				tile_list.data[my_bucket * push_params.max_tiles + slot] = (gl_WorkGroupID.x & 0xFFFFu) | (gl_WorkGroupID.y << 16u);
 			}
+			if (collect_stats) {
+				atomicAdd(tile_pairs, 1u);
+			}
+		}
+	}
+	if (collect_stats) {
+		barrier();
+		if (tid == 0u && tile_pairs > 0u) {
+			classify_sink(atomicAdd(resolve_stats.active_tiles, 1u));
+			classify_sink(atomicAdd(resolve_stats.tile_bucket_pairs, tile_pairs));
+			classify_sink(atomicAdd(resolve_stats.mixed_tiles, 1u));
 		}
 	}
 #endif

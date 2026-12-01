@@ -37,12 +37,18 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #endif
 
+const uint NEXTGEO_BINNING_FLAG_USE_BUCKET_TEX = 1u << 0u;
+
 layout(push_constant, std430) uniform PushParams {
 	uvec2 viewport_size;
 	uint bin_count;
 	uint pixel_capacity;
 	uvec2 region_min;
 	uvec2 region_max;
+	uint flags;
+	uint pad0;
+	uint pad1;
+	uint pad2;
 }
 params;
 
@@ -112,14 +118,26 @@ layout(set = 0, binding = 12, std430) buffer restrict readonly NextGeoVisibleVox
 }
 visible_voxel_bricks;
 
+// GodotNext: nextgeo_resolve (#321). Stored per-pixel material bucket image from resolve_classify.glsl.
+layout(set = 0, binding = 13) uniform utexture2D material_bucket_tex;
+
 #if defined(MODE_COUNT) || defined(MODE_SCATTER)
-// The pixel's shading bin, or NEXTGEO_SHADING_BIN_NONE. The visibility-ID decode of resolve_classify.glsl.
+// The pixel's shading bin, or NEXTGEO_SHADING_BIN_NONE. Reads the stored material bucket image when
+// available (#321), falling back to visibility-ID decode otherwise.
 uint pixel_bin(ivec2 p_px) {
 	if (p_px.x >= int(params.viewport_size.x) || p_px.y >= int(params.viewport_size.y)) {
 		return NEXTGEO_SHADING_BIN_NONE;
 	}
 	if (any(lessThan(uvec2(p_px), params.region_min)) || any(greaterThanEqual(uvec2(p_px), params.region_max))) {
 		return NEXTGEO_SHADING_BIN_NONE;
+	}
+	if ((params.flags & NEXTGEO_BINNING_FLAG_USE_BUCKET_TEX) != 0u) {
+		uint bucket = texelFetch(material_bucket_tex, p_px, 0).r;
+		if (bucket >= params.bin_count) {
+			return NEXTGEO_SHADING_BIN_NONE;
+		}
+		uint bin = bucket_bins.data[bucket];
+		return bin < params.bin_count ? bin : NEXTGEO_SHADING_BIN_NONE;
 	}
 	uint vis_id = texelFetch(visibility_tex, p_px, 0).r;
 	if (vis_id == 0xFFFFFFFFu) {

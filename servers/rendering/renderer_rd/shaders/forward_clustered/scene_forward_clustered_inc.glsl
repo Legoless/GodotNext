@@ -66,10 +66,11 @@
 #endif
 
 #ifdef MODE_VISIBILITY_RESOLVE
-// GodotNext: nextgeo_vertex_offset (#164). Flags carried in ResolvePush.flags.
+// GodotNext: nextgeo_vertex_offset (#164), nextgeo_resolve (#321). Flags carried in ResolvePush.flags.
 const uint NEXTGEO_RESOLVE_FLAG_VERTEX_OFFSET = 1u << 0u;
 const uint NEXTGEO_RESOLVE_FLAG_WRITE_VELOCITY = 1u << 1u;
 const uint NEXTGEO_RESOLVE_FLAG_RESET_VELOCITY = 1u << 2u;
+const uint NEXTGEO_RESOLVE_FLAG_SKIP_BUCKET_CHECK = 1u << 3u;
 
 layout(push_constant, std430) uniform ResolvePush {
 	uint bucket_id;
@@ -78,7 +79,7 @@ layout(push_constant, std430) uniform ResolvePush {
 	float cull_sign;
 	float vertex_offset_max;
 	uint flags;
-	uint pad0;
+	float bucket_depth;
 	uint pad1;
 }
 resolve_push;

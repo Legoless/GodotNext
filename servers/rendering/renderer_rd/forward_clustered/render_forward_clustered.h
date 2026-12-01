@@ -272,8 +272,9 @@ public:
 		RID get_color_only_fb();
 		RID get_color_pass_fb(uint32_t p_color_pass_flags);
 		RID get_depth_fb(DepthFrameBufferType p_type = DEPTH_FB);
-		// GodotNext: megalights_inputs (#136), nextgeo_vertex_offset (#164)
-		RID get_nextgeo_stage_a_fb(bool p_voxel_gi, bool p_megalights_inputs, bool p_with_velocity = false);
+		// GodotNext: megalights_inputs (#136), nextgeo_vertex_offset (#164), nextgeo_resolve (#321)
+		RID get_nextgeo_stage_a_fb(bool p_voxel_gi, bool p_megalights_inputs, bool p_with_velocity = false, RID p_material_depth = RID());
+		RID get_nextgeo_stage_b_fb(uint32_t p_color_pass_flags, RID p_material_depth);
 		RID get_specular_only_fb();
 		RID get_velocity_only_fb();
 

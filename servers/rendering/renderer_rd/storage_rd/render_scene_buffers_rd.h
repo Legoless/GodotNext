@@ -72,6 +72,9 @@
 #define RB_TEX_NEXTGEO_VISIBILITY SNAME("visibility")
 #define RB_TEX_NEXTGEO_INSTANCE_ID SNAME("instance_id")
 #define RB_TEX_NEXTGEO_VIS64 SNAME("vis64")
+#define RB_TEX_NEXTGEO_MATERIAL_BUCKET SNAME("material_bucket")
+#define RB_TEX_NEXTGEO_MATERIAL_DEPTH SNAME("material_depth")
+#define RB_TEX_NEXTGEO_MATERIAL_DEPTH_MSAA SNAME("material_depth_msaa")
 
 // GodotNext: megalights_inputs (#136)
 #define RB_SCOPE_MEGALIGHTS SNAME("megalights")
@@ -406,6 +409,12 @@ public:
 	// devices whose images lack 64-bit atomics. Only one form exists at a time.
 	void ensure_nextgeo_vis64(bool p_buffer);
 	RID get_nextgeo_vis64() const;
+	// GodotNext: nextgeo_resolve (#321). Stored per-pixel material bucket image (R32_UINT) written by
+	// resolve_classify.glsl and its D16_UNORM / D32_SFLOAT material-depth target(s) for EQUAL early-Z.
+	RID ensure_nextgeo_material_bucket();
+	RID get_nextgeo_material_bucket() const;
+	RID ensure_nextgeo_material_depth(RD::DataFormat p_format, bool p_msaa = false);
+	RID get_nextgeo_material_depth(bool p_msaa = false) const;
 
 	// GodotNext: megalights_inputs (#136). RGBA8 direct-light inputs, allocated
 	// only while MegaLights inputs are requested for a view without MSAA.
