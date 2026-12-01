@@ -99,8 +99,12 @@ enum CoarseMode : uint32_t {
 
 NextGIGlobalSDFGPU::NextGIGlobalSDFGPU(uint32_t p_pool_bricks) {
 	capacity = MAX(p_pool_bricks, 1u);
-	pool_data.resize(capacity * BRICK_BYTES);
-	pool_data.fill(0);
+	if (capacity <= MAX_POOL_BRICKS) {
+		atlas_dims = atlas_dimensions(capacity);
+		const uint64_t bytes = uint64_t(atlas_dims.x) * uint64_t(atlas_dims.y) * uint64_t(atlas_dims.z) * sizeof(uint16_t);
+		pool_data.resize(int64_t(bytes));
+		pool_data.fill(0);
+	}
 	slot_used.resize(capacity);
 	free_slots.resize(capacity);
 	for (uint32_t index = 0; index < capacity; index++) {
@@ -132,11 +136,14 @@ NextGIGlobalSDFGPU::~NextGIGlobalSDFGPU() {
 		if (coarse_version.is_valid()) {
 			coarse_shader.version_free(coarse_version);
 		}
-		if (pool_buffer.is_valid()) {
-			rd->free_rid(pool_buffer);
+		if (pool_texture.is_valid()) {
+			rd->free_rid(pool_texture);
 		}
-		if (dynamic_pool_buffer.is_valid()) {
-			rd->free_rid(dynamic_pool_buffer);
+		if (dynamic_pool_texture.is_valid()) {
+			rd->free_rid(dynamic_pool_texture);
+		}
+		if (pool_sampler.is_valid()) {
+			rd->free_rid(pool_sampler);
 		}
 		if (coverage_buffer.is_valid()) {
 			rd->free_rid(coverage_buffer);
@@ -152,8 +159,9 @@ NextGIGlobalSDFGPU::~NextGIGlobalSDFGPU() {
 			}
 		}
 	}
-	pool_buffer = RID();
-	dynamic_pool_buffer = RID();
+	pool_texture = RID();
+	dynamic_pool_texture = RID();
+	pool_sampler = RID();
 	coverage_buffer = RID();
 	page_buffers.clear();
 	coarse_bound_buffer = RID();
@@ -172,14 +180,45 @@ void NextGIGlobalSDFGPU::ensure_buffers() {
 	if (rd == nullptr) {
 		return;
 	}
-	if (!pool_buffer.is_valid()) {
-		pool_buffer = rd->storage_buffer_create(capacity * BRICK_BYTES);
-		if (pool_buffer.is_valid()) {
-			rd->buffer_update(pool_buffer, 0, pool_data.size(), pool_data.ptr());
-		}
+	if (capacity > MAX_POOL_BRICKS || atlas_dims.x <= 0 || atlas_dims.y <= 0 || atlas_dims.z <= 0) {
+		return;
 	}
-	if (!dynamic_pool_buffer.is_valid()) {
-		dynamic_pool_buffer = rd->storage_buffer_create(capacity * BRICK_BYTES);
+	const uint64_t max_3d = rd->limit_get(RD::LIMIT_MAX_TEXTURE_SIZE_3D);
+	if (uint64_t(atlas_dims.x) > max_3d || uint64_t(atlas_dims.y) > max_3d || uint64_t(atlas_dims.z) > max_3d) {
+		return;
+	}
+	if (!pool_sampler.is_valid()) {
+		RD::SamplerState sampler;
+		sampler.mag_filter = RD::SAMPLER_FILTER_NEAREST;
+		sampler.min_filter = RD::SAMPLER_FILTER_NEAREST;
+		sampler.mip_filter = RD::SAMPLER_FILTER_NEAREST;
+		sampler.repeat_u = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
+		sampler.repeat_v = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
+		sampler.repeat_w = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
+		pool_sampler = rd->sampler_create(sampler);
+	}
+	RD::TextureFormat tf;
+	tf.texture_type = RD::TEXTURE_TYPE_3D;
+	tf.format = RD::DATA_FORMAT_R16_SFLOAT;
+	tf.width = uint32_t(atlas_dims.x);
+	tf.height = uint32_t(atlas_dims.y);
+	tf.depth = uint32_t(atlas_dims.z);
+	tf.mipmaps = 1;
+	tf.array_layers = 1;
+	tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_UPDATE_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+	if (!pool_texture.is_valid()) {
+		pool_texture = rd->texture_create(tf, RD::TextureView(), Vector<Vector<uint8_t>>({ pool_data }));
+	}
+	if (!dynamic_pool_texture.is_valid()) {
+		Vector<uint8_t> dynamic_init;
+		dynamic_init.resize(pool_data.size());
+		uint16_t *dyn_half = reinterpret_cast<uint16_t *>(dynamic_init.ptrw());
+		const uint16_t far_half = Math::make_half_float(65504.0f);
+		const uint32_t texel_count = uint32_t(pool_data.size() / sizeof(uint16_t));
+		for (uint32_t i = 0; i < texel_count; i++) {
+			dyn_half[i] = far_half;
+		}
+		dynamic_pool_texture = rd->texture_create(tf, RD::TextureView(), Vector<Vector<uint8_t>>({ dynamic_init }));
 	}
 	if (!coverage_buffer.is_valid()) {
 		coverage_buffer = rd->storage_buffer_create(capacity * COVERAGE_BYTES);
@@ -256,9 +295,19 @@ bool NextGIGlobalSDFGPU::_update_coarse(uint32_t p_level) {
 	}
 	RID &set = coarse_uniforms.write[p_level];
 	if (!set.is_valid()) {
+		RD::Uniform static_uniform;
+		static_uniform.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
+		static_uniform.binding = 0;
+		static_uniform.append_id(pool_sampler);
+		static_uniform.append_id(pool_texture);
+		RD::Uniform dynamic_uniform;
+		dynamic_uniform.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
+		dynamic_uniform.binding = 1;
+		dynamic_uniform.append_id(pool_sampler);
+		dynamic_uniform.append_id(dynamic_pool_texture);
 		const Vector<RD::Uniform> uniforms = {
-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, pool_buffer),
-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, dynamic_pool_buffer),
+			static_uniform,
+			dynamic_uniform,
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, page_buffers[p_level]),
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, coarse_bound_buffer),
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, coarse_seed_buffer),
@@ -388,22 +437,27 @@ void NextGIGlobalSDFGPU::_recount_missing(uint32_t p_level) {
 }
 
 bool NextGIGlobalSDFGPU::upload_brick(uint32_t p_level, const Vector3i &p_brick, const float *p_voxels) {
-	if (p_voxels == nullptr) {
+	if (p_voxels == nullptr || pool_data.is_empty()) {
 		return false;
 	}
 	const uint32_t slot = _allocate_brick(p_level, p_brick);
 	if (slot == UINT32_MAX) {
 		return false;
 	}
-	const uint32_t byte_offset = slot * BRICK_BYTES;
-	uint16_t *packed = reinterpret_cast<uint16_t *>(pool_data.ptrw() + byte_offset);
-	for (uint32_t voxel = 0; voxel < NextGIGlobalSDF::BRICK_VOXELS; voxel++) {
-		packed[voxel] = Math::make_half_float(p_voxels[voxel]);
+	uint16_t *packed = reinterpret_cast<uint16_t *>(pool_data.ptrw());
+	for (int z = 0; z < int(NextGIGlobalSDF::BRICK_SIZE); z++) {
+		for (int y = 0; y < int(NextGIGlobalSDF::BRICK_SIZE); y++) {
+			for (int x = 0; x < int(NextGIGlobalSDF::BRICK_SIZE); x++) {
+				const uint32_t voxel = uint32_t(x + y * 8 + z * 64);
+				const uint32_t texel = atlas_texel_index(atlas_dims, slot, Vector3i(x, y, z));
+				packed[texel] = Math::make_half_float(p_voxels[voxel]);
+			}
+		}
 	}
 	ensure_buffers();
 	RenderingDevice *rd = RenderingDevice::get_singleton();
-	if (rd != nullptr && pool_buffer.is_valid()) {
-		rd->buffer_update(pool_buffer, byte_offset, BRICK_BYTES, pool_data.ptr() + byte_offset);
+	if (rd != nullptr && pool_texture.is_valid()) {
+		rd->texture_update(pool_texture, 0, pool_data);
 	}
 	return true;
 }
@@ -571,8 +625,8 @@ bool NextGIGlobalSDFGPU::update_bricks(const Vector<NextGIGlobalSDF::Instance> &
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, mesh_buffer),
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, page_buffer),
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, brick_buffer),
-		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, pool_buffer),
-		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, dynamic_pool_buffer),
+		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, pool_texture),
+		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, dynamic_pool_texture),
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, coverage_buffer),
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, work_buffer),
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, indices_buffer),
@@ -603,30 +657,61 @@ bool NextGIGlobalSDFGPU::update_bricks(const Vector<NextGIGlobalSDF::Instance> &
 	return coarse && !allocation_failed;
 }
 
-bool NextGIGlobalSDFGPU::download_brick(uint32_t p_level, const Vector3i &p_brick, NextGIGlobalSDF::BrickSplit &r_split) const {
-	const int32_t slot = get_slot(p_level, p_brick);
-	if (slot < 0) {
+bool NextGIGlobalSDFGPU::download_pool(PoolSnapshot &r_snapshot) const {
+	if (!has_buffers()) {
 		return false;
 	}
 	RenderingDevice *rd = RenderingDevice::get_singleton();
 	ERR_FAIL_NULL_V(rd, false);
-	const Vector<uint8_t> static_data = rd->buffer_get_data(pool_buffer, uint32_t(slot) * BRICK_BYTES, BRICK_BYTES);
-	const Vector<uint8_t> dynamic_data = rd->buffer_get_data(dynamic_pool_buffer, uint32_t(slot) * BRICK_BYTES, BRICK_BYTES);
-	const Vector<uint8_t> coverage_data = rd->buffer_get_data(coverage_buffer, uint32_t(slot) * COVERAGE_BYTES, COVERAGE_BYTES);
-	if (static_data.size() != BRICK_BYTES || dynamic_data.size() != BRICK_BYTES || coverage_data.size() != COVERAGE_BYTES) {
+	const int64_t expected_pool_bytes = int64_t(atlas_dims.x) * int64_t(atlas_dims.y) * int64_t(atlas_dims.z) * int64_t(sizeof(uint16_t));
+	r_snapshot.static_data = rd->texture_get_data(pool_texture, 0);
+	r_snapshot.dynamic_data = rd->texture_get_data(dynamic_pool_texture, 0);
+	r_snapshot.coverage_data = rd->buffer_get_data(coverage_buffer);
+	if (r_snapshot.static_data.size() != expected_pool_bytes || r_snapshot.dynamic_data.size() != expected_pool_bytes || r_snapshot.coverage_data.size() != int64_t(capacity * COVERAGE_BYTES)) {
+		return false;
+	}
+	if (pool_data.size() == expected_pool_bytes) {
+		memcpy(pool_data.ptrw(), r_snapshot.static_data.ptr(), size_t(expected_pool_bytes));
+	}
+	return true;
+}
+
+bool NextGIGlobalSDFGPU::read_brick(const PoolSnapshot &p_snapshot, uint32_t p_level, const Vector3i &p_brick, NextGIGlobalSDF::BrickSplit &r_split) const {
+	const int32_t slot = get_slot(p_level, p_brick);
+	if (slot < 0) {
+		return false;
+	}
+	const int64_t expected_pool_bytes = int64_t(atlas_dims.x) * int64_t(atlas_dims.y) * int64_t(atlas_dims.z) * int64_t(sizeof(uint16_t));
+	if (p_snapshot.static_data.size() != expected_pool_bytes || p_snapshot.dynamic_data.size() != expected_pool_bytes || p_snapshot.coverage_data.size() != int64_t(capacity * COVERAGE_BYTES)) {
 		return false;
 	}
 	r_split.static_distance.resize(NextGIGlobalSDF::BRICK_VOXELS);
 	r_split.dynamic_distance.resize(NextGIGlobalSDF::BRICK_VOXELS);
-	const uint16_t *static_half = reinterpret_cast<const uint16_t *>(static_data.ptr());
-	const uint16_t *dynamic_half = reinterpret_cast<const uint16_t *>(dynamic_data.ptr());
-	for (uint32_t index = 0; index < NextGIGlobalSDF::BRICK_VOXELS; index++) {
-		r_split.static_distance[index] = Math::half_to_float(static_half[index]);
-		r_split.dynamic_distance[index] = Math::half_to_float(dynamic_half[index]);
+	const uint16_t *static_half = reinterpret_cast<const uint16_t *>(p_snapshot.static_data.ptr());
+	const uint16_t *dynamic_half = reinterpret_cast<const uint16_t *>(p_snapshot.dynamic_data.ptr());
+	for (int z = 0; z < int(NextGIGlobalSDF::BRICK_SIZE); z++) {
+		for (int y = 0; y < int(NextGIGlobalSDF::BRICK_SIZE); y++) {
+			for (int x = 0; x < int(NextGIGlobalSDF::BRICK_SIZE); x++) {
+				const uint32_t index = uint32_t(x + y * 8 + z * 64);
+				const uint32_t texel = atlas_texel_index(atlas_dims, uint32_t(slot), Vector3i(x, y, z));
+				r_split.static_distance[index] = Math::half_to_float(static_half[texel]);
+				r_split.dynamic_distance[index] = Math::half_to_float(dynamic_half[texel]);
+			}
+		}
 	}
-	memcpy(r_split.coverage, coverage_data.ptr(), COVERAGE_BYTES);
-	memcpy(pool_data.ptrw() + uint32_t(slot) * BRICK_BYTES, static_data.ptr(), BRICK_BYTES);
+	memcpy(r_split.coverage, p_snapshot.coverage_data.ptr() + uint32_t(slot) * COVERAGE_BYTES, COVERAGE_BYTES);
 	return true;
+}
+
+bool NextGIGlobalSDFGPU::download_brick(uint32_t p_level, const Vector3i &p_brick, NextGIGlobalSDF::BrickSplit &r_split) const {
+	if (get_slot(p_level, p_brick) < 0) {
+		return false;
+	}
+	PoolSnapshot snapshot;
+	if (!download_pool(snapshot)) {
+		return false;
+	}
+	return read_brick(snapshot, p_level, p_brick, r_split);
 }
 
 bool NextGIGlobalSDFGPU::download_coarse(uint32_t p_level, LocalVector<float> &r_coarse) const {
@@ -650,12 +735,14 @@ namespace {
 struct CoarsePoolView {
 	const uint16_t *static_half = nullptr;
 	const uint16_t *dynamic_half = nullptr;
+	Vector3i atlas_dims;
 };
 
 float _coarse_pool_fetch(const void *p_user, int32_t p_slot, uint32_t p_voxel_index) {
 	const CoarsePoolView *view = static_cast<const CoarsePoolView *>(p_user);
-	const uint32_t index = uint32_t(p_slot) * NextGIGlobalSDF::BRICK_VOXELS + p_voxel_index;
-	return MIN(Math::half_to_float(view->static_half[index]), Math::half_to_float(view->dynamic_half[index]));
+	const Vector3i local(int(p_voxel_index & 7u), int((p_voxel_index >> 3u) & 7u), int(p_voxel_index >> 6u));
+	const uint32_t texel = NextGIGlobalSDFGPU::atlas_texel_index(view->atlas_dims, uint32_t(p_slot), local);
+	return MIN(Math::half_to_float(view->static_half[texel]), Math::half_to_float(view->dynamic_half[texel]));
 }
 } // namespace
 
@@ -672,14 +759,16 @@ bool NextGIGlobalSDFGPU::validate_coarse(const Vector<NextGIGlobalSDF::Instance>
 	if (!download_coarse(p_level, bound)) {
 		return false;
 	}
-	const Vector<uint8_t> static_data = rd->buffer_get_data(pool_buffer);
-	const Vector<uint8_t> dynamic_data = rd->buffer_get_data(dynamic_pool_buffer);
-	if (static_data.size() != int(capacity * BRICK_BYTES) || dynamic_data.size() != int(capacity * BRICK_BYTES)) {
+	const int64_t expected_pool_bytes = int64_t(atlas_dims.x) * int64_t(atlas_dims.y) * int64_t(atlas_dims.z) * int64_t(sizeof(uint16_t));
+	const Vector<uint8_t> static_data = rd->texture_get_data(pool_texture, 0);
+	const Vector<uint8_t> dynamic_data = rd->texture_get_data(dynamic_pool_texture, 0);
+	if (static_data.size() != expected_pool_bytes || dynamic_data.size() != expected_pool_bytes) {
 		return false;
 	}
 	CoarsePoolView view;
 	view.static_half = reinterpret_cast<const uint16_t *>(static_data.ptr());
 	view.dynamic_half = reinterpret_cast<const uint16_t *>(dynamic_data.ptr());
+	view.atlas_dims = atlas_dims;
 	LocalVector<float> twin;
 	NextGIGlobalSDF::build_coarse_bound(page_tables[p_level].ptr(), &_coarse_pool_fetch, &view, NextGIGlobalSDF::level_voxel_size(p_level), twin);
 	for (uint32_t index = 0; index < NextGIGlobalSDF::COARSE_VOXELS; index++) {
@@ -733,17 +822,20 @@ bool NextGIGlobalSDFGPU::validate_reference(const Vector<NextGIGlobalSDF::Instan
 	if (r_overestimates != nullptr) {
 		*r_overestimates = 0;
 	}
-	if (p_level >= NextGIGlobalSDF::MAX_LEVELS) {
+	if (p_level >= NextGIGlobalSDF::MAX_LEVELS || !has_buffers()) {
 		return false;
 	}
 	RenderingDevice *rd = RenderingDevice::get_singleton();
 	ERR_FAIL_NULL_V(rd, false);
-	const Vector<uint8_t> static_data = rd->buffer_get_data(pool_buffer);
-	const Vector<uint8_t> dynamic_data = rd->buffer_get_data(dynamic_pool_buffer);
-	if (static_data.size() != int(capacity * BRICK_BYTES) || dynamic_data.size() != int(capacity * BRICK_BYTES)) {
+	const int64_t expected_pool_bytes = int64_t(atlas_dims.x) * int64_t(atlas_dims.y) * int64_t(atlas_dims.z) * int64_t(sizeof(uint16_t));
+	const Vector<uint8_t> static_data = rd->texture_get_data(pool_texture, 0);
+	const Vector<uint8_t> dynamic_data = rd->texture_get_data(dynamic_pool_texture, 0);
+	if (static_data.size() != expected_pool_bytes || dynamic_data.size() != expected_pool_bytes) {
 		return false;
 	}
-	memcpy(pool_data.ptrw(), static_data.ptr(), static_data.size());
+	if (pool_data.size() == expected_pool_bytes) {
+		memcpy(pool_data.ptrw(), static_data.ptr(), size_t(expected_pool_bytes));
+	}
 	RandomNumberGenerator rng;
 	rng.set_seed(424242);
 	const float extent = NextGIGlobalSDF::level_extent(p_level);
@@ -769,10 +861,10 @@ bool NextGIGlobalSDFGPU::validate_reference(const Vector<NextGIGlobalSDF::Instan
 		float distance = 65504.0f;
 		if (slot >= 0) {
 			const Vector3i local = voxel - brick * int(NextGIGlobalSDF::BRICK_SIZE);
-			const uint32_t index = uint32_t(slot) * NextGIGlobalSDF::BRICK_VOXELS + local.x + 8 * (local.y + 8 * local.z);
+			const uint32_t texel = atlas_texel_index(atlas_dims, uint32_t(slot), local);
 			const uint16_t *static_half = reinterpret_cast<const uint16_t *>(static_data.ptr());
 			const uint16_t *dynamic_half = reinterpret_cast<const uint16_t *>(dynamic_data.ptr());
-			distance = MIN(Math::half_to_float(static_half[index]), Math::half_to_float(dynamic_half[index]));
+			distance = MIN(Math::half_to_float(static_half[texel]), Math::half_to_float(dynamic_half[texel]));
 		}
 		const uint32_t culled_count = NextGIGlobalSDF::cull_instances_for_brick(p_instances, p_level, p_origin, brick, culled.ptr(), culled.size());
 		// The CPU twin of the composite (an unallocated brick lists no instance).
@@ -974,11 +1066,11 @@ bool NextGIGlobalSDFGPU::has_brick(uint32_t p_level, const Vector3i &p_brick) co
 
 float NextGIGlobalSDFGPU::get_voxel(uint32_t p_level, const Vector3i &p_brick, const Vector3i &p_voxel) const {
 	const int32_t slot = get_slot(p_level, p_brick);
-	if (slot < 0 || p_voxel.x < 0 || p_voxel.y < 0 || p_voxel.z < 0 ||
+	if (slot < 0 || pool_data.is_empty() || p_voxel.x < 0 || p_voxel.y < 0 || p_voxel.z < 0 ||
 			p_voxel.x >= int(NextGIGlobalSDF::BRICK_SIZE) || p_voxel.y >= int(NextGIGlobalSDF::BRICK_SIZE) || p_voxel.z >= int(NextGIGlobalSDF::BRICK_SIZE)) {
 		return 1e30f;
 	}
-	const uint32_t index = uint32_t(p_voxel.x) + uint32_t(p_voxel.y) * NextGIGlobalSDF::BRICK_SIZE + uint32_t(p_voxel.z) * NextGIGlobalSDF::BRICK_SIZE * NextGIGlobalSDF::BRICK_SIZE;
-	const uint16_t *packed = reinterpret_cast<const uint16_t *>(pool_data.ptr() + uint32_t(slot) * BRICK_BYTES);
-	return Math::half_to_float(packed[index]);
+	const uint32_t texel = atlas_texel_index(atlas_dims, uint32_t(slot), p_voxel);
+	const uint16_t *packed = reinterpret_cast<const uint16_t *>(pool_data.ptr());
+	return Math::half_to_float(packed[texel]);
 }

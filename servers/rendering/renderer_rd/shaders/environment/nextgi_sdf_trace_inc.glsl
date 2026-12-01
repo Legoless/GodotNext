@@ -118,15 +118,8 @@ layout(set = SWRT_SET, binding = 1, std430) readonly buffer SWRTParamsBuffer {
 }
 swrt_params_buffer;
 
-layout(set = SWRT_SET, binding = 2, std430) readonly buffer SWRTStaticPool {
-	float16_t data[];
-}
-swrt_static_pool;
-
-layout(set = SWRT_SET, binding = 3, std430) readonly buffer SWRTDynamicPool {
-	float16_t data[];
-}
-swrt_dynamic_pool;
+layout(set = SWRT_SET, binding = 2) uniform sampler3D swrt_static_pool;
+layout(set = SWRT_SET, binding = 3) uniform sampler3D swrt_dynamic_pool;
 
 // 512 bits per slot in 16 words: word voxel / 32, bit voxel % 32 (#182 writer).
 layout(set = SWRT_SET, binding = 4, std430) readonly buffer SWRTCoverage {
@@ -327,6 +320,49 @@ uint swrt_level_at(vec3 p) {
 	return SWRT_NO_LEVEL;
 }
 
+// GodotNext: #315 Part A. Ray-slab interval bounds for a clipmap level's interior
+// region [origin + 2, origin + 126) in voxel coordinates (matching swrt_level_at()).
+// Returns vec4(enter_lo, enter_hi, leave_lo, leave_hi):
+//   - t < enter_lo or t >= leave_hi: guaranteed outside the level.
+//   - enter_hi <= t < leave_lo:      guaranteed inside (no per-step point check).
+//   - otherwise:                     within 1e-3 voxel of a face; verify per-point.
+// Returns vec4(1e30, 1e30, -1e30, -1e30) on miss on [t_start, tmax).
+// Returning vec4 avoids writing out-parameters into an indexed array inside `&&`.
+vec4 swrt_level_slab(vec3 origin, bvec3 ray_zero, vec3 inv_dir, ivec3 level_origin, float voxel_size, float t_start, float tmax) {
+	vec3 o_local = origin / voxel_size - vec3(level_origin);
+	if ((ray_zero.x && (o_local.x < 2.0 || o_local.x >= 126.0)) ||
+			(ray_zero.y && (o_local.y < 2.0 || o_local.y >= 126.0)) ||
+			(ray_zero.z && (o_local.z < 2.0 || o_local.z >= 126.0))) {
+		return vec4(1e30, 1e30, -1e30, -1e30);
+	}
+	vec3 t0 = (vec3(2.0) - o_local) * voxel_size * inv_dir;
+	vec3 t1 = (vec3(126.0) - o_local) * voxel_size * inv_dir;
+	vec3 dt = vec3(1e-3 * voxel_size) * abs(inv_dir);
+	vec3 tmin_v = min(t0, t1);
+	vec3 tmax_v = max(t0, t1);
+	vec3 tin_lo = mix(tmin_v - dt, vec3(-1e30), ray_zero);
+	vec3 tin_hi = mix(tmin_v + dt, vec3(-1e30), ray_zero);
+	vec3 tout_lo = mix(tmax_v - dt, vec3(1e30), ray_zero);
+	vec3 tout_hi = mix(tmax_v + dt, vec3(1e30), ray_zero);
+	float enter_lo = max(tin_lo.x, max(tin_lo.y, tin_lo.z));
+	float enter_hi = max(tin_hi.x, max(tin_hi.y, tin_hi.z));
+	float leave_lo = min(tout_lo.x, min(tout_lo.y, tout_lo.z));
+	float leave_hi = min(tout_hi.x, min(tout_hi.y, tout_hi.z));
+	if (!(leave_hi > enter_lo) || leave_hi <= t_start || enter_lo >= tmax) {
+		return vec4(1e30, 1e30, -1e30, -1e30);
+	}
+	return vec4(enter_lo, enter_hi, leave_lo, leave_hi);
+}
+
+// GodotNext: #315 Part A. Atlas origin of an 8^3 brick slot in the 3D R16F pool textures
+// (NextGIGlobalSDFGPU::slot_atlas_origin(), 32x32 bricks per Z slice).
+ivec3 swrt_atlas_origin(uint slot) {
+	return ivec3(
+			int((slot & 31u) << 3u),
+			int(((slot >> 5u) & 31u) << 3u),
+			int((slot >> 10u) << 3u));
+}
+
 // One stored voxel. False for a voxel outside the level or in an unallocated brick.
 bool swrt_fetch_dist(uint level, ivec3 voxel, bool has_dynamic, out float value) {
 	value = SWRT_FAR;
@@ -338,11 +374,9 @@ bool swrt_fetch_dist(uint level, ivec3 voxel, bool has_dynamic, out float value)
 	if (slot < 0 || uint(slot) >= SWRT_P.counts.w) {
 		return false;
 	}
-	ivec3 local = voxel & ivec3(7);
-	uint voxel_index = uint(local.x + 8 * (local.y + 8 * local.z));
-	uint pool_index = uint(slot) * 512u + voxel_index;
-	float s = float(swrt_static_pool.data[pool_index]);
-	value = has_dynamic ? min(s, float(swrt_dynamic_pool.data[pool_index])) : s;
+	ivec3 coord = swrt_atlas_origin(uint(slot)) + (voxel & ivec3(7));
+	float s = texelFetch(swrt_static_pool, coord, 0).r;
+	value = has_dynamic ? min(s, texelFetch(swrt_dynamic_pool, coord, 0).r) : s;
 	return value < 60000.0;
 }
 
@@ -389,12 +423,11 @@ float swrt_sample(uint level, vec3 p, out uint present, out bool coverage) {
 			return SWRT_FAR;
 		}
 		ivec3 local = base & ivec3(7);
-		uint base_pool = uint(slot) * 512u + uint(local.x + 8 * (local.y + 8 * local.z));
-		const uint offsets[8] = uint[8](0u, 1u, 8u, 9u, 64u, 65u, 72u, 73u);
+		ivec3 base_coord = swrt_atlas_origin(uint(slot)) + local;
 		for (uint i = 0u; i < 8u; i++) {
-			uint pi = base_pool + offsets[i];
-			float s = float(swrt_static_pool.data[pi]);
-			float v = has_dynamic ? min(s, float(swrt_dynamic_pool.data[pi])) : s;
+			ivec3 coord = base_coord + ivec3(int(i & 1u), int((i >> 1u) & 1u), int((i >> 2u) & 1u));
+			float s = texelFetch(swrt_static_pool, coord, 0).r;
+			float v = has_dynamic ? min(s, texelFetch(swrt_dynamic_pool, coord, 0).r) : s;
 			values[i] = v;
 			bool ok = v < 60000.0;
 			have[i] = ok;
@@ -697,9 +730,59 @@ SWRTHit swrt_trace_global(vec3 origin, vec3 direction, float t_start, float tmax
 	uint max_steps = uint(max(SWRT_P.trace.y, 1.0));
 	float t = t_start;
 	float cleared = in_flight ? SWRT_FAR : 0.0;
+	// GodotNext: #315 Part A. Precompute each resident level's slab bounds once per ray
+	// and track the finest remaining level monotonically as t advances.
+	uint levels = swrt_active_levels();
+	vec4 level_slab[6];
+	uint partial_mask = 0u;
+	bvec3 ray_zero = lessThan(abs(direction), vec3(1e-20));
+	vec3 inv_dir = mix(vec3(1.0) / mix(direction, vec3(1.0), ray_zero), vec3(0.0), ray_zero);
+	uint first_level = levels;
+	for (uint l = 0u; l < levels; l++) {
+		ivec4 level_origin = SWRT_P.origins[l];
+		vec4 slab = vec4(1e30, 1e30, -1e30, -1e30);
+		if (level_origin.w != 0) {
+			slab = swrt_level_slab(origin, ray_zero, inv_dir, level_origin.xyz, swrt_level_voxel(l), t_start, tmax);
+			if (slab.w > slab.x) {
+				if (level_origin.w == 2) {
+					partial_mask |= 1u << l;
+				}
+				if (first_level == levels) {
+					first_level = l;
+				}
+			}
+		}
+		level_slab[l] = slab;
+	}
+	if (first_level >= levels) {
+		return swrt_no_hit(steps); // Ray never intersects any resident clipmap.
+	}
 	while (steps < max_steps && t < tmax) {
+		while (first_level < levels && t >= level_slab[first_level].w) {
+			first_level++;
+		}
+		if (first_level >= levels) {
+			return swrt_no_hit(steps); // Left every clipmap.
+		}
 		vec3 p = origin + direction * t;
-		uint level = swrt_level_at(p);
+		uint level = SWRT_NO_LEVEL;
+		for (uint l = first_level; l < levels; l++) {
+			vec4 slab = level_slab[l];
+			if (t < slab.x || t >= slab.w) {
+				continue;
+			}
+			if (t < slab.y || t >= slab.z) {
+				vec3 local = p / swrt_level_voxel(l) - vec3(SWRT_P.origins[l].xyz);
+				if (!(all(greaterThanEqual(local, vec3(2.0))) && all(lessThan(local, vec3(126.0))))) {
+					continue;
+				}
+			}
+			if ((partial_mask & (1u << l)) != 0u && swrt_level_missing(l, p)) {
+				continue;
+			}
+			level = l;
+			break;
+		}
 		if (level == SWRT_NO_LEVEL) {
 			return swrt_no_hit(steps); // Left every clipmap.
 		}
@@ -726,7 +809,6 @@ SWRTHit swrt_trace_global(vec3 origin, vec3 direction, float t_start, float tmax
 			// Empty space: skip to the exit of the largest empty brick around p,
 			// climbing the coarser levels while their brick is empty too.
 			float skip = max(swrt_brick_exit(level, p, direction), bound);
-			uint levels = swrt_active_levels();
 			for (uint coarse = level + 1u; coarse < levels; coarse++) {
 				// GodotNext: global_sdf_coarse_bound (#257). Only through a level with no dirty
 				// volume pending (bits 8-13): a level that has not applied a move yet may call

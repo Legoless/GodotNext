@@ -54,14 +54,8 @@ layout(set = 0, binding = 3, std430) readonly buffer BrickData {
 	uint data[];
 }
 brick_data;
-layout(set = 0, binding = 4, std430) writeonly buffer StaticPool {
-	float16_t data[];
-}
-static_pool;
-layout(set = 0, binding = 5, std430) writeonly buffer DynamicPool {
-	float16_t data[];
-}
-dynamic_pool;
+layout(r16f, set = 0, binding = 4) uniform restrict writeonly image3D static_pool;
+layout(r16f, set = 0, binding = 5) uniform restrict writeonly image3D dynamic_pool;
 layout(set = 0, binding = 6, std430) buffer Coverage {
 	uint data[];
 }
@@ -235,9 +229,16 @@ void main() {
 		static_two_sided = false;
 	}
 
-	uint pool_index = brick_work.slot * 512u + voxel_index;
-	static_pool.data[pool_index] = float16_t(static_distance);
-	dynamic_pool.data[pool_index] = float16_t(dynamic_distance);
+	// GodotNext: #315 Part A. Write into the 3D R16F brick atlas (32x32 bricks per Z slice).
+	ivec3 atlas_coord = ivec3(
+								int((brick_work.slot & 31u) << 3u),
+								int(((brick_work.slot >> 5u) & 31u) << 3u),
+								int((brick_work.slot >> 10u) << 3u)) +
+			voxel;
+	// Round explicitly via float16_t before imageStore so R16F surface-store hardware
+	// (e.g. RTZ vs RTE) matches the original float16_t storage-buffer bits identically.
+	imageStore(static_pool, atlas_coord, vec4(float(float16_t(static_distance)), 0.0, 0.0, 0.0));
+	imageStore(dynamic_pool, atlas_coord, vec4(float(float16_t(dynamic_distance)), 0.0, 0.0, 0.0));
 
 	if (static_two_sided || dynamic_two_sided) {
 		// GodotNext: ps_swrt_trace (#186). 512 bits in 16 words per slot: word voxel / 32,

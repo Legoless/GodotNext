@@ -4694,12 +4694,14 @@ Dictionary NextGIRTScene::get_global_sdf_debug() const {
 	int checked = 0;
 	LocalVector<uint32_t> culled;
 	culled.resize(instances.size());
+	NextGIGlobalSDFGPU::PoolSnapshot snapshot;
+	const bool has_snapshot = global_sdf.download_pool(snapshot);
 	for (int brick_z = 0; brick_z < int(NextGIGlobalSDF::PAGE_SIZE); brick_z++) {
 		for (int brick_x = 0; brick_x < int(NextGIGlobalSDF::PAGE_SIZE); brick_x++) {
 			const Vector3i brick(brick_x, slice_y / int(NextGIGlobalSDF::BRICK_SIZE), brick_z);
 			NextGIGlobalSDF::BrickSplit split;
 			const uint32_t culled_count = NextGIGlobalSDF::cull_instances_for_brick(instances, 0, global_sdf_origin, brick, culled.ptr(), culled.size());
-			if (!global_sdf.download_brick(0, brick, split)) {
+			if (!has_snapshot || !global_sdf.read_brick(snapshot, 0, brick, split)) {
 				continue;
 			}
 			// GodotNext: ps_swrt_trace (#186). The cap's clearance (NextGIGlobalSDF::brick_cap()).

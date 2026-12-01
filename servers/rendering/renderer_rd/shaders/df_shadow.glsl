@@ -161,8 +161,10 @@ bool df_fetch(uint level, ivec3 voxel, out float value, out bool coverage) {
 	}
 	ivec3 local = voxel & ivec3(7);
 	uint voxel_index = uint(local.x + 8 * (local.y + 8 * local.z));
-	uint pool_index = uint(slot) * 512u + voxel_index;
-	value = min(float(swrt_static_pool.data[pool_index]), float(swrt_dynamic_pool.data[pool_index]));
+	ivec3 coord = swrt_atlas_origin(uint(slot)) + local;
+	bool has_dynamic = SWRT_P.froxel_depth.w > 0.5;
+	float s = texelFetch(swrt_static_pool, coord, 0).r;
+	value = has_dynamic ? min(s, texelFetch(swrt_dynamic_pool, coord, 0).r) : s;
 	coverage = (swrt_coverage.data[uint(slot) * 16u + voxel_index / 32u] & (1u << (voxel_index & 31u))) != 0u;
 	return value < 60000.0;
 }
@@ -311,9 +313,57 @@ float df_cone_trace_global(vec3 surface, vec3 world_normal, vec3 origin, vec3 di
 	float t = t_start;
 	float cleared = in_flight ? SWRT_FAR : 0.0;
 	uint levels = df_total_levels();
+	// GodotNext: #315 Part A. Precompute each resident level's slab bounds once per ray.
+	vec4 level_slab[DF_MAX_LEVELS];
+	uint partial_mask = 0u;
+	bvec3 ray_zero = lessThan(abs(direction), vec3(1e-20));
+	vec3 inv_dir = mix(vec3(1.0) / mix(direction, vec3(1.0), ray_zero), vec3(0.0), ray_zero);
+	uint first_level = levels;
+	for (uint l = 0u; l < levels; l++) {
+		ivec4 level_origin = df_level_origin(l);
+		vec4 slab = vec4(1e30, 1e30, -1e30, -1e30);
+		if (level_origin.w != 0) {
+			slab = swrt_level_slab(origin, ray_zero, inv_dir, level_origin.xyz, df_level_voxel(l), t_start, tmax);
+			if (slab.w > slab.x) {
+				if (level_origin.w == 2) {
+					partial_mask |= 1u << l;
+				}
+				if (first_level == levels) {
+					first_level = l;
+				}
+			}
+		}
+		level_slab[l] = slab;
+	}
+	if (first_level >= levels) {
+		return clamp(vis, 0.0, 1.0);
+	}
 	while (steps < max_steps && t < tmax) {
+		while (first_level < levels && t >= level_slab[first_level].w) {
+			first_level++;
+		}
+		if (first_level >= levels) {
+			break;
+		}
 		vec3 p = origin + direction * t;
-		uint level = df_level_at(p);
+		uint level = SWRT_NO_LEVEL;
+		for (uint l = first_level; l < levels; l++) {
+			vec4 slab = level_slab[l];
+			if (t < slab.x || t >= slab.w) {
+				continue;
+			}
+			if (t < slab.y || t >= slab.z) {
+				vec3 local = p / df_level_voxel(l) - vec3(df_level_origin(l).xyz);
+				if (!(all(greaterThanEqual(local, vec3(2.0))) && all(lessThan(local, vec3(126.0))))) {
+					continue;
+				}
+			}
+			if ((partial_mask & (1u << l)) != 0u && df_level_missing(l, p)) {
+				continue;
+			}
+			level = l;
+			break;
+		}
 		if (level == SWRT_NO_LEVEL) {
 			break;
 		}

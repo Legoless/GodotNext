@@ -249,6 +249,7 @@ struct NextGISWRTTrace::GpuState {
 	RID linear_sampler;
 	RID dummy_depth;
 	RID dummy_color;
+	RID dummy_pool_texture;
 	RID dummy_buffer;
 	RID dummy_rw_buffer;
 	RID counter_buffer;
@@ -307,6 +308,37 @@ uint32_t NextGISWRTTrace::pool_bricks_for_levels(uint32_t p_levels) {
 	return NextGIGlobalSDFGPU::DEFAULT_POOL_BRICKS / NextGIGlobalSDF::BASE_LEVELS * levels + (levels == NextGIGlobalSDF::BASE_LEVELS ? NextGIGlobalSDFGPU::DEFAULT_POOL_BRICKS % NextGIGlobalSDF::BASE_LEVELS : 0u);
 }
 
+Vector4 NextGISWRTTrace::ray_level_slab(const Vector3 &p_origin, const Vector3 &p_direction, const Vector3i &p_level_origin, float p_voxel_size, float p_t_start, float p_tmax) {
+	const Vector3 o_local = p_origin / p_voxel_size - Vector3(p_level_origin);
+	float enter_lo = -1.0e30f;
+	float enter_hi = -1.0e30f;
+	float leave_lo = 1.0e30f;
+	float leave_hi = 1.0e30f;
+	for (int axis = 0; axis < 3; axis++) {
+		const float d = p_direction[axis];
+		if (Math::abs(d) < 1.0e-20f) {
+			if (o_local[axis] < 2.0f || o_local[axis] >= 126.0f) {
+				return Vector4(1.0e30f, 1.0e30f, -1.0e30f, -1.0e30f);
+			}
+			continue;
+		}
+		const float inv_d = 1.0f / d;
+		const float t0 = (2.0f - o_local[axis]) * p_voxel_size * inv_d;
+		const float t1 = (126.0f - o_local[axis]) * p_voxel_size * inv_d;
+		const float dt = 1.0e-3f * p_voxel_size * Math::abs(inv_d);
+		const float tmin_v = MIN(t0, t1);
+		const float tmax_v = MAX(t0, t1);
+		enter_lo = MAX(enter_lo, tmin_v - dt);
+		enter_hi = MAX(enter_hi, tmin_v + dt);
+		leave_lo = MIN(leave_lo, tmax_v - dt);
+		leave_hi = MIN(leave_hi, tmax_v + dt);
+	}
+	if (!(leave_hi > enter_lo) || leave_hi <= p_t_start || enter_lo >= p_tmax) {
+		return Vector4(1.0e30f, 1.0e30f, -1.0e30f, -1.0e30f);
+	}
+	return Vector4(enter_lo, enter_hi, leave_lo, leave_hi);
+}
+
 Vector2i NextGISWRTTrace::ray_grid(const Vector2i &p_internal_size, uint32_t p_cells_per_axis) {
 	const int cells = int(MAX(p_cells_per_axis, 1u));
 	return Vector2i(MIN(cells, MAX(p_internal_size.x, 1)), MIN(cells, MAX(p_internal_size.y, 1)));
@@ -329,7 +361,7 @@ NextGISWRTTrace::~NextGISWRTTrace() {
 	}
 	RenderingDevice *rd = RenderingDevice::get_singleton();
 	if (gpu != nullptr && rd != nullptr) {
-		RID *rids[] = { &gpu->shadow_pipeline, &gpu->nearest_sampler, &gpu->linear_sampler, &gpu->dummy_depth, &gpu->dummy_color, &gpu->dummy_buffer, &gpu->dummy_rw_buffer, &gpu->counter_buffer, &gpu->params_buffer, &gpu->shadow_params_buffer, &gpu->scene_params_buffer, &gpu->view_params_buffer, &gpu->instance_buffer, &gpu->record_buffer, &gpu->two_sided_buffer, &gpu->mesh_info_buffer, &gpu->mesh_page_buffer, &gpu->mesh_brick_buffer, &gpu->froxel_buffer, &gpu->requests_buffer, &gpu->results_buffer, &gpu->lights_buffer };
+		RID *rids[] = { &gpu->shadow_pipeline, &gpu->nearest_sampler, &gpu->linear_sampler, &gpu->dummy_depth, &gpu->dummy_color, &gpu->dummy_pool_texture, &gpu->dummy_buffer, &gpu->dummy_rw_buffer, &gpu->counter_buffer, &gpu->params_buffer, &gpu->shadow_params_buffer, &gpu->scene_params_buffer, &gpu->view_params_buffer, &gpu->instance_buffer, &gpu->record_buffer, &gpu->two_sided_buffer, &gpu->mesh_info_buffer, &gpu->mesh_page_buffer, &gpu->mesh_brick_buffer, &gpu->froxel_buffer, &gpu->requests_buffer, &gpu->results_buffer, &gpu->lights_buffer };
 		for (RID *rid : rids) {
 			_free_rid(rd, *rid);
 		}
@@ -433,6 +465,20 @@ bool NextGISWRTTrace::_ensure_gpu() {
 		data.fill(0);
 		gpu->dummy_color = rd->texture_create(format, RD::TextureView(), Vector<Vector<uint8_t>>({ data }));
 	}
+	{
+		RD::TextureFormat format;
+		format.texture_type = RD::TEXTURE_TYPE_3D;
+		format.width = 1;
+		format.height = 1;
+		format.depth = 1;
+		format.format = RD::DATA_FORMAT_R16_SFLOAT;
+		format.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_UPDATE_BIT;
+		const uint16_t far_half = Math::make_half_float(65504.0f);
+		Vector<uint8_t> data;
+		data.resize(sizeof(uint16_t));
+		memcpy(data.ptrw(), &far_half, sizeof(uint16_t));
+		gpu->dummy_pool_texture = rd->texture_create(format, RD::TextureView(), Vector<Vector<uint8_t>>({ data }));
+	}
 	// Zeros also stand in for the WRC params: camera.w = 0 marks the cache invalid.
 	Vector<uint8_t> zeros;
 	zeros.resize(256);
@@ -444,7 +490,7 @@ bool NextGISWRTTrace::_ensure_gpu() {
 	gpu->shadow_params_buffer = rd->storage_buffer_create(sizeof(TraceParamsGPU));
 	gpu->scene_params_buffer = rd->storage_buffer_create(sizeof(TraceParamsGPU));
 	gpu->view_params_buffer = rd->storage_buffer_create(sizeof(TraceParamsGPU));
-	gpu->ready = gpu->nearest_sampler.is_valid() && gpu->linear_sampler.is_valid() && gpu->dummy_depth.is_valid() && gpu->dummy_color.is_valid() && gpu->dummy_buffer.is_valid() && gpu->dummy_rw_buffer.is_valid() && gpu->counter_buffer.is_valid() && gpu->params_buffer.is_valid() && gpu->shadow_params_buffer.is_valid() && gpu->scene_params_buffer.is_valid() && gpu->view_params_buffer.is_valid();
+	gpu->ready = gpu->nearest_sampler.is_valid() && gpu->linear_sampler.is_valid() && gpu->dummy_depth.is_valid() && gpu->dummy_color.is_valid() && gpu->dummy_pool_texture.is_valid() && gpu->dummy_buffer.is_valid() && gpu->dummy_rw_buffer.is_valid() && gpu->counter_buffer.is_valid() && gpu->params_buffer.is_valid() && gpu->shadow_params_buffer.is_valid() && gpu->scene_params_buffer.is_valid() && gpu->view_params_buffer.is_valid();
 	if (!gpu->ready) {
 		pipelines_failed = true;
 		ERR_PRINT("NextGI software ray tracing failed to allocate its buffers.");
@@ -977,12 +1023,20 @@ void NextGISWRTTrace::_append_core_uniforms(Vector<RD::Uniform> &r_uniforms, RID
 	auto buffer = [&](uint32_t p_binding, RID p_rid) {
 		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, p_binding, p_rid.is_valid() ? p_rid : gpu->dummy_buffer));
 	};
+	auto texture3d = [&](uint32_t p_binding, RID p_texture) {
+		RD::Uniform uniform;
+		uniform.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
+		uniform.binding = p_binding;
+		uniform.append_id(gpu->nearest_sampler);
+		uniform.append_id(p_texture.is_valid() ? p_texture : gpu->dummy_pool_texture);
+		r_uniforms.push_back(uniform);
+	};
 	if (p_counters) {
 		buffer(0, gpu->counter_buffer);
 	}
 	buffer(1, p_params);
-	buffer(2, field != nullptr ? field->get_pool_buffer() : RID());
-	buffer(3, field != nullptr ? field->get_dynamic_pool_buffer() : RID());
+	texture3d(2, field != nullptr ? field->get_pool_texture() : RID());
+	texture3d(3, field != nullptr ? field->get_dynamic_pool_texture() : RID());
 	buffer(4, field != nullptr ? field->get_coverage_buffer() : RID());
 	for (uint32_t level = 0; level < 6; level++) {
 		buffer(5 + level, field != nullptr ? field->get_page_buffer(level) : RID());

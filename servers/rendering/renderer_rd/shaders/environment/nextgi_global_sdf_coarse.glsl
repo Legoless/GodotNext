@@ -33,14 +33,8 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
 #define MODE_FINALIZE_A 3u
 #define MODE_FINALIZE_B 4u
 
-layout(set = 0, binding = 0, std430) readonly buffer StaticPool {
-	float16_t data[];
-}
-static_pool;
-layout(set = 0, binding = 1, std430) readonly buffer DynamicPool {
-	float16_t data[];
-}
-dynamic_pool;
+layout(set = 0, binding = 0) uniform sampler3D static_pool;
+layout(set = 0, binding = 1) uniform sampler3D dynamic_pool;
 layout(set = 0, binding = 2, std430) readonly buffer PageTable {
 	int data[];
 }
@@ -119,8 +113,13 @@ void main() {
 							continue; // The trace reads no value there.
 						}
 						ivec3 local = voxel & ivec3(7);
-						uint voxel_index = uint(voxel_slot) * 512u + uint(local.x + 8 * (local.y + 8 * local.z));
-						float value = min(float(static_pool.data[voxel_index]), float(dynamic_pool.data[voxel_index]));
+						uint slot_u = uint(voxel_slot);
+						ivec3 atlas_coord = ivec3(
+													int((slot_u & 31u) << 3u),
+													int(((slot_u >> 5u) & 31u) << 3u),
+													int((slot_u >> 10u) << 3u)) +
+								local;
+						float value = min(texelFetch(static_pool, atlas_coord, 0).r, texelFetch(dynamic_pool, atlas_coord, 0).r);
 						if (value < COARSE_ABSENT) { // swrt_fetch() reads a far voxel as absent.
 							lowest = min(lowest, value);
 						}

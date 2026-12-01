@@ -1934,3 +1934,125 @@ TEST_CASE("[NextGI][SWRT] Both tiers resume after the screen march with a pull-b
 	CHECK(software.contains("return nextgi_sdf_last_clean() && nextgi_sdf_resume + nextgi_sdf_last.t < 2.0 * nextgi_sdf_voxel_at(surface_origin);"));
 	CHECK(software.contains("atomicAdd(counters.sdf_hit_cm_sum, uint(min(nextgi_sdf_resume + nextgi_sdf_last.t, 100.0) * 100.0));"));
 }
+
+TEST_CASE("[NextGI][SWRT] Per-ray level slab tracking and 3D texture brick pool contracts") {
+	// GodotNext: #315 Part A. Per-ray [enter, leave) level tracking must select the same finest
+	// resident clipmap level as direct per-point swrt_level_at() across outward, inward, negative,
+	// axis-aligned (including zero and sub-threshold direction axes), and out-of-bounds rays.
+	constexpr uint32_t LEVELS = NextGIGlobalSDF::BASE_LEVELS;
+	const Vector3 camera(1.37f, -0.82f, 2.45f);
+	Vector3i origins[LEVELS];
+	float voxels[LEVELS];
+	for (uint32_t l = 0; l < LEVELS; l++) {
+		origins[l] = NextGIGlobalSDF::scrolled_origin(camera, l);
+		voxels[l] = NextGIGlobalSDF::level_voxel_size(l);
+	}
+
+	auto direct_level_at = [&](const Vector3 &p_pos, uint32_t p_skip_mask) -> uint32_t {
+		for (uint32_t l = 0; l < LEVELS; l++) {
+			if ((p_skip_mask & (1u << l)) != 0u) {
+				continue;
+			}
+			const Vector3 local = p_pos / voxels[l] - Vector3(origins[l]);
+			if (local.x >= 2.0f && local.y >= 2.0f && local.z >= 2.0f &&
+					local.x < 126.0f && local.y < 126.0f && local.z < 126.0f) {
+				return l;
+			}
+		}
+		return UINT32_MAX;
+	};
+
+	auto verify_ray = [&](const Vector3 &p_origin, const Vector3 &p_dir, float p_t_start, float p_tmax, uint32_t p_skip_mask) {
+		Vector4 slabs[LEVELS];
+		uint32_t first_level = LEVELS;
+		for (uint32_t l = 0; l < LEVELS; l++) {
+			if ((p_skip_mask & (1u << l)) == 0u) {
+				slabs[l] = NextGISWRTTrace::ray_level_slab(p_origin, p_dir, origins[l], voxels[l], p_t_start, p_tmax);
+				if (slabs[l].w > slabs[l].x && first_level == LEVELS) {
+					first_level = l;
+				}
+			} else {
+				slabs[l] = Vector4(1.0e30f, 1.0e30f, -1.0e30f, -1.0e30f);
+			}
+		}
+		// Sample uniformly plus exact slab entry/exit boundaries to verify zero edge straddling.
+		LocalVector<float> ts;
+		ts.reserve(96);
+		for (uint32_t step = 0; step < 80; step++) {
+			ts.push_back(p_t_start + (p_tmax - p_t_start) * (float(step) / 80.0f));
+		}
+		for (uint32_t l = 0; l < LEVELS; l++) {
+			if (slabs[l].w > slabs[l].x) {
+				const float mid_enter = 0.5f * (slabs[l].x + slabs[l].y);
+				const float mid_leave = 0.5f * (slabs[l].z + slabs[l].w);
+				if (mid_enter >= p_t_start && mid_enter < p_tmax) {
+					ts.push_back(mid_enter);
+				}
+				if (mid_leave >= p_t_start && mid_leave < p_tmax) {
+					ts.push_back(mid_leave);
+				}
+			}
+		}
+		ts.sort();
+		for (uint32_t i = 0; i < ts.size(); i++) {
+			const float t = ts[i];
+			while (first_level < LEVELS && t >= slabs[first_level].w) {
+				first_level++;
+			}
+			const Vector3 p = p_origin + p_dir * t;
+			uint32_t tracked = UINT32_MAX;
+			for (uint32_t l = first_level; l < LEVELS; l++) {
+				const Vector4 &slab = slabs[l];
+				if (t < slab.x || t >= slab.w) {
+					continue;
+				}
+				if (t < slab.y || t >= slab.z) {
+					const Vector3 local = p / voxels[l] - Vector3(origins[l]);
+					if (!(local.x >= 2.0f && local.y >= 2.0f && local.z >= 2.0f &&
+								local.x < 126.0f && local.y < 126.0f && local.z < 126.0f)) {
+						continue;
+					}
+				}
+				tracked = l;
+				break;
+			}
+			CHECK_EQ(tracked, direct_level_at(p, p_skip_mask));
+		}
+	};
+
+	// Axis-aligned rays (exact zeros and sub-1e-20 components) from camera outward.
+	verify_ray(camera, Vector3(1.0f, 0.0f, 0.0f), 0.0f, 200.0f, 0u);
+	verify_ray(camera, Vector3(-1.0f, 0.0f, 0.0f), 0.0f, 200.0f, 0u);
+	verify_ray(camera, Vector3(0.0f, 1.0f, 1.0e-25f), 0.0f, 200.0f, 0u);
+	verify_ray(camera, Vector3(0.0f, -1.0e-30f, -1.0f), 0.0f, 200.0f, 0u);
+	// Inward ray starting in level 3 heading through levels 2, 1, 0 and back out.
+	verify_ray(camera + Vector3(30.0f, -12.0f, 25.0f), Vector3(-30.0f, 12.0f, -25.0f).normalized(), 0.0f, 120.0f, 0u);
+	// Partial/missing level 0 fallback to level 1.
+	verify_ray(camera, Vector3(0.3f, 0.5f, -0.8f).normalized(), 0.0f, 100.0f, 1u);
+	// Ray starting completely outside every clipmap.
+	verify_ray(camera + Vector3(500.0f, 0.0f, 0.0f), Vector3(1.0f, 0.0f, 0.0f), 0.0f, 100.0f, 0u);
+
+	// Random ray sweep across origins and directions.
+	RandomNumberGenerator rng;
+	rng.set_seed(315315);
+	for (int i = 0; i < 64; i++) {
+		const Vector3 o = camera + Vector3(rng.randf_range(-40.0f, 40.0f), rng.randf_range(-20.0f, 20.0f), rng.randf_range(-40.0f, 40.0f));
+		Vector3 d(rng.randf_range(-1.0f, 1.0f), rng.randf_range(-1.0f, 1.0f), rng.randf_range(-1.0f, 1.0f));
+		if (d.length_squared() < 1.0e-4f) {
+			d = Vector3(1.0f, 0.0f, 0.0f);
+		}
+		d.normalize();
+		verify_ray(o, d, rng.randf_range(0.0f, 2.0f), 150.0f, (i % 7 == 0) ? 1u : 0u);
+	}
+
+	// Compiled SWRT shader contracts: 3D texture brick pools read via texelFetch(), and
+	// per-ray level slab tracking inside swrt_trace_global().
+	const String software = RendererRD::NextGIGather::build_swrt_shader_source(0);
+	REQUIRE_FALSE(software.is_empty());
+	CHECK(software.contains("uniform sampler3D swrt_static_pool;"));
+	CHECK(software.contains("uniform sampler3D swrt_dynamic_pool;"));
+	CHECK(software.contains("texelFetch(swrt_static_pool, coord, 0).r"));
+	CHECK(software.contains("vec4 swrt_level_slab("));
+	CHECK(software.contains("while (first_level < levels && t >= level_slab[first_level].w)"));
+	CHECK_FALSE(software.contains("readonly buffer SWRTStaticPool"));
+}

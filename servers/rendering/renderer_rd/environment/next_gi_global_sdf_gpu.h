@@ -37,33 +37,66 @@
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_global_sdf.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_global_sdf_coarse.glsl.gen.h"
 
-// GodotNext: ps_global_sdf (#182, plan §21.2 L4)
+// GodotNext: ps_global_sdf (#182, plan §21.2 L4), #315 Part A (3D texture brick atlas)
 //
-// The R16F brick pool and per-level 16^3 page tables. Bricks are 8^3 half
-// floats (1 KiB); the CPU mirror keeps the packed bytes for tests and the
-// RD buffers are mirrored on upload. A page table entry is a pool slot,
-// PAGE_UNALLOCATED (no instance's mesh SDF comes near the brick: empty space)
-// or PAGE_MISSING (GodotNext: ps_swrt_trace (#186): the brick holds geometry
-// but the pool had no slot for it; the trace reads the next level there). The
-// compositing compute writes through the same tables.
+// The R16F 3D-texture brick pool and per-level 16^3 page tables. Bricks are 8^3
+// half floats (1 KiB) packed into a 3D atlas (up to 32x32 bricks per Z slice)
+// so trilinear corner fetches share 3D-tiled cache lines; the CPU mirror keeps
+// the packed atlas bytes for tests and is mirrored on upload. A page table entry
+// is a pool slot, PAGE_UNALLOCATED (no instance's mesh SDF comes near the brick:
+// empty space) or PAGE_MISSING (GodotNext: ps_swrt_trace (#186): the brick holds
+// geometry but the pool had no slot for it; the trace reads the next level there).
+// The compositing compute writes through the same tables.
 class NextGIGlobalSDFGPU {
 public:
 	static constexpr uint32_t BRICKS_PER_LEVEL = NextGIGlobalSDF::BRICKS_PER_LEVEL;
 	static constexpr uint32_t BRICK_BYTES = NextGIGlobalSDF::BRICK_VOXELS * 2; // R16F.
 	static constexpr uint32_t COVERAGE_BYTES = NextGIGlobalSDF::BRICK_VOXELS / 8;
-	static constexpr uint32_t DEFAULT_POOL_BRICKS = 16384; // 16 MiB.
+	static constexpr uint32_t DEFAULT_POOL_BRICKS = 16384; // 16 MiB (256x256x128 texels).
+	static constexpr uint32_t ATLAS_BRICKS_X = 32; // 256 texels (shift 5).
+	static constexpr uint32_t ATLAS_BRICKS_Y = 32; // 256 texels (shift 5).
+	static constexpr uint32_t ATLAS_SLICE_BRICKS = ATLAS_BRICKS_X * ATLAS_BRICKS_Y; // 1024.
+	static constexpr uint32_t MAX_ATLAS_BRICKS_Z = 256; // 2048 texels (3D limit on Metal/D3D12/Vulkan).
+	static constexpr uint32_t MAX_POOL_BRICKS = ATLAS_SLICE_BRICKS * MAX_ATLAS_BRICKS_Z;
 	static constexpr int32_t PAGE_UNALLOCATED = -1;
 	static constexpr int32_t PAGE_MISSING = -2; // GodotNext: ps_swrt_trace (#186)
+
+	struct PoolSnapshot {
+		Vector<uint8_t> static_data;
+		Vector<uint8_t> dynamic_data;
+		Vector<uint8_t> coverage_data;
+	};
+
+	static Vector3i atlas_dimensions(uint32_t p_capacity) {
+		const uint32_t cap = MAX(p_capacity, 1u);
+		const uint32_t bx = MIN(cap, ATLAS_BRICKS_X);
+		const uint32_t by = MIN((cap + ATLAS_BRICKS_X - 1u) / ATLAS_BRICKS_X, ATLAS_BRICKS_Y);
+		const uint32_t bz = (cap + ATLAS_SLICE_BRICKS - 1u) / ATLAS_SLICE_BRICKS;
+		return Vector3i(int(bx * NextGIGlobalSDF::BRICK_SIZE), int(by * NextGIGlobalSDF::BRICK_SIZE), int(bz * NextGIGlobalSDF::BRICK_SIZE));
+	}
+	static Vector3i slot_atlas_origin(uint32_t p_slot) {
+		return Vector3i(
+				int((p_slot & (ATLAS_BRICKS_X - 1u)) * NextGIGlobalSDF::BRICK_SIZE),
+				int(((p_slot >> 5u) & (ATLAS_BRICKS_Y - 1u)) * NextGIGlobalSDF::BRICK_SIZE),
+				int((p_slot >> 10u) * NextGIGlobalSDF::BRICK_SIZE));
+	}
+	static uint32_t atlas_texel_index(const Vector3i &p_dims, uint32_t p_slot, const Vector3i &p_local) {
+		const Vector3i coord = slot_atlas_origin(p_slot) + p_local;
+		return uint32_t(coord.x) + uint32_t(p_dims.x) * (uint32_t(coord.y) + uint32_t(p_dims.y) * uint32_t(coord.z));
+	}
 
 	explicit NextGIGlobalSDFGPU(uint32_t p_pool_bricks = DEFAULT_POOL_BRICKS);
 	~NextGIGlobalSDFGPU();
 
-	// Creates the RD buffers when a device is present. Safe to call repeatedly.
+	// Creates the RD buffers and 3D atlas textures when a device is present. Safe to call repeatedly.
 	void ensure_buffers();
 	// Packs and uploads one brick, allocating a pool slot on first use.
 	bool upload_brick(uint32_t p_level, const Vector3i &p_brick, const float *p_voxels);
 	// Composites the selected bricks through the compute pipeline.
 	bool update_bricks(const Vector<NextGIGlobalSDF::Instance> &p_instances, uint32_t p_level, const Vector3i &p_origin, const Vector3i *p_bricks, uint32_t p_count);
+	// Downloads the static/dynamic 3D atlases and coverage buffer once for batch inspection.
+	bool download_pool(PoolSnapshot &r_snapshot) const;
+	bool read_brick(const PoolSnapshot &p_snapshot, uint32_t p_level, const Vector3i &p_brick, NextGIGlobalSDF::BrickSplit &r_split) const;
 	// Reads one static/dynamic/coverage brick back from the GPU.
 	bool download_brick(uint32_t p_level, const Vector3i &p_brick, NextGIGlobalSDF::BrickSplit &r_split) const;
 	bool download_coarse(uint32_t p_level, LocalVector<float> &r_coarse) const;
@@ -101,13 +134,14 @@ public:
 	void mark_missing(uint32_t p_level, const Vector3i &p_brick);
 	// The PAGE_MISSING bricks of a level: a level with any is partial.
 	uint32_t get_missing_bricks(uint32_t p_level) const { return p_level < NextGIGlobalSDF::MAX_LEVELS ? missing_bricks[p_level] : 0; }
-	// The pool buffers exist (ensure_buffers() succeeded on a device).
-	bool has_buffers() const { return pool_buffer.is_valid() && dynamic_pool_buffer.is_valid() && coverage_buffer.is_valid(); }
+	// The pool textures and coverage buffer exist (ensure_buffers() succeeded on a device).
+	bool has_buffers() const { return pool_texture.is_valid() && dynamic_pool_texture.is_valid() && pool_sampler.is_valid() && coverage_buffer.is_valid(); }
 	bool has_dynamic_data() const { return dynamic_written; }
 	uint32_t get_capacity() const { return capacity; }
+	Vector3i get_atlas_dimensions() const { return atlas_dims; }
 	const PackedInt32Array &get_page_table(uint32_t p_level) const { return page_tables[p_level]; }
-	RID get_pool_buffer() const { return pool_buffer; }
-	RID get_dynamic_pool_buffer() const { return dynamic_pool_buffer; }
+	RID get_pool_texture() const { return pool_texture; }
+	RID get_dynamic_pool_texture() const { return dynamic_pool_texture; }
 	RID get_coverage_buffer() const { return coverage_buffer; }
 	RID get_page_buffer(uint32_t p_level) const { return p_level < page_buffers.size() ? page_buffers[p_level] : RID(); }
 	// GodotNext: global_sdf_coarse_bound (#257). Every level's coarse bound, COARSE_VOXELS floats
@@ -131,12 +165,14 @@ private:
 	bool last_allocation_failed = false; // GodotNext: ps_swrt_trace (#186)
 	bool dynamic_written = false;
 	uint32_t missing_bricks[NextGIGlobalSDF::MAX_LEVELS] = {}; // GodotNext: ps_swrt_trace (#186)
+	Vector3i atlas_dims;
 	mutable PackedByteArray pool_data;
 	Vector<PackedInt32Array> page_tables;
 	Vector<uint8_t> slot_used;
 	Vector<int32_t> free_slots;
-	RID pool_buffer;
-	RID dynamic_pool_buffer;
+	RID pool_texture;
+	RID dynamic_pool_texture;
+	RID pool_sampler;
 	RID coverage_buffer;
 	Vector<RID> page_buffers;
 	// GodotNext: global_sdf_coarse_bound (#257). The bound of every level, and the seed and

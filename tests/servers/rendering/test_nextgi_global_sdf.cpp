@@ -559,3 +559,90 @@ TEST_CASE("[NextGI][GlobalSDF] Clipmap scroll retains resident brick slots") {
 	gpu.scroll_level(0, Vector3i(16, 0, 0));
 	CHECK_EQ(gpu.get_used_bricks(), 0u);
 }
+
+TEST_CASE("[NextGI][GlobalSDF] 3D brick atlas dimensions, slot mapping and bounds") {
+	// GodotNext: #315 Part A. Every brick pool capacity maps into a 3D R16F texture atlas whose
+	// dimensions stay within the 2048 texel 3D limit and assign disjoint 8^3 blocks per slot.
+	CHECK_EQ(NextGIGlobalSDFGPU::atlas_dimensions(1), Vector3i(8, 8, 8));
+	CHECK_EQ(NextGIGlobalSDFGPU::atlas_dimensions(3), Vector3i(24, 8, 8));
+	CHECK_EQ(NextGIGlobalSDFGPU::atlas_dimensions(32), Vector3i(256, 8, 8));
+	CHECK_EQ(NextGIGlobalSDFGPU::atlas_dimensions(33), Vector3i(256, 16, 8));
+	CHECK_EQ(NextGIGlobalSDFGPU::atlas_dimensions(1024), Vector3i(256, 256, 8));
+	CHECK_EQ(NextGIGlobalSDFGPU::atlas_dimensions(1025), Vector3i(256, 256, 16));
+	CHECK_EQ(NextGIGlobalSDFGPU::atlas_dimensions(NextGIGlobalSDFGPU::DEFAULT_POOL_BRICKS), Vector3i(256, 256, 128));
+	const Vector3i max_dims = NextGIGlobalSDFGPU::atlas_dimensions(NextGIGlobalSDFGPU::MAX_POOL_BRICKS);
+	CHECK(max_dims.x <= 2048);
+	CHECK(max_dims.y <= 2048);
+	CHECK(max_dims.z <= 2048);
+
+	// Slot origin layout matches the 32x32 bricks/slice bit-shift mapping in the shaders.
+	CHECK_EQ(NextGIGlobalSDFGPU::slot_atlas_origin(0), Vector3i(0, 0, 0));
+	CHECK_EQ(NextGIGlobalSDFGPU::slot_atlas_origin(31), Vector3i(248, 0, 0));
+	CHECK_EQ(NextGIGlobalSDFGPU::slot_atlas_origin(32), Vector3i(0, 8, 0));
+	CHECK_EQ(NextGIGlobalSDFGPU::slot_atlas_origin(1023), Vector3i(248, 248, 0));
+	CHECK_EQ(NextGIGlobalSDFGPU::slot_atlas_origin(1024), Vector3i(0, 0, 8));
+	CHECK_EQ(NextGIGlobalSDFGPU::slot_atlas_origin(NextGIGlobalSDFGPU::DEFAULT_POOL_BRICKS - 1), Vector3i(248, 248, 120));
+
+	// Bijection check across a multi-slice capacity (1026 bricks -> 2 Z slices): no two
+	// (slot, local) voxels collide and every texel stays in bounds.
+	const uint32_t cap = 1026;
+	const Vector3i dims = NextGIGlobalSDFGPU::atlas_dimensions(cap);
+	const uint32_t total_texels = uint32_t(dims.x * dims.y * dims.z);
+	LocalVector<uint8_t> seen;
+	seen.resize(total_texels);
+	memset(seen.ptr(), 0, total_texels);
+	uint32_t collisions = 0;
+	for (uint32_t slot = 0; slot < cap; slot++) {
+		const Vector3i origin = NextGIGlobalSDFGPU::slot_atlas_origin(slot);
+		REQUIRE(origin.x >= 0);
+		REQUIRE(origin.y >= 0);
+		REQUIRE(origin.z >= 0);
+		REQUIRE(origin.x + 8 <= dims.x);
+		REQUIRE(origin.y + 8 <= dims.y);
+		REQUIRE(origin.z + 8 <= dims.z);
+		for (int z = 0; z < 8; z++) {
+			for (int y = 0; y < 8; y++) {
+				for (int x = 0; x < 8; x++) {
+					const uint32_t texel = NextGIGlobalSDFGPU::atlas_texel_index(dims, slot, Vector3i(x, y, z));
+					REQUIRE(texel < total_texels);
+					if (seen[texel] != 0) {
+						collisions++;
+					}
+					seen[texel] = 1;
+				}
+			}
+		}
+	}
+	CHECK_EQ(collisions, 0u);
+
+	// CPU mirror upload/readback round-trip across brick Z-slice boundary (slot > 1024).
+	NextGIGlobalSDFGPU gpu(1026);
+	CHECK_EQ(gpu.get_atlas_dimensions(), Vector3i(256, 256, 16));
+	float voxels_a[NextGIGlobalSDF::BRICK_VOXELS];
+	float voxels_b[NextGIGlobalSDF::BRICK_VOXELS];
+	for (uint32_t i = 0; i < NextGIGlobalSDF::BRICK_VOXELS; i++) {
+		voxels_a[i] = float(i) * 0.01f - 2.0f;
+		voxels_b[i] = float(i) * 0.02f + 1.0f;
+	}
+	// Allocate 1025 bricks so slot 1025 (on Z slice 1) is populated too.
+	uint32_t placed = 0;
+	for (int z = 0; z < 16 && placed < 1025; z++) {
+		for (int y = 0; y < 16 && placed < 1025; y++) {
+			for (int x = 0; x < 16 && placed < 1025; x++) {
+				REQUIRE(gpu.upload_brick(0, Vector3i(x, y, z), (placed == 1024) ? voxels_b : voxels_a));
+				placed++;
+			}
+		}
+	}
+	CHECK_EQ(gpu.get_used_bricks(), 1025u);
+	// Brick (0, 0, 4) is placed #1024 (index 0 + 0*16 + 4*256 = 1024).
+	for (int z = 0; z < 8; z++) {
+		for (int y = 0; y < 8; y++) {
+			for (int x = 0; x < 8; x++) {
+				const uint32_t idx = uint32_t(x + y * 8 + z * 64);
+				CHECK(Math::is_equal_approx(gpu.get_voxel(0, Vector3i(0, 0, 0), Vector3i(x, y, z)), Math::half_to_float(Math::make_half_float(voxels_a[idx]))));
+				CHECK(Math::is_equal_approx(gpu.get_voxel(0, Vector3i(0, 0, 4), Vector3i(x, y, z)), Math::half_to_float(Math::make_half_float(voxels_b[idx]))));
+			}
+		}
+	}
+}

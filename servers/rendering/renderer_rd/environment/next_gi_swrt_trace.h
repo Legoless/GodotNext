@@ -182,6 +182,10 @@ public:
 	// GodotNext: global_sdf_stale_step (#264). A step marched at a level whose bit 8 + L is clear
 	// ends where a finer level whose bit is set takes the ray over.
 	static uint32_t coarse_level_mask(const NextGIGlobalSDFClipmaps &p_clipmaps, uint32_t p_levels, bool p_coarse_skip);
+	// GodotNext: #315 Part A. CPU twin of swrt_level_slab() in nextgi_sdf_trace_inc.glsl: returns
+	// Vector4(enter_lo, enter_hi, leave_lo, leave_hi) for a clipmap level's interior
+	// [level_origin + 2, level_origin + 126), or (1e30, 1e30, -1e30, -1e30) on miss.
+	static Vector4 ray_level_slab(const Vector3 &p_origin, const Vector3 &p_direction, const Vector3i &p_level_origin, float p_voxel_size, float p_t_start, float p_tmax);
 	// Cells of the ray grid for an internal size.
 	static Vector2i ray_grid(const Vector2i &p_internal_size, uint32_t p_cells_per_axis = DEFAULT_RAY_GRID);
 	// Cells of the detail froxel grid for an internal size.
