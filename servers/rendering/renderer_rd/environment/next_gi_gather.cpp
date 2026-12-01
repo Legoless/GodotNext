@@ -382,6 +382,7 @@ void NextGIGather::free_resources() {
 	specular_debug_variance = RID();
 	specular_debug_rejected = RID();
 	specular_final = RID();
+	specular_ring.reset();
 	front_hit_distance = RID();
 	blue_noise_texture = RID();
 	params_buffer = RID();
@@ -1085,6 +1086,8 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 				*texture = rd->texture_create(trace_format, RD::TextureView());
 				rd->texture_clear(*texture, Color(0, 0, 0, 0), 0, 1, 0, 1);
 			}
+			specular_final = RID();
+			specular_ring.reset();
 		}
 		// The hit distance is written per trace pixel too (plan §8: at trace resolution).
 		// GodotNext: nextgi_front_layer_hit (#276). Only the view's gather writes the view's
@@ -1796,10 +1799,11 @@ void NextGIGather::_denoise_specular() {
 	RenderingDevice *rd = RenderingDevice::get_singleton();
 
 	if (!rr_specular_filter_enabled || current_frame_rr_bypass) {
-		// DLSS-RR bypass hook (#206): raw specular goes straight to the upsample and the history
-		// is dropped so re-enabling starts fresh.
-		if (specular_history.is_valid()) {
-			rd->texture_clear(specular_history, Color(0, 0, 0, 0), 0, 1, 0, 1);
+		// DLSS-RR bypass hook (#206): raw specular goes straight to the upsample and the active
+		// history slot is cleared so re-enabling starts fresh (#314).
+		const RID active_history = specular_ring.current_history(specular_history, specular_denoised);
+		if (active_history.is_valid()) {
+			rd->texture_clear(active_history, Color(0, 0, 0, 0), 0, 1, 0, 1);
 			rd->texture_clear(specular_history_length, Color(0, 0, 0, 0), 0, 1, 0, 1);
 		}
 		NextGIDenoise::SpecularUpsampleParams upsample;
@@ -1814,14 +1818,17 @@ void NextGIGather::_denoise_specular() {
 		return;
 	}
 
+	// GodotNext: specular_history_rotation (#314). Rotate history/temporal/scratch instead of copying.
+	const NextGISpecularDenoiseRing::PassTargets targets = specular_ring.plan(specular_history, specular_denoised, specular_scratch);
+
 	NextGIDenoise::SpecularTemporalParams temporal;
 	temporal.raw = specular_raw;
-	temporal.history = specular_history;
+	temporal.history = targets.temporal_history;
 	temporal.depth = last_depth;
 	temporal.normal_roughness = last_normal_roughness;
 	temporal.velocity = last_velocity.is_valid() ? last_velocity : dummy_color;
 	temporal.hit_distance = last_specular_hit.is_valid() ? last_specular_hit : dummy_color;
-	temporal.output = specular_denoised;
+	temporal.output = targets.temporal_output;
 	temporal.history_length = specular_history_length;
 	temporal.trace_size = trace_size;
 	temporal.screen_size = screen_size;
@@ -1836,34 +1843,29 @@ void NextGIGather::_denoise_specular() {
 	temporal.debug_rejected = specular_debug_rejected;
 	denoise->process_specular_temporal(temporal);
 
-	const Vector3i extent(trace_size.width, trace_size.height, 1);
-	rd->texture_copy(specular_denoised, specular_history, Vector3(), Vector3(), extent, 0, 0, 0, 0);
-
-	RID source = specular_denoised;
-	RID destination = specular_scratch;
 	const int steps[3] = { 1, 2, 4 };
 	for (int i = 0; i < 3; i++) {
 		NextGIDenoise::SpecularSpatialParams spatial;
-		spatial.source = source;
+		spatial.source = targets.spatial_source[i];
 		spatial.depth = last_depth;
 		spatial.normal_roughness = last_normal_roughness;
-		spatial.output = destination;
+		spatial.output = targets.spatial_output[i];
 		spatial.trace_size = trace_size;
 		spatial.screen_size = screen_size;
 		spatial.step = steps[i];
 		denoise->process_specular_spatial(spatial);
-		SWAP(source, destination);
 	}
 
 	NextGIDenoise::SpecularUpsampleParams upsample;
-	upsample.raw = source;
+	upsample.raw = targets.upsample_source;
 	upsample.depth = last_depth;
 	upsample.normal_roughness = last_normal_roughness;
 	upsample.output = last_reflection_output;
 	upsample.trace_size = trace_size;
 	upsample.screen_size = screen_size;
 	denoise->process_specular_upsample(upsample);
-	specular_final = source;
+	specular_final = targets.upsample_source;
+	specular_ring.advance();
 }
 
 RID NextGIGather::get_specular_filter_debug_texture(int p_view) const {

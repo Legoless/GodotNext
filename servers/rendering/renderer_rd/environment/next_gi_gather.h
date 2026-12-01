@@ -87,6 +87,53 @@ _FORCE_INLINE_ RID nextgi_specular_hit_target(bool p_front_layer, const RID &p_f
 	return p_front_layer ? p_front_layer_target : p_view_target;
 }
 
+// GodotNext: specular_history_rotation (#314). Three RGBA16F trace textures hold the specular
+// denoiser's history and ping-pong scratch without a per-frame copy:
+//   temporal:  history (A) -> temporal_out (B)
+//   a-trous 1: temporal_out (B) -> scratch (C)
+//   a-trous 2: scratch (C) -> history (A)   (A is free once temporal has read it)
+//   a-trous 3: history (A) -> scratch (C)   (upsample reads scratch C)
+//   rotate:    swap A and B for the next frame so next temporal reads untouched B.
+struct NextGISpecularDenoiseRing {
+	struct PassTargets {
+		RID temporal_history;
+		RID temporal_output;
+		RID spatial_source[3];
+		RID spatial_output[3];
+		RID upsample_source;
+	};
+
+	uint32_t history_slot = 0;
+
+	void reset() {
+		history_slot = 0;
+	}
+
+	RID current_history(RID p_slot_a, RID p_slot_b) const {
+		return history_slot == 0u ? p_slot_a : p_slot_b;
+	}
+
+	PassTargets plan(RID p_slot_a, RID p_slot_b, RID p_scratch) const {
+		const RID a = history_slot == 0u ? p_slot_a : p_slot_b;
+		const RID b = history_slot == 0u ? p_slot_b : p_slot_a;
+		PassTargets t;
+		t.temporal_history = a;
+		t.temporal_output = b;
+		t.spatial_source[0] = b;
+		t.spatial_output[0] = p_scratch;
+		t.spatial_source[1] = p_scratch;
+		t.spatial_output[1] = a;
+		t.spatial_source[2] = a;
+		t.spatial_output[2] = p_scratch;
+		t.upsample_source = p_scratch;
+		return t;
+	}
+
+	void advance() {
+		history_slot ^= 1u;
+	}
+};
+
 // 8x8 workgroups, one thread per trace pixel.
 _FORCE_INLINE_ uint32_t nextgi_reflect_dispatch_groups(uint32_t p_trace_pixels) {
 	return MAX((p_trace_pixels + 7u) / 8u, 1u);
@@ -215,6 +262,7 @@ class NextGIGather {
 	RID specular_debug_variance;
 	RID specular_debug_rejected;
 	RID specular_final;
+	NextGISpecularDenoiseRing specular_ring;
 	RID last_reflection_output;
 	RID last_specular_hit;
 	Projection last_inv_view_proj;
@@ -340,7 +388,7 @@ public:
 	// target as allocated (0x0 for the view's gather and before the first front-layer trace).
 	Size2i get_front_hit_distance_size() const;
 	uint32_t get_shader_version_count() const;
-	RID get_specular_history() const { return specular_history; }
+	RID get_specular_history() const { return specular_ring.current_history(specular_history, specular_denoised); }
 	void integrate(RenderDataRD *p_render_data);
 	void fill_info(Dictionary &r_info) const;
 	// GodotNext: timing_attribution (#310). Async-readback detail ray counts (0 when detail profiling is off).

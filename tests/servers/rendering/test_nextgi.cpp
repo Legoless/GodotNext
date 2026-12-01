@@ -5971,4 +5971,45 @@ TEST_CASE("[NextGI] Probe mean reduction texture contract, variant defines, and 
 		CHECK_FALSE(integrate_body.contains("imageLoad(probe_image"));
 	}
 }
+
+TEST_CASE("[NextGI][Denoise] Specular denoise 3-texture ring rotates history without overwriting temporal output (#314)") {
+	using namespace RendererRD;
+	const RID tex_a = RID::from_uint64(101);
+	const RID tex_b = RID::from_uint64(202);
+	const RID tex_scratch = RID::from_uint64(303);
+
+	NextGISpecularDenoiseRing ring;
+	CHECK_EQ(ring.current_history(tex_a, tex_b), tex_a);
+
+	RID expected_history = tex_a;
+	for (int frame = 0; frame < 6; frame++) {
+		CHECK_EQ(ring.current_history(tex_a, tex_b), expected_history);
+		const NextGISpecularDenoiseRing::PassTargets t = ring.plan(tex_a, tex_b, tex_scratch);
+		CHECK_EQ(t.temporal_history, expected_history);
+		CHECK_NE(t.temporal_output, t.temporal_history);
+		CHECK_NE(t.temporal_output, tex_scratch);
+		CHECK_EQ(t.spatial_source[0], t.temporal_output);
+		CHECK_EQ(t.spatial_output[0], tex_scratch);
+		CHECK_EQ(t.spatial_source[1], tex_scratch);
+		CHECK_EQ(t.spatial_output[1], t.temporal_history);
+		CHECK_EQ(t.spatial_source[2], t.temporal_history);
+		CHECK_EQ(t.spatial_output[2], tex_scratch);
+		CHECK_EQ(t.upsample_source, tex_scratch);
+		for (int i = 0; i < 3; i++) {
+			// No pass aliases source and output, and no spatial pass clobbers the temporal output
+			// that becomes next frame's history.
+			CHECK_NE(t.spatial_source[i], t.spatial_output[i]);
+			CHECK_NE(t.spatial_output[i], t.temporal_output);
+		}
+		ring.advance();
+		expected_history = t.temporal_output;
+		CHECK_EQ(ring.current_history(tex_a, tex_b), expected_history);
+	}
+
+	// Simulate resize/recreate reset: active history returns to slot A.
+	ring.advance(); // Make sure we're on slot B before resetting.
+	CHECK_EQ(ring.current_history(tex_a, tex_b), tex_b);
+	ring.reset();
+	CHECK_EQ(ring.current_history(tex_a, tex_b), tex_a);
+}
 #endif // RD_ENABLED
