@@ -171,6 +171,8 @@ struct NextGeoVSMInputs {
 	uint32_t tessellation_debug_max_patches = 0u;
 	// GodotNext: nextgeo_voxels (#165). Experimental Nanite Voxels VSM depth-only splat.
 	bool voxels_enabled = false;
+	// GodotNext: vsm_page_management (#320). Per-chain map presence so chains with zero active lights skip cull/raster.
+	bool has_chain_maps[RendererRD::NEXTGEO_VSM_CHAIN_COUNT] = { true, true };
 	LocalVector<RendererRD::NextGeoVSMMapMeta> map_meta;
 	const uint32_t *raster_bin_table = nullptr;
 	uint32_t raster_bin_table_words = 0;
@@ -317,7 +319,7 @@ private:
 	bool _ensure_vsm_hiz(uint32_t p_pool_pages, uint32_t p_grid_width, uint64_t p_pool_reallocations);
 	void _dispatch_vsm_hiz_build(RID p_pool_texture, RID p_dirty_buffer, RID p_alloc_state_buffer, RID p_indirect_buffer, uint32_t p_table_maps, uint32_t p_pool_pages, uint32_t p_grid_width);
 	bool _ensure_vsm_bins(RenderingDevice *p_rd);
-	void _compact_vsm_bins();
+	void _compact_vsm_bins(uint32_t p_chain);
 	void _draw_vsm_bins(uint32_t p_chain, const NextGeoVSMInputs &p_inputs, bool p_chain_tess);
 	RID _vsm_bin_render_pipeline(RID p_shader, RD::FramebufferFormatID p_format);
 	void _free_vsm_resources();
@@ -531,25 +533,27 @@ private:
 	VsmRasterNextgeoMeshShaderRD vsm_hw_mesh_shader;
 	RID vsm_hw_mesh_version;
 	PipelineCacheRD vsm_hw_mesh_pipeline;
-	RID vsm_hw_count_buf; // Readonly copy of vsm_counters[chain].hw_clusters for VSM task stage.
+	RID vsm_hw_count_buf[RendererRD::NEXTGEO_VSM_CHAIN_COUNT]; // Readonly copy of vsm_counters[chain].hw_clusters for VSM task stage.
 	VsmRasterSwShaderRD vsm_sw_shader;
 	RID vsm_sw_version;
 	RID vsm_sw_pipeline;
 	RID vsm_hiz_build_pipeline;
 	RID vsm_mark_dynamic_pipeline;
 	RID vsm_empty_fb;
-	RID vsm_params_buffer;
+	// GodotNext: vsm_page_management (#320). Per-chain small params/indirect buffers initialized once
+	// before the chain loop so no CPU buffer updates/clears split the directional and local chains.
+	RID vsm_params_buffer[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
 	RID vsm_map_meta_buffer;
 	uint32_t vsm_map_meta_capacity = 0;
 	RID vsm_counters[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
 	RID vsm_counters_ring[3]; // 2 * sizeof(NextGeoVSMCounters) per ring slot for async telemetry.
 	uint32_t vsm_counters_ring_cursor = 0;
 	bool vsm_counters_ring_pending[3] = { false, false, false };
-	RID vsm_seed_args;
-	RID vsm_bvh_args[2]; // Ping-pong across BVH levels (zero render-graph dual-usage hazards).
-	RID vsm_group_args;
-	RID vsm_raster_args;
-	RID vsm_raster_counts;
+	RID vsm_seed_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
+	RID vsm_bvh_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT][2]; // Ping-pong across BVH levels (zero render-graph dual-usage hazards).
+	RID vsm_group_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
+	RID vsm_raster_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
+	RID vsm_raster_counts[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
 	RID vsm_nodes_a;
 	RID vsm_nodes_b;
 	RID vsm_groups;
@@ -563,10 +567,10 @@ private:
 	uint64_t vsm_hiz_pool_reallocations = UINT64_MAX;
 	// VSM programmable raster bins (Step 7, reuses raster_bin_compact_shader with dedicated VSM buffers).
 	bool vsm_bins_ready = false;
-	RID vsm_bin_state;
-	RID vsm_bin_args;
+	RID vsm_bin_state[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
+	RID vsm_bin_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
 	RID vsm_bin_draw_count;
-	RID vsm_bin_hw_counts; // [phase][bin - 1] indirect-count words (0 or 1) for VSM mesh tasks (#154).
+	RID vsm_bin_hw_counts[RendererRD::NEXTGEO_VSM_CHAIN_COUNT]; // [phase][bin - 1] indirect-count words (0 or 1) for VSM mesh tasks (#154).
 	RID vsm_bin_append;
 	RID vsm_bin_lists;
 	RID vsm_bin_table_buffer;
@@ -599,7 +603,7 @@ private:
 	RID vsm_tess_diced_patches;
 	RID vsm_tess_hw_patches;
 	RID vsm_tess_state[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
-	RID vsm_tess_hw_args;
+	RID vsm_tess_hw_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
 	RID vsm_tess_stats_ring[3];
 	uint32_t vsm_tess_stats_ring_cursor = 0;
 	bool vsm_tess_stats_ring_pending[3] = { false, false, false };
@@ -622,7 +626,7 @@ private:
 	RID vsm_voxel_version;
 	RID vsm_voxel_pipeline;
 	RID vsm_voxel_bricks;
-	RID vsm_voxel_args;
+	RID vsm_voxel_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
 
 	// GodotNext: nextgeo_dynamic_wind (#296). Lazily allocated ONLY when dynamic_wind == true && Force Based.
 	RendererRD::NextGeoDynamicWindFloorLogger dynamic_wind_floor_logger;

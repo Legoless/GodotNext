@@ -1429,12 +1429,18 @@ bool VirtualShadowMapStorage::_ensure_marking_shaders() {
 		return false;
 	}
 	const String defines = get_glsl_defines();
+	// GodotNext: vsm_page_management (#320). Coalesce duplicate pixel/froxel page requests per subgroup when supported.
+	RenderingDevice *rd = RD::get_singleton();
+	const bool use_subgroup_ballot = rd != nullptr &&
+			(rd->limit_get(RD::LIMIT_SUBGROUP_IN_SHADERS) & RD::SHADER_STAGE_COMPUTE_BIT) != 0 &&
+			(rd->limit_get(RD::LIMIT_SUBGROUP_OPERATIONS) & (RD::SUBGROUP_BASIC_BIT | RD::SUBGROUP_BALLOT_BIT)) == (RD::SUBGROUP_BASIC_BIT | RD::SUBGROUP_BALLOT_BIT);
+	const String mark_defines = use_subgroup_ballot ? (defines + "#define VSM_USE_SUBGROUP_BALLOT\n") : defines;
 	Vector<String> mark_modes;
 	mark_modes.push_back("\n#define MODE_PIXEL\n");
 	mark_modes.push_back("\n#define MODE_FROXEL\n");
 	mark_modes.push_back("\n#define MODE_BOX\n");
 	mark_modes.push_back("\n#define MODE_RESIDENT\n");
-	mark_shader.initialize(mark_modes, defines);
+	mark_shader.initialize(mark_modes, mark_defines);
 	mark_version = mark_shader.version_create();
 	Vector<String> allocate_modes;
 	allocate_modes.push_back("\n#define MODE_UPDATE\n");
@@ -2126,6 +2132,9 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 	};
 	{
 		RENDER_TIMESTAMP_DETAIL("VSM Page Marking: Allocate");
+		const uint32_t request_indirect_offset = INDIRECT_REQUESTS * uint32_t(sizeof(uint32_t));
+		// GodotNext: vsm_page_management (#320). Split compute lists at indirect_buffer storage-write
+		// vs indirect-read transitions so RenderingDeviceGraph inserts clean barriers without dual usage.
 		RD::ComputeListID list = rd->compute_list_begin();
 		bind(list, ALLOCATE_MODE_UPDATE);
 		rd->compute_list_dispatch_threads(list, page_count, 1, 1);
@@ -2135,14 +2144,19 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 		rd->compute_list_add_barrier(list);
 		bind(list, ALLOCATE_MODE_SCATTER);
 		rd->compute_list_dispatch_threads(list, page_count, 1, 1);
-		rd->compute_list_add_barrier(list);
-		// The always-resident requests, the other coarse requests, then the rest.
+		rd->compute_list_end();
+
+		// The always-resident requests, the other coarse requests, then the rest (dispatched indirectly
+		// over the actual request count written by MODE_SCAN).
+		list = rd->compute_list_begin();
 		const uint32_t dyn_scene_bit = p_input.has_dynamic_casters ? 0x80000000u : 0u;
 		for (uint32_t phase = 0; phase < 3; phase++) {
 			push.phase = phase | dyn_scene_bit;
 			bind(list, ALLOCATE_MODE_ASSIGN);
-			rd->compute_list_dispatch_threads(list, request_buffer_capacity, 1, 1);
-			rd->compute_list_add_barrier(list);
+			rd->compute_list_dispatch_indirect(list, indirect_buffer, request_indirect_offset);
+			if (phase < 2 || defer_budget > 0u) {
+				rd->compute_list_add_barrier(list);
+			}
 		}
 		push.phase = 0;
 		// GodotNext: vsm_caching (#212). Deferred static invalidation budget passes.
@@ -2151,14 +2165,18 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 			rd->compute_list_dispatch(list, 1, 1, 1);
 			rd->compute_list_add_barrier(list);
 			bind(list, ALLOCATE_MODE_DEFER_APPLY);
-			rd->compute_list_dispatch_threads(list, request_buffer_capacity, 1, 1);
-			rd->compute_list_add_barrier(list);
+			rd->compute_list_dispatch_indirect(list, indirect_buffer, request_indirect_offset);
 		}
+		rd->compute_list_end();
+
+		list = rd->compute_list_begin();
 		bind(list, ALLOCATE_MODE_MAPS);
 		rd->compute_list_dispatch(list, 1, 1, 1);
-		rd->compute_list_add_barrier(list);
+		rd->compute_list_end();
+
+		list = rd->compute_list_begin();
 		bind(list, ALLOCATE_MODE_EMIT);
-		rd->compute_list_dispatch_threads(list, request_buffer_capacity, 1, 1);
+		rd->compute_list_dispatch_indirect(list, indirect_buffer, request_indirect_offset);
 		rd->compute_list_end();
 	}
 	auto clear_pages = [&]() {
@@ -3010,7 +3028,7 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 		listed_dirty.insert(index);
 	}
 	const uint32_t dirty_missing = expected_dirty.size() - listed_dirty.size();
-	const uint32_t expected_args[INDIRECT_WORDS] = { dirty_directional, 1, 1, dirty_count - dirty_directional, 1, 1, dirty_count, 1, 1 };
+	const uint32_t expected_args[INDIRECT_WORDS] = { dirty_directional, 1, 1, dirty_count - dirty_directional, 1, 1, dirty_count, 1, 1, request_dispatch_groups(state_marked[STATE_REQUESTS], check.request_capacity), 1, 1 };
 	uint32_t args_wrong = 0;
 	for (uint32_t i = 0; i < INDIRECT_WORDS; i++) {
 		args_wrong += (i >= indirect.size() || indirect[i] != expected_args[i]) ? 1 : 0;

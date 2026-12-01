@@ -34,6 +34,11 @@
 
 #VERSION_DEFINES
 
+#if defined(VSM_USE_SUBGROUP_BALLOT) && (defined(MODE_PIXEL) || defined(MODE_FROXEL))
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#endif
+
 // GodotNext: vsm_page_marking (#219, plan §21.3 contract S3). The page marking pass: every page a
 // view will sample is flagged VSM_ENTRY_REQUESTED in the page table, and the first request of an
 // entry appends it to the request list that vsm_allocate_pages.glsl works through.
@@ -154,22 +159,26 @@ void vsm_sink(uint value) {
 
 // Flags an entry requested. The first request of an entry in this view appends it to the request
 // list and counts it for its map; when the list is full the request is dropped and its flags undone.
-void vsm_request(uint map, uint mip, uvec2 page, bool coarse) {
-	uint index = vsm_entry_index(map, mip, page);
-	uint flags = VSM_ENTRY_REQUESTED | (coarse ? VSM_ENTRY_COARSE : 0u);
-	uint previous = atomicOr(vsm_page_table.entries[index], flags);
+// GodotNext: vsm_page_management (#320). Checks the page table before issuing an atomicOr so
+// already-requested pages avoid global atomic contention; in MODE_PIXEL and MODE_FROXEL, coalesces
+// identical (index, flags) requests within a subgroup to one representative lane.
+void vsm_request_commit(uint map, uint index, uint flags, uint lane_count) {
+	uint entry = vsm_page_table.entries[index];
+	if ((entry & flags) != flags) {
+		entry = atomicOr(vsm_page_table.entries[index], flags);
+	}
 #ifdef MODE_PIXEL
 	// GodotNext: vsm_caching (#212). Count screen pixels covering already-allocated DIRTY_STATIC pages
 	// when deferred_invalidation_budget > 0 so allocation prioritizes highest screen coverage first.
-	if (view.data.misc.w > 0u && (previous & (VSM_ENTRY_ALLOCATED | VSM_ENTRY_DIRTY_STATIC)) == (VSM_ENTRY_ALLOCATED | VSM_ENTRY_DIRTY_STATIC)) {
-		uvec2 xy = vsm_entry_page(previous);
+	if (view.data.misc.w > 0u && (entry & (VSM_ENTRY_ALLOCATED | VSM_ENTRY_DIRTY_STATIC)) == (VSM_ENTRY_ALLOCATED | VSM_ENTRY_DIRTY_STATIC)) {
+		uvec2 xy = vsm_entry_page(entry);
 		uint p = xy.y * uint(view.data.bias.z) + xy.x;
 		if (p < uint(view.data.bias.w)) {
-			vsm_sink(atomicAdd(page_coverage.data[p], 1u));
+			vsm_sink(atomicAdd(page_coverage.data[p], lane_count));
 		}
 	}
 #endif
-	if ((previous & VSM_ENTRY_REQUESTED) != 0u) {
+	if ((entry & VSM_ENTRY_REQUESTED) != 0u) {
 		return;
 	}
 	uint slot = atomicAdd(state.data[VSM_STATE_REQUESTS], 1u);
@@ -184,6 +193,30 @@ void vsm_request(uint map, uint mip, uvec2 page, bool coarse) {
 		vsm_sink(atomicAnd(vsm_page_table.entries[index], ~(VSM_ENTRY_REQUESTED | VSM_ENTRY_COARSE)));
 		vsm_sink(atomicAdd(state.data[VSM_STATE_REQUESTS_DROPPED], 1u));
 	}
+}
+
+void vsm_request(uint map, uint mip, uvec2 page, bool coarse) {
+	uint index = vsm_entry_index(map, mip, page);
+	uint flags = VSM_ENTRY_REQUESTED | (coarse ? VSM_ENTRY_COARSE : 0u);
+#if defined(VSM_USE_SUBGROUP_BALLOT) && (defined(MODE_PIXEL) || defined(MODE_FROXEL))
+	uvec4 mask;
+	uint first_index;
+	uint first_flags;
+	while (true) {
+		first_index = subgroupBroadcastFirst(index);
+		first_flags = subgroupBroadcastFirst(flags);
+		bool match = (index == first_index && flags == first_flags);
+		mask = subgroupBallot(match);
+		if (match) {
+			break;
+		}
+	}
+	if (subgroupBallotExclusiveBitCount(mask) == 0u) {
+		vsm_request_commit(map, first_index, first_flags, subgroupBallotBitCount(mask));
+	}
+#else
+	vsm_request_commit(map, index, flags, 1u);
+#endif
 }
 
 uint vsm_overflow_bias(uint map) {

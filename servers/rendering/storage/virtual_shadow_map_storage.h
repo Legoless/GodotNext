@@ -436,12 +436,18 @@ public:
 		MAP_STATE_DIRTY_MAPS, // GodotNext: vsm_footprint_culling (#317). Compact list of maps with DIRTY_COUNT > 0 (directional first, then local).
 		MAP_STATE_REGIONS,
 	};
-	// The dirty list's indirect arguments (uints): dispatch (count, 1, 1) for the directional pages,
-	// the local pages and all pages, each one workgroup per page.
+	// The indirect dispatch arguments (uints): dispatch (count, 1, 1) for the directional dirty
+	// pages, the local dirty pages and all dirty pages (each one workgroup per page), plus
+	// (ceil(requests / 64), 1, 1) written by MODE_SCAN for request-list allocation passes (#320).
 	static constexpr uint32_t INDIRECT_DIRECTIONAL = 0;
 	static constexpr uint32_t INDIRECT_LOCAL = 3;
 	static constexpr uint32_t INDIRECT_ALL = 6;
-	static constexpr uint32_t INDIRECT_WORDS = 9;
+	static constexpr uint32_t INDIRECT_REQUESTS = 9;
+	static constexpr uint32_t INDIRECT_WORDS = 12;
+	static constexpr uint32_t request_dispatch_groups(uint32_t p_requests, uint32_t p_request_capacity) {
+		const uint32_t clamped = p_requests < p_request_capacity ? p_requests : p_request_capacity;
+		return (clamped + 63u) / 64u;
+	}
 
 	// Request keys of the CPU models: the entry index, plus bit 32 for a coarse request.
 	static constexpr uint64_t REQUEST_COARSE = uint64_t(1) << 32;

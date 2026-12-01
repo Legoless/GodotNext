@@ -395,6 +395,7 @@ String RendererVirtualShadowMapStorage::get_glsl_defines() {
 	defines += "#define VSM_INDIRECT_DIRECTIONAL " + itos(INDIRECT_DIRECTIONAL) + "u\n";
 	defines += "#define VSM_INDIRECT_LOCAL " + itos(INDIRECT_LOCAL) + "u\n";
 	defines += "#define VSM_INDIRECT_ALL " + itos(INDIRECT_ALL) + "u\n";
+	defines += "#define VSM_INDIRECT_REQUESTS " + itos(INDIRECT_REQUESTS) + "u\n";
 	// GodotNext: vsm_projection (#222).
 	defines += "#define VSM_LIGHT_FLAGS_SAMPLE " + itos(LIGHT_FLAGS_SAMPLE) + "u\n";
 	// GodotNext: vsm_local_lights (#216).

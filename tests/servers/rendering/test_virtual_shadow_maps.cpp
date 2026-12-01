@@ -172,6 +172,8 @@ TEST_CASE("[VSM] Marking and allocation constants and their GLSL defines") {
 	CHECK(defines.contains("#define VSM_STATE_TOTAL_OVERFLOW 32u"));
 	CHECK(defines.contains("#define VSM_MAP_STATE_BIAS 4u"));
 	CHECK(defines.contains("#define VSM_INDIRECT_ALL 6u"));
+	CHECK(defines.contains("#define VSM_INDIRECT_REQUESTS 9u"));
+	CHECK(VSM::INDIRECT_WORDS == 12u);
 	CHECK(defines.contains("#define VSM_STATE_BIAS_FRAME " + itos(VSM::STATE_BIAS_FRAME) + "u"));
 	CHECK(defines.contains("#define VSM_STATE_TOTAL_RESIDENT_OVERFLOW " + itos(VSM::STATE_TOTAL_RESIDENT_OVERFLOW) + "u"));
 	CHECK(defines.contains("#define VSM_OVERFLOW_BIAS_RAISED 65536u"));
@@ -6465,4 +6467,171 @@ TEST_CASE("[VSM] Non-Nanite sub-record batching prefix sums and binary search lo
 		CHECK_FALSE(VSM::resolve_sub_batch_thread(begins.ptr() + batch.first_record, ends.ptr() + batch.first_record, batch.record_count, batch.total_instances, batch.total_instances, local_rec, sub));
 		CHECK_FALSE(VSM::resolve_sub_batch_thread(begins.ptr() + batch.first_record, ends.ptr() + batch.first_record, batch.record_count, batch.total_instances, batch.total_instances + 64u, local_rec, sub));
 	}
+}
+
+// GodotNext: vsm_page_management (#320). Indirect request dispatch sizing, marking load-check /
+// subgroup deduplication equivalence, and empty-chain adaptive slice preservation.
+TEST_CASE("[VSM] Page management (#320): indirect request grids, marking deduplication, and empty-chain skip") {
+	// 1. Indirect request dispatch group count clamps to capacity and rounds up by 64.
+	CHECK(VSM::request_dispatch_groups(0u, 65536u) == 0u);
+	CHECK(VSM::request_dispatch_groups(1u, 65536u) == 1u);
+	CHECK(VSM::request_dispatch_groups(63u, 65536u) == 1u);
+	CHECK(VSM::request_dispatch_groups(64u, 65536u) == 1u);
+	CHECK(VSM::request_dispatch_groups(65u, 65536u) == 2u);
+	CHECK(VSM::request_dispatch_groups(65535u, 65536u) == 1024u);
+	CHECK(VSM::request_dispatch_groups(65536u, 65536u) == 1024u);
+	CHECK(VSM::request_dispatch_groups(200000u, 65536u) == 1024u);
+	CHECK(VSM::request_dispatch_groups(128u, 0u) == 0u);
+
+	// 2. Marking deduplication model: compare direct per-lane atomicOr against subgroup-coalesced
+	// load-before-atomicOr across fine, coarse upgrade, deferred coverage, and request-list overflow.
+	struct LaneReq {
+		uint32_t map = 0u;
+		uint32_t index = 0u;
+		bool coarse = false;
+	};
+	struct MarkState {
+		LocalVector<uint32_t> table;
+		LocalVector<uint32_t> requests;
+		LocalVector<uint32_t> map_requests;
+		LocalVector<uint32_t> page_coverage;
+		uint32_t request_count = 0u;
+		uint32_t dropped = 0u;
+		uint32_t atomic_ors = 0u;
+	};
+	const uint32_t num_maps = 2u;
+	const uint32_t table_size = num_maps * VSM::ENTRIES_PER_MAP;
+	const uint32_t pool_pages = 16u;
+	const uint32_t grid_width = 4u;
+	const uint32_t req_capacity = 4u; // Small capacity to exercise request-list overflow undo.
+
+	auto make_initial_state = [&]() {
+		MarkState s;
+		s.table.resize(table_size);
+		memset(s.table.ptr(), 0, table_size * sizeof(uint32_t));
+		// Pre-allocate index 10 on physical page (2, 1) = p=6 with DIRTY_STATIC for coverage test.
+		s.table[10] = VSM::entry_pack(2u, 1u, VSM::ENTRY_ALLOCATED | VSM::ENTRY_DIRTY_STATIC);
+		// Pre-allocate index 20 on physical page (1, 0) = p=1 clean (no DIRTY_STATIC).
+		s.table[20] = VSM::entry_pack(1u, 0u, VSM::ENTRY_ALLOCATED);
+		s.map_requests.resize(num_maps);
+		memset(s.map_requests.ptr(), 0, num_maps * sizeof(uint32_t));
+		s.page_coverage.resize(pool_pages);
+		memset(s.page_coverage.ptr(), 0, pool_pages * sizeof(uint32_t));
+		return s;
+	};
+
+	auto commit = [&](MarkState &r_s, uint32_t p_map, uint32_t p_index, uint32_t p_flags, uint32_t p_lanes, bool p_load_check) {
+		uint32_t entry = r_s.table[p_index];
+		if (!p_load_check || (entry & p_flags) != p_flags) {
+			r_s.table[p_index] = entry | p_flags;
+			r_s.atomic_ors++;
+		}
+		if ((entry & (VSM::ENTRY_ALLOCATED | VSM::ENTRY_DIRTY_STATIC)) == (VSM::ENTRY_ALLOCATED | VSM::ENTRY_DIRTY_STATIC)) {
+			const uint32_t p = VSM::entry_page_y(entry) * grid_width + VSM::entry_page_x(entry);
+			if (p < pool_pages) {
+				r_s.page_coverage[p] += p_lanes;
+			}
+		}
+		if ((entry & VSM::ENTRY_REQUESTED) != 0u) {
+			return;
+		}
+		const uint32_t slot = r_s.request_count++;
+		if (slot < req_capacity) {
+			r_s.requests.push_back(p_index);
+			r_s.map_requests[p_map]++;
+		} else {
+			r_s.table[p_index] &= ~(VSM::ENTRY_REQUESTED | VSM::ENTRY_COARSE);
+			r_s.dropped++;
+		}
+	};
+
+	// Subgroup 0 (32 lanes): 20 lanes hit index 10 (fine), 4 lanes hit index 10 (coarse upgrade),
+	// 8 lanes hit index 20 (fine). Subgroup 1: fills capacity and triggers overflow on index 99.
+	LocalVector<LaneReq> wave0;
+	for (uint32_t i = 0; i < 20; i++) {
+		wave0.push_back({ 0u, 10u, false });
+	}
+	for (uint32_t i = 0; i < 4; i++) {
+		wave0.push_back({ 0u, 10u, true });
+	}
+	for (uint32_t i = 0; i < 8; i++) {
+		wave0.push_back({ 0u, 20u, false });
+	}
+	LocalVector<LaneReq> wave1;
+	for (uint32_t i = 0; i < 16; i++) {
+		wave1.push_back({ 1u, VSM::ENTRIES_PER_MAP + 5u, false });
+	}
+	for (uint32_t i = 0; i < 8; i++) {
+		wave1.push_back({ 1u, VSM::ENTRIES_PER_MAP + 6u, true });
+	}
+	for (uint32_t i = 0; i < 8; i++) {
+		wave1.push_back({ 1u, VSM::ENTRIES_PER_MAP + 99u, false }); // 5th unique request -> overflows req_capacity=4.
+	}
+
+	MarkState ref = make_initial_state();
+	MarkState opt = make_initial_state();
+
+	auto run_direct = [&](const LocalVector<LaneReq> &p_wave) {
+		for (const LaneReq &r : p_wave) {
+			const uint32_t flags = VSM::ENTRY_REQUESTED | (r.coarse ? VSM::ENTRY_COARSE : 0u);
+			commit(ref, r.map, r.index, flags, 1u, false);
+		}
+	};
+	auto run_subgroup = [&](const LocalVector<LaneReq> &p_wave) {
+		uint32_t active = (p_wave.size() >= 32u) ? 0xFFFFFFFFu : ((1u << p_wave.size()) - 1u);
+		while (active != 0u) {
+			uint32_t first = 0u;
+			while (((active >> first) & 1u) == 0u) {
+				first++;
+			}
+			const uint32_t first_idx = p_wave[first].index;
+			const uint32_t first_flags = VSM::ENTRY_REQUESTED | (p_wave[first].coarse ? VSM::ENTRY_COARSE : 0u);
+			uint32_t match_mask = 0u;
+			uint32_t count = 0u;
+			for (uint32_t lane = first; lane < p_wave.size(); lane++) {
+				if (((active >> lane) & 1u) == 0u) {
+					continue;
+				}
+				const uint32_t lf = VSM::ENTRY_REQUESTED | (p_wave[lane].coarse ? VSM::ENTRY_COARSE : 0u);
+				if (p_wave[lane].index == first_idx && lf == first_flags) {
+					match_mask |= (1u << lane);
+					count++;
+				}
+			}
+			active &= ~match_mask;
+			commit(opt, p_wave[first].map, first_idx, first_flags, count, true);
+		}
+	};
+
+	// Run wave0 twice (second pass tests already-requested fast path with zero page-table atomics) then wave1.
+	run_direct(wave0);
+	run_direct(wave0);
+	run_direct(wave1);
+	run_subgroup(wave0);
+	const uint32_t opt_ors_after_first = opt.atomic_ors;
+	run_subgroup(wave0);
+	CHECK(opt.atomic_ors == opt_ors_after_first); // Second pass over already-requested pages issues 0 atomicOrs.
+	run_subgroup(wave1);
+
+	CHECK(opt.atomic_ors < ref.atomic_ors / 10u);
+	CHECK(opt.requests.size() == ref.requests.size());
+	CHECK(opt.requests.size() == req_capacity);
+	CHECK(opt.dropped > 0u);
+	CHECK(opt.map_requests[0] == ref.map_requests[0]);
+	CHECK(opt.map_requests[1] == ref.map_requests[1]);
+	CHECK(opt.page_coverage[6] == 48u); // 24 lanes x 2 passes on dirty static page p=6.
+	CHECK(opt.page_coverage[6] == ref.page_coverage[6]);
+	CHECK(opt.page_coverage[1] == 0u);
+	// Coarse upgrade took effect on index 10; overflowed index 99 had its flags undone.
+	CHECK((opt.table[10] & (VSM::ENTRY_REQUESTED | VSM::ENTRY_COARSE)) == (VSM::ENTRY_REQUESTED | VSM::ENTRY_COARSE));
+	CHECK((opt.table[VSM::ENTRIES_PER_MAP + 99u] & (VSM::ENTRY_REQUESTED | VSM::ENTRY_COARSE)) == 0u);
+	for (uint32_t i = 0; i < table_size; i++) {
+		CHECK(opt.table[i] == ref.table[i]);
+	}
+
+	// 3. Empty-chain skip: running VSM_SETUP on a skipped chain (0 dirty pages, 0 overflow)
+	// ramps adaptive dirty_page_slice identically to an active empty chain.
+	CHECK(RendererRD::nextgeo_vsm_next_dirty_page_slice(0u, 0u, 0u) == RendererRD::NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
+	CHECK(RendererRD::nextgeo_vsm_next_dirty_page_slice(64u, 0u, 0u) == 128u);
+	CHECK(RendererRD::nextgeo_vsm_next_dirty_page_slice(2048u, 0u, 0u) == RendererRD::NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
 }

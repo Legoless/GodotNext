@@ -112,9 +112,10 @@ layout(set = 0, binding = 7, std430) restrict buffer VSMDirty {
 }
 dirty;
 
-#ifdef MODE_MAPS
-// Only MODE_MAPS binds the indirect arguments: MODE_CLEAR reads them as its dispatch arguments, and a
-// storage binding in the same pass would make the render graph track the wrong usage.
+#if defined(MODE_SCAN) || defined(MODE_MAPS)
+// Only MODE_SCAN and MODE_MAPS bind the indirect arguments: MODE_ASSIGN, MODE_DEFER_APPLY,
+// MODE_EMIT and MODE_CLEAR read them as dispatch arguments, and a storage binding in the same
+// compute list would make the render graph track the wrong usage.
 layout(set = 0, binding = 8, std430) restrict writeonly buffer VSMIndirect {
 	uint data[];
 }
@@ -257,6 +258,11 @@ void main() {
 		running += state.data[VSM_STATE_BUCKETS + b];
 	}
 	state.data[VSM_STATE_AVAILABLE] = running;
+	// GodotNext: vsm_page_management (#320). Dispatch request-list passes indirectly over the
+	// actual request count instead of the worst-case request-buffer capacity.
+	indirect.data[VSM_INDIRECT_REQUESTS] = (vsm_request_count() + 63u) / 64u;
+	indirect.data[VSM_INDIRECT_REQUESTS + 1u] = 1u;
+	indirect.data[VSM_INDIRECT_REQUESTS + 2u] = 1u;
 }
 
 #endif

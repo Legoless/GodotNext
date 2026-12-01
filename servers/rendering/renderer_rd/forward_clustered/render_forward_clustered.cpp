@@ -5921,6 +5921,8 @@ void RenderForwardClustered::_vsm_raster_nanite(RenderDataRD *p_render_data) {
 	// one local chain cull every active VSM light cleanly without per-light CPU loops.
 	inputs.map_meta.resize(table_maps);
 	uint32_t active_lights = 0;
+	uint32_t directional_maps = 0;
+	uint32_t local_maps = 0;
 	if (p_render_data->lights != nullptr) {
 		for (uint32_t i = 0; i < p_render_data->lights->size(); i++) {
 			const RID light_instance = (*p_render_data->lights)[i];
@@ -5931,7 +5933,8 @@ void RenderForwardClustered::_vsm_raster_nanite(RenderDataRD *p_render_data) {
 			if (base_light.is_null() || !light_storage->light_has_shadow(base_light)) {
 				continue;
 			}
-			if (light_storage->light_get_type(base_light) == RSE::LIGHT_DIRECTIONAL && light_storage->light_directional_get_sky_mode(base_light) == RSE::LIGHT_DIRECTIONAL_SKY_MODE_SKY_ONLY) {
+			const RSE::LightType light_type = light_storage->light_get_type(base_light);
+			if (light_type == RSE::LIGHT_DIRECTIONAL && light_storage->light_directional_get_sky_mode(base_light) == RSE::LIGHT_DIRECTIONAL_SKY_MODE_SKY_ONLY) {
 				continue;
 			}
 			const RendererVirtualShadowMapStorage::MapRange *range = vsm->map_get(light_instance);
@@ -5942,6 +5945,12 @@ void RenderForwardClustered::_vsm_raster_nanite(RenderDataRD *p_render_data) {
 			const uint32_t caster_mask = light_storage->light_get_shadow_caster_mask(base_light);
 			const uint32_t mflags = RendererRD::NEXTGEO_VSM_MAP_META_ACTIVE | (light_storage->light_get_reverse_cull_face_mode(base_light) ? RendererRD::NEXTGEO_VSM_MAP_META_REVERSE_CULL : 0u);
 			const uint32_t end_map = MIN(range->first + range->count, table_maps);
+			const uint32_t active_map_count = end_map > range->first ? (end_map - range->first) : 0u;
+			if (light_type == RSE::LIGHT_DIRECTIONAL) {
+				directional_maps += active_map_count;
+			} else {
+				local_maps += active_map_count;
+			}
 			for (uint32_t m = range->first; m < end_map; m++) {
 				inputs.map_meta[m].cull_mask = caster_mask;
 				inputs.map_meta[m].flags = mflags;
@@ -5952,6 +5961,8 @@ void RenderForwardClustered::_vsm_raster_nanite(RenderDataRD *p_render_data) {
 		sync_hiz_without_nanite();
 		return;
 	}
+	inputs.has_chain_maps[RendererRD::NEXTGEO_VSM_CHAIN_DIRECTIONAL] = directional_maps > 0u;
+	inputs.has_chain_maps[RendererRD::NEXTGEO_VSM_CHAIN_LOCAL] = local_maps > 0u;
 
 	// GodotNext: nextgeo_mesh_raster (#154, plan §21.4 contract N9). Select mesh vs VS HW path for VSM.
 	const RendererRD::NextGeoHWRasterPath vsm_hw_setting = RendererRD::nextgeo_hw_raster_path_from_variant(GLOBAL_GET("rendering/nextgeo/hw_raster_path"));
