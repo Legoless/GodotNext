@@ -947,11 +947,20 @@ TEST_CASE("[ShaderContainer][D3D12] D3D12 containers: format version, shader mod
 	if (int64_atomics_supported) {
 		CHECK(non_uniform_resource_indices);
 	}
-	const uint32_t format_version = int64_atomics_supported
-			? RenderingShaderContainerD3D12::FORMAT_VERSION_INT64_ATOMICS
-			: (non_uniform_resource_indices
-							? RenderingShaderContainerD3D12::FORMAT_VERSION_NON_UNIFORM_RESOURCE_INDEX
-							: (atomics_without_readnone ? RenderingShaderContainerD3D12::FORMAT_VERSION_ATOMICS_WITHOUT_READNONE : RenderingShaderContainerD3D12::FORMAT_VERSION));
+	// GodotNext: dxil_uav_lib (#309). 8 when the library also emits scalar non-array UAV handles (25.3.1-gn6 or later).
+	CHECK(RenderingShaderContainerD3D12::FORMAT_VERSION_SCALAR_UAV_LIB_HANDLES == 8);
+	const bool scalar_uav_lib_handles = RenderingShaderContainerD3D12::uses_scalar_uav_lib_handles();
+	CHECK(scalar_uav_lib_handles == mesa_label_is_at_least(RenderingShaderContainerD3D12::get_mesa_label(), 6));
+	if (scalar_uav_lib_handles) {
+		CHECK(int64_atomics_supported);
+	}
+	const uint32_t format_version = scalar_uav_lib_handles
+			? RenderingShaderContainerD3D12::FORMAT_VERSION_SCALAR_UAV_LIB_HANDLES
+			: (int64_atomics_supported
+							? RenderingShaderContainerD3D12::FORMAT_VERSION_INT64_ATOMICS
+							: (non_uniform_resource_indices
+											? RenderingShaderContainerD3D12::FORMAT_VERSION_NON_UNIFORM_RESOURCE_INDEX
+											: (atomics_without_readnone ? RenderingShaderContainerD3D12::FORMAT_VERSION_ATOMICS_WITHOUT_READNONE : RenderingShaderContainerD3D12::FORMAT_VERSION)));
 	CHECK(RenderingShaderContainerD3D12::get_library_format_version() == format_version);
 
 	HMODULE lib_d3d12 = LoadLibraryW(L"d3d12.dll");
@@ -996,7 +1005,7 @@ TEST_CASE("[ShaderContainer][D3D12] D3D12 containers: format version, shader mod
 		CHECK_FALSE(Object::cast_to<RenderingShaderContainerD3D12>(loaded.ptr())->get_shader_reflection_d3d12().has_raytracing_stage_data);
 	}
 	// A container another kind of library wrote is not current, so shader caches rebuild it.
-	const uint32_t library_format_versions[] = { 4, 5, 6, 7 };
+	const uint32_t library_format_versions[] = { 4, 5, 6, 7, 8 };
 	for (const uint32_t other_format_version : library_format_versions) {
 		if (other_format_version == format_version) {
 			continue;

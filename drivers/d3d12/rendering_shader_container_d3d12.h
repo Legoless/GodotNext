@@ -108,6 +108,10 @@ public:
 	// GodotNext: rd_atomics64 (#175). The layout of FORMAT_VERSION, with DXIL from a Mesa NIR library that also
 	// emits Shader Model 6.6 64-bit integer atomics (25.3.1-gn5 or later, see is_int64_atomics_supported()).
 	static constexpr uint32_t FORMAT_VERSION_INT64_ATOMICS = 7;
+	// GodotNext: dxil_uav_lib (#309). The layout of FORMAT_VERSION, with DXIL from a Mesa NIR library that also
+	// emits single-element UAV globals as scalar resource types rather than [1 x T] (25.3.1-gn6 or later, see
+	// uses_scalar_uav_lib_handles()).
+	static constexpr uint32_t FORMAT_VERSION_SCALAR_UAV_LIB_HANDLES = 8;
 	static constexpr uint32_t RAYTRACING_STAGE_DATA_FORMAT_VERSION = 4;
 	// GodotNext: d3d12_rt_pipelines (#121). A hit group's shader record (shaderRecordEXT) is the constant buffer at
 	// register SHADER_RECORD_REGISTER in ROOT_CONSTANT_SPACE, filled by the root constants of a local root signature
@@ -317,6 +321,9 @@ public:
 	// GodotNext: rd_atomics64 (#175). Whether the linked library emits Shader Model 6.6 64-bit integer atomics and
 	// r64ui storage-image access (the GodotNext Mesa NIR library 25.3.1-gn5 or later).
 	static bool is_int64_atomics_supported();
+	// GodotNext: dxil_uav_lib (#309). Whether the linked library declares non-array UAV globals as scalar resource
+	// types so DXIL 1.8 validates TypedUAVLoadAdditionalFormats in ray-tracing libraries (25.3.1-gn6 or later).
+	static bool uses_scalar_uav_lib_handles();
 
 	// GodotNext: dxil_toolchain (#123). The debug-only DXIL validator (GODOT_D3D12_DXIL_VALIDATE=1 in a build with
 	// DEBUG_ENABLED). requested: the variable is set. active: dxil.dll is loaded; asking loads it when it was

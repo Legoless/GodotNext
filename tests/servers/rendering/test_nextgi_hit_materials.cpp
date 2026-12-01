@@ -44,6 +44,7 @@ TEST_FORCE_LINK(test_nextgi_hit_materials)
 #include "servers/rendering/renderer_rd/environment/next_gi_hit_materials.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_rt_scene.h"
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_hit_material.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/path_tracer_hit.glsl.gen.h"
 #include "servers/rendering/rendering_server_enums.h"
 #include "servers/rendering/rendering_shader_container.h"
 #include "servers/rendering/shader_compiler.h"
@@ -1441,6 +1442,64 @@ void fragment() {
 	}
 #ifdef D3D12_ENABLED
 	FreeLibrary(lib_d3d12);
+#endif
+#endif // MODULE_GLSLANG_ENABLED
+}
+
+TEST_CASE("[NextGIHit] Path tracer raygen compiles cleanly for Vulkan and Direct3D 12 (#309)") {
+#ifdef MODULE_GLSLANG_ENABLED
+	PathTracerHitShaderRD shader_rd;
+	Vector<ShaderRD::VariantDefine> variants;
+	variants.push_back(ShaderRD::VariantDefine(0, "", false));
+	shader_rd.initialize(variants);
+	const RID version = shader_rd.version_create(false);
+	REQUIRE(version.is_valid());
+	const Vector<String> stage_sources = shader_rd.version_build_variant_stage_sources(version, 0);
+	shader_rd.version_free(version);
+	REQUIRE_EQ(stage_sources.size(), int(RD::SHADER_STAGE_MAX));
+	REQUIRE_FALSE(stage_sources[RD::SHADER_STAGE_RAYGEN].is_empty());
+
+#ifdef VULKAN_ENABLED
+	{
+		RenderingShaderContainerFormatVulkan vk_format;
+		const Vector<RenderingDeviceCommons::ShaderStageSPIRVData> spirv = _hit_spirv(vk_format, stage_sources);
+		REQUIRE_EQ(spirv.size(), 1);
+		Ref<RenderingShaderContainer> container = vk_format.create_container();
+		CHECK(container->set_code_from_spirv("PathTracerHitShaderRDVulkan", spirv));
+	}
+#endif
+#ifdef D3D12_ENABLED
+	{
+		HMODULE lib_d3d12 = LoadLibraryW(L"D3D12.dll");
+		REQUIRE(lib_d3d12 != nullptr);
+		RenderingShaderContainerFormatD3D12 d3d12_format;
+		d3d12_format.set_lib_d3d12(lib_d3d12);
+		const Vector<RenderingDeviceCommons::ShaderStageSPIRVData> spirv = _hit_spirv(d3d12_format, stage_sources);
+		REQUIRE_EQ(spirv.size(), 1);
+#ifdef DEBUG_ENABLED
+		const RenderingShaderContainerD3D12::DXILValidationStats before = RenderingShaderContainerD3D12::get_dxil_validation_stats();
+#endif
+		Ref<RenderingShaderContainer> container = d3d12_format.create_container();
+		CHECK(container->set_code_from_spirv("PathTracerHitShaderRD:0", spirv));
+#ifdef DEBUG_ENABLED
+		const RenderingShaderContainerD3D12::DXILValidationStats after = RenderingShaderContainerD3D12::get_dxil_validation_stats();
+		if (after.requested && after.active) {
+			CHECK_EQ(after.failed, before.failed);
+		}
+		if (RenderingShaderContainerD3D12::uses_scalar_uav_lib_handles() && container->shaders.size() == 1) {
+			const RenderingShaderContainer::Shader &sh = container->shaders[0];
+			Vector<uint8_t> code;
+			code.resize(sh.code_decompressed_size);
+			container->decompress_code(sh.code_compressed_bytes.ptr(), sh.code_compressed_bytes.size(), sh.code_compression_flags, code.ptrw(), code.size());
+			String dis_err;
+			const String disasm = RenderingShaderContainerD3D12::disassemble_dxil(code, &dis_err);
+			if (!disasm.is_empty()) {
+				CHECK_FALSE(disasm.contains("[1 x %\"class.RWTexture2D<vector<float, 4> >\"]"));
+			}
+		}
+#endif
+		FreeLibrary(lib_d3d12);
+	}
 #endif
 #endif // MODULE_GLSLANG_ENABLED
 }

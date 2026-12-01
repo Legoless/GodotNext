@@ -1732,8 +1732,11 @@ bool RenderingShaderContainerD3D12::marks_non_uniform_resource_indices() {
 #endif
 }
 
-// GodotNext: dxil_nonuniform (#293), rd_atomics64 (#175).
+// GodotNext: dxil_nonuniform (#293), rd_atomics64 (#175), dxil_uav_lib (#309).
 uint32_t RenderingShaderContainerD3D12::get_library_format_version() {
+	if (uses_scalar_uav_lib_handles()) {
+		return FORMAT_VERSION_SCALAR_UAV_LIB_HANDLES;
+	}
 	if (is_int64_atomics_supported()) {
 		return FORMAT_VERSION_INT64_ATOMICS;
 	}
@@ -1755,6 +1758,15 @@ bool RenderingShaderContainerD3D12::is_mesh_shading_supported() {
 // GodotNext: rd_atomics64 (#175). drivers/d3d12/SCsub defines NIR_INT64_ATOMICS_ENABLED for 25.3.1-gn5 and later.
 bool RenderingShaderContainerD3D12::is_int64_atomics_supported() {
 #ifdef NIR_INT64_ATOMICS_ENABLED
+	return true;
+#else
+	return false;
+#endif
+}
+
+// GodotNext: dxil_uav_lib (#309). drivers/d3d12/SCsub defines NIR_SCALAR_UAV_LIB_HANDLES for 25.3.1-gn6 and later.
+bool RenderingShaderContainerD3D12::uses_scalar_uav_lib_handles() {
+#ifdef NIR_SCALAR_UAV_LIB_HANDLES
 	return true;
 #else
 	return false;
