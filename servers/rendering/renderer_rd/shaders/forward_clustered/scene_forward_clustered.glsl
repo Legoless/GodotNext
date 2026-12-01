@@ -1620,29 +1620,33 @@ vec3 _ng_double_add_vec3(vec3 base_a, vec3 prec_a, vec3 base_b, vec3 prec_b, out
 #undef inv_projection_matrix
 #undef global_time
 
-void _ng_resolve_vertex_corner(
-		in vec3 vertex_input,
-		in vec3 normal_input,
-		in vec3 tangent_input,
-		in vec3 binormal_input,
+// GodotNext: nextgeo_resolve (#323). Per-pixel matrix setup hoisted out of the 3-corner loop
+// (built once for current frame, once for previous frame when velocity is written).
+struct _NgResolveVertexMatrices {
+	mat4 inv_view_matrix;
+	mat4 model_matrix;
+	mat3 model_normal_matrix;
+	mat4 read_view_matrix;
+	mat4 modelview;
+	mat3 modelview_normal;
+};
+
+_NgResolveVertexMatrices _ng_resolve_vertex_setup(
 		in uint instance_index,
 		in SceneData scene_data,
-		in mat3x4 in_model_matrix,
+		in mat3x4 in_model_matrix
 #ifdef USE_DOUBLE_PRECISION
-		in vec3 model_precision,
+		,
+		in vec3 model_precision
 #endif
-		out vec4 r_clip_pos) {
-	vec4 instance_custom = _ng_instance_custom;
-#if defined(COLOR_USED)
-	color_interp = color_attrib * _ng_instance_color;
-#endif
-
-	mat4 inv_view_matrix = transpose(mat4(scene_data.inv_view_matrix[0],
+) {
+	_NgResolveVertexMatrices m;
+	m.inv_view_matrix = transpose(mat4(scene_data.inv_view_matrix[0],
 			scene_data.inv_view_matrix[1],
 			scene_data.inv_view_matrix[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
 
-	mat4 model_matrix = transpose(mat4(in_model_matrix[0],
+	m.model_matrix = transpose(mat4(in_model_matrix[0],
 			in_model_matrix[1],
 			in_model_matrix[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
@@ -1651,13 +1655,47 @@ void _ng_resolve_vertex_corner(
 	vec3 view_precision = scene_data.inv_view_precision.xyz;
 #endif
 
-	mat3 model_normal_matrix;
 	if (_ng_non_uniform_scale || bool(instances.data[instance_index].flags & INSTANCE_FLAGS_NON_UNIFORM_SCALE)) {
-		model_normal_matrix = transpose(inverse(mat3(model_matrix)));
+		m.model_normal_matrix = transpose(inverse(mat3(m.model_matrix)));
 	} else {
-		model_normal_matrix = mat3(model_matrix);
+		m.model_normal_matrix = mat3(m.model_matrix);
 	}
 
+	m.read_view_matrix = transpose(mat4(scene_data.view_matrix[0],
+			scene_data.view_matrix[1],
+			scene_data.view_matrix[2],
+			vec4(0.0, 0.0, 0.0, 1.0)));
+
+#ifdef USE_DOUBLE_PRECISION
+	m.modelview = m.read_view_matrix * m.model_matrix;
+	vec3 model_origin = m.model_matrix[3].xyz;
+	vec3 temp_precision;
+	m.modelview[3].xyz = _ng_double_add_vec3(model_origin, model_precision, m.inv_view_matrix[3].xyz, view_precision, temp_precision);
+	m.modelview[3].xyz = mat3(m.read_view_matrix) * m.modelview[3].xyz;
+#else
+	m.modelview = m.read_view_matrix * m.model_matrix;
+#endif
+	m.modelview_normal = mat3(m.read_view_matrix) * m.model_normal_matrix;
+	return m;
+}
+
+void _ng_resolve_vertex_corner(
+		in vec3 vertex_input,
+		in vec3 normal_input,
+		in vec3 tangent_input,
+		in vec3 binormal_input,
+		in uint instance_index,
+		in SceneData scene_data,
+		in _NgResolveVertexMatrices _ng_mats,
+		out vec4 r_clip_pos) {
+	vec4 instance_custom = _ng_instance_custom;
+#if defined(COLOR_USED)
+	color_interp = color_attrib * _ng_instance_color;
+#endif
+
+	mat4 inv_view_matrix = _ng_mats.inv_view_matrix;
+	mat4 model_matrix = _ng_mats.model_matrix;
+	mat3 model_normal_matrix = _ng_mats.model_normal_matrix;
 	mat4 read_model_matrix = model_matrix;
 
 	vec3 vertex = vertex_input;
@@ -1689,21 +1727,9 @@ void _ng_resolve_vertex_corner(
 	float roughness_highp = 1.0;
 	float point_size = 1.0;
 
-	mat4 read_view_matrix = transpose(mat4(scene_data.view_matrix[0],
-			scene_data.view_matrix[1],
-			scene_data.view_matrix[2],
-			vec4(0.0, 0.0, 0.0, 1.0)));
-
-#ifdef USE_DOUBLE_PRECISION
-	mat4 modelview = read_view_matrix * model_matrix;
-	vec3 model_origin = model_matrix[3].xyz;
-	vec3 temp_precision;
-	modelview[3].xyz = _ng_double_add_vec3(model_origin, model_precision, inv_view_matrix[3].xyz, view_precision, temp_precision);
-	modelview[3].xyz = mat3(read_view_matrix) * modelview[3].xyz;
-#else
-	mat4 modelview = read_view_matrix * model_matrix;
-#endif
-	mat3 modelview_normal = mat3(read_view_matrix) * model_normal_matrix;
+	mat4 read_view_matrix = _ng_mats.read_view_matrix;
+	mat4 modelview = _ng_mats.modelview;
+	mat3 modelview_normal = _ng_mats.modelview_normal;
 	vec2 read_viewport_size = scene_data.viewport_size;
 
 	vec3 _ng_vertex_before_wpo = vertex;
@@ -4636,6 +4662,15 @@ void main() {
 		vec4 _ng_vox_prev_clip = vec4(0.0, 0.0, 0.0, 1.0);
 		if ((resolve_push.flags & NEXTGEO_RESOLVE_FLAG_WRITE_VELOCITY) != 0u && (resolve_push.flags & NEXTGEO_RESOLVE_FLAG_RESET_VELOCITY) == 0u) {
 			mat3x4 _ng_prev_xform = mat3x4(_ng_record.prev_transform[0], _ng_record.prev_transform[1], _ng_record.prev_transform[2]);
+			_NgResolveVertexMatrices _ng_vox_prev_mats = _ng_resolve_vertex_setup(
+					instance_index_interp,
+					scene_data_block.prev_data,
+					_ng_prev_xform
+#ifdef USE_DOUBLE_PRECISION
+					,
+					_ng_record.prev_model_precision.xyz
+#endif
+			);
 			_ng_resolve_vertex_corner(
 					_ng_vox_pos,
 					_ng_vox_nrm,
@@ -4643,14 +4678,20 @@ void main() {
 					_ng_vox_bin,
 					instance_index_interp,
 					scene_data_block.prev_data,
-					_ng_prev_xform,
-#ifdef USE_DOUBLE_PRECISION
-					_ng_record.prev_model_precision.xyz,
-#endif
+					_ng_vox_prev_mats,
 					_ng_vox_prev_clip);
 		}
 #endif
 		vec4 _ng_vox_clip = vec4(0.0, 0.0, 0.0, 1.0);
+		_NgResolveVertexMatrices _ng_vox_cur_mats = _ng_resolve_vertex_setup(
+				instance_index_interp,
+				scene_data_block.data,
+				_ng_cur_xform
+#ifdef USE_DOUBLE_PRECISION
+				,
+				_ng_record.model_precision.xyz
+#endif
+		);
 		_ng_resolve_vertex_corner(
 				_ng_vox_pos,
 				_ng_vox_nrm,
@@ -4658,10 +4699,7 @@ void main() {
 				_ng_vox_bin,
 				instance_index_interp,
 				scene_data_block.data,
-				_ng_cur_xform,
-#ifdef USE_DOUBLE_PRECISION
-				_ng_record.model_precision.xyz,
-#endif
+				_ng_vox_cur_mats,
 				_ng_vox_clip);
 
 		// Populate corner 0 for any shader-generated user varyings (interpolated with bary = (1, 0, 0)).
@@ -4840,6 +4878,9 @@ void main() {
 		uint _ng_s_vidx[3];
 		float _ng_s_tan_sign[3];
 
+		// GodotNext: nextgeo_resolve (#323). Vectorize 16-byte aligned corner attribute loads via
+		// nextgeo_pages_vec4; keep scalar loads for unaligned bases/strides or uncommon layouts.
+		bool _ng_vec4_aligned = ((_ng_desc.x & 3u) == 0u) && ((_ng_stride & 3u) == 0u);
 		for (uint _ng_corner = 0u; _ng_corner < 3u; _ng_corner++) {
 			uint _ng_idx_byte = _ng_desc.y + _ng_src_tri_idx * 3u + _ng_corner;
 			uint _ng_v_idx = (nextgeo_pages.data[_ng_idx_byte >> 2u] >> ((_ng_idx_byte & 3u) * 8u)) & 0xFFu;
@@ -4849,60 +4890,97 @@ void main() {
 			_ng_s_vidx[_ng_corner] = _ng_v_idx;
 			uint _ng_w = _ng_desc.x + _ng_v_idx * _ng_stride;
 
-			vec3 _ng_c_pos = vec3(
-					uintBitsToFloat(nextgeo_pages.data[_ng_w + 0u]),
-					uintBitsToFloat(nextgeo_pages.data[_ng_w + 1u]),
-					uintBitsToFloat(nextgeo_pages.data[_ng_w + 2u]));
-			_ng_w += 3u;
-
+			vec3 _ng_c_pos;
 			vec3 _ng_c_nrm = vec3(0.0, 0.0, 1.0);
-			if ((_ng_layout & 0x02u) != 0u) {
-				_ng_c_nrm = vec3(
+			vec3 _ng_c_tan = vec3(1.0, 0.0, 0.0);
+			vec3 _ng_c_bin = vec3(0.0, 1.0, 0.0);
+			float _ng_tan_sign = 1.0;
+			vec2 _ng_c_uv = vec2(0.0);
+			vec2 _ng_c_uv2 = vec2(0.0);
+			vec4 _ng_c_col = vec4(1.0);
+
+			if (_ng_vec4_aligned && _ng_layout == 0x0Fu && _ng_stride == 12u) {
+				uint _ng_q = _ng_w >> 2u;
+				uvec4 _ng_v0 = nextgeo_pages_vec4.data[_ng_q + 0u];
+				uvec4 _ng_v1 = nextgeo_pages_vec4.data[_ng_q + 1u];
+				uvec4 _ng_v2 = nextgeo_pages_vec4.data[_ng_q + 2u];
+				_ng_c_pos = uintBitsToFloat(_ng_v0.xyz);
+				_ng_c_nrm = uintBitsToFloat(uvec3(_ng_v0.w, _ng_v1.xy));
+				vec4 _ng_tan4 = uintBitsToFloat(uvec4(_ng_v1.zw, _ng_v2.xy));
+				_ng_c_tan = _ng_tan4.xyz;
+				_ng_tan_sign = _ng_tan4.w;
+				_ng_c_bin = _ng_safe_normalize(cross(_ng_c_nrm, _ng_tan4.xyz) * _ng_tan_sign, vec3(0.0, 1.0, 0.0));
+				_ng_c_uv = uintBitsToFloat(_ng_v2.zw);
+			} else if (_ng_vec4_aligned && _ng_layout == 0x0Bu && _ng_stride == 8u) {
+				uint _ng_q = _ng_w >> 2u;
+				uvec4 _ng_v0 = nextgeo_pages_vec4.data[_ng_q + 0u];
+				uvec4 _ng_v1 = nextgeo_pages_vec4.data[_ng_q + 1u];
+				_ng_c_pos = uintBitsToFloat(_ng_v0.xyz);
+				_ng_c_nrm = uintBitsToFloat(uvec3(_ng_v0.w, _ng_v1.xy));
+				_ng_c_uv = uintBitsToFloat(_ng_v1.zw);
+			} else if (_ng_vec4_aligned && _ng_layout == 0x2Fu && _ng_stride == 16u) {
+				uint _ng_q = _ng_w >> 2u;
+				uvec4 _ng_v0 = nextgeo_pages_vec4.data[_ng_q + 0u];
+				uvec4 _ng_v1 = nextgeo_pages_vec4.data[_ng_q + 1u];
+				uvec4 _ng_v2 = nextgeo_pages_vec4.data[_ng_q + 2u];
+				uvec4 _ng_v3 = nextgeo_pages_vec4.data[_ng_q + 3u];
+				_ng_c_pos = uintBitsToFloat(_ng_v0.xyz);
+				_ng_c_nrm = uintBitsToFloat(uvec3(_ng_v0.w, _ng_v1.xy));
+				vec4 _ng_tan4 = uintBitsToFloat(uvec4(_ng_v1.zw, _ng_v2.xy));
+				_ng_c_tan = _ng_tan4.xyz;
+				_ng_tan_sign = _ng_tan4.w;
+				_ng_c_bin = _ng_safe_normalize(cross(_ng_c_nrm, _ng_tan4.xyz) * _ng_tan_sign, vec3(0.0, 1.0, 0.0));
+				_ng_c_uv = uintBitsToFloat(_ng_v2.zw);
+				_ng_c_col = uintBitsToFloat(_ng_v3);
+			} else {
+				_ng_c_pos = vec3(
 						uintBitsToFloat(nextgeo_pages.data[_ng_w + 0u]),
 						uintBitsToFloat(nextgeo_pages.data[_ng_w + 1u]),
 						uintBitsToFloat(nextgeo_pages.data[_ng_w + 2u]));
 				_ng_w += 3u;
-			}
 
-			vec3 _ng_c_tan = vec3(1.0, 0.0, 0.0);
-			vec3 _ng_c_bin = vec3(0.0, 1.0, 0.0);
-			float _ng_tan_sign = 1.0;
-			if ((_ng_layout & 0x04u) != 0u) {
-				vec4 _ng_tan4 = vec4(
-						uintBitsToFloat(nextgeo_pages.data[_ng_w + 0u]),
-						uintBitsToFloat(nextgeo_pages.data[_ng_w + 1u]),
-						uintBitsToFloat(nextgeo_pages.data[_ng_w + 2u]),
-						uintBitsToFloat(nextgeo_pages.data[_ng_w + 3u]));
-				_ng_w += 4u;
-				_ng_c_tan = _ng_tan4.xyz;
-				_ng_tan_sign = _ng_tan4.w;
-				_ng_c_bin = _ng_safe_normalize(cross(_ng_c_nrm, _ng_tan4.xyz) * _ng_tan_sign, vec3(0.0, 1.0, 0.0));
-			}
+				if ((_ng_layout & 0x02u) != 0u) {
+					_ng_c_nrm = vec3(
+							uintBitsToFloat(nextgeo_pages.data[_ng_w + 0u]),
+							uintBitsToFloat(nextgeo_pages.data[_ng_w + 1u]),
+							uintBitsToFloat(nextgeo_pages.data[_ng_w + 2u]));
+					_ng_w += 3u;
+				}
 
-			vec2 _ng_c_uv = vec2(0.0);
-			if ((_ng_layout & 0x08u) != 0u) {
-				_ng_c_uv = vec2(
-						uintBitsToFloat(nextgeo_pages.data[_ng_w + 0u]),
-						uintBitsToFloat(nextgeo_pages.data[_ng_w + 1u]));
-				_ng_w += 2u;
-			}
+				if ((_ng_layout & 0x04u) != 0u) {
+					vec4 _ng_tan4 = vec4(
+							uintBitsToFloat(nextgeo_pages.data[_ng_w + 0u]),
+							uintBitsToFloat(nextgeo_pages.data[_ng_w + 1u]),
+							uintBitsToFloat(nextgeo_pages.data[_ng_w + 2u]),
+							uintBitsToFloat(nextgeo_pages.data[_ng_w + 3u]));
+					_ng_w += 4u;
+					_ng_c_tan = _ng_tan4.xyz;
+					_ng_tan_sign = _ng_tan4.w;
+					_ng_c_bin = _ng_safe_normalize(cross(_ng_c_nrm, _ng_tan4.xyz) * _ng_tan_sign, vec3(0.0, 1.0, 0.0));
+				}
 
-			vec2 _ng_c_uv2 = vec2(0.0);
-			if ((_ng_layout & 0x10u) != 0u) {
-				_ng_c_uv2 = vec2(
-						uintBitsToFloat(nextgeo_pages.data[_ng_w + 0u]),
-						uintBitsToFloat(nextgeo_pages.data[_ng_w + 1u]));
-				_ng_w += 2u;
-			}
+				if ((_ng_layout & 0x08u) != 0u) {
+					_ng_c_uv = vec2(
+							uintBitsToFloat(nextgeo_pages.data[_ng_w + 0u]),
+							uintBitsToFloat(nextgeo_pages.data[_ng_w + 1u]));
+					_ng_w += 2u;
+				}
 
-			vec4 _ng_c_col = vec4(1.0);
-			if ((_ng_layout & 0x20u) != 0u) {
-				_ng_c_col = vec4(
-						uintBitsToFloat(nextgeo_pages.data[_ng_w + 0u]),
-						uintBitsToFloat(nextgeo_pages.data[_ng_w + 1u]),
-						uintBitsToFloat(nextgeo_pages.data[_ng_w + 2u]),
-						uintBitsToFloat(nextgeo_pages.data[_ng_w + 3u]));
-				_ng_w += 4u;
+				if ((_ng_layout & 0x10u) != 0u) {
+					_ng_c_uv2 = vec2(
+							uintBitsToFloat(nextgeo_pages.data[_ng_w + 0u]),
+							uintBitsToFloat(nextgeo_pages.data[_ng_w + 1u]));
+					_ng_w += 2u;
+				}
+
+				if ((_ng_layout & 0x20u) != 0u) {
+					_ng_c_col = vec4(
+							uintBitsToFloat(nextgeo_pages.data[_ng_w + 0u]),
+							uintBitsToFloat(nextgeo_pages.data[_ng_w + 1u]),
+							uintBitsToFloat(nextgeo_pages.data[_ng_w + 2u]),
+							uintBitsToFloat(nextgeo_pages.data[_ng_w + 3u]));
+					_ng_w += 4u;
+				}
 			}
 
 			_ng_s_pos[_ng_corner] = _ng_c_pos;
@@ -4924,6 +5002,32 @@ void main() {
 			_ng_n_in = nextgeo_tess_interior_factor(_ng_f0, _ng_f1, _ng_f2);
 			nextgeo_tess_micro_tri_coords(_ng_f0, _ng_f1, _ng_f2, _ng_patch.micro_tri_base + _ng_tri_idx, _ng_mcoords[0], _ng_mcoords[1], _ng_mcoords[2]);
 		}
+
+		// GodotNext: nextgeo_resolve (#323). Build instance/view matrices once per pixel before the 3-corner loop.
+		_NgResolveVertexMatrices _ng_cur_mats = _ng_resolve_vertex_setup(
+				instance_index_interp,
+				scene_data_block.data,
+				_ng_cur_xform
+#ifdef USE_DOUBLE_PRECISION
+				,
+				_ng_record.model_precision.xyz
+#endif
+		);
+#ifdef MOTION_VECTORS
+		bool _ng_write_vel = (resolve_push.flags & NEXTGEO_RESOLVE_FLAG_WRITE_VELOCITY) != 0u && (resolve_push.flags & NEXTGEO_RESOLVE_FLAG_RESET_VELOCITY) == 0u;
+		_NgResolveVertexMatrices _ng_prev_mats;
+		if (_ng_write_vel) {
+			_ng_prev_mats = _ng_resolve_vertex_setup(
+					instance_index_interp,
+					scene_data_block.prev_data,
+					_ng_prev_xform
+#ifdef USE_DOUBLE_PRECISION
+					,
+					_ng_record.prev_model_precision.xyz
+#endif
+			);
+		}
+#endif
 
 		for (uint _ng_corner = 0u; _ng_corner < 3u; _ng_corner++) {
 			vec3 _ng_c_pos = _ng_s_pos[_ng_corner];
@@ -4984,7 +5088,7 @@ void main() {
 			color_attrib = _ng_c_col;
 
 #ifdef MOTION_VECTORS
-			if ((resolve_push.flags & NEXTGEO_RESOLVE_FLAG_WRITE_VELOCITY) != 0u && (resolve_push.flags & NEXTGEO_RESOLVE_FLAG_RESET_VELOCITY) == 0u) {
+			if (_ng_write_vel) {
 				vec3 _ng_p_pos = _ng_c_prev_pos;
 				vec3 _ng_p_nrm = _ng_c_nrm;
 				vec3 _ng_p_tan = _ng_c_tan;
@@ -5010,10 +5114,7 @@ void main() {
 						_ng_p_bin,
 						instance_index_interp,
 						scene_data_block.prev_data,
-						_ng_prev_xform,
-#ifdef USE_DOUBLE_PRECISION
-						_ng_record.prev_model_precision.xyz,
-#endif
+						_ng_prev_mats,
 						_ng_prev_clip_c[_ng_corner]);
 			} else {
 				_ng_prev_clip_c[_ng_corner] = vec4(0.0, 0.0, 0.0, 1.0);
@@ -5041,10 +5142,7 @@ void main() {
 					_ng_c_bin,
 					instance_index_interp,
 					scene_data_block.data,
-					_ng_cur_xform,
-#ifdef USE_DOUBLE_PRECISION
-					_ng_record.model_precision.xyz,
-#endif
+					_ng_cur_mats,
 					_ng_clip_c[_ng_corner]);
 
 			_ng_vtx_c[_ng_corner] = vertex_interp;

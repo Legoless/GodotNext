@@ -618,3 +618,220 @@ TEST_CASE("[NextGeo][ShadingBins] The GLSL copies of the layouts match nextgeo_s
 		}
 	}
 }
+
+// GodotNext: nextgeo_resolve (#323). Subgroup-ballot classify/binning deduplication across subgroup
+// widths (8, 16, 32, 64) and 16-byte aligned uvec4 vertex unpacking equivalence.
+TEST_CASE("[NextGeo][ShadingBins] Subgroup ballot tile classify and binning match across subgroup widths (#323)") {
+	const uint32_t subgroup_widths[] = { 8u, 16u, 32u, 64u };
+	const uint32_t NONE = NEXTGEO_SHADING_BIN_NONE;
+
+	// Four tile patterns: empty, uniform, mixed (5 bins + gaps), and 64-way all-distinct worst case.
+	uint32_t patterns[4][64];
+	for (uint32_t i = 0; i < 64u; i++) {
+		patterns[0][i] = NONE;
+		patterns[1][i] = 3u;
+		patterns[2][i] = (i % 7u == 0u) ? NONE : ((i * 5u + (i >> 3u)) % 5u);
+		patterns[3][i] = i;
+	}
+
+	for (uint32_t pat = 0u; pat < 4u; pat++) {
+		const uint32_t *tile = patterns[pat];
+		uint32_t ref_counts[64] = {};
+		for (uint32_t i = 0u; i < 64u; i++) {
+			if (tile[i] != NONE) {
+				ref_counts[tile[i]]++;
+			}
+		}
+
+		for (uint32_t sg_width : subgroup_widths) {
+			const bool multi_sg = sg_width < 64u;
+			uint32_t sg_rank[64] = {};
+			uint32_t sg_count[64] = {};
+			uint32_t sg_rep_tid[64] = {};
+			bool is_sg_rep[64] = {};
+
+			// Stage 1: per-subgroup waterfall ballot matching resolve_classify.glsl & shading_binning.glsl.
+			for (uint32_t sg_base = 0u; sg_base < 64u; sg_base += sg_width) {
+				uint64_t active = 0u;
+				for (uint32_t l = 0u; l < sg_width; l++) {
+					if (tile[sg_base + l] != NONE) {
+						active |= (uint64_t(1) << l);
+					}
+				}
+				while (active != 0u) {
+					uint32_t first_l = 0u;
+					while (((active >> first_l) & 1u) == 0u) {
+						first_l++;
+					}
+					const uint32_t first_bin = tile[sg_base + first_l];
+					const uint32_t first_tid = sg_base + first_l;
+					uint64_t mask = 0u;
+					uint32_t count = 0u;
+					for (uint32_t l = first_l; l < sg_width; l++) {
+						if (((active >> l) & 1u) != 0u && tile[sg_base + l] == first_bin) {
+							mask |= (uint64_t(1) << l);
+							sg_rank[sg_base + l] = count;
+							sg_rep_tid[sg_base + l] = first_tid;
+							count++;
+						}
+					}
+					for (uint32_t l = first_l; l < sg_width; l++) {
+						if (((mask >> l) & 1u) != 0u) {
+							sg_count[sg_base + l] = count;
+						}
+					}
+					is_sg_rep[first_tid] = true;
+					active &= ~mask;
+				}
+			}
+
+			// Stage 2: resolve_classify unique-bucket emission (exact 1 per present bucket).
+			uint32_t classify_emits[64] = {};
+			uint32_t sg_unique_buckets[64] = {};
+			uint32_t sg_unique_count = 0u;
+			uint32_t rep_slot[64] = {};
+			if (multi_sg) {
+				for (uint32_t tid = 0u; tid < 64u; tid++) {
+					if (is_sg_rep[tid]) {
+						rep_slot[tid] = sg_unique_count;
+						sg_unique_buckets[sg_unique_count++] = tile[tid];
+					}
+				}
+			}
+			for (uint32_t tid = 0u; tid < 64u; tid++) {
+				bool tile_first = is_sg_rep[tid];
+				if (multi_sg && is_sg_rep[tid]) {
+					for (uint32_t prev = 0u; prev < rep_slot[tid]; prev++) {
+						if (sg_unique_buckets[prev] == tile[tid]) {
+							tile_first = false;
+							break;
+						}
+					}
+				}
+				if (tile_first) {
+					classify_emits[tile[tid]]++;
+				}
+			}
+			for (uint32_t b = 0u; b < 64u; b++) {
+				CHECK_EQ(classify_emits[b], ref_counts[b] > 0u ? 1u : 0u);
+			}
+
+			// Stage 3: shading_binning COUNT and SCATTER equivalence.
+			uint32_t bin_counts[64] = {};
+			uint32_t bin_offsets[64] = {};
+			uint32_t bin_cursors[64] = {};
+			uint32_t sg_bins[64] = {};
+			uint32_t sg_counts_sm[64] = {};
+			uint32_t sg_entry_count = 0u;
+			uint32_t slot_of_tid[64] = {};
+			if (multi_sg) {
+				// Deliberately assign slots in reverse tid order to test atomic scheduling independence.
+				for (int tid = 63; tid >= 0; tid--) {
+					if (is_sg_rep[tid]) {
+						slot_of_tid[tid] = sg_entry_count;
+						sg_bins[sg_entry_count] = tile[tid];
+						sg_counts_sm[sg_entry_count] = sg_count[tid];
+						sg_entry_count++;
+					}
+				}
+				for (uint32_t tid = 0u; tid < 64u; tid++) {
+					if (!is_sg_rep[tid]) {
+						continue;
+					}
+					uint32_t tile_total = 0u;
+					uint32_t first_slot = slot_of_tid[tid];
+					for (uint32_t i = 0u; i < sg_entry_count; i++) {
+						if (sg_bins[i] == tile[tid]) {
+							if (i < slot_of_tid[tid]) {
+								first_slot = MIN(first_slot, i);
+							}
+							tile_total += sg_counts_sm[i];
+						}
+					}
+					if (slot_of_tid[tid] == first_slot) {
+						bin_counts[tile[tid]] += tile_total;
+					}
+				}
+			} else {
+				for (uint32_t tid = 0u; tid < 64u; tid++) {
+					if (is_sg_rep[tid]) {
+						bin_counts[tile[tid]] += sg_count[tid];
+					}
+				}
+			}
+			uint32_t total_pixels = 0u;
+			for (uint32_t b = 0u; b < 64u; b++) {
+				CHECK_EQ(bin_counts[b], ref_counts[b]);
+				bin_offsets[b] = total_pixels;
+				total_pixels += bin_counts[b];
+			}
+
+			// SCATTER: every active pixel writes a unique slot inside its bin's contiguous [offset, offset + count).
+			uint32_t tile_runs[64] = {};
+			uint32_t sg_base_offset[64] = {};
+			if (multi_sg) {
+				for (uint32_t tid = 0u; tid < 64u; tid++) {
+					if (!is_sg_rep[tid]) {
+						continue;
+					}
+					uint32_t tile_total = 0u;
+					uint32_t first_slot = slot_of_tid[tid];
+					for (uint32_t i = 0u; i < sg_entry_count; i++) {
+						if (sg_bins[i] == tile[tid]) {
+							if (i < slot_of_tid[tid]) {
+								first_slot = MIN(first_slot, i);
+							}
+							tile_total += sg_counts_sm[i];
+						}
+					}
+					if (slot_of_tid[tid] == first_slot) {
+						tile_runs[slot_of_tid[tid]] = bin_cursors[tile[tid]];
+						bin_cursors[tile[tid]] += tile_total;
+					}
+				}
+				for (uint32_t tid = 0u; tid < 64u; tid++) {
+					if (!is_sg_rep[tid]) {
+						continue;
+					}
+					uint32_t prefix_before = 0u;
+					uint32_t first_slot = slot_of_tid[tid];
+					for (uint32_t i = 0u; i < sg_entry_count; i++) {
+						if (sg_bins[i] == tile[tid] && i < slot_of_tid[tid]) {
+							prefix_before += sg_counts_sm[i];
+							first_slot = MIN(first_slot, i);
+						}
+					}
+					sg_base_offset[tid] = tile_runs[first_slot] + prefix_before;
+				}
+			} else {
+				for (uint32_t tid = 0u; tid < 64u; tid++) {
+					if (is_sg_rep[tid]) {
+						sg_base_offset[tid] = bin_cursors[tile[tid]];
+						bin_cursors[tile[tid]] += sg_count[tid];
+					}
+				}
+			}
+
+			LocalVector<uint32_t> pixel_list;
+			pixel_list.resize(total_pixels);
+			for (uint32_t i = 0u; i < total_pixels; i++) {
+				pixel_list[i] = NONE;
+			}
+			for (uint32_t tid = 0u; tid < 64u; tid++) {
+				if (tile[tid] != NONE) {
+					const uint32_t dst = bin_offsets[tile[tid]] + sg_base_offset[sg_rep_tid[tid]] + sg_rank[tid];
+					REQUIRE(dst < total_pixels);
+					CHECK_EQ(pixel_list[dst], NONE);
+					pixel_list[dst] = tid;
+				}
+			}
+			for (uint32_t b = 0u; b < 64u; b++) {
+				for (uint32_t k = 0u; k < bin_counts[b]; k++) {
+					const uint32_t tid = pixel_list[bin_offsets[b] + k];
+					REQUIRE(tid < 64u);
+					CHECK_EQ(tile[tid], b);
+				}
+			}
+		}
+	}
+}

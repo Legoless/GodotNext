@@ -1095,6 +1095,12 @@ layout(set = 2, binding = 22, std430) restrict readonly buffer NextGeoVisibleVox
 }
 nextgeo_visible_voxel_bricks;
 
+// GodotNext: nextgeo_resolve (#323). 16-byte aligned uvec4 view of the page arena for vectorized corner attribute loads.
+layout(set = 2, binding = 23, std430) restrict readonly buffer NextGeoPagesVec4 {
+	uvec4 data[];
+}
+nextgeo_pages_vec4;
+
 #else
 
 layout(set = 2, binding = 0, std430) restrict readonly buffer Transforms {

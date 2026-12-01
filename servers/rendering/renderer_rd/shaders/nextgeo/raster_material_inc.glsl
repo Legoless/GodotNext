@@ -476,35 +476,38 @@ vec3 _ng_double_add_vec3(vec3 base_a, vec3 prec_a, vec3 base_b, vec3 prec_b, out
 #undef inv_projection_matrix
 #undef global_time
 
-// scene_forward_clustered.glsl's _ng_resolve_vertex_corner(): vertex() at one corner.
-void _ng_resolve_vertex_corner(
-		in vec3 vertex_input,
-		in vec3 normal_input,
-		in vec3 tangent_input,
-		in vec3 binormal_input,
+// scene_forward_clustered.glsl's _ng_resolve_vertex_setup() / _ng_resolve_vertex_corner() (#323):
+// build instance/view matrices once per triangle (or once per vertex in HW VS) and run vertex() per corner.
+struct _NgResolveVertexMatrices {
+	mat4 inv_view_matrix;
+	mat4 model_matrix;
+	mat3 model_normal_matrix;
+	mat4 read_view_matrix;
+	mat4 modelview;
+	mat3 modelview_normal;
+};
+
+_NgResolveVertexMatrices _ng_resolve_vertex_setup(
 		in uint instance_index,
 		in SceneData scene_data,
-		in mat3x4 in_model_matrix,
+		in mat3x4 in_model_matrix
 #ifdef USE_DOUBLE_PRECISION
-		in vec3 model_precision,
+		,
+		in vec3 model_precision
 #endif
-		out vec4 r_clip_pos) {
-	vec4 instance_custom = _ng_instance_custom;
-#if defined(COLOR_USED)
-	color_interp = color_attrib * _ng_instance_color;
-#endif
-
-	mat4 inv_view_matrix = transpose(mat4(scene_data.inv_view_matrix[0],
+) {
+	_NgResolveVertexMatrices m;
+	m.inv_view_matrix = transpose(mat4(scene_data.inv_view_matrix[0],
 			scene_data.inv_view_matrix[1],
 			scene_data.inv_view_matrix[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
 #ifdef NEXTGEO_RASTER_DEPTH_ONLY
 	// GodotNext: vsm_nanite (#217). The pair's map is the light camera, as in MODE_VSM.
 	mat4 _ng_vsm_view_matrix;
-	vsm_map_view(_ng_vsm_map, scene_data.main_cam_inv_view_matrix[3].xyz, _ng_vsm_view_matrix, inv_view_matrix);
+	vsm_map_view(_ng_vsm_map, scene_data.main_cam_inv_view_matrix[3].xyz, _ng_vsm_view_matrix, m.inv_view_matrix);
 #endif
 
-	mat4 model_matrix = transpose(mat4(in_model_matrix[0],
+	m.model_matrix = transpose(mat4(in_model_matrix[0],
 			in_model_matrix[1],
 			in_model_matrix[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
@@ -516,13 +519,50 @@ void _ng_resolve_vertex_corner(
 #endif
 #endif
 
-	mat3 model_normal_matrix;
 	if (_ng_non_uniform_scale || bool(instances.data[instance_index].flags & INSTANCE_FLAGS_NON_UNIFORM_SCALE)) {
-		model_normal_matrix = transpose(inverse(mat3(model_matrix)));
+		m.model_normal_matrix = transpose(inverse(mat3(m.model_matrix)));
 	} else {
-		model_normal_matrix = mat3(model_matrix);
+		m.model_normal_matrix = mat3(m.model_matrix);
 	}
 
+	m.read_view_matrix = transpose(mat4(scene_data.view_matrix[0],
+			scene_data.view_matrix[1],
+			scene_data.view_matrix[2],
+			vec4(0.0, 0.0, 0.0, 1.0)));
+#ifdef NEXTGEO_RASTER_DEPTH_ONLY
+	m.read_view_matrix = _ng_vsm_view_matrix;
+#endif
+
+#ifdef USE_DOUBLE_PRECISION
+	m.modelview = m.read_view_matrix * m.model_matrix;
+	vec3 model_origin = m.model_matrix[3].xyz;
+	vec3 temp_precision;
+	m.modelview[3].xyz = _ng_double_add_vec3(model_origin, model_precision, m.inv_view_matrix[3].xyz, view_precision, temp_precision);
+	m.modelview[3].xyz = mat3(m.read_view_matrix) * m.modelview[3].xyz;
+#else
+	m.modelview = m.read_view_matrix * m.model_matrix;
+#endif
+	m.modelview_normal = mat3(m.read_view_matrix) * m.model_normal_matrix;
+	return m;
+}
+
+void _ng_resolve_vertex_corner(
+		in vec3 vertex_input,
+		in vec3 normal_input,
+		in vec3 tangent_input,
+		in vec3 binormal_input,
+		in uint instance_index,
+		in SceneData scene_data,
+		in _NgResolveVertexMatrices _ng_mats,
+		out vec4 r_clip_pos) {
+	vec4 instance_custom = _ng_instance_custom;
+#if defined(COLOR_USED)
+	color_interp = color_attrib * _ng_instance_color;
+#endif
+
+	mat4 inv_view_matrix = _ng_mats.inv_view_matrix;
+	mat4 model_matrix = _ng_mats.model_matrix;
+	mat3 model_normal_matrix = _ng_mats.model_normal_matrix;
 	mat4 read_model_matrix = model_matrix;
 
 	vec3 vertex = vertex_input;
@@ -554,24 +594,9 @@ void _ng_resolve_vertex_corner(
 	float roughness_highp = 1.0;
 	float point_size = 1.0;
 
-	mat4 read_view_matrix = transpose(mat4(scene_data.view_matrix[0],
-			scene_data.view_matrix[1],
-			scene_data.view_matrix[2],
-			vec4(0.0, 0.0, 0.0, 1.0)));
-#ifdef NEXTGEO_RASTER_DEPTH_ONLY
-	read_view_matrix = _ng_vsm_view_matrix;
-#endif
-
-#ifdef USE_DOUBLE_PRECISION
-	mat4 modelview = read_view_matrix * model_matrix;
-	vec3 model_origin = model_matrix[3].xyz;
-	vec3 temp_precision;
-	modelview[3].xyz = _ng_double_add_vec3(model_origin, model_precision, inv_view_matrix[3].xyz, view_precision, temp_precision);
-	modelview[3].xyz = mat3(read_view_matrix) * modelview[3].xyz;
-#else
-	mat4 modelview = read_view_matrix * model_matrix;
-#endif
-	mat3 modelview_normal = mat3(read_view_matrix) * model_normal_matrix;
+	mat4 read_view_matrix = _ng_mats.read_view_matrix;
+	mat4 modelview = _ng_mats.modelview;
+	mat3 modelview_normal = _ng_mats.modelview_normal;
 	vec2 read_viewport_size = scene_data.viewport_size;
 
 	vec3 _ng_vertex_before_wpo = vertex;
@@ -933,6 +958,15 @@ bool _ng_raster_eval_vertex(uvec2 p_entry, uvec4 p_desc, uint p_v_idx, out vec4 
 		spline_deform_vertex_full(nextgeo_spline_deforms.data[_ng_record.flags >> NEXTGEO_RECORD_SPLINE_INDEX_SHIFT].current, _ng_c_pos, _ng_c_nrm, _ng_c_tan, _ng_c_bin);
 	}
 
+	_NgResolveVertexMatrices _ng_cur_mats = _ng_resolve_vertex_setup(
+			instance_index_interp,
+			scene_data_block.data,
+			_ng_cur_xform
+#ifdef USE_DOUBLE_PRECISION
+			,
+			_ng_record.model_precision.xyz
+#endif
+	);
 	_ng_resolve_vertex_corner(
 			_ng_c_pos,
 			_ng_c_nrm,
@@ -940,10 +974,7 @@ bool _ng_raster_eval_vertex(uvec2 p_entry, uvec4 p_desc, uint p_v_idx, out vec4 
 			_ng_c_bin,
 			instance_index_interp,
 			scene_data_block.data,
-			_ng_cur_xform,
-#ifdef USE_DOUBLE_PRECISION
-			_ng_record.model_precision.xyz,
-#endif
+			_ng_cur_mats,
 			r_clip_pos);
 	return true;
 }
@@ -1015,6 +1046,15 @@ bool _ng_raster_load_triangle(uvec2 p_entry, uvec4 p_desc, uint p_tri) {
 	}
 	mat3x4 _ng_cur_xform = mat3x4(_ng_record.transform[0], _ng_record.transform[1], _ng_record.transform[2]);
 	_ng_model_xform = _ng_cur_xform;
+	_NgResolveVertexMatrices _ng_cur_mats = _ng_resolve_vertex_setup(
+			instance_index_interp,
+			scene_data_block.data,
+			_ng_cur_xform
+#ifdef USE_DOUBLE_PRECISION
+			,
+			_ng_record.model_precision.xyz
+#endif
+	);
 
 	for (uint _ng_corner = 0u; _ng_corner < 3u; _ng_corner++) {
 		uint _ng_idx_byte = p_desc.y + p_tri * 3u + _ng_corner;
@@ -1113,10 +1153,7 @@ bool _ng_raster_load_triangle(uvec2 p_entry, uvec4 p_desc, uint p_tri) {
 				_ng_c_bin,
 				instance_index_interp,
 				scene_data_block.data,
-				_ng_cur_xform,
-#ifdef USE_DOUBLE_PRECISION
-				_ng_record.model_precision.xyz,
-#endif
+				_ng_cur_mats,
 				_ng_clip_c[_ng_corner]);
 
 		_ng_vtx_c[_ng_corner] = vertex_interp;
@@ -1272,6 +1309,16 @@ void _ng_tess_eval_micro_triangle(
 	NextGeoTessVertexCoord coords[3];
 	nextgeo_tess_micro_tri_coords(p_f0, p_f1, p_f2, p_global_micro_tri, coords[0], coords[1], coords[2]);
 
+	_NgResolveVertexMatrices _ng_cur_mats = _ng_resolve_vertex_setup(
+			p_instance_index,
+			scene_data_block.data,
+			cur_xform
+#ifdef USE_DOUBLE_PRECISION
+			,
+			p_record.model_precision.xyz
+#endif
+	);
+
 	for (uint _ng_corner = 0u; _ng_corner < 3u; _ng_corner++) {
 		vec3 d_pos;
 		vec3 d_nrm;
@@ -1321,10 +1368,7 @@ void _ng_tess_eval_micro_triangle(
 				unit_bin,
 				p_instance_index,
 				scene_data_block.data,
-				cur_xform,
-#ifdef USE_DOUBLE_PRECISION
-				p_record.model_precision.xyz,
-#endif
+				_ng_cur_mats,
 				_ng_clip_c[_ng_corner]);
 
 		_ng_vtx_c[_ng_corner] = vertex_interp;

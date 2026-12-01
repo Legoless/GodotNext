@@ -5,6 +5,11 @@
 
 #VERSION_DEFINES
 
+#if defined(NEXTGEO_USE_SUBGROUP_BALLOT) && (defined(MODE_COUNT) || defined(MODE_SCATTER))
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#endif
+
 // GodotNext: nextgeo_shading_bins (#158, plan §21.4 N7, N3).
 // Per-pixel material shading bins over RB_TEX_NEXTGEO_VISIBILITY, in four passes:
 // - CLEAR: one invocation per bin zeroes its state and its indirect arguments.
@@ -179,12 +184,23 @@ uint pixel_bin(ivec2 p_px) {
 	return bin < params.bin_count ? bin : NEXTGEO_SHADING_BIN_NONE;
 }
 
+#ifdef NEXTGEO_USE_SUBGROUP_BALLOT
+// GodotNext: nextgeo_resolve (#323). Subgroup-ballot per-bin counting and scatter with shared-memory
+// combine only when the subgroup is narrower than the 64-thread tile.
+shared uint sg_bins[64];
+shared uint sg_counts[64];
+shared uint sg_entry_count;
+#else
 shared uint tile_bins[64];
 shared uint tile_mixed;
+#endif
 #endif
 
 #ifdef MODE_SCATTER
 shared uint tile_runs[64];
+#ifdef NEXTGEO_USE_SUBGROUP_BALLOT
+shared uint sg_base_offset[64];
+#endif
 #endif
 
 #ifdef MODE_PREFIX
@@ -205,11 +221,98 @@ void main() {
 
 #if defined(MODE_COUNT) || defined(MODE_SCATTER)
 	uint tid = gl_LocalInvocationIndex;
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	uint my_bin = pixel_bin(px);
+#ifdef NEXTGEO_USE_SUBGROUP_BALLOT
+	bool multi_sg = subgroupBallotBitCount(subgroupBallot(true)) < 64u;
+	if (multi_sg && tid == 0u) {
+		sg_entry_count = 0u;
+	}
+	uint sg_rank = 0u;
+	uint sg_count = 0u;
+	uint sg_rep_tid = tid;
+	if (my_bin != NEXTGEO_SHADING_BIN_NONE) {
+		uvec4 sg_mask;
+		while (true) {
+			uint first_bin = subgroupBroadcastFirst(my_bin);
+			uint first_tid = subgroupBroadcastFirst(tid);
+			bool match = (my_bin == first_bin);
+			sg_mask = subgroupBallot(match);
+			if (match) {
+				sg_rep_tid = first_tid;
+				break;
+			}
+		}
+		sg_rank = subgroupBallotExclusiveBitCount(sg_mask);
+		sg_count = subgroupBallotBitCount(sg_mask);
+	}
+	bool is_sg_rep = (my_bin != NEXTGEO_SHADING_BIN_NONE) && (sg_rank == 0u);
+	if (multi_sg) {
+		barrier();
+		uint my_slot = 0u;
+		if (is_sg_rep) {
+			my_slot = atomicAdd(sg_entry_count, 1u);
+			sg_bins[my_slot] = my_bin;
+			sg_counts[my_slot] = sg_count;
+		}
+		barrier();
+		uint prefix_before = 0u;
+		uint tile_total = 0u;
+		uint first_slot = my_slot;
+		if (is_sg_rep) {
+			uint n = sg_entry_count;
+			for (uint i = 0u; i < n; i++) {
+				if (sg_bins[i] == my_bin) {
+					if (i < my_slot) {
+						prefix_before += sg_counts[i];
+						first_slot = min(first_slot, i);
+					}
+					tile_total += sg_counts[i];
+				}
+			}
+		}
+#ifdef MODE_COUNT
+		if (is_sg_rep && my_slot == first_slot) {
+			atomicAdd(bin_state.data[my_bin * NEXTGEO_SHADING_BIN_STATE_WORDS + NEXTGEO_SHADING_BIN_STATE_COUNT], tile_total);
+		}
+#else
+		if (is_sg_rep && my_slot == first_slot) {
+			tile_runs[my_slot] = atomicAdd(bin_state.data[my_bin * NEXTGEO_SHADING_BIN_STATE_WORDS + NEXTGEO_SHADING_BIN_STATE_CURSOR], tile_total);
+		}
+		barrier();
+		if (is_sg_rep) {
+			sg_base_offset[tid] = tile_runs[first_slot] + prefix_before;
+		}
+		barrier();
+		if (my_bin != NEXTGEO_SHADING_BIN_NONE) {
+			uint dst = bin_state.data[my_bin * NEXTGEO_SHADING_BIN_STATE_WORDS + NEXTGEO_SHADING_BIN_STATE_OFFSET] + sg_base_offset[sg_rep_tid] + sg_rank;
+			if (dst < params.pixel_capacity) {
+				pixel_list.data[dst] = nextgeo_shading_pack_pixel(uvec2(px));
+			}
+		}
+#endif
+	} else {
+#ifdef MODE_COUNT
+		if (is_sg_rep) {
+			atomicAdd(bin_state.data[my_bin * NEXTGEO_SHADING_BIN_STATE_WORDS + NEXTGEO_SHADING_BIN_STATE_COUNT], sg_count);
+		}
+#else
+		if (is_sg_rep) {
+			sg_base_offset[tid] = atomicAdd(bin_state.data[my_bin * NEXTGEO_SHADING_BIN_STATE_WORDS + NEXTGEO_SHADING_BIN_STATE_CURSOR], sg_count);
+		}
+		barrier();
+		if (my_bin != NEXTGEO_SHADING_BIN_NONE) {
+			uint dst = bin_state.data[my_bin * NEXTGEO_SHADING_BIN_STATE_WORDS + NEXTGEO_SHADING_BIN_STATE_OFFSET] + sg_base_offset[sg_rep_tid] + sg_rank;
+			if (dst < params.pixel_capacity) {
+				pixel_list.data[dst] = nextgeo_shading_pack_pixel(uvec2(px));
+			}
+		}
+#endif
+	}
+#else
 	if (tid == 0u) {
 		tile_mixed = 0u;
 	}
-	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-	uint my_bin = pixel_bin(px);
 	tile_bins[tid] = my_bin;
 	barrier();
 
@@ -255,6 +358,7 @@ void main() {
 			pixel_list.data[dst] = nextgeo_shading_pack_pixel(uvec2(px));
 		}
 	}
+#endif
 #endif
 #endif
 

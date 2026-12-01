@@ -5,6 +5,11 @@
 
 #VERSION_DEFINES
 
+#if defined(NEXTGEO_USE_SUBGROUP_BALLOT) && !defined(INIT_INDIRECT)
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#endif
+
 // GodotNext: nextgeo_resolve (#80, plan §6.1, §7.4).
 // 8x8 tile classifier over RB_TEX_NEXTGEO_VISIBILITY: builds per-MaterialBucket
 // indirect draw arguments ({6, tile_count, 0, 0}) and compacted tile lists.
@@ -92,14 +97,23 @@ void main() {
 	indirect_args.data[slot] = uvec4(6u, 0u, 0u, 0u);
 }
 #else
+#ifdef NEXTGEO_USE_SUBGROUP_BALLOT
+// GodotNext: nextgeo_resolve (#323). Subgroup-ballot unique-bucket deduplication with shared-memory
+// combine only when the subgroup is narrower than the 64-thread tile.
+shared uint sg_unique_buckets[64];
+shared uint sg_unique_count;
+#else
 shared uint tile_buckets[64];
 shared uint tile_mixed;
+#endif
 
 void main() {
 	uint tid = gl_LocalInvocationIndex;
+#ifndef NEXTGEO_USE_SUBGROUP_BALLOT
 	if (tid == 0u) {
 		tile_mixed = 0u;
 	}
+#endif
 	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
 	uint my_bucket = 0xFFFFFFFFu;
 
@@ -159,6 +173,51 @@ void main() {
 		}
 	}
 
+#ifdef NEXTGEO_USE_SUBGROUP_BALLOT
+	// All 64 threads reach this point: subgroupBallotBitCount(subgroupBallot(true)) is the active
+	// subgroup width, so multi_sg is dynamically uniform across the 64-thread workgroup.
+	bool multi_sg = subgroupBallotBitCount(subgroupBallot(true)) < 64u;
+	if (multi_sg && tid == 0u) {
+		sg_unique_count = 0u;
+	}
+	bool sg_first = false;
+	if (my_bucket != 0xFFFFFFFFu) {
+		uvec4 sg_mask;
+		while (true) {
+			uint first_bucket = subgroupBroadcastFirst(my_bucket);
+			bool match = (my_bucket == first_bucket);
+			sg_mask = subgroupBallot(match);
+			if (match) {
+				break;
+			}
+		}
+		sg_first = (subgroupBallotExclusiveBitCount(sg_mask) == 0u);
+	}
+	bool tile_first = sg_first;
+	if (multi_sg) {
+		barrier();
+		uint my_slot = 0u;
+		if (sg_first) {
+			my_slot = atomicAdd(sg_unique_count, 1u);
+			sg_unique_buckets[my_slot] = my_bucket;
+		}
+		barrier();
+		if (sg_first) {
+			for (uint prev = 0u; prev < my_slot; prev++) {
+				if (sg_unique_buckets[prev] == my_bucket) {
+					tile_first = false;
+					break;
+				}
+			}
+		}
+	}
+	if (tile_first) {
+		uint slot = atomicAdd(indirect_args.data[my_bucket].y, 1u);
+		if (slot < push_params.max_tiles) {
+			tile_list.data[my_bucket * push_params.max_tiles + slot] = (gl_WorkGroupID.x & 0xFFFFu) | (gl_WorkGroupID.y << 16u);
+		}
+	}
+#else
 	tile_buckets[tid] = my_bucket;
 	barrier();
 
@@ -192,5 +251,6 @@ void main() {
 			}
 		}
 	}
+#endif
 }
 #endif

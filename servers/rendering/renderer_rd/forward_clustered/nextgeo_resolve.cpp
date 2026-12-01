@@ -205,9 +205,13 @@ bool NextGeoResolve::_ensure() {
 #else
 	const String base_defines = "";
 #endif
+	// GodotNext: nextgeo_resolve (#323). Use subgroup ballots in mixed-tile classify when supported.
+	const bool use_subgroup_ballot = (rd->limit_get(RD::LIMIT_SUBGROUP_IN_SHADERS) & RD::SHADER_STAGE_COMPUTE_BIT) != 0 &&
+			(rd->limit_get(RD::LIMIT_SUBGROUP_OPERATIONS) & (RD::SUBGROUP_BASIC_BIT | RD::SUBGROUP_BALLOT_BIT)) == (RD::SUBGROUP_BASIC_BIT | RD::SUBGROUP_BALLOT_BIT);
+	const String classify_defines = use_subgroup_ballot ? (base_defines + "\n#define NEXTGEO_USE_SUBGROUP_BALLOT\n") : base_defines;
 	classify_shader.initialize(Vector<String>({
 			base_defines + "\n#define INIT_INDIRECT\n",
-			base_defines,
+			classify_defines,
 	}));
 	classify_version = classify_shader.version_create();
 	if (!classify_version.is_valid()) {
@@ -447,7 +451,9 @@ RID NextGeoResolve::_build_resolve_uniform_set(RID p_shader_rid, RendererVirtual
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 21, attr_buf));
 	// GodotNext: nextgeo_voxels (#165). Binding 22 holds visible sparse 4^3 voxel brick records.
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 22, voxels_buf));
-	// GodotNext: nextgeo_foliage_wind (#152). Bindings 24..25 hold wind params and per-mesh wind skeletons (22..23 reserved).
+	// GodotNext: nextgeo_resolve (#323). Binding 23 aliases page_buf as a 16-byte aligned uvec4 view.
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 23, page_buf));
+	// GodotNext: nextgeo_foliage_wind (#152). Bindings 24..25 hold wind params and per-mesh wind skeletons.
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 24, wind_params_buf));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 25, wind_meshes_buf));
 
@@ -466,11 +472,20 @@ bool NextGeoResolve::_ensure_binning() {
 	if (rd == nullptr) {
 		return false;
 	}
+#ifdef REAL_T_IS_DOUBLE
+	const String base_defines = "\n#define REAL_T_IS_DOUBLE\n";
+#else
+	const String base_defines = "";
+#endif
+	// GodotNext: nextgeo_resolve (#323). Use subgroup ballots in mixed-tile shading binning when supported.
+	const bool use_subgroup_ballot = (rd->limit_get(RD::LIMIT_SUBGROUP_IN_SHADERS) & RD::SHADER_STAGE_COMPUTE_BIT) != 0 &&
+			(rd->limit_get(RD::LIMIT_SUBGROUP_OPERATIONS) & (RD::SUBGROUP_BASIC_BIT | RD::SUBGROUP_BALLOT_BIT)) == (RD::SUBGROUP_BASIC_BIT | RD::SUBGROUP_BALLOT_BIT);
+	const String binning_defines = use_subgroup_ballot ? (base_defines + "\n#define NEXTGEO_USE_SUBGROUP_BALLOT\n") : base_defines;
 	binning_shader.initialize(Vector<String>({
-			"\n#define MODE_CLEAR\n",
-			"\n#define MODE_COUNT\n",
-			"\n#define MODE_PREFIX\n",
-			"\n#define MODE_SCATTER\n",
+			base_defines + "\n#define MODE_CLEAR\n",
+			"\n#define MODE_COUNT\n" + binning_defines,
+			base_defines + "\n#define MODE_PREFIX\n",
+			"\n#define MODE_SCATTER\n" + binning_defines,
 	}));
 	binning_version = binning_shader.version_create();
 	if (!binning_version.is_valid()) {
@@ -660,6 +675,8 @@ void NextGeoResolve::_prepare_compute_buckets(const ComputeStage &p_compute, Ren
 	resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, patches_buf));
 	resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 21, attr_buf));
 	resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 22, voxels_buf));
+	// GodotNext: nextgeo_resolve (#323). Binding 23 aliases page_buf as a 16-byte aligned uvec4 view.
+	resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 23, page_buf));
 	resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 24, wind_params_buf));
 	resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 25, wind_meshes_buf));
 
