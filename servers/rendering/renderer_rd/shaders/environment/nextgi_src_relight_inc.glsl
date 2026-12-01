@@ -391,8 +391,7 @@ void main() {
 #ifdef NEXTGI_DETAIL_COUNTERS
 				atomicAdd(counters.sep_rays, 1u);
 #endif
-				NextGIHit sep_hit = nextgi_trace_opaque(world + normal * vis_off, 0.01, delta_own / dist_own, dist_own - 0.01, NEXTGI_RT_MASK_GI);
-				mask_separated = sep_hit.hit;
+				mask_separated = nextgi_trace_occluded(world + normal * vis_off, 0.01, delta_own / dist_own, dist_own - 0.01);
 			}
 		}
 		if (mask_separated) {
@@ -555,8 +554,7 @@ void main() {
 #ifdef NEXTGI_DETAIL_COUNTERS
 			atomicAdd(counters.wall_rays, 1u);
 #endif
-			NextGIHit blk_hit = nextgi_trace_opaque(world + normal * vis_off, 0.01, delta_blk / dist_blk, dist_blk - 0.01, NEXTGI_RT_MASK_GI);
-			if (blk_hit.hit) {
+			if (nextgi_trace_occluded(world + normal * vis_off, 0.01, delta_blk / dist_blk, dist_blk - 0.01)) {
 				indirect = vec3(0.0);
 			}
 		}

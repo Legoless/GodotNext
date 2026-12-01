@@ -202,8 +202,7 @@ bool nextgi_wrc_src_vis_blocked(vec3 p0, vec3 p1) {
 	if (tmax <= 0.005) {
 		return false;
 	}
-	NextGIHit vis_hit;
-	return nextgi_trace(p0, delta / dist, tmax, vis_hit);
+	return nextgi_trace_occluded(p0, 0.0, delta / dist, tmax);
 }
 
 // Mirror nextgi_src_resolve_coarse_radiance in nextgi_gather_body_inc.glsl so WRC probes never

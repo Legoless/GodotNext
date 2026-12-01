@@ -48,6 +48,12 @@ bool nextgi_trace(vec3 origin, vec3 direction, float tmax, out NextGIHit hit) {
 	return hit.hit;
 }
 
+// GodotNext: nextgi_vis_first_hit (#316). Tier-neutral visibility-only sibling matching nextgi_rt_inc.glsl.
+bool nextgi_trace_occluded(vec3 origin, float tmin, vec3 direction, float tmax) {
+	NextGIHit hit;
+	return nextgi_trace(tmin > 0.0 ? origin + direction * tmin : origin, direction, max(tmax - tmin, 0.0), hit);
+}
+
 // The voxel size of the global-SDF level that holds p (the coarsest active level outside them).
 float nextgi_sdf_voxel_at(vec3 p) {
 	uint level = swrt_level_at(p);

@@ -51,6 +51,11 @@ NextGIHit nextgi_trace_opaque(vec3 origin, float tmin, vec3 dir, float tmax, uin
 NextGIHit nextgi_trace_near_opaque(vec3 origin, vec3 dir, float tmax) {
 	return nextgi_trace_opaque(origin, 0.0, dir, tmax, NEXTGI_RT_MASK_GI);
 }
+
+// GodotNext: nextgi_vis_first_hit (#316). Near-TLAS visibility-only query for MODE_FAR_FIELD.
+bool nextgi_trace_near_occluded(vec3 origin, float tmin, vec3 direction, float tmax) {
+	return nextgi_trace_opaque(origin, tmin, direction, tmax, NEXTGI_RT_MASK_GI, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT).hit;
+}
 #undef NEXTGI_TLAS
 #define NEXTGI_TLAS NEXTGI_NEAR_TRACE_RESTORE
 #undef NEXTGI_NEAR_TRACE_RESTORE

@@ -5576,6 +5576,66 @@ TEST_CASE("[NextGI] WRC wall-visibility query terminates on the first hit (#311)
 	CHECK_EQ(proceed_count, 1);
 }
 
+TEST_CASE("[NextGI] SRC visibility, relight separation/wall, and far-field queries terminate on first hit (#316)") {
+	using namespace RendererRD;
+	auto count_proceed = [](const String &p_src) {
+		int count = 0;
+		int pos = 0;
+		while ((pos = p_src.find("rayQueryProceedEXT(", pos)) != -1) {
+			count++;
+			pos += 19;
+		}
+		return count;
+	};
+
+	const String gather_hw = NextGIGather::build_shader_source(0);
+	const String gather_far = NextGIGather::build_shader_source(6);
+	const String gather_sw = NextGIGather::build_swrt_shader_source(0);
+	const String wrc_hw = NextGIWRC::build_update_shader_source(0);
+	const String wrc_sw = NextGIWRC::build_update_swrt_shader_source(0);
+	const String relight_hw = NextGIRelight::build_hardware_shader_source(false);
+
+	REQUIRE_FALSE(gather_hw.is_empty());
+	REQUIRE_FALSE(gather_far.is_empty());
+	REQUIRE_FALSE(gather_sw.is_empty());
+	REQUIRE_FALSE(wrc_hw.is_empty());
+	REQUIRE_FALSE(wrc_sw.is_empty());
+	REQUIRE_FALSE(relight_hw.is_empty());
+
+	// Gather and far-field SRC coarse-card visibility queries use first-hit termination.
+	CHECK(gather_hw.contains("return nextgi_trace_occluded(p0, 0.0, dir, tmax);"));
+	CHECK(gather_far.contains("bool nextgi_trace_near_occluded(vec3 origin, float tmin, vec3 direction, float tmax)"));
+	CHECK(gather_far.contains("return nextgi_trace_near_occluded(p0, 0.0, dir, tmax);"));
+	CHECK_EQ(count_proceed(gather_hw), 1);
+	CHECK_EQ(count_proceed(gather_far), 1);
+
+	// SWRT siblings define tier-neutral nextgi_trace_occluded() with zero ray queries.
+	CHECK(gather_sw.contains("bool nextgi_trace_occluded(vec3 origin, float tmin, vec3 direction, float tmax)"));
+	CHECK_EQ(count_proceed(gather_sw), 0);
+	CHECK(wrc_sw.contains("return nextgi_trace_occluded(p0, 0.0, delta / dist, tmax);"));
+	CHECK_EQ(count_proceed(wrc_sw), 0);
+
+	// HWRT WRC coarse-card visibility and SRC relight separation/wall queries use nextgi_trace_occluded().
+	CHECK(wrc_hw.contains("return nextgi_trace_occluded(p0, 0.0, delta / dist, tmax);"));
+	CHECK_EQ(count_proceed(wrc_hw), 1);
+	CHECK(relight_hw.contains("mask_separated = nextgi_trace_occluded(world + normal * vis_off, 0.01, delta_own / dist_own, dist_own - 0.01);"));
+	CHECK(relight_hw.contains("if (nextgi_trace_occluded(world + normal * vis_off, 0.01, delta_blk / dist_blk, dist_blk - 0.01))"));
+	// Note: relight_hw also includes nextgi_shadow_ray_inc.glsl's alpha-tested shadow candidate loop.
+
+#ifdef MODULE_GLSLANG_ENABLED
+	for (const String &src : { gather_hw, gather_far, gather_sw, wrc_hw, wrc_sw, relight_hw }) {
+		String error;
+		const Vector<uint8_t> spirv = compile_glslang_shader(
+				RenderingDeviceCommons::SHADER_STAGE_COMPUTE,
+				src,
+				RenderingDeviceCommons::SHADER_LANGUAGE_VULKAN_VERSION_1_1,
+				RenderingDeviceCommons::SHADER_SPIRV_VERSION_1_6,
+				&error);
+		CHECK_MESSAGE(!spirv.is_empty(), error);
+	}
+#endif // MODULE_GLSLANG_ENABLED
+}
+
 #endif // RD_ENABLED
 
 TEST_CASE("[NextGI] Max roughness to trace caps the quality preset") {

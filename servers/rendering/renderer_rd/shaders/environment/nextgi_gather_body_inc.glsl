@@ -129,11 +129,10 @@ bool nextgi_src_vis_blocked(vec3 p0, vec3 p1, uint rt_flags) {
 	vec3 dir = delta / dist;
 #ifdef MODE_FAR_FIELD
 	if ((rt_flags & 8u) == 0u) {
-		return nextgi_trace_near_opaque(p0, dir, tmax).hit;
+		return nextgi_trace_near_occluded(p0, 0.0, dir, tmax);
 	}
 #endif
-	NextGIHit vis_hit;
-	return nextgi_trace(p0, dir, tmax, vis_hit);
+	return nextgi_trace_occluded(p0, 0.0, dir, tmax);
 }
 
 // Prevent coarse SRC cards (such as large Stage-2 virtualized meshes) from leaking radiance across
