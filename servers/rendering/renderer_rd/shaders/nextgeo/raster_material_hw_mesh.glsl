@@ -91,21 +91,23 @@ shared vec4 s_clip_pos[128];
 
 void main() {
 	uint vis_cluster = payload.clusters[gl_WorkGroupID.x];
-	uvec2 entry;
-	uvec4 desc;
-	uint cull_flags;
-	if (!_ng_raster_cluster(vis_cluster, entry, desc, cull_flags)) {
-		SetMeshOutputsEXT(0u, 0u);
-		return;
-	}
-	uint vert_count = (desc.z >> 8u) & 0xFFu;
-	uint tri_count = (desc.z >> 16u) & 0xFFu;
-	if (vert_count == 0u || vert_count > 128u || tri_count == 0u || tri_count > 128u) {
-		SetMeshOutputsEXT(0u, 0u);
-		return;
+	uvec2 entry = uvec2(0u);
+	uvec4 desc = uvec4(0u);
+	uint cull_flags = 0u;
+	uint vert_count = 0u;
+	uint tri_count = 0u;
+	bool valid = _ng_raster_cluster(vis_cluster, entry, desc, cull_flags);
+	if (valid) {
+		vert_count = (desc.z >> 8u) & 0xFFu;
+		tri_count = (desc.z >> 16u) & 0xFFu;
+		valid = vert_count > 0u && vert_count <= 128u && tri_count > 0u && tri_count <= 128u;
 	}
 
-	SetMeshOutputsEXT(vert_count, tri_count);
+	// DXIL 1.8 requires a single static SetMeshOutputsEXT call in main().
+	SetMeshOutputsEXT(valid ? vert_count : 0u, valid ? tri_count : 0u);
+	if (!valid) {
+		return;
+	}
 
 	uint tid = gl_LocalInvocationIndex;
 	if (tid < vert_count) {

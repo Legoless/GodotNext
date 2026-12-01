@@ -43,6 +43,19 @@ TEST_FORCE_LINK(test_nextgeo_mesh_raster)
 #include "servers/rendering/renderer_rd/forward_clustered/nextgeo_mesh_raster.h"
 #include "servers/rendering/renderer_rd/forward_clustered/nextgeo_vsm.h"
 #include "servers/rendering/renderer_rd/shaders/nextgeo/raster_features_inc.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/nextgeo/raster_material_hw_mesh.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/nextgeo/visibility_raster_mesh.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/vsm_raster_nextgeo_mesh.glsl.gen.h"
+#include "servers/rendering/storage/virtual_shadow_map_storage.h"
+
+#include "modules/modules_enabled.gen.h"
+#ifdef MODULE_GLSLANG_ENABLED
+#include "modules/glslang/shader_compile.h"
+#endif
+#ifdef D3D12_ENABLED
+#include "drivers/d3d12/rendering_shader_container_d3d12.h"
+#include <windows.h>
+#endif
 
 namespace TestNextGeoMeshRaster {
 
@@ -278,6 +291,126 @@ TEST_CASE("[NextGeo][MeshRaster] GLSL raster_args and counter layout constants a
 	CHECK_EQ(glsl_integer(glsl_constant(raster_features_inc_shader_glsl, "NEXTGEO_RASTER_ARGS_KINDS")), 3);
 	CHECK_EQ(offsetof(NextGeoVSMCounters, hw_clusters), 13u * sizeof(uint32_t));
 	CHECK_EQ(offsetof(NextGeoVSMCounters, sink), 21u * sizeof(uint32_t));
+}
+
+TEST_CASE("[NextGeo][MeshRaster] Mesh shaders call SetMeshOutputsEXT once for DXIL 1.8") {
+	using RDC = RenderingDeviceCommons;
+
+	const auto count_set_mesh_outputs = [](const String &p_source) -> int {
+		return p_source.count("SetMeshOutputsEXT(");
+	};
+
+#ifdef REAL_T_IS_DOUBLE
+	const String base_defines = "\n#define REAL_T_IS_DOUBLE\n";
+#else
+	const String base_defines = "";
+#endif
+
+	VisibilityRasterMeshShaderRD vis_shader;
+	vis_shader.initialize(Vector<String>({
+			base_defines,
+			base_defines + "\n#define VIS64_BUFFER\n",
+	}));
+	const RID vis_version = vis_shader.version_create(false);
+	REQUIRE(vis_version.is_valid());
+	const Vector<String> vis_sources = vis_shader.version_build_variant_stage_sources(vis_version, 0);
+	const Vector<String> vis_buf_sources = vis_shader.version_build_variant_stage_sources(vis_version, 1);
+	REQUIRE_EQ(vis_sources.size(), int(RDC::SHADER_STAGE_MAX));
+	CHECK_EQ(count_set_mesh_outputs(vis_sources[RDC::SHADER_STAGE_MESH]), 1);
+	CHECK_EQ(count_set_mesh_outputs(vis_buf_sources[RDC::SHADER_STAGE_MESH]), 1);
+
+	VsmRasterNextgeoMeshShaderRD vsm_shader;
+	vsm_shader.initialize(Vector<String>({ base_defines + RendererVirtualShadowMapStorage::get_glsl_defines() }));
+	const RID vsm_version = vsm_shader.version_create(false);
+	REQUIRE(vsm_version.is_valid());
+	const Vector<String> vsm_sources = vsm_shader.version_build_variant_stage_sources(vsm_version, 0);
+	REQUIRE_EQ(vsm_sources.size(), int(RDC::SHADER_STAGE_MAX));
+	CHECK_EQ(count_set_mesh_outputs(vsm_sources[RDC::SHADER_STAGE_MESH]), 1);
+
+	RasterMaterialHwMeshShaderRD mat_shader;
+	String raster_defines;
+#ifdef REAL_T_IS_DOUBLE
+	raster_defines = "\n#define USE_DOUBLE_PRECISION\n";
+#endif
+	mat_shader.initialize(Vector<String>({
+								  "",
+								  "\n#define VIS64_BUFFER\n",
+								  "\n#define NEXTGEO_RASTER_DEPTH_ONLY\n" + RendererVirtualShadowMapStorage::get_glsl_defines(),
+						  }),
+			raster_defines);
+	const RID mat_version = mat_shader.version_create(false);
+	REQUIRE(mat_version.is_valid());
+	const Vector<String> mat_sources = mat_shader.version_build_variant_stage_sources(mat_version, 0);
+	const Vector<String> mat_buf_sources = mat_shader.version_build_variant_stage_sources(mat_version, 1);
+	const Vector<String> mat_vsm_sources = mat_shader.version_build_variant_stage_sources(mat_version, 2);
+	REQUIRE_EQ(mat_sources.size(), int(RDC::SHADER_STAGE_MAX));
+	CHECK_EQ(count_set_mesh_outputs(mat_sources[RDC::SHADER_STAGE_MESH]), 1);
+	CHECK_EQ(count_set_mesh_outputs(mat_buf_sources[RDC::SHADER_STAGE_MESH]), 1);
+	CHECK_EQ(count_set_mesh_outputs(mat_vsm_sources[RDC::SHADER_STAGE_MESH]), 1);
+
+#ifdef MODULE_GLSLANG_ENABLED
+	const auto compile_stages = [](const Vector<String> &p_sources) -> Vector<RDC::ShaderStageSPIRVData> {
+		Vector<RDC::ShaderStageSPIRVData> out;
+		for (RDC::ShaderStage stage : { RDC::SHADER_STAGE_TASK, RDC::SHADER_STAGE_MESH, RDC::SHADER_STAGE_FRAGMENT }) {
+			REQUIRE_FALSE(p_sources[stage].is_empty());
+			const bool mesh_stage = (stage == RDC::SHADER_STAGE_TASK || stage == RDC::SHADER_STAGE_MESH);
+			String error;
+			RDC::ShaderStageSPIRVData data;
+			data.shader_stage = stage;
+			data.spirv = compile_glslang_shader(stage, p_sources[stage], RDC::SHADER_LANGUAGE_VULKAN_VERSION_1_1, mesh_stage ? RDC::SHADER_SPIRV_VERSION_1_4 : RDC::SHADER_SPIRV_VERSION_1_3, &error);
+			REQUIRE_MESSAGE(!data.spirv.is_empty(), vformat("glslang failed on stage %s:\n%s", RDC::SHADER_STAGE_NAMES[stage], error));
+			out.push_back(data);
+		}
+		return out;
+	};
+
+	const Vector<RDC::ShaderStageSPIRVData> vis_spirv = compile_stages(vis_sources);
+	const Vector<RDC::ShaderStageSPIRVData> vis_buf_spirv = compile_stages(vis_buf_sources);
+	const Vector<RDC::ShaderStageSPIRVData> vsm_spirv = compile_stages(vsm_sources);
+	const Vector<RDC::ShaderStageSPIRVData> mat_spirv = compile_stages(mat_sources);
+	const Vector<RDC::ShaderStageSPIRVData> mat_buf_spirv = compile_stages(mat_buf_sources);
+	const Vector<RDC::ShaderStageSPIRVData> mat_vsm_spirv = compile_stages(mat_vsm_sources);
+	CHECK_EQ(vis_spirv.size(), 3);
+	CHECK_EQ(vis_buf_spirv.size(), 3);
+	CHECK_EQ(vsm_spirv.size(), 3);
+	CHECK_EQ(mat_spirv.size(), 3);
+	CHECK_EQ(mat_buf_spirv.size(), 3);
+	CHECK_EQ(mat_vsm_spirv.size(), 3);
+
+#if defined(D3D12_ENABLED) && defined(DEBUG_ENABLED)
+	if (RenderingShaderContainerD3D12::is_mesh_shading_supported()) {
+		HMODULE lib_d3d12 = LoadLibraryW(L"d3d12.dll");
+		REQUIRE(lib_d3d12 != nullptr);
+		RenderingShaderContainerFormatD3D12 d3d12_format;
+		d3d12_format.set_lib_d3d12(lib_d3d12);
+		const RenderingShaderContainerD3D12::DXILValidationStats before = RenderingShaderContainerD3D12::get_dxil_validation_stats();
+
+		Ref<RenderingShaderContainer> vis_c = d3d12_format.create_container();
+		Ref<RenderingShaderContainer> vis_buf_c = d3d12_format.create_container();
+		Ref<RenderingShaderContainer> vsm_c = d3d12_format.create_container();
+		Ref<RenderingShaderContainer> mat_c = d3d12_format.create_container();
+		Ref<RenderingShaderContainer> mat_buf_c = d3d12_format.create_container();
+		Ref<RenderingShaderContainer> mat_vsm_c = d3d12_format.create_container();
+		CHECK(vis_c->set_code_from_spirv("VisibilityRasterMeshShaderRD_img", vis_spirv));
+		CHECK(vis_buf_c->set_code_from_spirv("VisibilityRasterMeshShaderRD_buf", vis_buf_spirv));
+		CHECK(vsm_c->set_code_from_spirv("VsmRasterNextgeoMeshShaderRD", vsm_spirv));
+		CHECK(mat_c->set_code_from_spirv("RasterMaterialHwMeshShaderRD_img", mat_spirv));
+		CHECK(mat_buf_c->set_code_from_spirv("RasterMaterialHwMeshShaderRD_buf", mat_buf_spirv));
+		CHECK(mat_vsm_c->set_code_from_spirv("RasterMaterialHwMeshShaderRD_vsm", mat_vsm_spirv));
+
+		const RenderingShaderContainerD3D12::DXILValidationStats after = RenderingShaderContainerD3D12::get_dxil_validation_stats();
+		if (before.active || after.active) {
+			CHECK(after.validated >= before.validated + 18);
+			CHECK_EQ(after.failed, before.failed);
+		}
+		FreeLibrary(lib_d3d12);
+	}
+#endif // D3D12_ENABLED && DEBUG_ENABLED
+#endif // MODULE_GLSLANG_ENABLED
+
+	CHECK(vis_shader.version_free(vis_version));
+	CHECK(vsm_shader.version_free(vsm_version));
+	CHECK(mat_shader.version_free(mat_version));
 }
 
 #endif // RD_ENABLED

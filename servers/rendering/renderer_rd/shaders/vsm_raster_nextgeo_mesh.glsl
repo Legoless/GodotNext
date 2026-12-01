@@ -167,35 +167,43 @@ shared vec4 s_clip_pos[128];
 
 void main() {
 	uint pair_idx = payload.pairs[gl_WorkGroupID.x];
-	if (pair_idx >= push_params.cluster_capacity) {
-		SetMeshOutputsEXT(0u, 0u);
-		return;
-	}
-	uvec4 pair = vsm_clusters.data[pair_idx];
-	NextGeoInstanceRecord record = instances.data[pair.x];
-	if ((record.flags & NEXTGEO_RECORD_VALID) == 0u || (record.flags & NEXTGEO_RECORD_CAST_SHADOW_MASK) == NEXTGEO_RECORD_CAST_SHADOW_OFF) {
-		SetMeshOutputsEXT(0u, 0u);
-		return;
+	bool valid = pair_idx < push_params.cluster_capacity;
+	uvec4 pair = uvec4(0u);
+	NextGeoInstanceRecord record;
+	if (valid) {
+		pair = vsm_clusters.data[pair_idx];
+		record = instances.data[pair.x];
+		valid = (record.flags & NEXTGEO_RECORD_VALID) != 0u && (record.flags & NEXTGEO_RECORD_CAST_SHADOW_MASK) != NEXTGEO_RECORD_CAST_SHADOW_OFF;
 	}
 
-	NextGeoMeshRecord mesh = meshes.data[record.virtual_mesh];
-	if (mesh.page_count == 0u || pair.y < mesh.cluster_offset) {
-		SetMeshOutputsEXT(0u, 0u);
-		return;
-	}
-	uint local_cluster = pair.y - mesh.cluster_offset;
-	if (local_cluster >= mesh.cluster_count) {
-		SetMeshOutputsEXT(0u, 0u);
-		return;
+	NextGeoMeshRecord mesh;
+	uint local_cluster = 0u;
+	if (valid) {
+		mesh = meshes.data[record.virtual_mesh];
+		valid = mesh.page_count > 0u && pair.y >= mesh.cluster_offset;
+		if (valid) {
+			local_cluster = pair.y - mesh.cluster_offset;
+			valid = local_cluster < mesh.cluster_count;
+		}
 	}
 
-	uvec4 desc = cluster_table.data[mesh.page_table_offset + local_cluster];
-	uint stride = desc.z & 0xFFu;
-	uint vert_count = (desc.z >> 8u) & 0xFFu;
-	uint tri_count = (desc.z >> 16u) & 0xFFu;
-	uint surface_id = desc.w & 0xFFFFu;
-	if (stride < 3u || vert_count == 0u || vert_count > 128u || tri_count == 0u || tri_count > 128u || surface_id >= 32u || (record.surface_mask & (1u << surface_id)) == 0u) {
-		SetMeshOutputsEXT(0u, 0u);
+	uvec4 desc = uvec4(0u);
+	uint stride = 0u;
+	uint vert_count = 0u;
+	uint tri_count = 0u;
+	uint surface_id = 0u;
+	if (valid) {
+		desc = cluster_table.data[mesh.page_table_offset + local_cluster];
+		stride = desc.z & 0xFFu;
+		vert_count = (desc.z >> 8u) & 0xFFu;
+		tri_count = (desc.z >> 16u) & 0xFFu;
+		surface_id = desc.w & 0xFFFFu;
+		valid = stride >= 3u && vert_count > 0u && vert_count <= 128u && tri_count > 0u && tri_count <= 128u && surface_id < 32u && (record.surface_mask & (1u << surface_id)) != 0u;
+	}
+
+	// DXIL 1.8 requires a single static SetMeshOutputsEXT call in main().
+	SetMeshOutputsEXT(valid ? vert_count : 0u, valid ? tri_count : 0u);
+	if (!valid) {
 		return;
 	}
 
@@ -204,8 +212,6 @@ void main() {
 	uint mip = rec.y & 0xFFu;
 	uvec2 slot = uvec2((rec.y >> 8u) & 0xFFu, (rec.y >> 16u) & 0xFFu);
 	VSMMapData md = vsm_maps.data[map];
-
-	SetMeshOutputsEXT(vert_count, tri_count);
 
 	bool has_spline = (record.flags & NEXTGEO_RECORD_HAS_SPLINE) != 0u;
 	uint tid = gl_LocalInvocationIndex;
