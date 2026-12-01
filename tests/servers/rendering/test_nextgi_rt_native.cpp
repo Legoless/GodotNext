@@ -40,6 +40,7 @@ TEST_FORCE_LINK(test_nextgi_rt_native)
 #include "core/config/project_settings.h"
 #include "core/templates/sort_array.h"
 #include "scene/resources/3d/virtual_geometry_data.h"
+#include "servers/rendering/renderer_rd/environment/next_gi_gather.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_rt_native.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_rt_scene.h"
 #include "servers/rendering/storage/virtual_mesh_storage.h"
@@ -1455,6 +1456,40 @@ TEST_CASE("[NextGI][RTScene] TLAS skip, refit cadence, invalidation, metadata an
 	nextgi_rt_commit_tlas_build(state, NEXTGI_TLAS_BUILD, list, 2u, true);
 	CHECK_FALSE(state.has_built);
 	CHECK_EQ(nextgi_rt_decide_tlas_build(state, list, 2u, false, false), NEXTGI_TLAS_BUILD);
+}
+
+TEST_CASE("[NextGI][Overhead] Gather feedback buffer growth and uniform-set reuse tracking (#316)") {
+	using namespace RendererRD;
+
+	// 1. Feedback buffer grows geometrically from minimum 16 bytes, never shrinks, and guards overflow.
+	CHECK_EQ(nextgi_feedback_buffer_capacity_bytes(0u, 0u), 16u);
+	CHECK_EQ(nextgi_feedback_buffer_capacity_bytes(0u, 16u), 16u);
+	CHECK_EQ(nextgi_feedback_buffer_capacity_bytes(16u, 12u), 16u);
+	CHECK_EQ(nextgi_feedback_buffer_capacity_bytes(16u, 16u), 16u);
+	CHECK_EQ(nextgi_feedback_buffer_capacity_bytes(16u, 20u), 32u);
+	CHECK_EQ(nextgi_feedback_buffer_capacity_bytes(16u, 64u), 64u);
+	CHECK_EQ(nextgi_feedback_buffer_capacity_bytes(64u, 80u), 128u);
+	CHECK_EQ(nextgi_feedback_buffer_capacity_bytes(128u, 32u), 128u);
+	CHECK_EQ(nextgi_feedback_buffer_capacity_bytes(128u, 0u), 128u);
+	const uint32_t huge = (UINT32_MAX / 2u) + 64u;
+	CHECK_EQ(nextgi_feedback_buffer_capacity_bytes(128u, huge), huge);
+
+	// 2. Uniform-set reuse handles both single-buffer and 2-buffer ping-pong cached sets cleanly.
+	const RID empty;
+	const RID set_a = RID::from_uint64(0x101u);
+	const RID set_b = RID::from_uint64(0x202u);
+	const RID set_c = RID::from_uint64(0x303u);
+	RID recent[2];
+	CHECK_FALSE(nextgi_uniform_set_record_reuse(recent, empty));
+	CHECK_FALSE(nextgi_uniform_set_record_reuse(recent, set_a));
+	CHECK(nextgi_uniform_set_record_reuse(recent, set_a));
+	CHECK_FALSE(nextgi_uniform_set_record_reuse(recent, set_b));
+	CHECK(nextgi_uniform_set_record_reuse(recent, set_a));
+	CHECK(nextgi_uniform_set_record_reuse(recent, set_b));
+	CHECK(nextgi_uniform_set_record_reuse(recent, set_a));
+	CHECK_FALSE(nextgi_uniform_set_record_reuse(recent, set_c));
+	CHECK(nextgi_uniform_set_record_reuse(recent, set_a));
+	CHECK_FALSE(nextgi_uniform_set_record_reuse(recent, set_b));
 }
 
 #endif // !_3D_DISABLED && RD_ENABLED

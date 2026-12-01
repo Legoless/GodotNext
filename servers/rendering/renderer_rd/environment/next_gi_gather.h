@@ -111,6 +111,38 @@ _FORCE_INLINE_ float nextgi_sample_confidence(bool p_screen_hit, bool p_src_hit,
 	return 0.0f;
 }
 
+// GodotNext: nextgi_overhead (#316 items 2, 3). Persistent growing feedback buffer capacity in bytes,
+// and uniform-set RID reuse tracking across steady-state frames.
+_FORCE_INLINE_ uint32_t nextgi_feedback_buffer_capacity_bytes(uint32_t p_current_bytes, uint32_t p_needed_bytes) {
+	constexpr uint32_t MIN_BYTES = sizeof(uint32_t) * 4u;
+	const uint32_t required = MAX(p_needed_bytes, MIN_BYTES);
+	if (p_current_bytes >= required) {
+		return p_current_bytes;
+	}
+	uint32_t grown = MAX(p_current_bytes, MIN_BYTES);
+	while (grown < required) {
+		if (grown > (UINT32_MAX / 2u)) {
+			return required;
+		}
+		grown *= 2u;
+	}
+	return grown;
+}
+
+// Tracks the last two bound uniform-set RIDs so double-buffered ping-pong targets (e.g.
+// ambient_scratch / prev_ambient) count as steady-state cache reuse when both slots stay cached.
+_FORCE_INLINE_ bool nextgi_uniform_set_record_reuse(RID r_recent[2], const RID &p_current) {
+	if (!p_current.is_valid()) {
+		return false;
+	}
+	const bool reused = (r_recent[0] == p_current) || (r_recent[1] == p_current);
+	if (r_recent[0] != p_current) {
+		r_recent[1] = r_recent[0];
+		r_recent[0] = p_current;
+	}
+	return reused;
+}
+
 uint64_t nextgi_gather_coverage_hits();
 uint64_t nextgi_gather_coverage_rays();
 
@@ -213,6 +245,10 @@ class NextGIGather {
 	RID params_buffer;
 	RID counter_buffer;
 	RID feedback_buffer;
+	uint32_t feedback_buffer_capacity = 0;
+	uint32_t feedback_buffer_alloc_count = 0;
+	RID recent_uniform_sets[2];
+	uint32_t uniform_set_reuse_count = 0;
 	RID confidence_buffer;
 	RID dummy_color;
 	RID dummy_storage;

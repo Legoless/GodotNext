@@ -55,6 +55,7 @@
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
+#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_globals.h"
 
@@ -270,31 +271,8 @@ NextGIGather::~NextGIGather() {
 }
 
 void NextGIGather::_free_uniform_set() {
-	RenderingDevice *rd = RenderingDevice::get_singleton();
-	if (rd != nullptr) {
-		if (rd->uniform_set_is_valid(uniform_set)) {
-			rd->free_rid(uniform_set);
-		}
-		if (rd->uniform_set_is_valid(gather_hl_uniform_set)) {
-			rd->free_rid(gather_hl_uniform_set);
-		}
-		if (rd->uniform_set_is_valid(gather_wc_uniform_set)) {
-			rd->free_rid(gather_wc_uniform_set);
-		}
-		if (rd->uniform_set_is_valid(reflect_wc_uniform_set)) {
-			rd->free_rid(reflect_wc_uniform_set);
-		}
-		if (rd->uniform_set_is_valid(reflect_uniform_set)) {
-			rd->free_rid(reflect_uniform_set);
-		}
-		if (rd->uniform_set_is_valid(reflect_far_uniform_set)) {
-			rd->free_rid(reflect_far_uniform_set);
-		}
-	}
-	// GodotNext: ps_swrt_trace (#186)
-	if (rd != nullptr && swrt_trace_set.is_valid() && rd->uniform_set_is_valid(swrt_trace_set)) {
-		rd->free_rid(swrt_trace_set);
-	}
+	// GodotNext: nextgi_overhead (#316 item 2). Uniform sets are owned by UniformSetCacheRD and
+	// invalidated automatically when any bound resource or shader is freed; drop non-owning handles.
 	swrt_trace_set = RID();
 	uniform_set = RID();
 	gather_hl_uniform_set = RID();
@@ -416,6 +394,9 @@ void NextGIGather::free_resources() {
 	dummy_rw_buffer = RID();
 	sampler = RID();
 	sampler_nearest = RID();
+	feedback_buffer_capacity = 0;
+	recent_uniform_sets[0] = RID();
+	recent_uniform_sets[1] = RID();
 }
 
 bool NextGIGather::_ensure_shader() {
@@ -1016,7 +997,9 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 		card_sets = dummy_buffer;
 	}
 	if (!feedback_buffer.is_valid()) {
-		feedback_buffer = rd->storage_buffer_create(sizeof(uint32_t) * 4);
+		feedback_buffer_capacity = nextgi_feedback_buffer_capacity_bytes(0u, sizeof(uint32_t) * 4u);
+		feedback_buffer = rd->storage_buffer_create(feedback_buffer_capacity);
+		feedback_buffer_alloc_count++;
 	}
 	RID indirect = relight != nullptr ? relight->get_indirect_texture() : RID();
 	if (!indirect.is_valid()) {
@@ -1193,17 +1176,27 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 38, Vector<RID>({ sampler_nearest, blue_noise_texture.is_valid() ? blue_noise_texture : dummy_color })),
 		RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 39, far_tlas),
 	};
+	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
+	ERR_FAIL_NULL_V(usc, false);
 	if (swrt) {
-		// GodotNext: ps_swrt_trace (#186). The sibling declares neither the TLAS, the arena nor the
-		// reference bindings, so uniform_set_create() skips them. Set 1 is the SDF trace with this
-		// view's params; detail mode builds the froxel object grid first.
+		// GodotNext: ps_swrt_trace (#186), nextgi_overhead (#316 item 2). The sibling declares neither
+		// the TLAS, the arena nor the reference bindings; skip binding 0 (null TLAS) and look up
+		// cached sets via UniformSetCacheRD. Set 1 is the SDF trace with this view's params.
+		LocalVector<RD::Uniform> swrt_uniforms;
+		swrt_uniforms.reserve(NEXTGI_GATHER_BASE_UNIFORM_COUNT - 1u);
+		for (uint32_t i = 1u; i < NEXTGI_GATHER_BASE_UNIFORM_COUNT; i++) {
+			swrt_uniforms.push_back(uniforms[i]);
+		}
 		NextGIVoxelLighting *voxel_lighting = next_gi->get_voxel_lighting();
 		const RID swrt_rid = swrt_shader->shader.version_get_shader(swrt_shader->version, 0);
-		uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, NEXTGI_GATHER_BASE_UNIFORM_COUNT), swrt_rid, 0);
-		reflect_uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, NEXTGI_GATHER_BASE_UNIFORM_COUNT), swrt_shader->shader.version_get_shader(swrt_shader->version, 5), 0);
+		uniform_set = usc->get_cache_vec(swrt_rid, 0, swrt_uniforms);
+		reflect_uniform_set = usc->get_cache_vec(swrt_shader->shader.version_get_shader(swrt_shader->version, 5), 0, swrt_uniforms);
 		swrt_tracer->prepare_view_params(p_render_data, voxel_lighting);
 		swrt_tracer->build_detail_froxels(p_render_data, voxel_lighting);
-		swrt_trace_set = swrt_tracer->create_trace_uniform_set(swrt_rid, 1, true, voxel_lighting);
+		swrt_trace_set = swrt_tracer->get_cached_trace_uniform_set(swrt_rid, 1, true, voxel_lighting);
+		if (nextgi_uniform_set_record_reuse(recent_uniform_sets, uniform_set)) {
+			uniform_set_reuse_count++;
+		}
 		bound_detail = false;
 		bound_tier = "SWRT";
 		return uniform_set.is_valid() && swrt_trace_set.is_valid();
@@ -1212,19 +1205,26 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 	const bool want_detail = GLOBAL_GET_CACHED(bool, "debug/settings/profiler/detail_timestamps");
 	ShaderState *active_hwrt = (want_detail && _ensure_detail_shader()) ? detail_shader : shader;
 	bound_detail = (active_hwrt == detail_shader);
-	const RID shader_rid = active_hwrt->shader.version_get_shader(active_hwrt->version, 0);
-	uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, NEXTGI_GATHER_BASE_UNIFORM_COUNT), shader_rid, 0);
-	// Snapshot base gather uniforms (bindings 0..38) for optional MODE_HIT_LIGHTING_GI binding (#128).
+	// Snapshot base gather uniforms (bindings 0..38) for UniformSetCacheRD lookup and optional MODE_HIT_LIGHTING_GI (#128, #316).
 	last_gather_uniforms.clear();
 	last_gather_uniforms.reserve(NEXTGI_GATHER_BASE_UNIFORM_COUNT + 4);
 	for (uint32_t i = 0; i < NEXTGI_GATHER_BASE_UNIFORM_COUNT; i++) {
 		last_gather_uniforms.push_back(uniforms[i]);
 	}
+	const RID shader_rid = active_hwrt->shader.version_get_shader(active_hwrt->version, 0);
+	uniform_set = usc->get_cache_vec(shader_rid, 0, last_gather_uniforms);
 	// GodotNext: nextgi_reflect (#60). The reflect variant takes the same set plus the reflection image.
 	const RID reflect_shader_rid = active_hwrt->shader.version_get_shader(active_hwrt->version, 5);
-	reflect_uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, NEXTGI_GATHER_BASE_UNIFORM_COUNT), reflect_shader_rid, 0);
-	const RID reflect_far_shader_rid = active_hwrt->shader.version_get_shader(active_hwrt->version, 6);
-	reflect_far_uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, NEXTGI_GATHER_BASE_UNIFORM_COUNT + 1), reflect_far_shader_rid, 0);
+	reflect_uniform_set = usc->get_cache_vec(reflect_shader_rid, 0, last_gather_uniforms);
+	if (far_field != nullptr && far_field->is_trace_ready()) {
+		LocalVector<RD::Uniform> far_uniforms;
+		far_uniforms.reserve(NEXTGI_GATHER_BASE_UNIFORM_COUNT + 1);
+		for (uint32_t i = 0; i < NEXTGI_GATHER_BASE_UNIFORM_COUNT + 1; i++) {
+			far_uniforms.push_back(uniforms[i]);
+		}
+		const RID reflect_far_shader_rid = active_hwrt->shader.version_get_shader(active_hwrt->version, 6);
+		reflect_far_uniform_set = usc->get_cache_vec(reflect_far_shader_rid, 0, far_uniforms);
+	}
 	// GodotNext: nextgi_world_cache (#294). When World Cache is active, bind variants 8 (gather) and 9 (reflect)
 	// with bindings 44..45 pointing at the sparse World Cache buffers. Zero extra sets when World Cache is off.
 	NextGIWorldCache *wc = next_gi->is_world_cache_active() ? next_gi->get_world_cache() : nullptr;
@@ -1238,9 +1238,12 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 		wc_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 45, wc->get_radiance_buffer()));
 		const RID wc_gather_rid = active_hwrt->shader.version_get_shader(active_hwrt->version, 8);
 		const RID wc_reflect_rid = active_hwrt->shader.version_get_shader(active_hwrt->version, 9);
-		gather_wc_uniform_set = rd->uniform_set_create(wc_uniforms, wc_gather_rid, 0);
-		reflect_wc_uniform_set = rd->uniform_set_create(wc_uniforms, wc_reflect_rid, 0);
+		gather_wc_uniform_set = usc->get_cache_vec(wc_gather_rid, 0, wc_uniforms);
+		reflect_wc_uniform_set = usc->get_cache_vec(wc_reflect_rid, 0, wc_uniforms);
 		bound_world_cache = gather_wc_uniform_set.is_valid() && reflect_wc_uniform_set.is_valid();
+	}
+	if (nextgi_uniform_set_record_reuse(recent_uniform_sets, uniform_set)) {
+		uniform_set_reuse_count++;
 	}
 	bound_tier = "HWRT";
 	return uniform_set.is_valid();
@@ -1347,15 +1350,23 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 		}
 	}
 	RenderingDevice *rd = RenderingDevice::get_singleton();
-	// Drop the previous set before replacing the buffer it may still reference.
+	// GodotNext: nextgi_overhead (#316 item 3). Keep a persistent growing feedback buffer so
+	// steady-state frames reuse its RID (and UniformSetCacheRD entries) with only buffer_update().
 	_free_uniform_set();
 	if (rd != nullptr && !feedback.is_empty()) {
-		if (feedback_buffer.is_valid()) {
-			rd->free_rid(feedback_buffer);
-			feedback_buffer = RID();
+		const uint32_t needed_bytes = uint32_t(feedback.size() * sizeof(uint32_t));
+		if (!feedback_buffer.is_valid() || needed_bytes > feedback_buffer_capacity) {
+			if (feedback_buffer.is_valid()) {
+				rd->free_rid(feedback_buffer);
+				feedback_buffer = RID();
+			}
+			feedback_buffer_capacity = nextgi_feedback_buffer_capacity_bytes(feedback_buffer_capacity, needed_bytes);
+			feedback_buffer = rd->storage_buffer_create(feedback_buffer_capacity);
+			feedback_buffer_alloc_count++;
 		}
-		feedback_buffer = rd->storage_buffer_create(feedback.size() * sizeof(uint32_t));
-		rd->buffer_update(feedback_buffer, 0, feedback.size() * sizeof(uint32_t), feedback.ptr());
+		if (feedback_buffer.is_valid()) {
+			rd->buffer_update(feedback_buffer, 0, needed_bytes, feedback.ptr());
+		}
 	}
 	const uint32_t feedback_count = feedback.size() / 4;
 	// local_size is 8x8. Stride matches local_size_x so gid.x + gid.y * stride covers the list once.
@@ -1459,12 +1470,10 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 			gi_hl_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 41, hit_mat_buf));
 			gi_hl_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 42, hl->get_record_buffer()));
 			gi_hl_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 43, hl->get_counter_buffer()));
-			if (rd->uniform_set_is_valid(gather_hl_uniform_set)) {
-				rd->free_rid(gather_hl_uniform_set);
-			}
 			ShaderState *active_hwrt = (bound_detail && detail_shader != nullptr) ? detail_shader : shader;
 			const RID gi_hl_shader_rid = active_hwrt->shader.version_get_shader(active_hwrt->version, 7);
-			gather_hl_uniform_set = rd->uniform_set_create(gi_hl_uniforms, gi_hl_shader_rid, 0);
+			UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
+			gather_hl_uniform_set = usc != nullptr ? usc->get_cache_vec(gi_hl_shader_rid, 0, gi_hl_uniforms) : RID();
 			if (gather_hl_uniform_set.is_valid()) {
 				ran_gi_hit_lighting = true;
 			}
@@ -2066,4 +2075,7 @@ void NextGIGather::fill_info(Dictionary &r_info) const {
 	// GodotNext: timing_attribution (#310)
 	r_info["wrc_vis_rays"] = int64_t(last_wrc_vis_rays);
 	r_info["src_coarse_vis_rays"] = int64_t(last_src_coarse_vis_rays);
+	// GodotNext: nextgi_overhead (#316 items 2, 3)
+	r_info["gather_uniform_set_reuses"] = int64_t(uniform_set_reuse_count);
+	r_info["src_feedback_buffer_allocs"] = int64_t(feedback_buffer_alloc_count);
 }
