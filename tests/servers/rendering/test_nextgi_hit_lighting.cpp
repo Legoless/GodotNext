@@ -577,7 +577,8 @@ TEST_CASE("[NextGI][HitLighting] Reflection mark shader uses HWRT wall visibilit
 	const String source = RendererRD::NextGIHitLighting::build_mark_shader_source();
 	REQUIRE_FALSE(source.is_empty());
 	CHECK(source.contains("#define NEXTGI_TLAS tlas"));
-	CHECK(source.contains("nextgi_trace(p, -to_p / dist_to_p, dist_to_p - 0.01, probe_vis_hit)"));
+	CHECK(source.contains("nextgi_trace_occluded(p, 0.0, -to_p / dist_to_p, dist_to_p - 0.01)"));
+	CHECK(source.contains("gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT"));
 	CHECK(source.contains("all(lessThanEqual(lc, vec3(15.0)))"));
 	CHECK(source.contains("mark_params.ambient_color_sky.a"));
 	CHECK_FALSE(source.contains("while"));

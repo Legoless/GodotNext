@@ -100,15 +100,14 @@ vec3 nextgi_wrc_sample(vec3 p, vec3 dir) {
 		float chebyshev = 1.0;
 		if (dist_to_p > 1e-4) {
 #ifdef NEXTGI_TLAS
-			// Exact wall-visibility test from p toward the grid probe (reuses D5 nextgi_trace_opaque).
-			// Prevents probes across thin dividing walls or outside rooms/courtyards from leaking
-			// without coarse 8x8 octahedral Chebyshev false-occlusion on unobstructed rooms.
-			NextGIHit probe_vis_hit;
+			// Exact wall-visibility test from p toward the grid probe (reuses D5 nextgi_trace_opaque
+			// with first-hit termination, #311). Prevents probes across thin dividing walls or outside
+			// rooms/courtyards from leaking without coarse 8x8 octahedral Chebyshev false-occlusion.
 			if (dist_to_p > 0.02) {
 #ifdef NEXTGI_DETAIL_COUNTERS
 				nextgi_wrc_vis_rays_traced++;
 #endif
-				if (nextgi_trace(p, -to_p / dist_to_p, dist_to_p - 0.01, probe_vis_hit)) {
+				if (nextgi_trace_occluded(p, 0.0, -to_p / dist_to_p, dist_to_p - 0.01)) {
 					chebyshev = 0.0;
 				}
 			}

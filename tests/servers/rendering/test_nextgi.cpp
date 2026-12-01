@@ -5552,11 +5552,28 @@ TEST_CASE("[NextGI] WRC sampling visibility, polar cosine gather and per-block S
 		CHECK(src.contains("nextgi_wrc_confidence = 0.99;"));
 		CHECK(src.contains("float radius = sqrt(uv.x);"));
 	}
-	// HWRT gather performs exact probe-to-hit wall occlusion against the TLAS.
-	CHECK(gather_hw.contains("nextgi_trace(p, -to_p / dist_to_p, dist_to_p - 0.01, probe_vis_hit)"));
+	// HWRT gather performs exact probe-to-hit wall occlusion against the TLAS with first-hit termination (#311).
+	CHECK(gather_hw.contains("nextgi_trace_occluded(p, 0.0, -to_p / dist_to_p, dist_to_p - 0.01)"));
 	// Per-block SRC feedback unpacks block.w and samples card depth instead of reusing card.origin.xyz.
 	CHECK(feedback_hw.contains("vec2 block_uv = block.w != 0u ?"));
 	CHECK(feedback_hw.contains("block_depth = d * card_set.capture_scale;"));
+}
+
+TEST_CASE("[NextGI] WRC wall-visibility query terminates on the first hit (#311)") {
+	using namespace RendererRD;
+	const String gather_hw = NextGIGather::build_shader_source(0);
+	REQUIRE_FALSE(gather_hw.is_empty());
+	CHECK(gather_hw.contains("bool nextgi_trace_occluded(vec3 origin, float tmin, vec3 direction, float tmax)"));
+	CHECK(gather_hw.contains("gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT"));
+	CHECK(gather_hw.contains("nextgi_trace_occluded(p, 0.0, -to_p / dist_to_p, dist_to_p - 0.01)"));
+	// The single rayQueryProceedEXT stays inside nextgi_trace_opaque().
+	int proceed_count = 0;
+	int pos = 0;
+	while ((pos = gather_hw.find("rayQueryProceedEXT(", pos)) != -1) {
+		proceed_count++;
+		pos += 19;
+	}
+	CHECK_EQ(proceed_count, 1);
 }
 
 #endif // RD_ENABLED

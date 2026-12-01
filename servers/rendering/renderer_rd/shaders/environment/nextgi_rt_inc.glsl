@@ -22,10 +22,10 @@
 // the instances they saw before, and none of the shadow-only ones (alpha-tested and translucent surfaces, D17).
 const uint NEXTGI_RT_MASK_GI = 0x80u;
 
-NextGIHit nextgi_trace_opaque(vec3 origin, float tmin, vec3 dir, float tmax, uint mask) {
+NextGIHit nextgi_trace_opaque(vec3 origin, float tmin, vec3 dir, float tmax, uint mask, uint ray_flags) {
 	rayQueryEXT rq;
-	rayQueryInitializeEXT(rq, NEXTGI_TLAS, gl_RayFlagsOpaqueEXT, mask, origin, tmin, dir, tmax);
-	// Opaque flags commit the closest hit inside this single proceed. No candidate loop.
+	rayQueryInitializeEXT(rq, NEXTGI_TLAS, ray_flags, mask, origin, tmin, dir, tmax);
+	// Opaque flags commit the hit inside this single proceed. No candidate loop.
 	rayQueryProceedEXT(rq);
 
 	NextGIHit hit;
@@ -38,6 +38,10 @@ NextGIHit nextgi_trace_opaque(vec3 origin, float tmin, vec3 dir, float tmax, uin
 	hit.bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
 	hit.front_face = rayQueryGetIntersectionFrontFaceEXT(rq, true);
 	return hit;
+}
+
+NextGIHit nextgi_trace_opaque(vec3 origin, float tmin, vec3 dir, float tmax, uint mask) {
+	return nextgi_trace_opaque(origin, tmin, dir, tmax, mask, gl_RayFlagsOpaqueEXT);
 }
 
 #ifdef MODE_FAR_FIELD
@@ -58,6 +62,12 @@ NextGIHit nextgi_trace_near_opaque(vec3 origin, vec3 dir, float tmax) {
 bool nextgi_trace(vec3 origin, vec3 direction, float tmax, out NextGIHit hit) {
 	hit = nextgi_trace_opaque(origin, 0.0, direction, tmax, NEXTGI_RT_MASK_GI);
 	return hit.hit;
+}
+
+// GodotNext: nextgi_wrc_vis_first_hit (#311). Visibility-only query (any opaque hit in [tmin, tmax])
+// reusing nextgi_trace_opaque()'s single proceed. Returns true when an opaque surface blocks the segment.
+bool nextgi_trace_occluded(vec3 origin, float tmin, vec3 direction, float tmax) {
+	return nextgi_trace_opaque(origin, tmin, direction, tmax, NEXTGI_RT_MASK_GI, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT).hit;
 }
 
 // GodotNext: ps_swrt_trace (#186). The WRC lookups carry no ray query, so the
