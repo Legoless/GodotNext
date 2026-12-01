@@ -263,8 +263,8 @@
   "day": "2026-12-01",
   "build_total": 260,
   "build_done": 235,
-  "in_progress": 11,
-  "ready": 12,
+  "in_progress": 12,
+  "ready": 11,
   "blocked": 2,
   "gates_passed": 0,
   "gates_total": 18
