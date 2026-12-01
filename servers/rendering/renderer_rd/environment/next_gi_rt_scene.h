@@ -63,7 +63,52 @@ enum {
 	NEXTGI_RT_TLAS_CAPACITY = 100000,
 	NEXTGI_RT_RECORD_INDEX_MAX = (1 << 24) - 1, // The instance custom index is 24 bits.
 	NEXTGI_RT_ALIGNMENT = 16,
+	// GodotNext: nextgi_tlas_skip_refit (#316). Periodic full TLAS rebuild cadence during refit streaks, matching #59.
+	NEXTGI_RT_TLAS_REFIT_REBUILD_INTERVAL = 32,
 };
+
+// GodotNext: nextgi_tlas_skip_refit (#316). Device-free TLAS skip / refit / rebuild decision state machine.
+enum NextGITLASBuildAction : uint8_t {
+	NEXTGI_TLAS_SKIP = 0,
+	NEXTGI_TLAS_UPDATE,
+	NEXTGI_TLAS_BUILD,
+};
+
+struct NextGITLASInstanceKey {
+	uint64_t blas_id = 0; // RID::get_id()
+	uint32_t id = 0;
+	uint8_t mask = 0;
+	uint32_t flags = 0;
+	int64_t hit_sbt_range = 0;
+	float transform[12] = {};
+};
+
+struct NextGITLASBuildState {
+	bool has_built = false;
+	uint32_t refit_streak = 0;
+	LocalVector<NextGITLASInstanceKey> instances;
+
+	void reset() {
+		has_built = false;
+		refit_streak = 0;
+		instances.clear();
+	}
+};
+
+NextGITLASBuildAction nextgi_rt_decide_tlas_build(
+		const NextGITLASBuildState &p_prev,
+		const NextGITLASInstanceKey *p_next,
+		uint32_t p_next_count,
+		bool p_tlas_invalidated,
+		bool p_has_gpu_sources,
+		uint32_t p_rebuild_interval = NEXTGI_RT_TLAS_REFIT_REBUILD_INTERVAL);
+
+void nextgi_rt_commit_tlas_build(
+		NextGITLASBuildState &r_state,
+		NextGITLASBuildAction p_action,
+		const NextGITLASInstanceKey *p_next,
+		uint32_t p_next_count,
+		bool p_has_gpu_sources);
 
 // NextGIInstanceRecord::rt_flags bits (§6.3 RT hit record).
 enum NextGIInstanceRTFlags {
@@ -584,7 +629,10 @@ public:
 		uint64_t as_bytes = 0;
 		double tlas_fill_ms = 0.0;
 		double scene_update_ms = 0.0;
-		uint64_t tlas_build_count = 0; // One TLAS rebuild per TLAS phase with instances.
+		uint64_t tlas_build_count = 0; // Cumulative full TLAS builds.
+		// GodotNext: nextgi_tlas_skip_refit (#316). Cumulative TLAS refits (UPDATE) and skipped frames.
+		uint64_t tlas_refit_count = 0;
+		uint64_t tlas_skip_count = 0;
 		// GodotNext: nextgi_shadow_policy (#145). TLAS instances of the last TLAS phase that only shadow rays see
 		// (alpha-tested and translucent surfaces), that are non-opaque (alpha-tested), and whose layers meet no
 		// allocated caster mask.
@@ -827,6 +875,8 @@ private:
 	// mask bit 1 (NEXTGI_RT_MASK_TRANSLUCENT) and SRC cards so hit-lighting reflections skip and tint through them.
 	bool hit_lighting_translucent_enabled = false;
 	uint32_t translucent_instance_count = 0;
+	// GodotNext: nextgi_tlas_skip_refit (#316). Cached last CPU TLAS instance list and refit streak.
+	NextGITLASBuildState tlas_build_state;
 	void _finish_surface_sources(const LocalVector<NextGIInstanceRecord> &p_records, const LocalVector<NextGISurfaceRecord> &p_surfaces);
 
 	void _build_dirty_mesh_parts(RID p_mesh);

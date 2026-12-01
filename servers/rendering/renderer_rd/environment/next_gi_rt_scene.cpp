@@ -63,8 +63,8 @@
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_globals.h"
 // GodotNext: rt_shadows (#141).
-#include "servers/rendering/storage/virtual_shadow_map_storage.h"
 #include "servers/rendering/storage/environment_storage.h"
+#include "servers/rendering/storage/virtual_shadow_map_storage.h"
 // GodotNext: spline_meshes (#161)
 #include "servers/rendering/storage/spline_deform.h"
 
@@ -753,6 +753,63 @@ NextGISkinnedBuild nextgi_rt_skinned_build(uint32_t p_instance_id, uint32_t p_fr
 	return (p_frame + p_instance_id) % 32u == 0u ? NEXTGI_SKINNED_REBUILD : NEXTGI_SKINNED_REFIT;
 }
 
+// GodotNext: nextgi_tlas_skip_refit (#316). Device-free TLAS skip / refit / rebuild decision.
+NextGITLASBuildAction nextgi_rt_decide_tlas_build(
+		const NextGITLASBuildState &p_prev,
+		const NextGITLASInstanceKey *p_next,
+		uint32_t p_next_count,
+		bool p_tlas_invalidated,
+		bool p_has_gpu_sources,
+		uint32_t p_rebuild_interval) {
+	if (p_has_gpu_sources || p_next == nullptr || p_next_count == 0u || !p_prev.has_built || p_tlas_invalidated) {
+		return NEXTGI_TLAS_BUILD;
+	}
+	if (p_prev.instances.size() != p_next_count) {
+		return NEXTGI_TLAS_BUILD;
+	}
+	bool transform_changed = false;
+	for (uint32_t i = 0u; i < p_next_count; i++) {
+		const NextGITLASInstanceKey &prev = p_prev.instances[i];
+		const NextGITLASInstanceKey &cur = p_next[i];
+		if (prev.blas_id != cur.blas_id || prev.id != cur.id || prev.mask != cur.mask || prev.flags != cur.flags || prev.hit_sbt_range != cur.hit_sbt_range) {
+			return NEXTGI_TLAS_BUILD;
+		}
+		if (!transform_changed) {
+			for (uint32_t k = 0u; k < 12u; k++) {
+				// Use == so -0.0f == +0.0f skips cleanly and NaN != NaN never false-skips.
+				if (!(prev.transform[k] == cur.transform[k])) {
+					transform_changed = true;
+					break;
+				}
+			}
+		}
+	}
+	if (!transform_changed) {
+		return NEXTGI_TLAS_SKIP;
+	}
+	const uint32_t interval = MAX(p_rebuild_interval, 1u);
+	return (p_prev.refit_streak + 1u >= interval) ? NEXTGI_TLAS_BUILD : NEXTGI_TLAS_UPDATE;
+}
+
+void nextgi_rt_commit_tlas_build(
+		NextGITLASBuildState &r_state,
+		NextGITLASBuildAction p_action,
+		const NextGITLASInstanceKey *p_next,
+		uint32_t p_next_count,
+		bool p_has_gpu_sources) {
+	if (p_has_gpu_sources || p_next == nullptr || p_next_count == 0u) {
+		r_state.reset();
+		return;
+	}
+	if (p_action == NEXTGI_TLAS_SKIP) {
+		return;
+	}
+	r_state.instances.resize(p_next_count);
+	memcpy(r_state.instances.ptr(), p_next, size_t(p_next_count) * sizeof(NextGITLASInstanceKey));
+	r_state.has_built = true;
+	r_state.refit_streak = (p_action == NEXTGI_TLAS_UPDATE) ? (r_state.refit_streak + 1u) : 0u;
+}
+
 uint32_t nextgi_rt_skinned_triangle_budget(bool p_ada_class) {
 	// Ada: 200k skinned triangles per frame; the mid-range class ships at 100k (unvalidated, §23).
 	return p_ada_class ? 200000u : 100000u;
@@ -948,7 +1005,8 @@ void NextGIRTScene::init() {
 	ERR_FAIL_COND(tlas.is_valid());
 	ERR_FAIL_NULL(RD::get_singleton());
 	ERR_FAIL_COND(!RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY));
-	tlas = RD::get_singleton()->tlas_create(NEXTGI_RT_TLAS_CAPACITY, RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT);
+	// GodotNext: nextgi_tlas_skip_refit (#316). Allow in-place TLAS refit (BUILD_MODE_UPDATE) when only transforms change.
+	tlas = RD::get_singleton()->tlas_create(NEXTGI_RT_TLAS_CAPACITY, RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT | RD::ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT);
 
 	// GodotNext: tlas_from_buffer
 	instance_encoder = memnew(InstanceEncoder);
@@ -1318,6 +1376,7 @@ void NextGIRTScene::free_far_field() {
 }
 
 void NextGIRTScene::free() {
+	tlas_build_state.reset();
 	free_far_field();
 	total_record_count = 0;
 	// GodotNext: nextgeo_rt_native (#156)
@@ -1964,10 +2023,22 @@ void NextGIRTScene::_build_dirty_mesh_parts(RID p_mesh) {
 				static constexpr uint32_t TEX_W = 4;
 				static constexpr uint32_t TEX_H = 4;
 				static const uint8_t default_alpha[TEX_W * TEX_H] = {
-					255, 255, 0, 0,
-					255, 255, 0, 0,
-					0, 0, 0, 0,
-					0, 0, 0, 0,
+					255,
+					255,
+					0,
+					0,
+					255,
+					255,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
+					0,
 				};
 				static const uint32_t tri_idx[3] = { 0, 1, 2 };
 				static const float tri_uv[6] = { 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f };
@@ -2496,6 +2567,7 @@ void NextGIRTScene::rebuild_tlas(const ::RenderDataRD *p_render_data) {
 		if (surface_record_buffer.is_valid() && !surfaces.is_empty()) {
 			RD::get_singleton()->buffer_update(surface_record_buffer, 0, surfaces.size() * sizeof(NextGISurfaceRecord), surfaces.ptr());
 		}
+		tlas_build_state.reset();
 		return;
 	}
 	MeshStorage *mesh_storage = MeshStorage::get_singleton();
@@ -2507,6 +2579,7 @@ void NextGIRTScene::rebuild_tlas(const ::RenderDataRD *p_render_data) {
 			far_field = nullptr;
 		}
 		total_record_count = 0;
+		tlas_build_state.reset();
 		return;
 	}
 	stats.fed_instance_count = fed_instances->size();
@@ -4015,6 +4088,7 @@ void NextGIRTScene::rebuild_tlas(const ::RenderDataRD *p_render_data) {
 		if (surface_record_buffer.is_valid() && !surface_records.is_empty()) {
 			RD::get_singleton()->buffer_update(surface_record_buffer, 0, surface_records.size() * sizeof(NextGISurfaceRecord), surface_records.ptr());
 		}
+		tlas_build_state.reset();
 		return;
 	}
 	_update_far_records(p_render_data, instance_records, surface_records);
@@ -4172,12 +4246,62 @@ void NextGIRTScene::rebuild_tlas(const ::RenderDataRD *p_render_data) {
 				built = rd->tlas_build_from_buffer(tlas, gpu_instance_buffer, 0, cursor, referenced_blases) == OK;
 			}
 		}
+		// GPU-written instances (particles / dynamic MultiMesh) can change transforms, indirect counts,
+		// or shader-side angular-cull masks without CPU knowledge; reset CPU cache state on this path.
+		tlas_build_state.reset();
+		if (built) {
+			stats.tlas_build_count++;
+			tlas_traceable = true;
+		}
+	} else if (!tlas_instances.is_empty()) {
+		// GodotNext: nextgi_tlas_skip_refit (#316). Skip the TLAS build when the CPU instance list,
+		// transforms, metadata, and referenced BLASes are unchanged; refit via BUILD_MODE_UPDATE when
+		// only transforms changed (with a periodic full rebuild every NEXTGI_RT_TLAS_REFIT_REBUILD_INTERVAL).
+		LocalVector<NextGITLASInstanceKey> keys;
+		keys.resize(tlas_instances.size());
+		for (uint32_t i = 0u; i < tlas_instances.size(); i++) {
+			const RD::AccelerationStructureInstance &inst = tlas_instances[i];
+			NextGITLASInstanceKey &key = keys[i];
+			key.blas_id = inst.blas.get_id();
+			key.id = inst.id;
+			key.mask = inst.mask;
+			key.flags = uint32_t(inst.flags);
+			key.hit_sbt_range = inst.hit_sbt_range;
+			key.transform[0] = float(inst.transform.basis.rows[0][0]);
+			key.transform[1] = float(inst.transform.basis.rows[0][1]);
+			key.transform[2] = float(inst.transform.basis.rows[0][2]);
+			key.transform[3] = float(inst.transform.origin.x);
+			key.transform[4] = float(inst.transform.basis.rows[1][0]);
+			key.transform[5] = float(inst.transform.basis.rows[1][1]);
+			key.transform[6] = float(inst.transform.basis.rows[1][2]);
+			key.transform[7] = float(inst.transform.origin.y);
+			key.transform[8] = float(inst.transform.basis.rows[2][0]);
+			key.transform[9] = float(inst.transform.basis.rows[2][1]);
+			key.transform[10] = float(inst.transform.basis.rows[2][2]);
+			key.transform[11] = float(inst.transform.origin.z);
+		}
+		const bool tlas_invalidated = rd->acceleration_structure_is_invalidated(tlas);
+		const NextGITLASBuildAction action = nextgi_rt_decide_tlas_build(tlas_build_state, keys.ptr(), keys.size(), tlas_invalidated, false);
+		if (action == NEXTGI_TLAS_SKIP) {
+			stats.tlas_skip_count++;
+			tlas_traceable = true;
+		} else {
+			const RD::AccelerationStructureBuildMode mode = action == NEXTGI_TLAS_UPDATE ? RD::ACCELERATION_STRUCTURE_BUILD_MODE_UPDATE : RD::ACCELERATION_STRUCTURE_BUILD_MODE_BUILD;
+			built = rd->tlas_build(tlas, Span<RD::AccelerationStructureInstance>(tlas_instances.ptr(), tlas_instances.size()), mode) == OK;
+			if (built) {
+				nextgi_rt_commit_tlas_build(tlas_build_state, action, keys.ptr(), keys.size(), false);
+				if (action == NEXTGI_TLAS_UPDATE) {
+					stats.tlas_refit_count++;
+				} else {
+					stats.tlas_build_count++;
+				}
+				tlas_traceable = true;
+			} else {
+				tlas_build_state.reset();
+			}
+		}
 	} else {
-		built = rd->tlas_build(tlas, Span<RD::AccelerationStructureInstance>(tlas_instances.ptr(), tlas_instances.size())) == OK;
-	}
-	if (built) {
-		stats.tlas_build_count++;
-		tlas_traceable = true;
+		tlas_build_state.reset();
 	}
 	// GodotNext: p6f_nv_rt (#90). Vendor-optional NVIDIA CLAS + PTLAS and OMM tier evaluation (no-op when off).
 	_update_nv_cluster_rt(p_render_data, camera_origin, tlas_instances);

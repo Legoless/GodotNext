@@ -941,6 +941,14 @@ bool RenderingDevice::blas_is_compacted(RID p_blas) {
 	return blas->compaction_state == BLAS_COMPACTION_COMPACTED;
 }
 
+// GodotNext: nextgi_tlas_skip_refit (#316).
+bool RenderingDevice::acceleration_structure_is_invalidated(RID p_acceleration_structure) {
+	ERR_RENDER_THREAD_GUARD_V(true);
+
+	const AccelerationStructure *as = acceleration_structure_owner.get_or_null(p_acceleration_structure);
+	return as == nullptr || as->invalidated;
+}
+
 // GodotNext: blas_compact
 uint64_t RenderingDevice::acceleration_structure_get_size_bytes(RID p_acceleration_structure) {
 	ERR_RENDER_THREAD_GUARD_V(0);

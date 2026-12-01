@@ -41,6 +41,7 @@ TEST_FORCE_LINK(test_nextgi_rt_native)
 #include "core/templates/sort_array.h"
 #include "scene/resources/3d/virtual_geometry_data.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_rt_native.h"
+#include "servers/rendering/renderer_rd/environment/next_gi_rt_scene.h"
 #include "servers/rendering/storage/virtual_mesh_storage.h"
 
 #include "modules/modules_enabled.gen.h"
@@ -1361,6 +1362,99 @@ TEST_CASE("[NextGI][NativeRT] Sets: request_mesh_attributes re-extracts with att
 	sets.release_all();
 	CHECK(sets.live_blases == 0);
 	CHECK(sets.live_ranges == 0);
+}
+
+TEST_CASE("[NextGI][RTScene] TLAS skip, refit cadence, invalidation, metadata and GPU-source decisions (#316)") {
+	using namespace RendererRD;
+	auto make_key = [](uint64_t p_blas, uint32_t p_id, float p_tx, uint8_t p_mask = 0xFFu, uint32_t p_flags = 0u, int64_t p_sbt = 0) {
+		NextGITLASInstanceKey k;
+		k.blas_id = p_blas;
+		k.id = p_id;
+		k.mask = p_mask;
+		k.flags = p_flags;
+		k.hit_sbt_range = p_sbt;
+		k.transform[0] = 1.0f;
+		k.transform[3] = p_tx;
+		k.transform[5] = 1.0f;
+		k.transform[10] = 1.0f;
+		return k;
+	};
+
+	NextGITLASBuildState state;
+	NextGITLASInstanceKey list[2] = { make_key(101u, 0u, 1.0f), make_key(202u, 1u, 2.0f) };
+
+	// 1. Initial frame builds; identical subsequent frames skip without growing refit_streak.
+	CHECK_EQ(nextgi_rt_decide_tlas_build(state, list, 2u, false, false), NEXTGI_TLAS_BUILD);
+	nextgi_rt_commit_tlas_build(state, NEXTGI_TLAS_BUILD, list, 2u, false);
+	CHECK(state.has_built);
+	CHECK_EQ(state.refit_streak, 0u);
+	for (int f = 0; f < 5; f++) {
+		CHECK_EQ(nextgi_rt_decide_tlas_build(state, list, 2u, false, false), NEXTGI_TLAS_SKIP);
+		nextgi_rt_commit_tlas_build(state, NEXTGI_TLAS_SKIP, list, 2u, false);
+		CHECK_EQ(state.refit_streak, 0u);
+	}
+
+	// 2. Signed zero (-0.0f vs +0.0f) skips cleanly; NaN never false-skips.
+	NextGITLASInstanceKey neg_zero[2] = { list[0], list[1] };
+	neg_zero[0].transform[1] = -0.0f;
+	CHECK_EQ(nextgi_rt_decide_tlas_build(state, neg_zero, 2u, false, false), NEXTGI_TLAS_SKIP);
+
+	NextGITLASInstanceKey nan_list[2] = { list[0], list[1] };
+	nan_list[0].transform[3] = std::numeric_limits<float>::quiet_NaN();
+	CHECK_EQ(nextgi_rt_decide_tlas_build(state, nan_list, 2u, false, false), NEXTGI_TLAS_UPDATE);
+
+	// 3. RD invalidation (BLAS build, skinned/dynamic/WPO refit, async compaction, or BLAS free) forces BUILD.
+	CHECK_EQ(nextgi_rt_decide_tlas_build(state, list, 2u, true, false), NEXTGI_TLAS_BUILD);
+	nextgi_rt_commit_tlas_build(state, NEXTGI_TLAS_BUILD, list, 2u, false);
+	CHECK_EQ(nextgi_rt_decide_tlas_build(state, list, 2u, false, false), NEXTGI_TLAS_SKIP);
+
+	// 4. Transform-only updates refit for (interval - 1) moving frames, interleaved skips don't advance streak,
+	//    and the interval-th moving frame triggers a periodic full BUILD resetting refit_streak.
+	const uint32_t interval = NEXTGI_RT_TLAS_REFIT_REBUILD_INTERVAL;
+	for (uint32_t step = 1u; step < interval; step++) {
+		list[1].transform[3] = 2.0f + float(step) * 0.25f;
+		CHECK_EQ(nextgi_rt_decide_tlas_build(state, list, 2u, false, false, interval), NEXTGI_TLAS_UPDATE);
+		nextgi_rt_commit_tlas_build(state, NEXTGI_TLAS_UPDATE, list, 2u, false);
+		CHECK_EQ(state.refit_streak, step);
+
+		// Static frame right after a moving frame skips without advancing refit_streak.
+		CHECK_EQ(nextgi_rt_decide_tlas_build(state, list, 2u, false, false, interval), NEXTGI_TLAS_SKIP);
+		nextgi_rt_commit_tlas_build(state, NEXTGI_TLAS_SKIP, list, 2u, false);
+		CHECK_EQ(state.refit_streak, step);
+	}
+	list[1].transform[3] = 2.0f + float(interval) * 0.25f;
+	CHECK_EQ(nextgi_rt_decide_tlas_build(state, list, 2u, false, false, interval), NEXTGI_TLAS_BUILD);
+	nextgi_rt_commit_tlas_build(state, NEXTGI_TLAS_BUILD, list, 2u, false);
+	CHECK_EQ(state.refit_streak, 0u);
+
+	// 5. Any non-transform metadata change or instance-count change forces BUILD (never UPDATE).
+	NextGITLASInstanceKey mod_blas[2] = { list[0], list[1] };
+	mod_blas[0].blas_id = 999u;
+	CHECK_EQ(nextgi_rt_decide_tlas_build(state, mod_blas, 2u, false, false), NEXTGI_TLAS_BUILD);
+
+	NextGITLASInstanceKey mod_id[2] = { list[0], list[1] };
+	mod_id[0].id = 7u;
+	CHECK_EQ(nextgi_rt_decide_tlas_build(state, mod_id, 2u, false, false), NEXTGI_TLAS_BUILD);
+
+	NextGITLASInstanceKey mod_mask[2] = { list[0], list[1] };
+	mod_mask[0].mask = 0x80u;
+	CHECK_EQ(nextgi_rt_decide_tlas_build(state, mod_mask, 2u, false, false), NEXTGI_TLAS_BUILD);
+
+	NextGITLASInstanceKey mod_flags[2] = { list[0], list[1] };
+	mod_flags[0].flags = 1u;
+	CHECK_EQ(nextgi_rt_decide_tlas_build(state, mod_flags, 2u, false, false), NEXTGI_TLAS_BUILD);
+
+	NextGITLASInstanceKey mod_sbt[2] = { list[0], list[1] };
+	mod_sbt[1].hit_sbt_range = 42;
+	CHECK_EQ(nextgi_rt_decide_tlas_build(state, mod_sbt, 2u, false, false), NEXTGI_TLAS_BUILD);
+
+	CHECK_EQ(nextgi_rt_decide_tlas_build(state, list, 1u, false, false), NEXTGI_TLAS_BUILD);
+
+	// 6. GPU-written sources always BUILD and reset CPU state so returning to CPU path forces a fresh BUILD.
+	CHECK_EQ(nextgi_rt_decide_tlas_build(state, list, 2u, false, true), NEXTGI_TLAS_BUILD);
+	nextgi_rt_commit_tlas_build(state, NEXTGI_TLAS_BUILD, list, 2u, true);
+	CHECK_FALSE(state.has_built);
+	CHECK_EQ(nextgi_rt_decide_tlas_build(state, list, 2u, false, false), NEXTGI_TLAS_BUILD);
 }
 
 #endif // !_3D_DISABLED && RD_ENABLED

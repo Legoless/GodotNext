@@ -1515,6 +1515,9 @@ Dictionary NextGI::get_tier_info() const {
 		info["rt_tlas_fill_ms"] = rt_stats.tlas_fill_ms;
 		info["rt_scene_update_ms"] = rt_stats.scene_update_ms;
 		info["rt_tlas_build_count"] = int64_t(rt_stats.tlas_build_count);
+		// GodotNext: nextgi_tlas_skip_refit (#316).
+		info["rt_tlas_refit_count"] = int64_t(rt_stats.tlas_refit_count);
+		info["rt_tlas_skip_count"] = int64_t(rt_stats.tlas_skip_count);
 		info["rt_as_memory_exceeded"] = rt_scene->is_as_memory_exceeded();
 		// GodotNext: nextgeo_rt_native (#156). Native Nanite RT (EXPERIMENTAL); the keys exist only in
 		// native mode.

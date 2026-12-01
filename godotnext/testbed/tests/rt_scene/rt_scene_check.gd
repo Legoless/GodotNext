@@ -11,15 +11,17 @@ extends Node
 ## With --nextgi=off it only reports the buffer memory baseline.
 ##
 ## On a HWRT device it requires: at least one TLAS instance, BLAS builds on the first frames and
-## none after that on the static scene, and one TLAS rebuild per rendered frame after the first.
-## Since #243 the two phases run in the frame block's AS slots (AS updates before AS builds), so
-## a BLAS built in one frame enters the TLAS in the next: the first frame builds no TLAS. It prints
-## one "GODOTNEXT_RESULT <json>" line and exits 0 when every check passes, 1 otherwise.
+## none after that on the static scene, and that the TLAS stops rebuilding once static instances and
+## async BLAS compactions have settled (#316). Since #243 the two phases run in the frame block's AS
+## slots (AS updates before AS builds), so a BLAS built in one frame enters the TLAS in the next:
+## the first frame builds no TLAS. It prints one "GODOTNEXT_RESULT <json>" line and exits 0 when
+## every check passes, 1 otherwise.
 
-const FRAMES := 6
+const FRAMES := 8
 
 var _failures := PackedStringArray()
 var _max_blas_build_count := 0
+var _tlas_builds_per_frame := PackedInt64Array()
 
 
 func _ready() -> void:
@@ -52,14 +54,16 @@ func run(args: PackedStringArray) -> Dictionary:
 	_enable_nextgi(scene_root)
 
 	var last_info: Dictionary = {}
+	_tlas_builds_per_frame.clear()
 	for frame in FRAMES:
 		# Wait for a drawn frame rather than a process frame, so each iteration is one
-		# frame-block run and the TLAS count below is exact: FRAMES runs rebuild the
-		# TLAS FRAMES - 1 times, because the first run's AS-updates phase precedes the
-		# BLAS builds that feed it (#243).
+		# frame-block run: the first run's AS-updates phase precedes the BLAS builds that
+		# feed it (#243), the next builds the TLAS, an async BLAS compaction may trigger
+		# one rebuild once complete, and steady static frames skip TLAS builds (#316).
 		await RenderingServer.frame_post_draw
 		var info: Dictionary = RenderingServer.nextgi_get_tier_info()
 		_max_blas_build_count = maxi(_max_blas_build_count, int(info.get("rt_blas_build_count", 0)))
+		_tlas_builds_per_frame.append(int(info.get("rt_tlas_build_count", 0)))
 		last_info = info
 
 	var buffer_mem_after := int(RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_BUFFER_MEM_USED))
@@ -77,7 +81,17 @@ func run(args: PackedStringArray) -> Dictionary:
 	_check(int(last_info.get("rt_instance_count", 0)) > 0, "the TLAS holds instances")
 	_check(_max_blas_build_count > 0, "BLASes built on the first frames")
 	_check(int(last_info.get("rt_blas_build_count", -1)) == 0, "a static scene builds no BLAS after frame 1")
-	_check(int(last_info.get("rt_tlas_build_count", 0)) >= FRAMES - 1, "the TLAS rebuilds every frame")
+	var tlas_builds := int(last_info.get("rt_tlas_build_count", 0))
+	var tlas_skips := int(last_info.get("rt_tlas_skip_count", 0))
+	_check(tlas_builds >= 1, "the TLAS built at least once")
+	_check(tlas_builds < FRAMES - 1, "a static scene skips TLAS rebuilds instead of rebuilding every frame")
+	_check(
+		_tlas_builds_per_frame.size() >= 3
+		and _tlas_builds_per_frame[_tlas_builds_per_frame.size() - 1] == _tlas_builds_per_frame[_tlas_builds_per_frame.size() - 2]
+		and _tlas_builds_per_frame[_tlas_builds_per_frame.size() - 2] == _tlas_builds_per_frame[_tlas_builds_per_frame.size() - 3],
+		"rt_tlas_build_count stops growing on unchanged static frames: %s" % str(_tlas_builds_per_frame)
+	)
+	_check(tlas_skips >= 2, "static scene skipped unchanged TLAS frames (got %d)" % tlas_skips)
 	return _result(enabled, buffer_mem_before, buffer_mem_after, last_info)
 
 
@@ -99,6 +113,7 @@ func _result(enabled: bool, buffer_mem_before: int, buffer_mem_after: int, info:
 		"buffer_mem_before": buffer_mem_before,
 		"buffer_mem_after": buffer_mem_after,
 		"max_blas_build_count": _max_blas_build_count,
+		"tlas_builds_per_frame": Array(_tlas_builds_per_frame),
 		"tier_info": info,
 		"failures": _failures,
 	}
