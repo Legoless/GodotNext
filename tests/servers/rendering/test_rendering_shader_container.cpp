@@ -59,6 +59,7 @@ TEST_FORCE_LINK(test_rendering_shader_container)
 #endif
 #ifdef VULKAN_ENABLED
 #include "drivers/vulkan/rendering_shader_container_vulkan.h"
+#include "thirdparty/re-spirv/re-spirv.h"
 #endif
 #ifdef METAL_ENABLED
 #include "drivers/metal/rendering_shader_container_metal.h"
@@ -2698,5 +2699,197 @@ void main() {
 #endif // DEBUG_ENABLED
 #endif // MODULE_GLSLANG_ENABLED
 #endif // D3D12_ENABLED
+
+#if defined(VULKAN_ENABLED) && defined(MODULE_GLSLANG_ENABLED)
+// GodotNext: respv_dominator_tree. Verifies re-spirv computes true dominator trees instead of
+// raw CFG DFS timestamps, so single-store load elimination never forwards an SSA value from a
+// non-dominating diamond branch into a post-merge block (VUID-VkShaderModuleCreateInfo-pCode-08737).
+TEST_CASE("[Vulkan][re-spirv] Dominator tree rejects non-dominating single-store load elimination") {
+	static const char *DIAMOND_OUT_PARAM_GLSL = R"(#version 450
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const bool USE_ALT = false;
+layout(set = 0, binding = 0, std430) buffer Out { float data[]; } out_buf;
+
+bool fetch_pair(uint x, out float r_stored, out float r_texel) {
+	if (x == 0u) {
+		return false;
+	}
+	r_texel = float(x) * (USE_ALT ? 2.0 : 1.5);
+	r_stored = float(x) + 0.25;
+	return true;
+}
+
+void main() {
+	uint idx = gl_GlobalInvocationID.x;
+	float stored;
+	float texel;
+	bool occluded = fetch_pair(idx, stored, texel) && (stored < float(idx) + 1.0 - texel * 0.5);
+	out_buf.data[idx] = occluded ? 0.0 : 1.0;
+}
+)";
+
+	String error;
+	const Vector<uint8_t> spirv = compile_glslang_shader(RDC::SHADER_STAGE_COMPUTE, String::utf8(DIAMOND_OUT_PARAM_GLSL), RDC::SHADER_LANGUAGE_VULKAN_VERSION_1_1, RDC::SHADER_SPIRV_VERSION_1_3, &error);
+	REQUIRE_MESSAGE(!spirv.is_empty(), error);
+
+	respv::Shader parsed(spirv.ptr(), spirv.size(), true);
+	REQUIRE_FALSE(parsed.empty());
+
+	// Verify dominance directly on the parsed shader against an independent CFG reachability oracle:
+	// block A dominates reachable block B iff B is unreachable from entry when A is blocked.
+	const auto check_spirv_ssa_dominance = [](const uint8_t *p_bytes, size_t p_size) {
+		REQUIRE(p_size >= 20);
+		REQUIRE((p_size % 4) == 0);
+		const uint32_t *words = reinterpret_cast<const uint32_t *>(p_bytes);
+		const uint32_t word_count = uint32_t(p_size / 4);
+		REQUIRE(words[0] == 0x07230203u);
+		const uint32_t id_bound = words[3];
+		REQUIRE(id_bound > 0);
+
+		enum : uint32_t {
+			OP_FUNCTION = 54,
+			OP_FUNCTION_END = 56,
+			OP_VARIABLE = 59,
+			OP_LOAD = 61,
+			OP_STORE = 62,
+			OP_FADD = 129,
+			OP_FSUB = 131,
+			OP_FMUL = 133,
+			OP_FORD_LT = 184,
+			OP_PHI = 245,
+			OP_LABEL = 248,
+			OP_BRANCH = 249,
+			OP_BRANCH_CONDITIONAL = 250,
+			OP_SWITCH = 251,
+		};
+
+		// Parse blocks, edges, SSA definition blocks, and non-Phi value uses per function.
+		struct UsePair {
+			uint32_t def_id = 0;
+			uint32_t use_block = 0;
+		};
+		LocalVector<uint32_t> label_to_block;
+		label_to_block.resize(id_bound);
+		for (uint32_t i = 0; i < id_bound; i++) {
+			label_to_block[i] = UINT32_MAX;
+		}
+		LocalVector<uint32_t> def_block;
+		def_block.resize(id_bound);
+		for (uint32_t i = 0; i < id_bound; i++) {
+			def_block[i] = UINT32_MAX;
+		}
+
+		uint32_t block_count = 0;
+		bool in_func = false;
+		uint32_t func_count = 0;
+		for (uint32_t w = 5; w < word_count;) {
+			const uint32_t op = words[w] & 0xFFFFu;
+			const uint32_t wc = words[w] >> 16;
+			REQUIRE(wc > 0);
+			REQUIRE(w + wc <= word_count);
+			if (op == OP_FUNCTION) {
+				in_func = true;
+				func_count++;
+			} else if (op == OP_FUNCTION_END) {
+				in_func = false;
+			} else if (in_func && op == OP_LABEL) {
+				label_to_block[words[w + 1]] = block_count++;
+			}
+			w += wc;
+		}
+		REQUIRE(func_count == 1);
+		REQUIRE(block_count >= 4);
+
+		Vector<LocalVector<uint32_t>> succs;
+		succs.resize(block_count);
+		LocalVector<UsePair> uses;
+		uint32_t cur_block = UINT32_MAX;
+		in_func = false;
+		for (uint32_t w = 5; w < word_count;) {
+			const uint32_t op = words[w] & 0xFFFFu;
+			const uint32_t wc = words[w] >> 16;
+			if (op == OP_FUNCTION) {
+				in_func = true;
+			} else if (op == OP_FUNCTION_END) {
+				in_func = false;
+				cur_block = UINT32_MAX;
+			} else if (in_func) {
+				if (op == OP_LABEL) {
+					cur_block = label_to_block[words[w + 1]];
+				} else if (cur_block != UINT32_MAX) {
+					if (op == OP_BRANCH) {
+						succs.write[cur_block].push_back(label_to_block[words[w + 1]]);
+					} else if (op == OP_BRANCH_CONDITIONAL) {
+						succs.write[cur_block].push_back(label_to_block[words[w + 2]]);
+						succs.write[cur_block].push_back(label_to_block[words[w + 3]]);
+					} else if (op == OP_SWITCH) {
+						for (uint32_t k = 2; k < wc; k += 2) {
+							succs.write[cur_block].push_back(label_to_block[words[w + k]]);
+						}
+					} else if (op == OP_FADD || op == OP_FSUB || op == OP_FMUL || op == OP_FORD_LT) {
+						def_block[words[w + 2]] = cur_block;
+						uses.push_back({ words[w + 3], cur_block });
+						uses.push_back({ words[w + 4], cur_block });
+					} else if (op == OP_LOAD || op == OP_VARIABLE || op == OP_PHI) {
+						def_block[words[w + 2]] = cur_block;
+					} else if (op == OP_STORE) {
+						uses.push_back({ words[w + 2], cur_block });
+					}
+				}
+			}
+			w += wc;
+		}
+
+		// Independent reachability oracle: true iff `target` is reachable from entry (0) avoiding `blocked`.
+		const auto reachable_avoiding = [&](uint32_t p_target, uint32_t p_blocked) -> bool {
+			if (p_blocked == 0) {
+				return false;
+			}
+			LocalVector<uint8_t> vis;
+			vis.resize(block_count);
+			memset(vis.ptr(), 0, block_count);
+			LocalVector<uint32_t> stack;
+			vis[0] = 1;
+			stack.push_back(0);
+			while (!stack.is_empty()) {
+				const uint32_t b = stack[stack.size() - 1];
+				stack.remove_at(stack.size() - 1);
+				if (b == p_target) {
+					return true;
+				}
+				for (uint32_t s : succs[b]) {
+					if (s < block_count && s != p_blocked && !vis[s]) {
+						vis[s] = 1;
+						stack.push_back(s);
+					}
+				}
+			}
+			return false;
+		};
+
+		REQUIRE(uses.size() > 0);
+		for (const UsePair &u : uses) {
+			const uint32_t db = def_block[u.def_id];
+			if (db == UINT32_MAX || db == u.use_block) {
+				continue;
+			}
+			// If use_block is reachable from entry, def_block MUST dominate it (cannot reach use_block avoiding def_block).
+			if (reachable_avoiding(u.use_block, UINT32_MAX)) {
+				CHECK_MESSAGE(!reachable_avoiding(u.use_block, db), vformat("SSA ID %%%u defined in block %u does not dominate use in block %u", u.def_id, db, u.use_block));
+			}
+		}
+	};
+
+	for (uint32_t sv = 0; sv <= 1; sv++) {
+		respv::SpecConstant sc;
+		sc.specId = 0;
+		sc.values.push_back(sv);
+		std::vector<uint8_t> optimized;
+		respv::Options opts;
+		REQUIRE(respv::Optimizer::run(parsed, &sc, 1, optimized, opts));
+		check_spirv_ssa_dominance(optimized.data(), optimized.size());
+	}
+}
+#endif
 
 } // namespace TestRenderingShaderContainer

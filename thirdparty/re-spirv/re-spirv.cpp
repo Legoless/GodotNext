@@ -2039,58 +2039,183 @@ namespace respv {
             }
         }
         
-        // Do a pre-order and post-order traversal of the tree starting from each function. These indices are
-        // later used to figure out whether instructions dominate other instructions when doing optimizations.
-        thread_local std::vector<uint32_t> blockIndexStack;
-        thread_local std::vector<uint32_t> blockAdjacentStack;
+        // GodotNext: respv_dominator_tree. Compute the real dominator tree per function (Cooper-Harvey-Kennedy)
+        // and assign pre-order / post-order timestamps on that dominator tree, not on a raw CFG DFS (where a
+        // diamond branch predecessor can falsely appear to dominate its merge block and cause illegal
+        // single-store load elimination -> VUID-VkShaderModuleCreateInfo-pCode-08737).
+        thread_local std::vector<uint32_t> cfgSuccHead;
+        thread_local std::vector<uint32_t> cfgPredHead;
+        thread_local std::vector<uint32_t> cfgEdgeTarget;
+        thread_local std::vector<uint32_t> cfgEdgeNext;
+        thread_local std::vector<uint32_t> dfsBlockStack;
+        thread_local std::vector<uint32_t> dfsEdgeStack;
+        thread_local std::vector<uint32_t> rpoBlocks;
+        thread_local std::vector<uint32_t> rpoRank;
+        thread_local std::vector<uint32_t> idomRpo;
+        thread_local std::vector<uint32_t> domChildHead;
+        thread_local std::vector<uint32_t> domChildNext;
+
         uint32_t preOrderIndex = 0;
         uint32_t postOrderIndex = 0;
-        blockPreOrderIndices.resize(blocks.size(), 0);
-        blockPostOrderIndices.resize(blocks.size(), 0);
-        preOrderVisitedBlocks.resize(blocks.size(), false);
-        postOrderVisitedBlocks.resize(blocks.size(), false);
-        for (uint32_t i = 0; i < uint32_t(functions.size()); i++) {
-            const Function &function = functions[i];
-            const Instruction &functionLabelInstruction = instructions[function.labelInstructionIndex];
-            blockIndexStack.clear();
-            blockAdjacentStack.clear();
-            blockIndexStack.emplace_back(functionLabelInstruction.blockIndex);
-            blockAdjacentStack.emplace_back(UINT32_MAX);
-            while (!blockIndexStack.empty()) {
-                uint32_t blockIndex = blockIndexStack.back();
-                uint32_t blockAdjacentIndex = blockAdjacentStack.back();
-                blockIndexStack.pop_back();
-                blockAdjacentStack.pop_back();
+        blockPreOrderIndices.assign(blocks.size(), UINT32_MAX);
+        blockPostOrderIndices.assign(blocks.size(), UINT32_MAX);
 
-                uint32_t terminatorInstructorIndex = blocks[blockIndex].terminatorInstructionIndex;
-                if (!preOrderVisitedBlocks[blockIndex]) {
-                    blockPreOrderIndices[blockIndex] = preOrderIndex++;
-                    blockAdjacentIndex = instructionAdjacentListIndices[terminatorInstructorIndex];
-                    preOrderVisitedBlocks[blockIndex] = true;
-                }
+        cfgSuccHead.assign(blocks.size(), UINT32_MAX);
+        cfgPredHead.assign(blocks.size(), UINT32_MAX);
+        cfgEdgeTarget.clear();
+        cfgEdgeNext.clear();
+        for (uint32_t b = 0; b < uint32_t(blocks.size()); b++) {
+            uint32_t termIndex = blocks[b].terminatorInstructionIndex;
+            if (termIndex == UINT32_MAX) {
+                continue;
+            }
+            uint32_t termWordIndex = instructions[termIndex].wordIndex;
+            SpvOp termOpCode = SpvOp(dataWords[termWordIndex] & 0xFFFFU);
+            uint32_t termWordCount = (dataWords[termWordIndex] >> 16U) & 0xFFFFU;
+            uint32_t labelStart, labelCount, labelStride;
+            if (SpvHasLabels(termOpCode, labelStart, labelCount, labelStride, false)) {
+                for (uint32_t j = 0; (j < labelCount) && ((labelStart + j * labelStride) < termWordCount); j++) {
+                    uint32_t labelId = dataWords[termWordIndex + labelStart + j * labelStride];
+                    if (labelId >= results.size() || results[labelId].instructionIndex == UINT32_MAX) {
+                        continue;
+                    }
+                    uint32_t targetBlock = instructions[results[labelId].instructionIndex].blockIndex;
+                    if (targetBlock >= blocks.size()) {
+                        continue;
+                    }
+                    uint32_t succEdge = uint32_t(cfgEdgeTarget.size());
+                    cfgEdgeTarget.emplace_back(targetBlock);
+                    cfgEdgeNext.emplace_back(cfgSuccHead[b]);
+                    cfgSuccHead[b] = succEdge;
 
-                if ((blockAdjacentIndex == UINT32_MAX) && !postOrderVisitedBlocks[blockIndex]) {
-                    blockPostOrderIndices[blockIndex] = postOrderIndex++;
-                    postOrderVisitedBlocks[blockIndex] = true;
-                }
-                
-                while (blockAdjacentIndex != UINT32_MAX) {
-                    const ListNode &adjacentListNode = listNodes[blockAdjacentIndex];
-                    const Instruction &adjacentInstruction = instructions[adjacentListNode.instructionIndex];
-                    SpvOp adjacentOpCode = SpvOp(dataWords[adjacentInstruction.wordIndex] & 0xFFFFU);
-                    if (adjacentOpCode == SpvOpLabel) {
-                        blockIndexStack.emplace_back(blockIndex);
-                        blockAdjacentStack.emplace_back(adjacentListNode.nextListIndex);
-                        blockIndexStack.emplace_back(adjacentInstruction.blockIndex);
-                        blockAdjacentStack.emplace_back(UINT32_MAX);
-                        blockAdjacentIndex = UINT32_MAX;
-                    }
-                    else {
-                        blockAdjacentIndex = adjacentListNode.nextListIndex;
-                    }
+                    uint32_t predEdge = uint32_t(cfgEdgeTarget.size());
+                    cfgEdgeTarget.emplace_back(b);
+                    cfgEdgeNext.emplace_back(cfgPredHead[targetBlock]);
+                    cfgPredHead[targetBlock] = predEdge;
                 }
             }
         }
+
+        preOrderVisitedBlocks.assign(blocks.size(), false);
+        rpoRank.assign(blocks.size(), UINT32_MAX);
+        for (uint32_t i = 0; i < uint32_t(functions.size()); i++) {
+            const Function &function = functions[i];
+            uint32_t entryBlock = instructions[function.labelInstructionIndex].blockIndex;
+            if (entryBlock >= blocks.size()) {
+                continue;
+            }
+
+            // Iterative post-order DFS over reachable CFG blocks of this function.
+            rpoBlocks.clear();
+            dfsBlockStack.clear();
+            dfsEdgeStack.clear();
+            preOrderVisitedBlocks[entryBlock] = true;
+            dfsBlockStack.emplace_back(entryBlock);
+            dfsEdgeStack.emplace_back(cfgSuccHead[entryBlock]);
+            while (!dfsBlockStack.empty()) {
+                uint32_t b = dfsBlockStack.back();
+                uint32_t edge = dfsEdgeStack.back();
+                if (edge != UINT32_MAX) {
+                    dfsEdgeStack.back() = cfgEdgeNext[edge];
+                    uint32_t succ = cfgEdgeTarget[edge];
+                    if (!preOrderVisitedBlocks[succ]) {
+                        preOrderVisitedBlocks[succ] = true;
+                        dfsBlockStack.emplace_back(succ);
+                        dfsEdgeStack.emplace_back(cfgSuccHead[succ]);
+                    }
+                }
+                else {
+                    dfsBlockStack.pop_back();
+                    dfsEdgeStack.pop_back();
+                    rpoBlocks.emplace_back(b);
+                }
+            }
+
+            // Reverse post-order -> RPO (entryBlock at index 0).
+            std::reverse(rpoBlocks.begin(), rpoBlocks.end());
+            const uint32_t nodeCount = uint32_t(rpoBlocks.size());
+            for (uint32_t r = 0; r < nodeCount; r++) {
+                rpoRank[rpoBlocks[r]] = r;
+            }
+
+            // Cooper-Harvey-Kennedy iterative immediate dominators.
+            idomRpo.assign(nodeCount, UINT32_MAX);
+            idomRpo[0] = 0;
+            auto intersect = [&](uint32_t b1, uint32_t b2) -> uint32_t {
+                while (b1 != b2) {
+                    while (b1 > b2) {
+                        b1 = idomRpo[b1];
+                    }
+                    while (b2 > b1) {
+                        b2 = idomRpo[b2];
+                    }
+                }
+                return b1;
+            };
+
+            bool changed = true;
+            while (changed) {
+                changed = false;
+                for (uint32_t r = 1; r < nodeCount; r++) {
+                    uint32_t b = rpoBlocks[r];
+                    uint32_t newIdom = UINT32_MAX;
+                    for (uint32_t e = cfgPredHead[b]; e != UINT32_MAX; e = cfgEdgeNext[e]) {
+                        uint32_t pred = cfgEdgeTarget[e];
+                        uint32_t pr = rpoRank[pred];
+                        if (pr == UINT32_MAX || idomRpo[pr] == UINT32_MAX) {
+                            continue;
+                        }
+                        if (newIdom == UINT32_MAX) {
+                            newIdom = pr;
+                        }
+                        else {
+                            newIdom = intersect(pr, newIdom);
+                        }
+                    }
+                    if (newIdom != UINT32_MAX && idomRpo[r] != newIdom) {
+                        idomRpo[r] = newIdom;
+                        changed = true;
+                    }
+                }
+            }
+
+            // Build dominator tree children and assign pre-order / post-order timestamps.
+            domChildHead.assign(nodeCount, UINT32_MAX);
+            domChildNext.assign(nodeCount, UINT32_MAX);
+            for (uint32_t r = 1; r < nodeCount; r++) {
+                uint32_t parent = idomRpo[r];
+                if (parent < nodeCount) {
+                    domChildNext[r] = domChildHead[parent];
+                    domChildHead[parent] = r;
+                }
+            }
+
+            dfsBlockStack.clear();
+            dfsEdgeStack.clear();
+            dfsBlockStack.emplace_back(0);
+            dfsEdgeStack.emplace_back(domChildHead[0]);
+            blockPreOrderIndices[rpoBlocks[0]] = preOrderIndex++;
+            while (!dfsBlockStack.empty()) {
+                uint32_t r = dfsBlockStack.back();
+                uint32_t child = dfsEdgeStack.back();
+                if (child != UINT32_MAX) {
+                    dfsEdgeStack.back() = domChildNext[child];
+                    blockPreOrderIndices[rpoBlocks[child]] = preOrderIndex++;
+                    dfsBlockStack.emplace_back(child);
+                    dfsEdgeStack.emplace_back(domChildHead[child]);
+                }
+                else {
+                    dfsBlockStack.pop_back();
+                    dfsEdgeStack.pop_back();
+                    blockPostOrderIndices[rpoBlocks[r]] = postOrderIndex++;
+                }
+            }
+
+            for (uint32_t r = 0; r < nodeCount; r++) {
+                rpoRank[rpoBlocks[r]] = UINT32_MAX;
+            }
+        }
+        (void)postOrderVisitedBlocks;
 
         if (foundOpSwitch && (defaultSwitchOpConstantInt == UINT32_MAX)) {
             fprintf(stderr, "Unable to find an OpConstantInt to use as replacement for switches. Adding this instruction automatically is not supported yet.\n");
@@ -3091,10 +3216,14 @@ namespace respv {
             return pInstructionA.wordIndex < pInstructionB.wordIndex;
         }
         // If the blocks are different, compare the indices of the pre-order and post-order traversal
-        // to determine whether it dominates the other block.
+        // of the dominator tree to determine whether it dominates the other block.
         else {
+            // GodotNext: respv_dominator_tree. Unreachable blocks (UINT32_MAX) never dominate anything.
             const uint32_t aPreIndex = pShader.blockPreOrderIndices[pInstructionA.blockIndex];
             const uint32_t bPreIndex = pShader.blockPreOrderIndices[pInstructionB.blockIndex];
+            if ((aPreIndex == UINT32_MAX) || (bPreIndex == UINT32_MAX)) {
+                return false;
+            }
             const uint32_t aPostIndex = pShader.blockPostOrderIndices[pInstructionA.blockIndex];
             const uint32_t bPostIndex = pShader.blockPostOrderIndices[pInstructionB.blockIndex];
             return (aPreIndex < bPreIndex) && (aPostIndex > bPostIndex);
