@@ -2842,6 +2842,8 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 		vsm_debug_view_marked = vsm_storage != nullptr && vsm_storage->get_marked_view_count() != vsm_marked_before;
 		_vsm_raster_non_nanite(p_render_data);
 		_vsm_raster_nanite(p_render_data);
+		// GodotNext: timing_attribution (#310). Close the VSM block so work after VSM does not bill to VSM Nanite Raster.
+		RENDER_TIMESTAMP("Post VSM");
 	}
 	vsm_mark_view = false;
 	// GodotNext: vsm_projection (#222). What this view's light loop reads to sample the maps.
@@ -2927,6 +2929,8 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 		const RID ml_albedo = rb->get_texture_slice(RB_SCOPE_MEGALIGHTS, RB_TEX_ML_ALBEDO, 0, 0);
 		const RID ml_material = rb->get_texture_slice(RB_SCOPE_MEGALIGHTS, RB_TEX_ML_MATERIAL, 0, 0);
 		if (ml_depth.is_valid() && ml_normal_roughness.is_valid() && ml_albedo.is_valid() && ml_material.is_valid()) {
+			// GodotNext: timing_attribution (#310). Separate MegaLights Hi-Z / SWRT setup from the preceding pass.
+			RENDER_TIMESTAMP("MegaLights Setup");
 			if (mega_lights == nullptr) {
 				mega_lights = memnew(RendererRD::MegaLights);
 			}
@@ -3650,6 +3654,8 @@ void RenderForwardClustered::_render_df_shadows(RenderDataRD *p_render_data, RID
 
 	NextGISWRTTrace *swrt_trace = nullptr;
 	bool reused_nextgi = false;
+	// GodotNext: timing_attribution (#310). Separate DF-shadow scene update from the preceding VSM pass.
+	RENDER_TIMESTAMP("Distance-Field Shadow Scene Update");
 	if (p_use_nextgi && next_gi.get_tier_result().tier == RendererRD::NextGI::TIER_SOFTWARE && next_gi.get_swrt_trace() != nullptr && next_gi.get_swrt_trace()->is_ready()) {
 		swrt_trace = next_gi.get_swrt_trace();
 		reused_nextgi = true;
@@ -7751,6 +7757,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	base_specialization.use_megalights_front_layer = false;
 	_render_nextgi_front_layer(p_render_data, reverse_cull, screen_size, radiance_texture, samplers, base_specialization, using_nextgi);
 	if (megalights_pending_compact) {
+		// GodotNext: timing_attribution (#310). Keep deferred compaction copies in line 1b's compaction_copy_ms.
+		RENDER_TIMESTAMP("Compaction copy");
 		next_gi.compact_after_traces();
 		megalights_pending_compact = false;
 	}
@@ -7865,6 +7873,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 					rr_guides_cleared = true; // GodotNext: rr_guides (#275)
 				}
 				RD::get_singleton()->draw_command_end_label();
+				// GodotNext: timing_attribution (#310). Close NextGeo Stage B before the legacy opaque pass.
+				RENDER_TIMESTAMP("Legacy Opaque Pass");
 			}
 
 			load_color = RendererRD::nextgeo_should_load_color(load_color, nextgeo_drew, stage_b_wrote);
@@ -7916,11 +7926,14 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 		if (using_motion_pass) {
 			if (velocity_mode == NEXTGI_VELOCITY_DENSE) {
+				// GodotNext: timing_attribution (#310). Separate motion-vector store from the preceding opaque pass.
+				RENDER_TIMESTAMP("Motion Vectors Store");
 				motion_vectors_store->process(rb,
 						p_render_data->scene_data->cam_projection, p_render_data->scene_data->cam_transform,
 						p_render_data->scene_data->prev_cam_projection, p_render_data->scene_data->prev_cam_transform,
 						velocity_plan.mfx_preserve, reset_temporal_history);
 			} else if (!velocity_plan.skip_clear_pass) {
+				RENDER_TIMESTAMP("Motion Vectors Store");
 				Vector<Color> motion_vector_clear_colors;
 				motion_vector_clear_colors.push_back(Color(-1, -1, 0, 0));
 				RD::get_singleton()->draw_list_begin(rb_data->get_velocity_only_fb(), RD::DRAW_CLEAR_ALL, motion_vector_clear_colors);
@@ -11094,9 +11107,7 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
 	// a procedural VirtualGeometryWind skeleton (0 palette bytes) or a valid 3D skeleton is attached.
 	if (route_facts.mesh_has_virtual_geometry && route_facts.skeleton && RSG::virtual_mesh_storage != nullptr) {
 		const bool wind_mesh = RSG::virtual_mesh_storage->mesh_has_wind(p_mesh);
-		route_facts.mesh_skinned_virtual_geometry = wind_mesh || (RSG::virtual_mesh_storage->mesh_is_skinned_virtual_geometry(p_mesh) &&
-				mesh_storage->skeleton_get_bone_count(ginstance->data->skeleton) > 0 &&
-				!mesh_storage->skeleton_is_2d(ginstance->data->skeleton));
+		route_facts.mesh_skinned_virtual_geometry = wind_mesh || (RSG::virtual_mesh_storage->mesh_is_skinned_virtual_geometry(p_mesh) && mesh_storage->skeleton_get_bone_count(ginstance->data->skeleton) > 0 && !mesh_storage->skeleton_is_2d(ginstance->data->skeleton));
 	}
 	route_facts.instance_uniforms = ginstance->shader_uniforms_offset >= 0;
 	route_facts.lightmapped = ginstance->lightmap_instance.is_valid();

@@ -56,6 +56,7 @@
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/rendering_device.h"
+#include "servers/rendering/rendering_server_globals.h"
 
 #include <cstddef>
 
@@ -170,8 +171,11 @@ struct GatherCountersGPU {
 	// GodotNext: nextgi_card_normal (#251). SRC feedback rays traced, and those that hit nothing.
 	uint32_t feedback_rays = 0;
 	uint32_t feedback_escapes = 0;
+	// GodotNext: timing_attribution (#310). Gated ray counts written when NEXTGI_DETAIL_COUNTERS is defined.
+	uint32_t wrc_vis_rays = 0;
+	uint32_t src_coarse_vis_rays = 0;
 };
-static_assert(sizeof(GatherCountersGPU) == 72, "Gather counters must match NextGIGatherCounters.");
+static_assert(sizeof(GatherCountersGPU) == 80, "Gather counters must match NextGIGatherCounters.");
 
 // GodotNext: nextgi_async_counters (#186). The one readback buffer the three counter buffers are
 // copied into, so every published field comes from the same frame.
@@ -182,8 +186,8 @@ struct GatherReadbackGPU {
 	uint32_t pad[2] = {};
 	ReflectCountersGPU reflect;
 };
-static_assert(offsetof(GatherReadbackGPU, clamp_removed) == 72, "The clamp totals follow the gather counters.");
-static_assert(offsetof(GatherReadbackGPU, reflect) == 88, "The reflect counters follow the clamp totals.");
+static_assert(offsetof(GatherReadbackGPU, clamp_removed) == 80, "The clamp totals follow the gather counters.");
+static_assert(offsetof(GatherReadbackGPU, reflect) == 96, "The reflect counters follow the clamp totals.");
 
 static Mutex nextgi_gather_counter_mutex;
 static HashMap<uint64_t, NextGIGather *> nextgi_gather_counter_registry;
@@ -320,6 +324,23 @@ void NextGIGather::free_resources() {
 		memdelete(shader);
 		shader = nullptr;
 	}
+	// GodotNext: timing_attribution (#310).
+	if (detail_shader != nullptr) {
+		if (rd != nullptr) {
+			for (int i = 0; i < NEXTGI_GATHER_VARIANT_COUNT; i++) {
+				if (detail_shader->pipelines[i].is_valid()) {
+					rd->free_rid(detail_shader->pipelines[i]);
+				}
+			}
+		}
+		if (detail_shader->version.is_valid()) {
+			detail_shader->shader.version_free(detail_shader->version);
+		}
+		memdelete(detail_shader);
+		detail_shader = nullptr;
+	}
+	detail_shader_failed = false;
+	bound_detail = false;
 	// GodotNext: ps_swrt_trace (#186)
 	if (swrt_shader != nullptr) {
 		if (rd != nullptr) {
@@ -434,6 +455,55 @@ bool NextGIGather::_ensure_shader() {
 	return true;
 }
 
+// GodotNext: timing_attribution (#310). Lazy HWRT sibling with NEXTGI_DETAIL_COUNTERS enabled;
+// default baked shader stays unchanged when detail_timestamps is off.
+bool NextGIGather::_ensure_detail_shader() {
+	if (detail_shader != nullptr && detail_shader->version.is_valid()) {
+		return true;
+	}
+	if (detail_shader_failed) {
+		return false;
+	}
+	NextGI *next_gi = NextGI::get_singleton();
+	if (next_gi == nullptr || next_gi->get_tier_result().tier != NextGI::TIER_HWRT || !next_gi->can_initialize_ray_query_shaders()) {
+		return false;
+	}
+	RenderingDevice *rd = RenderingDevice::get_singleton();
+	if (rd == nullptr) {
+		return false;
+	}
+	Vector<String> defines = _nextgi_gather_variant_defines();
+	for (int i = 0; i < defines.size(); i++) {
+		defines.write[i] = String("#define NEXTGI_DETAIL_COUNTERS\n") + defines[i];
+	}
+	detail_shader = memnew(ShaderState);
+	detail_shader->shader.initialize(defines);
+	detail_shader->version = detail_shader->shader.version_create(false);
+	if (!detail_shader->version.is_valid()) {
+		memdelete(detail_shader);
+		detail_shader = nullptr;
+		detail_shader_failed = true;
+		ERR_FAIL_V_MSG(false, "The NextGI gather detail-counter shader failed to compile.");
+	}
+	for (int i = 0; i < NEXTGI_GATHER_VARIANT_COUNT; i++) {
+		detail_shader->pipelines[i] = rd->compute_pipeline_create(detail_shader->shader.version_get_shader(detail_shader->version, i));
+		if (!detail_shader->pipelines[i].is_valid()) {
+			for (int j = 0; j < i; j++) {
+				if (detail_shader->pipelines[j].is_valid()) {
+					rd->free_rid(detail_shader->pipelines[j]);
+				}
+			}
+			detail_shader->shader.version_free(detail_shader->version);
+			memdelete(detail_shader);
+			detail_shader = nullptr;
+			detail_shader_failed = true;
+			ERR_FAIL_V_MSG(false, "The NextGI gather detail-counter pipeline failed to compile.");
+		}
+	}
+	next_gi->notify_ray_query_shader_initialized();
+	return true;
+}
+
 // GodotNext: ps_swrt_trace (#186)
 bool NextGIGather::_ensure_swrt_shader() {
 	if (swrt_shader != nullptr && swrt_shader->version.is_valid()) {
@@ -472,6 +542,9 @@ bool NextGIGather::_ensure_swrt_shader() {
 RID NextGIGather::_pipeline(int p_variant) const {
 	if (bound_swrt) {
 		return swrt_shader != nullptr ? swrt_shader->pipelines[p_variant] : RID();
+	}
+	if (bound_detail && detail_shader != nullptr) {
+		return detail_shader->pipelines[p_variant];
 	}
 	return shader != nullptr ? shader->pipelines[p_variant] : RID();
 }
@@ -659,7 +732,11 @@ Size2i NextGIGather::get_front_hit_distance_size() const {
 }
 
 uint32_t NextGIGather::get_shader_version_count() const {
-	return shader != nullptr && shader->version.is_valid() ? 1u : 0u;
+	uint32_t count = shader != nullptr && shader->version.is_valid() ? 1u : 0u;
+	if (detail_shader != nullptr && detail_shader->version.is_valid()) {
+		count++;
+	}
+	return count;
 }
 
 void NextGIGather::init() {
@@ -1107,10 +1184,15 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 		swrt_tracer->prepare_view_params(p_render_data, voxel_lighting);
 		swrt_tracer->build_detail_froxels(p_render_data, voxel_lighting);
 		swrt_trace_set = swrt_tracer->create_trace_uniform_set(swrt_rid, 1, true, voxel_lighting);
+		bound_detail = false;
 		bound_tier = "SWRT";
 		return uniform_set.is_valid() && swrt_trace_set.is_valid();
 	}
-	const RID shader_rid = shader->shader.version_get_shader(shader->version, 0);
+	// GodotNext: timing_attribution (#310). Select the detail-counter sibling only when detail profiling is on.
+	const bool want_detail = GLOBAL_GET_CACHED(bool, "debug/settings/profiler/detail_timestamps");
+	ShaderState *active_hwrt = (want_detail && _ensure_detail_shader()) ? detail_shader : shader;
+	bound_detail = (active_hwrt == detail_shader);
+	const RID shader_rid = active_hwrt->shader.version_get_shader(active_hwrt->version, 0);
 	uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, 36), shader_rid, 0);
 	// Snapshot base gather uniforms (bindings 0..38) for optional MODE_HIT_LIGHTING_GI binding (#128).
 	last_gather_uniforms.clear();
@@ -1119,9 +1201,9 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 		last_gather_uniforms.push_back(uniforms[i]);
 	}
 	// GodotNext: nextgi_reflect (#60). The reflect variant takes the same set plus the reflection image.
-	const RID reflect_shader_rid = shader->shader.version_get_shader(shader->version, 5);
+	const RID reflect_shader_rid = active_hwrt->shader.version_get_shader(active_hwrt->version, 5);
 	reflect_uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, 36), reflect_shader_rid, 0);
-	const RID reflect_far_shader_rid = shader->shader.version_get_shader(shader->version, 6);
+	const RID reflect_far_shader_rid = active_hwrt->shader.version_get_shader(active_hwrt->version, 6);
 	reflect_far_uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, 39), reflect_far_shader_rid, 0);
 	// GodotNext: nextgi_world_cache (#294). When World Cache is active, bind variants 8 (gather) and 9 (reflect)
 	// with bindings 44..45 pointing at the sparse World Cache buffers. Zero extra sets when World Cache is off.
@@ -1134,8 +1216,8 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 		}
 		wc_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 44, wc->get_keys_buffer()));
 		wc_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 45, wc->get_radiance_buffer()));
-		const RID wc_gather_rid = shader->shader.version_get_shader(shader->version, 8);
-		const RID wc_reflect_rid = shader->shader.version_get_shader(shader->version, 9);
+		const RID wc_gather_rid = active_hwrt->shader.version_get_shader(active_hwrt->version, 8);
+		const RID wc_reflect_rid = active_hwrt->shader.version_get_shader(active_hwrt->version, 9);
 		gather_wc_uniform_set = rd->uniform_set_create(wc_uniforms, wc_gather_rid, 0);
 		reflect_wc_uniform_set = rd->uniform_set_create(wc_uniforms, wc_reflect_rid, 0);
 		bound_world_cache = gather_wc_uniform_set.is_valid() && reflect_wc_uniform_set.is_valid();
@@ -1220,6 +1302,8 @@ void NextGIGather::_counters_received(const Vector<uint8_t> &p_data, uint64_t p_
 	self->last_sdf_hit_cm_sum = got.gather.sdf_hit_cm_sum;
 	self->last_feedback_rays = got.gather.feedback_rays;
 	self->last_feedback_escapes = got.gather.feedback_escapes;
+	self->last_wrc_vis_rays = got.gather.wrc_vis_rays;
+	self->last_src_coarse_vis_rays = got.gather.src_coarse_vis_rays;
 	nextgi_coverage_hits = got.gather.coverage_hits;
 	nextgi_coverage_rays = got.gather.coverage_rays;
 }
@@ -1358,7 +1442,8 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 			if (rd->uniform_set_is_valid(gather_hl_uniform_set)) {
 				rd->free_rid(gather_hl_uniform_set);
 			}
-			const RID gi_hl_shader_rid = shader->shader.version_get_shader(shader->version, 7);
+			ShaderState *active_hwrt = (bound_detail && detail_shader != nullptr) ? detail_shader : shader;
+			const RID gi_hl_shader_rid = active_hwrt->shader.version_get_shader(active_hwrt->version, 7);
 			gather_hl_uniform_set = rd->uniform_set_create(gi_hl_uniforms, gi_hl_shader_rid, 0);
 			if (gather_hl_uniform_set.is_valid()) {
 				ran_gi_hit_lighting = true;
@@ -1366,15 +1451,34 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 		}
 	}
 
+	// GodotNext: timing_attribution (#310). Per-dispatch detail timestamps behind the profile flag.
+	const bool detail_stamps = RENDER_TIMESTAMP_DETAIL_ENABLED();
+	auto stamp_detail = [&](const char *p_sub) {
+		if (detail_stamps) {
+			RSG::utilities->capture_timestamp(String(front_layer ? "NextGI Front Layer: " : "NextGI: Diffuse gather: ") + p_sub);
+		}
+	};
+
 	if (p_diffuse) {
 		const uint32_t ray_groups_x = MAX((probe_w * ray_stride + 7u) / 8u, 1u);
 		const uint32_t ray_groups_y = MAX((probe_h * ray_stride + 7u) / 8u, 1u);
-		const RD::ComputeListID list = rd->compute_list_begin();
+		if (!bound_swrt) {
+			stamp_detail("Anchor");
+		} else {
+			stamp_detail("Trace");
+		}
+		RD::ComputeListID list = rd->compute_list_begin();
 		if (!bound_swrt) {
 			rd->compute_list_bind_compute_pipeline(list, _pipeline(11));
 			rd->compute_list_bind_uniform_set(list, uniform_set, 0);
 			rd->compute_list_dispatch(list, groups_x, groups_y, 1);
-			rd->compute_list_add_barrier(list);
+			if (detail_stamps) {
+				rd->compute_list_end();
+				stamp_detail("Trace");
+				list = rd->compute_list_begin();
+			} else {
+				rd->compute_list_add_barrier(list);
+			}
 		}
 		if (ran_gi_hit_lighting) {
 			rd->compute_list_bind_compute_pipeline(list, _pipeline(7));
@@ -1389,7 +1493,13 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 		_bind_trace_set(list);
 		rd->compute_list_dispatch(list, ray_groups_x, ray_groups_y, 1);
 		if (!ran_gi_hit_lighting) {
-			rd->compute_list_add_barrier(list);
+			if (detail_stamps) {
+				rd->compute_list_end();
+				stamp_detail("Clamp");
+				list = rd->compute_list_begin();
+			} else {
+				rd->compute_list_add_barrier(list);
+			}
 			rd->compute_list_bind_compute_pipeline(list, _pipeline(10));
 			rd->compute_list_bind_uniform_set(list, uniform_set, 0);
 			_bind_trace_set(list);
@@ -1401,6 +1511,7 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 		NextGI::get_singleton()->note_gather_dispatch();
 	}
 	if (p_diffuse && feedback_count > 0) {
+		stamp_detail("Feedback");
 		const uint32_t feedback_groups_y = MAX((feedback_count + 63u) / 64u, 1u);
 		const RD::ComputeListID list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(list, _pipeline(2));
@@ -1410,6 +1521,7 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 		rd->compute_list_end();
 	}
 	if (p_diffuse && bool(GLOBAL_GET("rendering/global_illumination/nextgi/debug/coverage_counter"))) {
+		stamp_detail("Coverage");
 		const uint32_t half_x = MAX((last_screen_w / 2u + 7u) / 8u, 1u);
 		const uint32_t half_y = MAX((last_screen_h / 2u + 7u) / 8u, 1u);
 		const RD::ComputeListID list = rd->compute_list_begin();
@@ -1427,6 +1539,7 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 	if (ran_gi_hit_lighting && hl != nullptr) {
 		gi_hl_shaded = hl->mark_sort_and_shade_gi(ep, probe_image);
 		if (p_diffuse) {
+			stamp_detail("Clamp");
 			const RD::ComputeListID list = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(list, _pipeline(10));
 			rd->compute_list_bind_uniform_set(list, uniform_set, 0);
@@ -1464,6 +1577,7 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 		}
 	}
 	if (!ran_hit_lighting && reflect_uniform_set.is_valid() && last_screen_w > 0 && last_screen_h > 0) {
+		stamp_detail("Reflection trace");
 		ReflectCountersGPU zero_reflect;
 		rd->buffer_update(reflect_counter_buffer, 0, sizeof(zero_reflect), &zero_reflect);
 		const RD::ComputeListID list = rd->compute_list_begin();
@@ -1484,8 +1598,9 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 	NextGIRTScene *far_rt_scene = bound_swrt ? nullptr : NextGI::get_singleton()->get_rt_scene();
 	const NextGIFarField *far_field = far_rt_scene != nullptr ? far_rt_scene->get_far_field() : nullptr;
 	if (far_field != nullptr && far_field->is_trace_ready() && reflect_far_uniform_set.is_valid() && last_screen_w > 0 && last_screen_h > 0) {
+		stamp_detail("Far field");
 		const RD::ComputeListID list = rd->compute_list_begin();
-		rd->compute_list_bind_compute_pipeline(list, shader->pipelines[6]);
+		rd->compute_list_bind_compute_pipeline(list, _pipeline(6));
 		rd->compute_list_bind_uniform_set(list, reflect_far_uniform_set, 0);
 		rd->compute_list_dispatch(list, reflect_groups_x, reflect_groups_y, 1);
 		rd->compute_list_end();
@@ -1505,6 +1620,9 @@ void NextGIGather::_denoise_probes() {
 	}
 	if (!last_depth.is_valid() || !last_normal_roughness.is_valid()) {
 		return;
+	}
+	if (RENDER_TIMESTAMP_DETAIL_ENABLED()) {
+		RSG::utilities->capture_timestamp(front_layer ? "NextGI Front Layer: Probe denoise" : "NextGI: Diffuse gather: Probe denoise");
 	}
 
 	RenderingDevice *rd = RenderingDevice::get_singleton();
@@ -1628,6 +1746,9 @@ void NextGIGather::_denoise_specular() {
 	if (!last_depth.is_valid() || !last_normal_roughness.is_valid() || !last_reflection_output.is_valid() || last_screen_w == 0 || last_screen_h == 0) {
 		return;
 	}
+	if (RENDER_TIMESTAMP_DETAIL_ENABLED()) {
+		RSG::utilities->capture_timestamp(front_layer ? "NextGI Front Layer: Specular denoise" : "NextGI: Diffuse gather: Specular denoise");
+	}
 	const Size2i trace_size = last_trace_size; // GodotNext: nextgi_reflect_divisor (#274)
 	const Size2i screen_size(last_screen_w, last_screen_h);
 	RenderingDevice *rd = RenderingDevice::get_singleton();
@@ -1739,6 +1860,7 @@ void NextGIGather::integrate(RenderDataRD *p_render_data) {
 	}
 	const uint32_t groups_x = MAX((width + 7u) / 8u, 1u);
 	const uint32_t groups_y = MAX((height + 7u) / 8u, 1u);
+	RENDER_TIMESTAMP_DETAIL("NextGI: Integration: Integrate");
 	const RD::ComputeListID list = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(list, _pipeline(1));
 	rd->compute_list_bind_uniform_set(list, uniform_set, 0);
@@ -1769,6 +1891,7 @@ void NextGIGather::_stabilize_ambient(Ref<RenderSceneBuffersRD> p_render_buffers
 	params.screen_size = Size2i(format.width, format.height);
 	// The first frame has no previous output: write the current value through unchanged.
 	params.stabilizer_enabled = ambient_history_valid;
+	RENDER_TIMESTAMP_DETAIL("NextGI: Integration: Stabilize");
 	denoise->process_stabilize(params);
 
 	SWAP(ambient_scratch, prev_ambient);
@@ -1829,6 +1952,34 @@ String NextGIGather::build_shader_source(int p_variant) {
 	return sources[RenderingDevice::SHADER_STAGE_COMPUTE];
 }
 
+// GodotNext: timing_attribution (#310)
+String NextGIGather::build_detail_shader_source(int p_variant) {
+	NextgiGatherShaderRD shader;
+	Vector<String> defines = _nextgi_gather_variant_defines();
+	for (int i = 0; i < defines.size(); i++) {
+		defines.write[i] = String("#define NEXTGI_DETAIL_COUNTERS\n") + defines[i];
+	}
+	shader.initialize(defines);
+	const RID version = shader.version_create(false);
+	ERR_FAIL_COND_V(!version.is_valid(), String());
+	const Vector<String> sources = shader.version_build_variant_stage_sources(version, p_variant);
+	shader.version_free(version);
+	if (sources.size() <= RenderingDevice::SHADER_STAGE_COMPUTE) {
+		return String();
+	}
+	return sources[RenderingDevice::SHADER_STAGE_COMPUTE];
+}
+
+uint32_t NextGIGather::get_last_wrc_vis_rays() const {
+	MutexLock lock(nextgi_gather_counter_mutex);
+	return last_wrc_vis_rays;
+}
+
+uint32_t NextGIGather::get_last_src_coarse_vis_rays() const {
+	MutexLock lock(nextgi_gather_counter_mutex);
+	return last_src_coarse_vis_rays;
+}
+
 void NextGIGather::fill_info(Dictionary &r_info) const {
 	// GodotNext: nextgi_async_counters (#186). The readback callback writes the counters.
 	MutexLock lock(nextgi_gather_counter_mutex);
@@ -1879,4 +2030,7 @@ void NextGIGather::fill_info(Dictionary &r_info) const {
 	r_info["reflect_sdf_hits"] = int64_t(last_reflect_sdf_hits);
 	r_info["reflect_sdf_exhausted"] = int64_t(last_reflect_sdf_exhausted);
 	r_info["reflect_sdf_near"] = int64_t(last_reflect_sdf_near);
+	// GodotNext: timing_attribution (#310)
+	r_info["wrc_vis_rays"] = int64_t(last_wrc_vis_rays);
+	r_info["src_coarse_vis_rays"] = int64_t(last_src_coarse_vis_rays);
 }

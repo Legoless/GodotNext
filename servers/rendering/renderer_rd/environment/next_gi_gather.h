@@ -109,6 +109,10 @@ class NextGIGather {
 
 	struct ShaderState;
 	ShaderState *shader = nullptr;
+	// GodotNext: timing_attribution (#310). Lazy HWRT sibling with NEXTGI_DETAIL_COUNTERS enabled.
+	ShaderState *detail_shader = nullptr;
+	bool detail_shader_failed = false;
+	bool bound_detail = false;
 	// GodotNext: ps_swrt_trace (#186). The software tier's sibling (nextgi_gather_swrt.glsl): no
 	// ray query, so SWRT never constructs the hardware ShaderRD. Set 1 holds the SDF trace.
 	struct SWRTShaderState;
@@ -240,6 +244,9 @@ class NextGIGather {
 	// GodotNext: nextgi_card_normal (#251)
 	uint32_t last_feedback_rays = 0;
 	uint32_t last_feedback_escapes = 0;
+	// GodotNext: timing_attribution (#310). Gated ray counts (0 when detail_timestamps is off).
+	uint32_t last_wrc_vis_rays = 0;
+	uint32_t last_src_coarse_vis_rays = 0;
 	uint32_t last_reflect_sdf_hits = 0;
 	uint32_t last_reflect_sdf_exhausted = 0;
 	uint32_t last_reflect_sdf_near = 0;
@@ -259,6 +266,7 @@ class NextGIGather {
 	RID front_hit_distance;
 
 	bool _ensure_shader();
+	bool _ensure_detail_shader();
 	bool _ensure_swrt_shader();
 	// The bound tier's pipeline for a variant (0 gather, 1 integrate, 2 feedback, 3 coverage,
 	// 4 hit-radiance reference, 5 reflect, 6 far field).
@@ -288,6 +296,9 @@ public:
 	RID get_specular_history() const { return specular_history; }
 	void integrate(RenderDataRD *p_render_data);
 	void fill_info(Dictionary &r_info) const;
+	// GodotNext: timing_attribution (#310). Async-readback detail ray counts (0 when detail profiling is off).
+	uint32_t get_last_wrc_vis_rays() const;
+	uint32_t get_last_src_coarse_vis_rays() const;
 	// #53 debug views: 10 raw, 11 variance, 12 history, 13 rejected (NextGI::DebugViewId order).
 	RID get_debug_texture(int p_view) const;
 	// Log-scaled specular hit distance for DEBUG_VIEW_SPECULAR_HIT (#60).
@@ -296,6 +307,8 @@ public:
 
 	// Expanded gather source (variant 0) for the kernel-rule doctest. No GPU compile.
 	static String build_shader_source(int p_variant = 0);
+	// GodotNext: timing_attribution (#310). Expanded gather source with NEXTGI_DETAIL_COUNTERS.
+	static String build_detail_shader_source(int p_variant = 0);
 	// GodotNext: ps_swrt_trace (#186). The software sibling's expanded source, for the doctests.
 	static String build_swrt_shader_source(int p_variant = 0);
 	// GodotNext: nextgi_vulkan (#50). The variant defines the runtime ShaderRD is initialized with, shared

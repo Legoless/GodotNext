@@ -157,6 +157,8 @@ public:
 	/* TIMING */
 
 	bool capturing_timestamps = false;
+	// GodotNext: timing_attribution (#310). Per-dispatch detail timestamps behind a profile flag.
+	bool capturing_detail_timestamps = false;
 
 #define TIMESTAMP_BEGIN() \
 	{ \
@@ -167,6 +169,15 @@ public:
 #define RENDER_TIMESTAMP(m_text) \
 	{ \
 		if (RSG::utilities->capturing_timestamps) \
+			RSG::utilities->capture_timestamp(m_text); \
+	}
+
+#define RENDER_TIMESTAMP_DETAIL_ENABLED() \
+	(RSG::utilities != nullptr && RSG::utilities->capturing_timestamps && RSG::utilities->capturing_detail_timestamps)
+
+#define RENDER_TIMESTAMP_DETAIL(m_text) \
+	{ \
+		if (RENDER_TIMESTAMP_DETAIL_ENABLED()) \
 			RSG::utilities->capture_timestamp(m_text); \
 	}
 

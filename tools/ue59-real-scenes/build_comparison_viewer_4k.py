@@ -5,6 +5,7 @@
 - Builds interactive HTML viewer with Wipe Slider, Side-by-Side, UE/GN Single, FLIP Heatmap,
   1x / 2x / 4x (100% 4K pixel-peep) Zoom + Pan, and direct 4K PNG links
 - Copies it to $GODOTNEXT_DROP_DIR/godotnext-ue59-comparison/ and touches every file so file sync picks it up."""
+
 import concurrent.futures
 import csv
 import json
@@ -23,33 +24,22 @@ for dist_dir in ("/usr/lib/python3/dist-packages", "/usr/local/lib/python3.12/di
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = Path(os.environ.get("GODOTNEXT_ROOT") or SCRIPT_DIR.parents[1])
 TOOLS_DIR = Path(os.environ.get("GODOTNEXT_TOOLS_DIR") or REPO_ROOT / "local/godotnext-tools")
+sys.path.insert(0, str(SCRIPT_DIR))
 sys.path.insert(0, str(REPO_ROOT / "godotnext/testbed/harness/metrics"))
 
-import numpy as np
-from PIL import Image, ImageDraw, ImageFont
-import flip_evaluator
-from godotnext_metrics.ue_csv import read_csv_profile, group_ms
+import flip_evaluator  # noqa: E402
+import numpy as np  # noqa: E402
+from godotnext_metrics.ue_csv import group_ms, read_csv_profile  # noqa: E402
+from PIL import Image, ImageDraw, ImageFont  # noqa: E402
+from timing_groups import UE_GROUPS, gn_viewer_metrics  # noqa: E402
 
 REAL_ROOT = TOOLS_DIR / "ue59-real-scenes"
 COMP_ROOT = REAL_ROOT / "comparison_4k"
 # The page folder is replaced on every build, so GODOTNEXT_DROP_DIR names the folder it goes in.
-DROP_DIR = Path(os.environ.get("GODOTNEXT_DROP_DIR") or REPO_ROOT / "local/comparison-page") / "godotnext-ue59-comparison"
+DROP_DIR = (
+    Path(os.environ.get("GODOTNEXT_DROP_DIR") or REPO_ROOT / "local/comparison-page") / "godotnext-ue59-comparison"
+)
 CACHE_VER = "4k-v10"
-
-UE_GROUPS = {
-    "whole_frame_gpu": ["GPUTime"],
-    "lumen_total": [
-        "GPU/RayTracingScene",
-        "GPU/LumenSceneUpdate",
-        "GPU/UpdateLumenSceneBuffers",
-        "GPU/LumenSceneLighting",
-        "GPU/LumenScreenProbeGather",
-        "GPU/LumenReflections",
-    ],
-    "nanite_visbuffer": ["GPU/NaniteVisBuffer"],
-    "nanite_basepass": ["GPU/NaniteBasePass"],
-    "vsm_total": ["GPU/ShadowDepths", "GPU/ShadowProjection"],
-}
 
 
 def load_rgb_u8_4k(path: Path) -> np.ndarray:
@@ -71,31 +61,9 @@ def read_gn_csv_metrics(csv_path: Path) -> dict:
             for name in r.fieldnames or []:
                 v = row.get(name, "")
                 cols[name].append(float(v) if v not in ("", None) else None)
-    n = len(cols.get("frame", []))
-    if n == 0:
+    if not cols.get("frame"):
         return {}
-
-    def group_p50(select_fn):
-        pcols = [c for c in cols.keys() if c not in ("frame", "wall_ms") and select_fn(c)]
-        if not pcols:
-            return None
-        totals = []
-        for i in range(n):
-            vals = [cols[c][i] for c in pcols]
-            if not all(v is None for v in vals):
-                totals.append(sum(v or 0.0 for v in vals))
-        return round(statistics.median(totals), 3) if totals else None
-
-    return {
-        "whole_frame_ms": group_p50(lambda c: True),
-        "nextgi_ms": group_p50(lambda c: (c.startswith("nextgi_") and c not in ("nextgi_2_ms", "nextgi_as_builds_ms")) or c == "skinned_refit_ms"),
-        "nextgeo_cull_raster_ms": group_p50(lambda c: c in (
-            "nextgeo_instance_cull_ms", "nextgeo_bvh_ms", "nextgeo_cluster_cull_ms",
-            "nextgeo_raster_p1_ms", "nextgeo_hiz_ms", "nextgeo_phase2_cull_ms", "nextgeo_raster_p2_ms",
-        )),
-        "nextgeo_resolve_ms": group_p50(lambda c: c in ("nextgeo_stage_a_ms", "nextgeo_stage_b_ms")),
-        "vsm_ms": group_p50(lambda c: c.startswith("vsm_") or "virtual_shadow" in c or c in ("nextgeo_shadow_cull_ms", "nextgeo_shadow_raster_ms")),
-    }
+    return gn_viewer_metrics(cols)
 
 
 def read_ue_csv_metrics(csv_path: Path, warmup: int = 120) -> dict:
@@ -168,10 +136,18 @@ def compute_visual_pair(task_args: tuple) -> tuple[str, str, dict]:
     gn_f = gn_u8.astype(np.float32) / 255.0
 
     # Compute FLIP on 1920x1080 LANCZOS pair for fast crisp heatmap + exact 4K pixel MAE/PSNR/luminance
-    ue_half = np.asarray(Image.fromarray(ue_u8).resize((1920, 1080), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
-    gn_half = np.asarray(Image.fromarray(gn_u8).resize((1920, 1080), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
-    err_scalar, mean_flip, _ = flip_evaluator.evaluate(ue_half, gn_half, "LDR", inputsRGB=True, applyMagma=False, computeMeanError=True)
-    err_magma, _, _ = flip_evaluator.evaluate(ue_half, gn_half, "LDR", inputsRGB=True, applyMagma=True, computeMeanError=False)
+    ue_half = (
+        np.asarray(Image.fromarray(ue_u8).resize((1920, 1080), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+    )
+    gn_half = (
+        np.asarray(Image.fromarray(gn_u8).resize((1920, 1080), Image.Resampling.LANCZOS), dtype=np.float32) / 255.0
+    )
+    err_scalar, mean_flip, _ = flip_evaluator.evaluate(
+        ue_half, gn_half, "LDR", inputsRGB=True, applyMagma=False, computeMeanError=True
+    )
+    err_magma, _, _ = flip_evaluator.evaluate(
+        ue_half, gn_half, "LDR", inputsRGB=True, applyMagma=True, computeMeanError=False
+    )
     magma_u8 = np.clip(np.round(np.asarray(err_magma, dtype=np.float32) * 255.0), 0, 255).astype(np.uint8)
     Image.fromarray(magma_u8, mode="RGB").save(diff_png, optimize=True)
 
@@ -183,16 +159,26 @@ def compute_visual_pair(task_args: tuple) -> tuple[str, str, dict]:
     ue_lum = float(np.mean(0.2126 * ue_f[:, :, 0] + 0.7152 * ue_f[:, :, 1] + 0.0722 * ue_f[:, :, 2]))
     gn_lum = float(np.mean(0.2126 * gn_f[:, :, 0] + 0.7152 * gn_f[:, :, 1] + 0.0722 * gn_f[:, :, 2]))
 
-    make_side_by_side(ue_u8, gn_u8, title, f"{subtitle}  |  FLIP {float(mean_flip):.3f}  |  MAE {mae:.3f}  |  PSNR {psnr:.1f} dB", sbs_png)
-    return sid, cid, {
-        "flip_mean": round(float(mean_flip), 4),
-        "flip_p95": round(flip_p95, 4),
-        "mae": round(mae, 4),
-        "psnr_db": round(psnr, 2),
-        "ue_mean_lum": round(ue_lum, 4),
-        "gn_mean_lum": round(gn_lum, 4),
-        "resolution": "3840x2160",
-    }
+    make_side_by_side(
+        ue_u8,
+        gn_u8,
+        title,
+        f"{subtitle}  |  FLIP {float(mean_flip):.3f}  |  MAE {mae:.3f}  |  PSNR {psnr:.1f} dB",
+        sbs_png,
+    )
+    return (
+        sid,
+        cid,
+        {
+            "flip_mean": round(float(mean_flip), 4),
+            "flip_p95": round(flip_p95, 4),
+            "mae": round(mae, 4),
+            "psnr_db": round(psnr, 2),
+            "ue_mean_lum": round(ue_lum, 4),
+            "gn_mean_lum": round(gn_lum, 4),
+            "resolution": "3840x2160",
+        },
+    )
 
 
 HTML_TEMPLATE = r"""<!DOCTYPE html>
@@ -435,11 +421,11 @@ function renderViewer(cam) {
     applyZoomTransform();
     attachPanHandlers(document.getElementById('sbsStage'), false);
   } else if (curMode === 'ue' || curMode === 'gn') {
-    const isUE = curMode === 'ue';
+    const showUE = curMode === 'ue';
     box.innerHTML = `
       <div class="single-stage" id="singleStage">
-        <div class="zoom-wrap zoom-target"><img src="${isUE ? cam.ue_img : cam.gn_img}" alt="${isUE ? 'UE 5.9 4K' : 'GodotNext 4K'}" /></div>
-        <div class="corner-tag ${isUE ? 'tag-left' : 'tag-right'}">${isUE ? 'UE 5.9 &middot; 4K Cinematic &middot; Nanite + Lumen Hit Lighting + TSR' : 'GodotNext &middot; 4K Epic &middot; NextGeo + NextGI Hit Lighting + TSR'}</div>
+        <div class="zoom-wrap zoom-target"><img src="${showUE ? cam.ue_img : cam.gn_img}" alt="${showUE ? 'UE 5.9 4K' : 'GodotNext 4K'}" /></div>
+        <div class="corner-tag ${showUE ? 'tag-left' : 'tag-right'}">${showUE ? 'UE 5.9 &middot; 4K Cinematic &middot; Nanite + Lumen Hit Lighting + TSR' : 'GodotNext &middot; 4K Epic &middot; NextGeo + NextGI Hit Lighting + TSR'}</div>
       </div>`;
     applyZoomTransform();
     attachPanHandlers(document.getElementById('singleStage'), false);
@@ -490,6 +476,8 @@ function renderMetrics(scene, cam) {
       </div>
       <div class="kv"><span>GI (<span class="ue-c">Lumen Hit</span> / <span class="gn-c">NextGI Hit</span>)</span><strong><span class="ue-c">${fmtMs(u.lumen_ms)}</span> / <span class="gn-c">${fmtMs(g.nextgi_ms)}</span> (${fmtRatio(g.nextgi_ms, u.lumen_ms)})</strong></div>
       <div class="kv"><span>Virtual Geo (<span class="ue-c">Nanite Vis</span> / <span class="gn-c">NextGeo Cull+Rast</span>)</span><strong><span class="ue-c">${fmtMs(u.nanite_vis_ms)}</span> / <span class="gn-c">${fmtMs(g.nextgeo_cull_raster_ms)}</span> (${fmtRatio(g.nextgeo_cull_raster_ms, u.nanite_vis_ms)})</strong></div>
+      <div class="kv"><span>Resolve (<span class="ue-c">Nanite BasePass</span> / <span class="gn-c">NextGeo Resolve</span>)</span><strong><span class="ue-c">${fmtMs(u.nanite_basepass_ms)}</span> / <span class="gn-c">${fmtMs(g.nextgeo_resolve_ms)}</span> (${fmtRatio(g.nextgeo_resolve_ms, u.nanite_basepass_ms)})</strong></div>
+      <div class="kv"><span>Resolve Breakdown (Classify / Bins / Stage A / Stage B)</span><strong>${fmtMs(g.nextgeo_resolve_classify_ms)} / ${fmtMs(g.nextgeo_shading_bins_ms)} / ${fmtMs(g.nextgeo_stage_a_ms)} / ${fmtMs(g.nextgeo_stage_b_ms)}</strong></div>
       <div class="kv"><span>Shadows (<span class="ue-c">UE VSM</span> / <span class="gn-c">GN VSM</span>)</span><strong><span class="ue-c">${fmtMs(u.vsm_ms)}</span> / <span class="gn-c">${fmtMs(g.vsm_ms)}</span> (${fmtRatio(g.vsm_ms, u.vsm_ms)})</strong></div>
     </div>
     <div class="card">
@@ -574,9 +562,12 @@ def main():
             shutil.copy2(ue_png, viewer_dir / ue_rel)
             shutil.copy2(gn_png, viewer_dir / gn_rel)
             tasks.append((
-                sid, cid,
-                str(ue_png), str(gn_png),
-                str(viewer_dir / diff_rel), str(viewer_dir / sbs_rel),
+                sid,
+                cid,
+                str(ue_png),
+                str(gn_png),
+                str(viewer_dir / diff_rel),
+                str(viewer_dir / sbs_rel),
                 f"{sc['short_title']} — {cam['label']}",
                 "3840x2160 Native 4K · Vulkan RTX 5090",
             ))
@@ -632,7 +623,9 @@ def main():
                 "description": sc["description"],
                 "source_label": sc["source_label"],
                 "tris_label": f"{tris:,} tris" if tris else sc.get("tris_label", "—"),
-                "vg_label": f"{ms.get('vg_meshes', '?')}/{ms.get('meshes', '?')} NextGeo VG meshes" if ms else "NextGeo VG + UE Nanite",
+                "vg_label": f"{ms.get('vg_meshes', '?')}/{ms.get('meshes', '?')} NextGeo VG meshes"
+                if ms
+                else "NextGeo VG + UE Nanite",
                 "notes": sc.get("notes", ""),
                 "cameras": cam_entries,
             })
@@ -653,7 +646,10 @@ def main():
             os.utime(p, (now, now))
         except OSError:
             pass
-    print(f"Built 4K viewer with {len(out_scenes)} scenes ({sum(len(s['cameras']) for s in out_scenes)} pairs) -> {DROP_DIR}", flush=True)
+    print(
+        f"Built 4K viewer with {len(out_scenes)} scenes ({sum(len(s['cameras']) for s in out_scenes)} pairs) -> {DROP_DIR}",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

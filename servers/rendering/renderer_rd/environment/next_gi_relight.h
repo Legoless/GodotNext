@@ -192,6 +192,8 @@ class NextGIRelight {
 	int last_relight_variant = -1;
 	// Compiles the alpha variant on the first frame p_wanted is true; true while it is ready and wanted.
 	bool _ensure_alpha_shader(bool p_wanted);
+	// GodotNext: timing_attribution (#310). Lazy HWRT sibling with NEXTGI_DETAIL_COUNTERS enabled.
+	bool _ensure_detail_shader(bool p_alpha);
 	// GodotNext: ps_swrt_trace (#186 step 5). Per-light SWRT candidate lists (build_light_candidates),
 	// rebuilt when the lights or the software instances change.
 	RID candidate_buffer;
@@ -207,6 +209,9 @@ class NextGIRelight {
 	uint32_t frame = 0;
 	uint32_t last_texels = 0;
 	uint32_t last_rays = 0;
+	// GodotNext: timing_attribution (#310). Gated separation and indirect wall-check ray counts.
+	uint32_t last_sep_rays = 0;
+	uint32_t last_wall_rays = 0;
 	uint32_t last_dirty_pages = 0;
 	uint32_t last_max_age = 0;
 	uint32_t last_rays_skipped = 0;
@@ -351,6 +356,9 @@ public:
 	float get_max_origin_offset() const;
 	uint32_t get_last_texels() const { return last_texels; }
 	uint32_t get_last_rays() const { return last_rays; }
+	// GodotNext: timing_attribution (#310). Async-readback detail ray counts (0 when detail profiling is off).
+	uint32_t get_last_sep_rays() const;
+	uint32_t get_last_wall_rays() const;
 	// GodotNext: nextgi_shadow_policy (#145). The material retrace's capacity in the last relight (0: off).
 	uint32_t get_last_retrace_capacity() const { return last_retrace_capacity; }
 	uint32_t get_dirty_pages() const { return last_dirty_pages; }
@@ -370,6 +378,8 @@ public:
 	static Vector<String> get_shadow_alpha_variant_defines(bool p_radiance_packed);
 	// The compute source of the hardware relight (p_alpha: its alpha variant), for the doctests.
 	static String build_hardware_shader_source(bool p_alpha);
+	// GodotNext: timing_attribution (#310). Compute source of the hardware relight with NEXTGI_DETAIL_COUNTERS.
+	static String build_detail_shader_source(bool p_alpha = false);
 
 	// GodotNext: ps_swrt_trace (#186 step 5, plan §21.2.6). The software relight's shadow rays
 	// toward a positional light march the mesh SDFs of the instances whose world bounds overlap

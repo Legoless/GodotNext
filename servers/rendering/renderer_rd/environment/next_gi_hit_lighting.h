@@ -218,7 +218,8 @@ struct NextGIHitLightCountersGPU {
 	uint32_t gi_sorted_hits = 0;
 	uint32_t gi_shaded_hits = 0;
 	uint32_t gi_shadow_rays = 0;
-	uint32_t pad0 = 0;
+	// GodotNext: timing_attribution (#310). Gated WRC wall-visibility rays in hit-lighting mark & shade.
+	uint32_t wrc_vis_rays = 0;
 	uint32_t pad1 = 0;
 	uint32_t pad2 = 0;
 };
@@ -310,6 +311,8 @@ public:
 		uint32_t last_gi_sorted_hits = 0;
 		uint32_t last_gi_shaded_hits = 0;
 		uint32_t last_gi_shadow_rays = 0;
+		// GodotNext: timing_attribution (#310)
+		uint32_t last_wrc_vis_rays = 0;
 		uint32_t last_shadow_rays = 0;
 		uint32_t last_unshadowed_lights = 0;
 		uint32_t last_bounce_rays = 0;
@@ -351,6 +354,8 @@ private:
 	Counters counters;
 
 	bool _ensure_shaders();
+	// GodotNext: timing_attribution (#310). Lazy mark sibling with NEXTGI_DETAIL_COUNTERS enabled.
+	bool _ensure_mark_detail_shader();
 	bool _ensure_buffers(uint32_t p_max_rays, uint32_t p_light_count);
 	uint32_t _upload_lights(RenderDataRD *p_render_data, NextGIRTScene *p_rt_scene);
 	bool _dispatch_light_grid(const ExecuteParams &p_params, uint32_t p_light_count);
@@ -375,8 +380,10 @@ public:
 	void free_resources();
 
 	const Counters &get_counters() const { return counters; }
+	uint32_t get_last_wrc_vis_rays() const;
 	void fill_counters(Dictionary &r_counters, bool p_gi_active = true) const;
 	static String build_mark_shader_source();
+	static String build_mark_detail_shader_source();
 
 	NextGIHitLighting() = default;
 	~NextGIHitLighting();

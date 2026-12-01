@@ -165,6 +165,11 @@ layout(set = 0, binding = 19, std430) buffer NextGIGatherCounters {
 	// GodotNext: nextgi_card_normal (#251). SRC feedback rays traced, and those that hit nothing.
 	uint feedback_rays;
 	uint feedback_escapes;
+#ifdef NEXTGI_DETAIL_COUNTERS
+	// GodotNext: timing_attribution (#310). Gated ray counts behind the detail profile flag.
+	uint wrc_vis_rays;
+	uint src_coarse_vis_rays;
+#endif
 }
 counters;
 

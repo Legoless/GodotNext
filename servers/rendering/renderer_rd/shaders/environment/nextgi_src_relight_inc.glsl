@@ -7,9 +7,9 @@
 #ifndef NEXTGI_SRC_RELIGHT_INC_GLSL
 #define NEXTGI_SRC_RELIGHT_INC_GLSL
 
-#include "../light_function_inc.glsl"
 #include "../area_lights_inc.glsl"
 #include "../ies_inc.glsl"
+#include "../light_function_inc.glsl"
 
 #ifdef NEXTGI_RADIANCE_RGBA16F
 layout(rgba16f, set = 0, binding = 1) uniform image2D radiance_image;
@@ -91,6 +91,13 @@ layout(set = 0, binding = 16, std430) buffer NextGIRelightCounters {
 	uint skipped;
 	uint reserved;
 	uint pad;
+#ifdef NEXTGI_DETAIL_COUNTERS
+	// GodotNext: timing_attribution (#310). Gated separation and indirect wall-check rays.
+	uint sep_rays;
+	uint wall_rays;
+	uint detail_pad0;
+	uint detail_pad1;
+#endif
 }
 counters;
 
@@ -366,6 +373,9 @@ void main() {
 			float dist_own = length(delta_own);
 			if (dist_own > 0.04) {
 				float vis_off = max(rec.origin_offset, 0.02);
+#ifdef NEXTGI_DETAIL_COUNTERS
+				atomicAdd(counters.sep_rays, 1u);
+#endif
 				NextGIHit sep_hit = nextgi_trace_opaque(world + normal * vis_off, 0.01, delta_own / dist_own, dist_own - 0.01, NEXTGI_RT_MASK_GI);
 				mask_separated = sep_hit.hit;
 			}
@@ -527,6 +537,9 @@ void main() {
 		float dist_blk = length(delta_blk);
 		if (dist_blk > 0.04) {
 			float vis_off = max(rec.origin_offset, 0.02);
+#ifdef NEXTGI_DETAIL_COUNTERS
+			atomicAdd(counters.wall_rays, 1u);
+#endif
 			NextGIHit blk_hit = nextgi_trace_opaque(world + normal * vis_off, 0.01, delta_blk / dist_blk, dist_blk - 0.01, NEXTGI_RT_MASK_GI);
 			if (blk_hit.hit) {
 				indirect = vec3(0.0);

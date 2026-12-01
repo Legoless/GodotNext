@@ -130,6 +130,19 @@ layout(set = 0, binding = 15, std430) restrict buffer MarkCounters {
 }
 hl_counters;
 
+#ifdef NEXTGI_DETAIL_COUNTERS
+#define NEXTGI_FLUSH_MARK_WRC_VIS_RAYS() \
+	if (nextgi_wrc_vis_rays_traced > 0u) { \
+		uint wrc_prev = atomicAdd(hl_counters.data.wrc_vis_rays, nextgi_wrc_vis_rays_traced); \
+		if (wrc_prev == 0xFFFFFFFFu) { \
+			hl_counters.data.sink = wrc_prev; \
+		} \
+		nextgi_wrc_vis_rays_traced = 0u; \
+	}
+#else
+#define NEXTGI_FLUSH_MARK_WRC_VIS_RAYS()
+#endif
+
 layout(set = 0, binding = 16, std430) restrict buffer MarkReflectCounters {
 	uint traced;
 	uint hits;
@@ -200,6 +213,7 @@ void main() {
 	if (roughness > max_trace_roughness) {
 		vec3 dir = reflect(-view_dir, normal);
 		vec3 radiance = nextgi_wrc_sample(origin, dir);
+		NEXTGI_FLUSH_MARK_WRC_VIS_RAYS();
 		if (!nextgi_wrc_hit_cache) {
 			radiance = mark_miss_radiance(dir);
 		}
@@ -282,6 +296,7 @@ void main() {
 
 	if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
 		vec3 radiance = nextgi_wrc_sample(trace_origin + direction * trace_tmax, direction);
+		NEXTGI_FLUSH_MARK_WRC_VIS_RAYS();
 		if (!nextgi_wrc_hit_cache) {
 			radiance = mark_miss_radiance(direction);
 		}
@@ -352,6 +367,7 @@ void main() {
 		}
 		// Fallback if record buffer capacity was exceeded.
 		vec3 radiance = nextgi_wrc_sample(trace_origin + direction * hit_t, direction);
+		NEXTGI_FLUSH_MARK_WRC_VIS_RAYS();
 		if (!nextgi_wrc_hit_cache) {
 			radiance = mark_miss_radiance(direction);
 		}

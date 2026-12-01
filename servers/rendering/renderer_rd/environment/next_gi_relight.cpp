@@ -190,7 +190,13 @@ struct NextGIRelightCountersGPU {
 	uint32_t skipped = 0;
 	uint32_t reserved = 0;
 	uint32_t pad = 0;
+	// GodotNext: timing_attribution (#310). Written when NEXTGI_DETAIL_COUNTERS is defined.
+	uint32_t sep_rays = 0;
+	uint32_t wall_rays = 0;
+	uint32_t detail_pad0 = 0;
+	uint32_t detail_pad1 = 0;
 };
+static_assert(sizeof(NextGIRelightCountersGPU) == 32, "The relight counters must match nextgi_src_relight_inc.glsl.");
 
 // GodotNext: nextgi_async_counters (#186)
 static Mutex nextgi_relight_counter_mutex;
@@ -212,6 +218,19 @@ struct NextGIRelight::ShaderState {
 	RID alpha_pipeline;
 	bool alpha_started = false;
 	bool alpha_failed = false;
+	// GodotNext: timing_attribution (#310). Lazy HWRT siblings with NEXTGI_DETAIL_COUNTERS enabled.
+	NextgiSrcRelightShaderRD detail_shader;
+	RID detail_version;
+	RID detail_shader_rid;
+	RID detail_pipeline;
+	bool detail_started = false;
+	bool detail_failed = false;
+	NextgiSrcRelightShaderRD alpha_detail_shader;
+	RID alpha_detail_version;
+	RID alpha_detail_shader_rid;
+	RID alpha_detail_pipeline;
+	bool alpha_detail_started = false;
+	bool alpha_detail_failed = false;
 };
 
 // GodotNext: nextgi_shadow_policy (#145)
@@ -377,6 +396,19 @@ void NextGIRelight::free_resources() {
 		}
 		if (shader->alpha_version.is_valid()) {
 			shader->alpha_shader.version_free(shader->alpha_version);
+		}
+		// GodotNext: timing_attribution (#310)
+		if (rd != nullptr && shader->detail_pipeline.is_valid()) {
+			rd->free_rid(shader->detail_pipeline);
+		}
+		if (shader->detail_version.is_valid()) {
+			shader->detail_shader.version_free(shader->detail_version);
+		}
+		if (rd != nullptr && shader->alpha_detail_pipeline.is_valid()) {
+			rd->free_rid(shader->alpha_detail_pipeline);
+		}
+		if (shader->alpha_detail_version.is_valid()) {
+			shader->alpha_detail_shader.version_free(shader->alpha_detail_version);
 		}
 		if (shader->version.is_valid()) {
 			shader->shader.version_free(shader->version);
@@ -603,6 +635,60 @@ bool NextGIRelight::_ensure_alpha_shader(bool p_wanted) {
 		}
 	}
 	return p_wanted && shader->alpha_pipeline.is_valid();
+}
+
+// GodotNext: timing_attribution (#310). Lazy HWRT detail-counter sibling; default baked shader is untouched.
+bool NextGIRelight::_ensure_detail_shader(bool p_alpha) {
+	RenderingDevice *rd = RenderingDevice::get_singleton();
+	if (shader == nullptr || rd == nullptr) {
+		return false;
+	}
+	if (p_alpha) {
+		if (shader->alpha_detail_failed || !rd->has_feature(RD::SUPPORTS_BINDLESS)) {
+			return false;
+		}
+		if (!shader->alpha_detail_started) {
+			shader->alpha_detail_started = true;
+			Vector<String> defines = get_shadow_alpha_variant_defines(radiance_is_packed);
+			defines.write[0] = String("#define NEXTGI_DETAIL_COUNTERS\n") + defines[0];
+			shader->alpha_detail_shader.initialize(defines);
+			shader->alpha_detail_version = shader->alpha_detail_shader.version_create(false);
+			if (shader->alpha_detail_version.is_valid()) {
+				shader->alpha_detail_shader_rid = shader->alpha_detail_shader.version_get_shader(shader->alpha_detail_version, 0);
+			}
+			if (shader->alpha_detail_shader_rid.is_valid()) {
+				shader->alpha_detail_pipeline = rd->compute_pipeline_create(shader->alpha_detail_shader_rid);
+			}
+			if (shader->alpha_detail_pipeline.is_null()) {
+				shader->alpha_detail_failed = true;
+				ERR_PRINT("NextGI SRC relight: the alpha detail-counter variant failed to compile.");
+				return false;
+			}
+		}
+		return shader->alpha_detail_pipeline.is_valid();
+	}
+	if (shader->detail_failed) {
+		return false;
+	}
+	if (!shader->detail_started) {
+		shader->detail_started = true;
+		Vector<String> defines = get_shader_variant_defines(radiance_is_packed);
+		defines.write[0] = String("#define NEXTGI_DETAIL_COUNTERS\n") + defines[0];
+		shader->detail_shader.initialize(defines);
+		shader->detail_version = shader->detail_shader.version_create(false);
+		if (shader->detail_version.is_valid()) {
+			shader->detail_shader_rid = shader->detail_shader.version_get_shader(shader->detail_version, 0);
+		}
+		if (shader->detail_shader_rid.is_valid()) {
+			shader->detail_pipeline = rd->compute_pipeline_create(shader->detail_shader_rid);
+		}
+		if (shader->detail_pipeline.is_null()) {
+			shader->detail_failed = true;
+			ERR_PRINT("NextGI SRC relight: the detail-counter variant failed to compile.");
+			return false;
+		}
+	}
+	return shader->detail_pipeline.is_valid();
 }
 
 bool NextGIRelight::_ensure_shader() {
@@ -1994,8 +2080,9 @@ void NextGIRelight::relight(RenderDataRD *p_render_data) {
 		const uint32_t header[4] = { 0u, retrace_capacity, 0u, 0u };
 		rd->buffer_update(retrace_buffer, 0, sizeof(header), header);
 	}
-	const RID shader_rid = swrt ? swrt_shader->shader.version_get_shader(swrt_shader->version, 0) : (alpha_variant ? shader->alpha_shader_rid : shader->shader.version_get_shader(shader->version, 0));
-	const RID pipeline = swrt ? swrt_shader->pipeline : (alpha_variant ? shader->alpha_pipeline : shader->pipeline);
+	const bool detail_counters = !swrt && GLOBAL_GET_CACHED(bool, "debug/settings/profiler/detail_timestamps") && _ensure_detail_shader(alpha_variant);
+	const RID shader_rid = swrt ? swrt_shader->shader.version_get_shader(swrt_shader->version, 0) : (detail_counters ? (alpha_variant ? shader->alpha_detail_shader_rid : shader->detail_shader_rid) : (alpha_variant ? shader->alpha_shader_rid : shader->shader.version_get_shader(shader->version, 0)));
+	const RID pipeline = swrt ? swrt_shader->pipeline : (detail_counters ? (alpha_variant ? shader->alpha_detail_pipeline : shader->detail_pipeline) : (alpha_variant ? shader->alpha_pipeline : shader->pipeline));
 	RID directional_tex = light_storage->directional_shadow_get_texture();
 	if (!directional_tex.is_valid()) {
 		directional_tex = dummy_depth;
@@ -2021,13 +2108,20 @@ void NextGIRelight::relight(RenderDataRD *p_render_data) {
 	static RID cached_shadow_instances;
 	static RID cached_shadow_alpha;
 	static bool cached_alpha_variant = false;
+	static bool cached_detail_counters = false;
 	LocalVector<RD::Uniform> alpha_uniforms;
 	const uint64_t alpha_key = alpha_variant ? rt_scene->append_shadow_alpha_uniforms(23, 27, alpha_uniforms) : 0;
-	if (cached_shadow_instances != shadow_instances || cached_shadow_alpha != shadow_alpha || cached_alpha_variant != alpha_variant || shadow_alpha_key != alpha_key) {
+	if (cached_shadow_instances != shadow_instances || cached_shadow_alpha != shadow_alpha || cached_alpha_variant != alpha_variant || cached_detail_counters != detail_counters || shadow_alpha_key != alpha_key) {
 		_reset_uniform_set();
+		if (shadow_texture_set.is_valid() && rd->uniform_set_is_valid(shadow_texture_set)) {
+			rd->free_rid(shadow_texture_set);
+			shadow_texture_set = RID();
+			shadow_texture_set_table = RID();
+		}
 		cached_shadow_instances = shadow_instances;
 		cached_shadow_alpha = shadow_alpha;
 		cached_alpha_variant = alpha_variant;
+		cached_detail_counters = detail_counters;
 		shadow_alpha_key = alpha_key;
 	}
 	// Set 1 of variant 1: the alpha path's bindless texture table.
@@ -2340,6 +2434,8 @@ void NextGIRelight::_counters_received(const Vector<uint8_t> &p_data, uint64_t p
 	memcpy(&got, p_data.ptr(), sizeof(got));
 	self->last_rays = got.traced;
 	self->last_rays_skipped = got.skipped;
+	self->last_sep_rays = got.sep_rays;
+	self->last_wall_rays = got.wall_rays;
 	self->max_rays = MAX(self->max_rays, self->last_rays);
 	self->apply_ray_fraction(schedule, got.traced);
 }
@@ -2459,6 +2555,32 @@ String NextGIRelight::build_hardware_shader_source(bool p_alpha) {
 	return sources[RenderingDevice::SHADER_STAGE_COMPUTE];
 }
 
+// GodotNext: timing_attribution (#310)
+String NextGIRelight::build_detail_shader_source(bool p_alpha) {
+	NextgiSrcRelightShaderRD relight;
+	Vector<String> defines = p_alpha ? get_shadow_alpha_variant_defines(true) : get_shader_variant_defines(true);
+	defines.write[0] = String("#define NEXTGI_DETAIL_COUNTERS\n") + defines[0];
+	relight.initialize(defines);
+	const RID version = relight.version_create(false);
+	ERR_FAIL_COND_V(!version.is_valid(), String());
+	const Vector<String> sources = relight.version_build_variant_stage_sources(version, 0);
+	relight.version_free(version);
+	if (sources.size() <= RenderingDevice::SHADER_STAGE_COMPUTE) {
+		return String();
+	}
+	return sources[RenderingDevice::SHADER_STAGE_COMPUTE];
+}
+
+uint32_t NextGIRelight::get_last_sep_rays() const {
+	MutexLock lock(nextgi_relight_counter_mutex);
+	return last_sep_rays;
+}
+
+uint32_t NextGIRelight::get_last_wall_rays() const {
+	MutexLock lock(nextgi_relight_counter_mutex);
+	return last_wall_rays;
+}
+
 void NextGIRelight::fill_info(Dictionary &r_info) const {
 	// GodotNext: nextgi_async_counters (#186). The readback callback writes the ray counters.
 	MutexLock lock(nextgi_relight_counter_mutex);
@@ -2480,6 +2602,9 @@ void NextGIRelight::fill_info(Dictionary &r_info) const {
 	r_info["src_max_relight_age_frames"] = int64_t(last_max_age);
 	r_info["src_relight_rays"] = int64_t(last_rays);
 	r_info["src_relight_rays_skipped"] = int64_t(last_rays_skipped);
+	// GodotNext: timing_attribution (#310)
+	r_info["src_relight_sep_rays"] = int64_t(last_sep_rays);
+	r_info["src_relight_wall_rays"] = int64_t(last_wall_rays);
 	r_info["src_relight_max_texels"] = int64_t(max_texels);
 	r_info["src_relight_max_rays"] = int64_t(max_rays);
 	r_info["src_max_shadowed_lights"] = int64_t(max_shadowed);

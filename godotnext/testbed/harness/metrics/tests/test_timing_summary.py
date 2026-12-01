@@ -62,9 +62,9 @@ def test_counter_only_tag_and_alias_columns() -> None:
     ]
     fields = timing_fields(rows)
     assert fields["line_1b_frames"]["frames"] == [0]
-    # Frame 0 is tagged, so steady 1a is the alias sum and the last-wins column.
+    # Frame 0 is tagged, so steady 1a is the alias sum (1.5) and the summed repeated column (1.0 + 4.0 = 5.0).
     assert fields["lines"]["1a"]["n"] == 2
-    assert fields["lines"]["1a"]["p50"] == percentile([1.5, 4.0], 50.0)
+    assert fields["lines"]["1a"]["p50"] == percentile([1.5, 5.0], 50.0)
     assert fields["lines"]["1b"]["n"] == 1
     assert fields["lines"]["1b"]["p95"] == 0.0
 
@@ -187,3 +187,90 @@ def test_summary_keys_exist() -> None:
         "capture_cpu_ms",
     }
     assert fields["diffuse_path"]["columns"] == ["1a", "2a", "2b", "3", "4", "5", "7"]
+
+
+def test_detail_sub_stamps_roll_up_into_section_2_1_lines() -> None:
+    unsplit = [
+        _row([
+            ("nextgi_as_updates_ms", 0.1),
+            ("nextgi_src_capture_ms", 0.2),
+            ("nextgi_src_relight_ms", 0.5),
+            ("nextgi_wrc_update_ms", 0.6),
+            ("nextgi_screen_traces_ms", 0.3),
+            ("nextgi_diffuse_gather_ms", 1.5),
+            ("nextgi_integration_ms", 0.4),
+            ("nextgi_front_layer_ms", 0.9),
+            ("nextgi_post_ms", 0.7),
+            ("after_nextgi_ms", 2.0),
+        ])
+    ]
+    detailed = [
+        _row([
+            ("nextgi_as_updates_ms", 0.1),
+            ("nextgi_src_capture_ms", 0.2),
+            ("nextgi_src_relight_ms", 0.05),
+            ("nextgi_src_relight_relight_ms", 0.30),
+            ("nextgi_src_relight_voxel_lighting_ms", 0.15),
+            ("nextgi_wrc_update_ms", 0.05),
+            ("nextgi_wrc_update_trace_ms", 0.25),
+            ("nextgi_wrc_update_project_ms", 0.10),
+            ("nextgi_wrc_update_translucency_volume_ms", 0.20),
+            ("nextgi_screen_traces_ms", 0.3),
+            ("nextgi_diffuse_gather_ms", 0.05),
+            ("nextgi_diffuse_gather_anchor_ms", 0.10),
+            ("nextgi_diffuse_gather_trace_ms", 0.65),
+            ("nextgi_diffuse_gather_clamp_ms", 0.10),
+            ("nextgi_diffuse_gather_probe_denoise_ms", 0.20),
+            ("nextgi_diffuse_gather_reflection_trace_ms", 0.25),
+            ("nextgi_diffuse_gather_specular_denoise_ms", 0.15),
+            ("nextgi_integration_ms", 0.05),
+            ("nextgi_integration_integrate_ms", 0.20),
+            ("nextgi_integration_stabilize_ms", 0.10),
+            ("nextgi_integration_ambient_mipmaps_ms", 0.05),
+            ("nextgi_front_layer_reflection_trace_ms", 0.9),
+            ("nextgi_post_ms", 0.7),
+            ("after_nextgi_ms", 2.0),
+        ])
+    ]
+    off_fields = timing_fields(unsplit)
+    on_fields = timing_fields(detailed)
+    for key in ("1a", "2a", "2b", "3", "4", "5", "7"):
+        assert abs(off_fields["lines"][key]["p50"] - on_fields["lines"][key]["p50"]) < 1e-9
+    assert abs(off_fields["diffuse_path"]["p50"] - on_fields["diffuse_path"]["p50"]) < 1e-9
+
+
+def test_detail_counters_summarized_only_when_present() -> None:
+    rows = [
+        _row(
+            [],
+            {
+                "vsm_pages_allocated": 100,
+                "vsm_pages_requested": 110,
+                "vsm_pages_rerendered": 25,
+                "vsm_pages_overflow": 0,
+                "wrc_vis_rays": 4000,
+                "src_coarse_vis_rays": 800,
+                "src_relight_sep_rays": 200,
+                "src_relight_wall_rays": 300,
+            },
+        ),
+        _row(
+            [],
+            {
+                "vsm_pages_allocated": 120,
+                "vsm_pages_requested": 130,
+                "vsm_pages_rerendered": 35,
+                "vsm_pages_overflow": 2,
+                "wrc_vis_rays": 6000,
+                "src_coarse_vis_rays": 1200,
+                "src_relight_sep_rays": 400,
+                "src_relight_wall_rays": 500,
+            },
+        ),
+    ]
+    fields = timing_fields(rows)
+    counters = fields["counters"]
+    assert counters["vsm_pages_allocated"]["p50"] == percentile([100.0, 120.0], 50.0)
+    assert counters["vsm_pages_overflow"]["p99"] == percentile([0.0, 2.0], 99.0)
+    assert counters["wrc_vis_rays"]["p50"] == percentile([4000.0, 6000.0], 50.0)
+    assert counters["src_relight_wall_rays"]["p95"] == percentile([300.0, 500.0], 95.0)

@@ -67,6 +67,7 @@ const SLOT_NAMES: Array[String] = [
 	"NextGI: Reflection traces",
 	"NextGI: Integration",
 	"NextGI: Denoise",
+	"NextGI: Post",
 	"< NextGI",
 ]
 
@@ -228,10 +229,15 @@ func _check_frame(names: PackedStringArray) -> void:
 	if begins != 1:
 		_fail("%d NextGI blocks in a frame (%d reflection-probe faces), expected 1" % [begins, probe_faces])
 		return
+	var expected := PackedStringArray()
+	for slot_name in SLOT_NAMES:
+		if slot_name == "< NextGI" and tier == "HWRT":
+			expected.append("Compaction copy")
+		expected.append(slot_name)
 	var start := names.find("> NextGI")
-	for slot in SLOT_NAMES.size():
+	for slot in expected.size():
 		var index := start + slot
-		if index >= names.size() or names[index] != SLOT_NAMES[slot]:
+		if index >= names.size() or names[index] != expected[slot]:
 			_fail("NextGI timestamps out of order: %s" % [_nextgi_names(names)])
 			return
 	if nextgi_stamps != SLOT_NAMES.size():

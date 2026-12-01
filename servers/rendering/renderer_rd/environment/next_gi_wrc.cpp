@@ -48,6 +48,7 @@
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/rendering_device.h"
+#include "servers/rendering/rendering_server_globals.h"
 
 #include <cstddef>
 
@@ -1097,8 +1098,10 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 			rd->compute_list_bind_uniform_set(p_list, swrt_trace_set, 1);
 		}
 	};
+	const bool detail_stamps = RENDER_TIMESTAMP_DETAIL_ENABLED();
 	if (uniform_set.is_valid()) {
-		const RD::ComputeListID list = rd->compute_list_begin();
+		RENDER_TIMESTAMP_DETAIL("NextGI: WRC update: Trace");
+		RD::ComputeListID list = rd->compute_list_begin();
 		if (use_wc && trace_wc_uniform_set.is_valid()) {
 			rd->compute_list_bind_compute_pipeline(list, active.trace_wc);
 			rd->compute_list_bind_uniform_set(list, trace_wc_uniform_set, 0);
@@ -1108,7 +1111,13 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 		}
 		bind_trace_set(list);
 		rd->compute_list_dispatch(list, trace_probes, 1, 1);
-		rd->compute_list_add_barrier(list);
+		if (detail_stamps) {
+			rd->compute_list_end();
+			RENDER_TIMESTAMP_DETAIL("NextGI: WRC update: Project");
+			list = rd->compute_list_begin();
+		} else {
+			rd->compute_list_add_barrier(list);
+		}
 		rd->compute_list_bind_compute_pipeline(list, active.project);
 		rd->compute_list_bind_uniform_set(list, uniform_set, 0);
 		bind_trace_set(list);
@@ -1116,12 +1125,19 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 		rd->compute_list_end();
 	}
 	if (uses_translucency_probes() && translucency_mark_texture.is_valid() && translucency_mark_uniform_set.is_valid() && translucency_uniform_set.is_valid()) {
-		const RD::ComputeListID list = rd->compute_list_begin();
+		RENDER_TIMESTAMP_DETAIL("NextGI: WRC update: Translucency mark");
+		RD::ComputeListID list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(list, active.translucency_mark);
 		rd->compute_list_bind_uniform_set(list, translucency_mark_uniform_set, 0);
 		bind_trace_set(list);
 		rd->compute_list_dispatch(list, (translucency_size.x + 7) / 8, (translucency_size.y + 7) / 8, 1);
-		rd->compute_list_add_barrier(list);
+		if (detail_stamps) {
+			rd->compute_list_end();
+			RENDER_TIMESTAMP_DETAIL("NextGI: WRC update: Translucency trace");
+			list = rd->compute_list_begin();
+		} else {
+			rd->compute_list_add_barrier(list);
+		}
 		if (use_wc && translucency_trace_wc_uniform_set.is_valid()) {
 			rd->compute_list_bind_compute_pipeline(list, active.translucency_trace_wc);
 			rd->compute_list_bind_uniform_set(list, translucency_trace_wc_uniform_set, 0);
@@ -1135,6 +1151,7 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 		// GodotNext: nextgi_async_counters (#186). The project pass runs the probe cap instead of
 		// reading the marked count back: each group past min(count, cap) returns at once
 		// (nextgi_wrc_project), so the output is the same without a synchronous readback.
+		RENDER_TIMESTAMP_DETAIL("NextGI: WRC update: Translucency project");
 		const RD::ComputeListID project_list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(project_list, active.translucency_project);
 		rd->compute_list_bind_uniform_set(project_list, translucency_uniform_set, 0);
@@ -1144,6 +1161,7 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 	}
 	// One shared volume feeds forward translucency and volumetric fog.
 	if (volume_uniform_set.is_valid() && translucency_r.is_valid()) {
+		RENDER_TIMESTAMP_DETAIL("NextGI: WRC update: Translucency volume");
 		const RD::ComputeListID volume_list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(volume_list, active.translucency);
 		rd->compute_list_bind_uniform_set(volume_list, volume_uniform_set, 0);

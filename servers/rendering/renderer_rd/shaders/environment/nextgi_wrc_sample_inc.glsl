@@ -12,6 +12,10 @@
 bool nextgi_wrc_hit_cache = false;
 // Chebyshev weight of a cache hit, kept below 1 so a screen or SRC hit stays stronger.
 float nextgi_wrc_confidence = 0.0;
+#ifdef NEXTGI_DETAIL_COUNTERS
+// GodotNext: timing_attribution (#310). Visibility rays traced inside the last nextgi_wrc_sample call.
+uint nextgi_wrc_vis_rays_traced = 0u;
+#endif
 
 #ifdef NEXTGI_WRC
 // Diffuse handoff distance. Negative means the cache is not valid and the caller keeps its own tmax.
@@ -50,6 +54,9 @@ vec2 nextgi_wrc_oct_uv(vec3 direction) {
 vec3 nextgi_wrc_sample(vec3 p, vec3 dir) {
 	nextgi_wrc_hit_cache = false;
 	nextgi_wrc_confidence = 0.0;
+#ifdef NEXTGI_DETAIL_COUNTERS
+	nextgi_wrc_vis_rays_traced = 0u;
+#endif
 	if (nextgi_wrc.camera.w < 0.5) {
 		return vec3(0.0);
 	}
@@ -97,8 +104,13 @@ vec3 nextgi_wrc_sample(vec3 p, vec3 dir) {
 			// Prevents probes across thin dividing walls or outside rooms/courtyards from leaking
 			// without coarse 8x8 octahedral Chebyshev false-occlusion on unobstructed rooms.
 			NextGIHit probe_vis_hit;
-			if (dist_to_p > 0.02 && nextgi_trace(p, -to_p / dist_to_p, dist_to_p - 0.01, probe_vis_hit)) {
-				chebyshev = 0.0;
+			if (dist_to_p > 0.02) {
+#ifdef NEXTGI_DETAIL_COUNTERS
+				nextgi_wrc_vis_rays_traced++;
+#endif
+				if (nextgi_trace(p, -to_p / dist_to_p, dist_to_p - 0.01, probe_vis_hit)) {
+					chebyshev = 0.0;
+				}
 			}
 #else
 			vec2 vis_oct = nextgi_wrc_oct_uv(to_p / dist_to_p);

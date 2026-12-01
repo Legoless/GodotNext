@@ -38,5 +38,11 @@ func _process(delta: float) -> void:
 		if sun != null:
 			sun.transform.basis = Basis(Vector3.UP, deg_to_rad(0.5) * float(_frame)) * _sun_start
 	_frame += 1
-	if _limit >= 0 and _frame >= _limit:
+	var harness := get_node_or_null("/root/Harness")
+	var harness_active := harness != null and (
+		(harness.has_method("is_driving_animation") and bool(harness.call("is_driving_animation")))
+		or (harness.has_method("is_settling") and bool(harness.call("is_settling")))
+		or SceneArgs.value("--mode", "") != ""
+	)
+	if not harness_active and _limit >= 0 and _frame >= _limit:
 		get_tree().quit(0)

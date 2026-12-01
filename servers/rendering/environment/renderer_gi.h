@@ -157,6 +157,11 @@ public:
 			"swrt_trace_misses",
 			"swrt_shadow_rays",
 			"swrt_mode",
+			// GodotNext: timing_attribution (#310)
+			"wrc_vis_rays",
+			"src_coarse_vis_rays",
+			"src_relight_sep_rays",
+			"src_relight_wall_rays",
 		};
 		for (const char *key : keys) {
 			counters[key] = int64_t(0);

@@ -31,7 +31,10 @@ func _process(_delta: float) -> void:
 		return
 	# A driving harness or the UE exporter (#233) owns the frame count, as in SceneArgs.step_frame.
 	var harness := get_node_or_null("/root/Harness")
-	if harness != null and harness.has_method("is_driving_animation") and bool(harness.call("is_driving_animation")):
+	if harness != null and (
+		(harness.has_method("is_driving_animation") and bool(harness.call("is_driving_animation")))
+		or (harness.has_method("is_settling") and bool(harness.call("is_settling")))
+	):
 		return
 	_frame += 1
 	if _limit >= 0 and _frame >= _limit:

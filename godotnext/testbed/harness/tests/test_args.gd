@@ -21,6 +21,7 @@ func _initialize() -> void:
 	_test_reference_pt_args()
 	_test_reference_pt_statistics()
 	_test_nextgi_flag()
+	_test_timing_attribution()
 	if _failures == 0:
 		print("test_args: ok")
 		quit(0)
@@ -344,17 +345,40 @@ func _test_percentiles() -> void:
 
 
 func _test_csv() -> void:
-	var columns := ManifestScript.columns_for_passes(PackedStringArray(["Opaque Pass", "Opaque Pass", ""]))
-	_check(columns == PackedStringArray(["opaque_pass_ms", "opaque_pass_2_ms", "pass_ms"]), "pass column names")
+	var columns := ManifestScript.columns_for_passes(PackedStringArray([
+		"Opaque Pass",
+		"Opaque Pass",
+		"> NextGI",
+		"< NextGI",
+		"<NextGeo Shadow Cull",
+		"",
+	]))
+	_check(
+		columns == PackedStringArray([
+			"opaque_pass_ms",
+			"opaque_pass_ms",
+			"nextgi_ms",
+			"after_nextgi_ms",
+			"after_nextgeo_shadow_cull_ms",
+			"pass_ms",
+		]),
+		"end markers use after_<name>_ms and repeated passes share one column name"
+	)
 	var rows: Array = [
-		{"wall_ms": 1.5, "passes": [{"column": "opaque_pass_ms", "ms": 0.25}]},
+		{"wall_ms": 1.5, "passes": [
+			{"column": "opaque_pass_ms", "ms": 0.25},
+			{"column": "opaque_pass_ms", "ms": 0.50},
+		]},
 		{"wall_ms": 2.0, "passes": []},
 	]
 	var csv := ManifestScript.render_csv(rows)
 	var lines := csv.split("\n")
 	_check(lines[0] == "frame,wall_ms,opaque_pass_ms", "csv header")
-	_check(lines[1] == "0,1.500000,0.250000", "csv first row")
+	_check(lines[1] == "0,1.500000,0.750000", "csv sums repeated passes in one frame")
 	_check(lines[2] == "1,2.000000,", "csv blank gpu cell")
+	var summary: Dictionary = ManifestScript.summarize(rows, 0)
+	_check(is_equal_approx(float(summary["columns"]["opaque_pass_ms"]["p50"]), 0.75), "summarize sums repeated passes in one frame")
+	_check(int(summary["columns"]["opaque_pass_ms"]["n"]) == 1, "repeated pass counts once per frame")
 
 
 ## Keep this fixture in sync with metrics/tests/test_timing_summary.py.
@@ -583,3 +607,102 @@ func _test_nextgi_flag() -> void:
 	_check(int(harness_script.force_nextgi(bare)) == 0, "a scene without a WorldEnvironment has nothing to force")
 	bare.free()
 	scene.free()
+
+
+## Timing attribution (#310): sub-stamp rollup into §2.1 lines, profiling flags, VSM settings, and counters.csv.
+func _test_timing_attribution() -> void:
+	# Sub-stamps roll up into the same §2.1 lines and diffuse_path as unsplit slot stamps.
+	var unsplit := [{
+		"wall_ms": 4.0,
+		"passes": [
+			{"column": "nextgi_as_updates_ms", "ms": 0.1},
+			{"column": "nextgi_src_capture_ms", "ms": 0.2},
+			{"column": "nextgi_src_relight_ms", "ms": 0.5},
+			{"column": "nextgi_wrc_update_ms", "ms": 0.6},
+			{"column": "nextgi_screen_traces_ms", "ms": 0.3},
+			{"column": "nextgi_diffuse_gather_ms", "ms": 1.5},
+			{"column": "nextgi_integration_ms", "ms": 0.4},
+			{"column": "nextgi_front_layer_ms", "ms": 0.9},
+			{"column": "nextgi_post_ms", "ms": 0.7},
+			{"column": "after_nextgi_ms", "ms": 2.0},
+		],
+	}]
+	var detailed := [{
+		"wall_ms": 4.0,
+		"passes": [
+			{"column": "nextgi_as_updates_ms", "ms": 0.1},
+			{"column": "nextgi_src_capture_ms", "ms": 0.2},
+			{"column": "nextgi_src_relight_ms", "ms": 0.05},
+			{"column": "nextgi_src_relight_relight_ms", "ms": 0.30},
+			{"column": "nextgi_src_relight_voxel_lighting_ms", "ms": 0.15},
+			{"column": "nextgi_wrc_update_ms", "ms": 0.05},
+			{"column": "nextgi_wrc_update_trace_ms", "ms": 0.25},
+			{"column": "nextgi_wrc_update_project_ms", "ms": 0.10},
+			{"column": "nextgi_wrc_update_translucency_volume_ms", "ms": 0.20},
+			{"column": "nextgi_screen_traces_ms", "ms": 0.3},
+			{"column": "nextgi_diffuse_gather_ms", "ms": 0.05},
+			{"column": "nextgi_diffuse_gather_anchor_ms", "ms": 0.10},
+			{"column": "nextgi_diffuse_gather_trace_ms", "ms": 0.65},
+			{"column": "nextgi_diffuse_gather_clamp_ms", "ms": 0.10},
+			{"column": "nextgi_diffuse_gather_probe_denoise_ms", "ms": 0.20},
+			{"column": "nextgi_diffuse_gather_reflection_trace_ms", "ms": 0.25},
+			{"column": "nextgi_diffuse_gather_specular_denoise_ms", "ms": 0.15},
+			{"column": "nextgi_integration_ms", "ms": 0.05},
+			{"column": "nextgi_integration_integrate_ms", "ms": 0.20},
+			{"column": "nextgi_integration_stabilize_ms", "ms": 0.10},
+			{"column": "nextgi_integration_ambient_mipmaps_ms", "ms": 0.05},
+			{"column": "nextgi_front_layer_reflection_trace_ms", "ms": 0.9},
+			{"column": "nextgi_post_ms", "ms": 0.7},
+			{"column": "after_nextgi_ms", "ms": 2.0},
+		],
+	}]
+	var s_off: Dictionary = ManifestScript.timing_fields(unsplit)
+	var s_on: Dictionary = ManifestScript.timing_fields(detailed)
+	for key in ["1a", "2a", "2b", "3", "4", "5", "7"]:
+		_check(
+			is_equal_approx(float(s_off["lines"][key]["p50"]), float(s_on["lines"][key]["p50"])),
+			"line %s rolls up sub-stamps identically (%s vs %s)" % [key, s_off["lines"][key]["p50"], s_on["lines"][key]["p50"]]
+		)
+	_check(
+		is_equal_approx(float(s_off["diffuse_path"]["p50"]), float(s_on["diffuse_path"]["p50"])),
+		"diffuse_path covers the same passes with detail sub-stamps"
+	)
+
+	# --profile-detail and --smrt-off argument parsing.
+	var timing_base := ["--mode=timing", "--scene=res://a.tscn", "--out=/tmp/out", "--frames=10"]
+	var detail_bare: Dictionary = ArgsScript.parse(PackedStringArray(timing_base + ["--profile-detail"]))
+	_check(bool(detail_bare["ok"]) and String(detail_bare["args"].get("profile_detail", "")) == "1", "bare --profile-detail parses as 1")
+	var detail_cap: Dictionary = ArgsScript.parse(PackedStringArray(["--mode=capture", "--scene=res://a.tscn", "--out=/tmp/out", "--frames=2", "--profile-detail=1"]))
+	_check(bool(detail_cap["ok"]) and String(detail_cap["args"].get("profile_detail", "")) == "1", "--profile-detail allowed in capture mode")
+	var smrt_timing: Dictionary = ArgsScript.parse(PackedStringArray(timing_base + ["--smrt-off"]))
+	_check(bool(smrt_timing["ok"]) and String(smrt_timing["args"].get("smrt_off", "")) == "1", "bare --smrt-off parses in timing mode")
+	var smrt_cap: Dictionary = ArgsScript.parse(PackedStringArray(["--mode=capture", "--scene=res://a.tscn", "--out=/tmp/out", "--frames=2", "--smrt-off"]))
+	_check(not bool(smrt_cap["ok"]) and String(smrt_cap["error"]) == "--smrt-off requires --mode=timing", "--smrt-off rejected in capture mode")
+
+	# VSM quality and effective SMRT settings record.
+	var vsm_high: Dictionary = ManifestScript.vsm_settings_record(2, -1, -1, -1, false)
+	_check(String(vsm_high["quality_name"]) == "High" and int(vsm_high["smrt_rays_directional"]) == 4 and int(vsm_high["smrt_steps"]) == 6, "VSM High defaults to 4x6")
+	var vsm_epic: Dictionary = ManifestScript.vsm_settings_record(3, -1, -1, -1, false)
+	_check(String(vsm_epic["quality_name"]) == "Epic" and int(vsm_epic["smrt_rays_directional"]) == 8 and int(vsm_epic["smrt_steps"]) == 6, "VSM Epic defaults to 8x6")
+	var vsm_off: Dictionary = ManifestScript.vsm_settings_record(2, 0, 0, -1, true)
+	_check(int(vsm_off["smrt_rays_directional"]) == 0 and int(vsm_off["smrt_rays_local"]) == 0 and bool(vsm_off["smrt_off"]), "SMRT off records 0 rays")
+
+	# Detail counters CSV and summary block.
+	var counter_rows := [
+		{"wall_ms": 1.0, "passes": [], "counters": {
+			"vsm_pages_allocated": 120,
+			"vsm_pages_requested": 130,
+			"vsm_pages_rerendered": 40,
+			"vsm_pages_overflow": 0,
+			"wrc_vis_rays": 5000,
+			"src_coarse_vis_rays": 1200,
+			"src_relight_sep_rays": 300,
+			"src_relight_wall_rays": 450,
+		}},
+	]
+	var ccsv := ManifestScript.render_counters_csv(counter_rows).split("\n")
+	_check(ccsv[0] == "frame,vsm_pages_allocated,vsm_pages_requested,vsm_pages_rerendered,vsm_pages_overflow,wrc_vis_rays,src_coarse_vis_rays,src_relight_sep_rays,src_relight_wall_rays", "counters.csv header")
+	_check(ccsv[1] == "0,120,130,40,0,5000,1200,300,450", "counters.csv row 0")
+	var csum: Dictionary = ManifestScript.timing_fields(counter_rows, "", "", true)
+	_check(is_equal_approx(float(csum["counters"]["vsm_pages_allocated"]["p50"]), 120.0), "summary counters include VSM pages")
+	_check(is_equal_approx(float(csum["counters"]["wrc_vis_rays"]["p50"]), 5000.0), "summary counters include NextGI ray counts")

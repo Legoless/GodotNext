@@ -10300,6 +10300,12 @@ void RenderingDevice::_free_pending_resources(int p_frame) {
 		frames[p_frame].buffers_to_dispose_of.pop_front();
 	}
 
+	// GodotNext: timing_attribution (#310). Deferred old timestamp pools after runtime growth.
+	for (RDD::QueryPoolID pool : frames[p_frame].timestamp_pools_to_dispose_of) {
+		driver->timestamp_query_pool_free(pool);
+	}
+	frames[p_frame].timestamp_pools_to_dispose_of.clear();
+
 	if (frames_pending_resources_for_processing > 0u) {
 		--frames_pending_resources_for_processing;
 	}
@@ -10329,6 +10335,34 @@ uint64_t RenderingDevice::get_memory_usage(MemoryType p_type) const {
 			return 0;
 		}
 	}
+}
+
+uint32_t RenderingDevice::_target_timestamp_query_elements() const {
+	const uint32_t configured_max_timestamps = uint32_t(MAX(int64_t(GLOBAL_GET_CACHED(int64_t, "debug/settings/profiler/max_timestamp_query_elements")), int64_t(256)));
+	return MAX(max_timestamp_query_elements,
+			GLOBAL_GET_CACHED(bool, "debug/settings/profiler/detail_timestamps") ? MAX(configured_max_timestamps, 2048u) : configured_max_timestamps);
+}
+
+void RenderingDevice::_maybe_grow_frame_timestamp_pool() {
+	const uint32_t target_timestamps = _target_timestamp_query_elements();
+	if (frames[frame].timestamp_names.size() >= target_timestamps) {
+		return;
+	}
+	RDD::QueryPoolID grown_pool = driver->timestamp_query_pool_create(target_timestamps);
+	if (grown_pool.id == 0) {
+		return;
+	}
+	if (frames[frame].timestamp_pool) {
+		frames[frame].timestamp_pools_to_dispose_of.push_back(frames[frame].timestamp_pool);
+	}
+	frames[frame].timestamp_pool = grown_pool;
+	driver->command_timestamp_query_pool_reset(frames[frame].command_buffer, frames[frame].timestamp_pool, target_timestamps);
+	frames[frame].timestamp_names.resize(target_timestamps);
+	frames[frame].timestamp_cpu_values.resize(target_timestamps);
+	frames[frame].timestamp_result_names.resize(target_timestamps);
+	frames[frame].timestamp_cpu_result_values.resize(target_timestamps);
+	frames[frame].timestamp_result_values.resize(target_timestamps);
+	max_timestamp_query_elements = target_timestamps;
 }
 
 void RenderingDevice::_begin_frame(bool p_presented) {
@@ -10418,15 +10452,40 @@ void RenderingDevice::_begin_frame(bool p_presented) {
 		download_staging_buffers.used = false;
 	}
 
+	// GodotNext: timing_attribution (#310). Grow this frame slot's timestamp query pool after its
+	// fence has completed if detail profiling or max_timestamp_query_elements increased at runtime.
+	const uint32_t target_timestamps = _target_timestamp_query_elements();
+	const bool want_grow_timestamp_pool = frames[frame].timestamp_names.size() < target_timestamps;
+	RDD::QueryPoolID grown_timestamp_pool;
+	if (want_grow_timestamp_pool) {
+		grown_timestamp_pool = driver->timestamp_query_pool_create(target_timestamps);
+	}
+	const bool grow_timestamp_pool = grown_timestamp_pool.id != 0;
+
 	if (frames[frame].timestamp_count) {
 		driver->timestamp_query_pool_get_results(frames[frame].timestamp_pool, frames[frame].timestamp_count, frames[frame].timestamp_result_values.ptr());
-		driver->command_timestamp_query_pool_reset(frames[frame].command_buffer, frames[frame].timestamp_pool, frames[frame].timestamp_count);
+		if (!grow_timestamp_pool) {
+			driver->command_timestamp_query_pool_reset(frames[frame].command_buffer, frames[frame].timestamp_pool, frames[frame].timestamp_count);
+		}
 		SWAP(frames[frame].timestamp_names, frames[frame].timestamp_result_names);
 		SWAP(frames[frame].timestamp_cpu_values, frames[frame].timestamp_cpu_result_values);
 	}
 
 	frames[frame].timestamp_result_count = frames[frame].timestamp_count;
 	frames[frame].timestamp_count = 0;
+	if (grow_timestamp_pool) {
+		if (frames[frame].timestamp_pool) {
+			frames[frame].timestamp_pools_to_dispose_of.push_back(frames[frame].timestamp_pool);
+		}
+		frames[frame].timestamp_pool = grown_timestamp_pool;
+		driver->command_timestamp_query_pool_reset(frames[frame].command_buffer, frames[frame].timestamp_pool, target_timestamps);
+		frames[frame].timestamp_names.resize(target_timestamps);
+		frames[frame].timestamp_cpu_values.resize(target_timestamps);
+		frames[frame].timestamp_result_names.resize(target_timestamps);
+		frames[frame].timestamp_cpu_result_values.resize(target_timestamps);
+		frames[frame].timestamp_result_values.resize(target_timestamps);
+		max_timestamp_query_elements = target_timestamps;
+	}
 	frames[frame].index = Engine::get_singleton()->get_frames_drawn();
 }
 
@@ -10712,6 +10771,10 @@ Error RenderingDevice::initialize(RenderingContextDriver *p_context, DisplayServ
 
 	frame = 0;
 	max_timestamp_query_elements = GLOBAL_GET("debug/settings/profiler/max_timestamp_query_elements");
+	// GodotNext: timing_attribution (#310). Ensure enough timestamp slots when detail profiling starts enabled.
+	if (bool(GLOBAL_GET("debug/settings/profiler/detail_timestamps")) && max_timestamp_query_elements < 2048u) {
+		max_timestamp_query_elements = 2048u;
+	}
 
 	device = context->device_get(device_index);
 	err = driver->initialize(device_index, frame_count);
@@ -11098,7 +11161,13 @@ void RenderingDevice::capture_timestamp(const String &p_name) {
 	ERR_FAIL_COND_MSG(draw_list.active && draw_list.state.draw_count > 0, "Capturing timestamps during draw list creation is not allowed. Offending timestamp was: " + p_name);
 	ERR_FAIL_COND_MSG(compute_list.active && compute_list.state.dispatch_count > 0, "Capturing timestamps during compute list creation is not allowed. Offending timestamp was: " + p_name);
 	ERR_FAIL_COND_MSG(raytracing_list.active && raytracing_list.state.trace_count > 0, "Capturing timestamps during raytracing list creation is not allowed. Offending timestamp was: " + p_name);
-	ERR_FAIL_COND_MSG(frames[frame].timestamp_count >= max_timestamp_query_elements, vformat("Tried capturing more timestamps than the configured maximum (%d). You can increase this limit in the project settings under 'Debug/Settings' called 'Max Timestamp Query Elements'.", max_timestamp_query_elements));
+	// GodotNext: timing_attribution (#310). Also grow the active frame's pool before its first
+	// timestamp (including frame 0, which opened in initialize() before autoloads ran).
+	if (frames[frame].timestamp_count == 0) {
+		_maybe_grow_frame_timestamp_pool();
+	}
+	const uint32_t frame_timestamp_limit = frames[frame].timestamp_names.size();
+	ERR_FAIL_COND_MSG(frames[frame].timestamp_count >= frame_timestamp_limit, vformat("Tried capturing more timestamps than the configured maximum (%d). You can increase this limit in the project settings under 'Debug/Settings' called 'Max Timestamp Query Elements'.", frame_timestamp_limit));
 
 	draw_graph.add_capture_timestamp(frames[frame].timestamp_pool, frames[frame].timestamp_count);
 

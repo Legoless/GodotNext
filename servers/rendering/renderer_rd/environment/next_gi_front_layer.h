@@ -84,6 +84,7 @@ public:
 	RID get_normal_roughness() const { return normal_roughness; }
 	RID get_reflection() const { return reflection; }
 	RID get_opaque_depth() const { return opaque_depth; }
+	const NextGIGather *get_gather() const { return gather; }
 
 	~NextGIFrontLayer();
 };

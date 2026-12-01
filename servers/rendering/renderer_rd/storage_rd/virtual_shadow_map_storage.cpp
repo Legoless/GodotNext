@@ -1962,6 +1962,7 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 		inv_push.table_maps = table_maps;
 		inv_push.pool_pages = page_count;
 		inv_push.grid_width = uint32_t(grid.x);
+		RENDER_TIMESTAMP_DETAIL("VSM Page Marking: Invalidate");
 		RD::ComputeListID inv_list = rd->compute_list_begin();
 		if (inv_map_count > 0u) {
 			inv_push.count = inv_map_count;
@@ -2016,6 +2017,7 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 	// GodotNext: vsm_caching (#212). Screen pixel count per page for deferred static invalidation.
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, page_coverage_buffer));
 	{
+		RENDER_TIMESTAMP_DETAIL("VSM Page Marking: Mark");
 		RD::ComputeListID list = rd->compute_list_begin();
 		// The always-resident pages first: they take the request list's first entries, which
 		// allocation serves before any other request.
@@ -2094,6 +2096,7 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 		rd->compute_list_set_push_constant(p_list, &push, sizeof(AllocatePushConstant));
 	};
 	{
+		RENDER_TIMESTAMP_DETAIL("VSM Page Marking: Allocate");
 		RD::ComputeListID list = rd->compute_list_begin();
 		bind(list, ALLOCATE_MODE_UPDATE);
 		rd->compute_list_dispatch_threads(list, page_count, 1, 1);
@@ -2136,6 +2139,7 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 		rd->compute_list_dispatch_indirect(list, indirect_buffer, INDIRECT_ALL * uint32_t(sizeof(uint32_t)));
 		rd->compute_list_end();
 	};
+	RENDER_TIMESTAMP_DETAIL("VSM Page Marking: Clear");
 	clear_pages();
 	if (capture && check.pool_saved.is_valid()) {
 		// The pool as the clear pass left it, then the pool as it would be without the check.

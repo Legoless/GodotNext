@@ -20,11 +20,18 @@ from typing import Any
 
 from godotnext_metrics.percentile import percentile
 
-LineSpec = tuple[str, str, tuple[str, ...]]
+LineSpec = tuple[str, str, tuple[str, ...], tuple[str, ...]]
 
 # Timestamp columns after ``sanitize_pass_name`` (lowercase, non-alnum to "_").
+# Each line accepts its exact column aliases and any ``--profile-detail`` sub-stamp
+# columns carrying the slot's prefix (#310).
 LINES: tuple[LineSpec, ...] = (
-    ("1a", "AS updates", ("nextgi_as_updates_ms", "as_updates_ms", "tlas_rebuild_ms", "skinned_refit_ms")),
+    (
+        "1a",
+        "AS updates",
+        ("nextgi_as_updates_ms", "as_updates_ms", "tlas_rebuild_ms", "skinned_refit_ms"),
+        ("nextgi_as_updates_",),
+    ),
     (
         "1b",
         "AS builds",
@@ -38,14 +45,25 @@ LINES: tuple[LineSpec, ...] = (
             "as_updates_amortized_ms",
             "1b_ms",
         ),
+        ("nextgi_as_builds_",),
     ),
-    ("2a", "SRC capture", ("nextgi_src_capture_ms", "src_capture_ms")),
-    ("2b", "SRC relight", ("nextgi_src_relight_ms", "src_relight_ms")),
+    ("2a", "SRC capture", ("nextgi_src_capture_ms", "src_capture_ms"), ("nextgi_src_capture_",)),
+    ("2b", "SRC relight", ("nextgi_src_relight_ms", "src_relight_ms"), ("nextgi_src_relight_",)),
     # nextgi_wrc_update_ms and nextgi_integration_ms are the NextGI frame-block slot names (#26).
-    ("3", "WRC update", ("nextgi_wrc_ms", "nextgi_wrc_update_ms", "wrc_update_ms", "translucency_volume_ms")),
-    ("4", "Screen traces", ("nextgi_screen_traces_ms", "screen_traces_ms")),
-    ("5", "HWRT diffuse gather", ("nextgi_diffuse_gather_ms", "hwrt_diffuse_gather_ms")),
-    ("7", "Gather integration", ("nextgi_gather_integration_ms", "nextgi_integration_ms", "gather_integration_ms")),
+    (
+        "3",
+        "WRC update",
+        ("nextgi_wrc_ms", "nextgi_wrc_update_ms", "wrc_update_ms", "translucency_volume_ms"),
+        ("nextgi_wrc_update_",),
+    ),
+    ("4", "Screen traces", ("nextgi_screen_traces_ms", "screen_traces_ms"), ("nextgi_screen_traces_",)),
+    ("5", "HWRT diffuse gather", ("nextgi_diffuse_gather_ms", "hwrt_diffuse_gather_ms"), ("nextgi_diffuse_gather_",)),
+    (
+        "7",
+        "Gather integration",
+        ("nextgi_gather_integration_ms", "nextgi_integration_ms", "gather_integration_ms"),
+        ("nextgi_integration_",),
+    ),
 )
 
 DIFFUSE_KEYS: tuple[str, ...] = ("1a", "2a", "2b", "3", "4", "5", "7")
@@ -58,6 +76,17 @@ COUNTER_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("capture_cpu_ms", ("capture_cpu_ms",)),
 )
 
+DETAIL_COUNTER_FIELDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("vsm_pages_allocated", ("vsm_pages_allocated",)),
+    ("vsm_pages_requested", ("vsm_pages_requested",)),
+    ("vsm_pages_rerendered", ("vsm_pages_rerendered",)),
+    ("vsm_pages_overflow", ("vsm_pages_overflow",)),
+    ("wrc_vis_rays", ("wrc_vis_rays",)),
+    ("src_coarse_vis_rays", ("src_coarse_vis_rays",)),
+    ("src_relight_sep_rays", ("src_relight_sep_rays",)),
+    ("src_relight_wall_rays", ("src_relight_wall_rays",)),
+)
+
 _BLAS_KEYS = ("blas_builds", "blas_build_count")
 _COPY_KEYS = ("compaction_copies", "compaction_copy_count")
 
@@ -68,7 +97,7 @@ _LINE_1B_ADA_MS = 0.1
 
 
 def _column_values(row: Mapping[str, Any]) -> dict[str, float]:
-    """Last sample wins per column, matching ``render_csv``."""
+    """Sum repeated samples per column within a row, matching ``render_csv`` (#310)."""
     found: dict[str, float] = {}
     passes = row.get("passes", [])
     if not isinstance(passes, list):
@@ -82,17 +111,25 @@ def _column_values(row: Mapping[str, Any]) -> dict[str, float]:
         ms = sample.get("ms", 0.0)
         if isinstance(ms, bool) or not isinstance(ms, (int, float)):
             continue
-        found[column] = float(ms)
+        found[column] = found.get(column, 0.0) + float(ms)
     return found
+
+
+def _matches_line(column: str, exact: tuple[str, ...], prefixes: tuple[str, ...]) -> bool:
+    if column in exact:
+        return True
+    if not column.endswith("_ms"):
+        return False
+    return any(column.startswith(prefix) for prefix in prefixes)
 
 
 def _line_sums(columns: Mapping[str, float]) -> dict[str, float]:
     sums: dict[str, float] = {}
-    for key, _name, names in LINES:
+    for key, _name, exact, prefixes in LINES:
         total = 0.0
-        for name in names:
-            if name in columns:
-                total += float(columns[name])
+        for column, value in columns.items():
+            if _matches_line(column, exact, prefixes):
+                total += float(value)
         sums[key] = total
     return sums
 
@@ -197,6 +234,11 @@ def _counters_block(
         for row in rows:
             samples.append(_counter_value(_row_counters(row), aliases))
         block[field] = _stats(samples)
+    for field, aliases in DETAIL_COUNTER_FIELDS:
+        if not any(_has_counter_value(_row_counters(row), aliases) for row in rows):
+            continue
+        detail_samples = [_counter_value(_row_counters(row), aliases) for row in rows]
+        block[field] = _stats(detail_samples)
     return block
 
 
@@ -221,7 +263,7 @@ def timing_fields(
             steady_index.append(index)
 
     lines: dict[str, Any] = {}
-    for key, name, _names in LINES:
+    for key, name, _exact, _prefixes in LINES:
         if key == "1b":
             samples = [parsed[index][1][key] for index in line_1b_index]
         else:

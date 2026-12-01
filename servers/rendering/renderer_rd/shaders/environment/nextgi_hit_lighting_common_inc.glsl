@@ -121,7 +121,12 @@ struct NextGIHitLightCounters {
 	uint gi_sorted_hits;
 	uint gi_shaded_hits;
 	uint gi_shadow_rays;
+#ifdef NEXTGI_DETAIL_COUNTERS
+	// GodotNext: timing_attribution (#310). Gated WRC wall-visibility rays in hit-lighting mark & shade.
+	uint wrc_vis_rays;
+#else
 	uint pad0;
+#endif
 	uint pad1;
 	uint pad2;
 };

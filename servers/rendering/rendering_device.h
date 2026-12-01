@@ -2259,6 +2259,8 @@ private:
 		};
 
 		RDD::QueryPoolID timestamp_pool;
+		// GodotNext: timing_attribution (#310). Replaced timestamp pools freed once this frame's fence completes.
+		LocalVector<RDD::QueryPoolID> timestamp_pools_to_dispose_of;
 
 		TightLocalVector<String> timestamp_names;
 		TightLocalVector<uint64_t> timestamp_cpu_values;
@@ -2302,6 +2304,9 @@ protected:
 public:
 	void _free_internal(RID p_id);
 	void _begin_frame(bool p_presented = false);
+	// GodotNext: timing_attribution (#310).
+	uint32_t _target_timestamp_query_elements() const;
+	void _maybe_grow_frame_timestamp_pool();
 	void _end_frame();
 	void _execute_frame(bool p_present);
 	void _stall_for_frame(uint32_t p_frame);

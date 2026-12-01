@@ -7,6 +7,16 @@
 
 #include "../oct_inc.glsl"
 
+#ifdef NEXTGI_DETAIL_COUNTERS
+#define NEXTGI_FLUSH_WRC_VIS_RAYS() \
+	if (nextgi_wrc_vis_rays_traced > 0u) { \
+		atomicAdd(counters.wrc_vis_rays, nextgi_wrc_vis_rays_traced); \
+		nextgi_wrc_vis_rays_traced = 0u; \
+	}
+#else
+#define NEXTGI_FLUSH_WRC_VIS_RAYS()
+#endif
+
 // D6 helpers. They stay in this shader: the RD header builder pastes an include once, and these
 // functions need the buffers declared above. nextgi_trace stays in nextgi_rt_inc.glsl.
 // GodotNext: ps_swrt_trace (#186). The arena and the D6 triangle lookup are the hardware tier's.
@@ -102,6 +112,9 @@ bool nextgi_src_vis_blocked(vec3 p0, vec3 p1, uint rt_flags) {
 	if (tmax <= 0.005) {
 		return false;
 	}
+#ifdef NEXTGI_DETAIL_COUNTERS
+	atomicAdd(counters.src_coarse_vis_rays, 1u);
+#endif
 	vec3 dir = delta / dist;
 #ifdef MODE_FAR_FIELD
 	if ((rt_flags & 8u) == 0u) {
@@ -457,6 +470,7 @@ vec3 nextgi_shade_hit(NextGIHit hit, vec3 ray_dir, inout uint uncovered_count, o
 		}
 	}
 	vec3 cached = nextgi_wrc_sample(world, -ray_dir);
+	NEXTGI_FLUSH_WRC_VIS_RAYS();
 	bool wrc_hit = nextgi_wrc_hit_cache;
 	float wrc_confidence = nextgi_wrc_confidence;
 	if (SWRT_P.flags.x > 0.5) {
@@ -522,6 +536,7 @@ vec3 nextgi_shade_hit(NextGIHit hit, vec3 ray_dir, inout uint uncovered_count, o
 			return wc_rad;
 		}
 		vec3 cached = nextgi_wrc_sample(world, -ray_dir);
+		NEXTGI_FLUSH_WRC_VIS_RAYS();
 		if (nextgi_wrc_hit_cache) {
 			confidence = 1.0;
 			uncovered_count++;
@@ -543,6 +558,7 @@ vec3 nextgi_shade_hit(NextGIHit hit, vec3 ray_dir, inout uint uncovered_count, o
 					dot(vec3(rec.object_to_world[4], rec.object_to_world[5], rec.object_to_world[6]), missed_pos) + rec.object_to_world[7],
 					dot(vec3(rec.object_to_world[8], rec.object_to_world[9], rec.object_to_world[10]), missed_pos) + rec.object_to_world[11]);
 			vec3 cached = nextgi_wrc_sample(world, -ray_dir);
+			NEXTGI_FLUSH_WRC_VIS_RAYS();
 			if (nextgi_wrc_hit_cache) {
 				confidence = 1.0;
 				uncovered_count++;
@@ -875,6 +891,7 @@ void nextgi_gather_main() {
 #endif
 	} else {
 		radiance = nextgi_wrc_sample(trace_origin + dir * trace_tmax, dir);
+		NEXTGI_FLUSH_WRC_VIS_RAYS();
 		if (!nextgi_wrc_hit_cache) {
 			radiance = nextgi_miss_radiance(dir);
 			ray_confidence = 1.0;
@@ -1071,6 +1088,7 @@ void nextgi_feedback_main() {
 			traced++;
 			escaped++;
 			radiance = nextgi_wrc_sample(origin + dir * tmax, dir);
+			NEXTGI_FLUSH_WRC_VIS_RAYS();
 			if (!nextgi_wrc_hit_cache) {
 				radiance = nextgi_miss_radiance(dir);
 			} else {
@@ -1271,6 +1289,7 @@ void nextgi_reflect_main() {
 				}
 #else
 				radiance = nextgi_wrc_sample(trace_origin + direction * trace_tmax, direction);
+				NEXTGI_FLUSH_WRC_VIS_RAYS();
 				if (!nextgi_wrc_hit_cache) {
 					radiance = nextgi_miss_radiance(direction);
 				}
@@ -1292,6 +1311,7 @@ void nextgi_reflect_main() {
 	} else {
 		vec3 direction = reflect(-view_dir, normal);
 		radiance = nextgi_wrc_sample(origin, direction);
+		NEXTGI_FLUSH_WRC_VIS_RAYS();
 		if (!nextgi_wrc_hit_cache) {
 			radiance = nextgi_miss_radiance(direction);
 		}

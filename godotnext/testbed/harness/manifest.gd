@@ -6,15 +6,18 @@ extends RefCounted
 const SCHEMA := 1
 
 # Keep in sync with godotnext_metrics/timing_summary.py.
+# Each entry is [line_key, line_name, exact_columns, detail_prefixes].
+# Sub-stamps emitted under --profile-detail keep their slot prefix so they roll up
+# into the same §2.1 line as the unsplit slot stamp without double counting (#310).
 const TIMING_LINES: Array = [
-	["1a", "AS updates", ["nextgi_as_updates_ms", "as_updates_ms", "tlas_rebuild_ms", "skinned_refit_ms"]],
-	["1b", "AS builds", ["nextgi_as_builds_ms", "as_builds_ms", "blas_build_ms", "compaction_copies_ms", "compaction_copy_ms", "line_1b_ms", "as_updates_amortized_ms", "1b_ms"]],
-	["2a", "SRC capture", ["nextgi_src_capture_ms", "src_capture_ms"]],
-	["2b", "SRC relight", ["nextgi_src_relight_ms", "src_relight_ms"]],
-	["3", "WRC update", ["nextgi_wrc_ms", "wrc_update_ms", "translucency_volume_ms"]],
-	["4", "Screen traces", ["nextgi_screen_traces_ms", "screen_traces_ms"]],
-	["5", "HWRT diffuse gather", ["nextgi_diffuse_gather_ms", "hwrt_diffuse_gather_ms"]],
-	["7", "Gather integration", ["nextgi_gather_integration_ms", "gather_integration_ms"]],
+	["1a", "AS updates", ["nextgi_as_updates_ms", "as_updates_ms", "tlas_rebuild_ms", "skinned_refit_ms"], ["nextgi_as_updates_"]],
+	["1b", "AS builds", ["nextgi_as_builds_ms", "as_builds_ms", "blas_build_ms", "compaction_copies_ms", "compaction_copy_ms", "line_1b_ms", "as_updates_amortized_ms", "1b_ms"], ["nextgi_as_builds_"]],
+	["2a", "SRC capture", ["nextgi_src_capture_ms", "src_capture_ms"], ["nextgi_src_capture_"]],
+	["2b", "SRC relight", ["nextgi_src_relight_ms", "src_relight_ms"], ["nextgi_src_relight_"]],
+	["3", "WRC update", ["nextgi_wrc_ms", "nextgi_wrc_update_ms", "wrc_update_ms", "translucency_volume_ms"], ["nextgi_wrc_update_"]],
+	["4", "Screen traces", ["nextgi_screen_traces_ms", "screen_traces_ms"], ["nextgi_screen_traces_"]],
+	["5", "HWRT diffuse gather", ["nextgi_diffuse_gather_ms", "hwrt_diffuse_gather_ms"], ["nextgi_diffuse_gather_"]],
+	["7", "Gather integration", ["nextgi_gather_integration_ms", "nextgi_integration_ms", "gather_integration_ms"], ["nextgi_integration_"]],
 ]
 const DIFFUSE_LINE_KEYS: Array[String] = ["1a", "2a", "2b", "3", "4", "5", "7"]
 const COUNTER_FIELDS: Array = [
@@ -24,6 +27,19 @@ const COUNTER_FIELDS: Array = [
 	["tlas_fill_ms", ["tlas_fill_ms"]],
 	["capture_cpu_ms", ["capture_cpu_ms"]],
 ]
+# Optional detail-profile counters (#310): included in summary.json["counters"] when
+# present on rows and written per measured frame to counters.csv.
+const DETAIL_COUNTER_FIELDS: Array = [
+	["vsm_pages_allocated", ["vsm_pages_allocated"]],
+	["vsm_pages_requested", ["vsm_pages_requested"]],
+	["vsm_pages_rerendered", ["vsm_pages_rerendered"]],
+	["vsm_pages_overflow", ["vsm_pages_overflow"]],
+	["wrc_vis_rays", ["wrc_vis_rays"]],
+	["src_coarse_vis_rays", ["src_coarse_vis_rays"]],
+	["src_relight_sep_rays", ["src_relight_sep_rays"]],
+	["src_relight_wall_rays", ["src_relight_wall_rays"]],
+]
+const VSM_QUALITY_NAMES: Array[String] = ["Low", "Medium", "High", "Epic"]
 
 const DLSS_FIELDS: Array = [
 	"dll_path",
@@ -90,17 +106,17 @@ static func sanitize_pass_name(raw: String) -> String:
 
 
 static func columns_for_passes(names: PackedStringArray) -> PackedStringArray:
-	var used := {}
+	# End-marker stamps ("< ...") name the span after a block "after_<name>_ms" so no
+	# prefix group absorbs them; repeated pass names map to the same column and sum
+	# within a frame (#310).
 	var columns := PackedStringArray()
 	for raw in names:
-		var base := sanitize_pass_name(String(raw))
-		var column := base + "_ms"
-		var suffix := 2
-		while used.has(column):
-			column = "%s_%d_ms" % [base, suffix]
-			suffix += 1
-		used[column] = true
-		columns.append(column)
+		var text := String(raw)
+		var base := sanitize_pass_name(text)
+		if text.strip_edges().begins_with("<"):
+			columns.append("after_" + base + "_ms")
+		else:
+			columns.append(base + "_ms")
 	return columns
 
 
@@ -119,16 +135,19 @@ static func summarize(rows: Array, warmup: int, host: String = "", adapter: Stri
 	var series := {}
 	for row in rows:
 		wall.append(float(row["wall_ms"]))
-		var seen_in_row := {}
+		var row_totals := {}
+		var row_order: Array = []
 		for sample in row["passes"]:
 			var column := String(sample["column"])
-			if seen_in_row.has(column):
-				continue
-			seen_in_row[column] = true
+			if not row_totals.has(column):
+				row_totals[column] = 0.0
+				row_order.append(column)
+			row_totals[column] = float(row_totals[column]) + float(sample["ms"])
+		for column in row_order:
 			if not series.has(column):
 				series[column] = PackedFloat64Array()
 				order.append(column)
-			series[column].append(float(sample["ms"]))
+			series[column].append(float(row_totals[column]))
 	var columns := {"wall_ms": column_stats(wall)}
 	for column in order:
 		columns[column] = column_stats(series[column])
@@ -145,7 +164,7 @@ static func summarize(rows: Array, warmup: int, host: String = "", adapter: Stri
 
 
 ## Extra summary.json fields (#33). Column stats above are unchanged.
-## Line samples use the last value of each timestamp column in a row.
+## Repeated passes of one column within a row are summed (#310).
 static func timing_fields(rows: Array, host: String = "", adapter: String = "", counters_present: bool = false) -> Dictionary:
 	var steady: Array[int] = []
 	var tagged: Array[int] = []
@@ -234,18 +253,32 @@ static func _timing_columns(row: Dictionary) -> Dictionary:
 		var ms = sample.get("ms", 0.0)
 		if not _is_number(ms):
 			continue
-		found[String(column)] = float(ms)
+		var key := String(column)
+		found[key] = float(found.get(key, 0.0)) + float(ms)
 	return found
+
+
+static func _timing_column_matches_line(column: String, exact: Array, prefixes: Array) -> bool:
+	if exact.has(column):
+		return true
+	if not column.ends_with("_ms"):
+		return false
+	for prefix_value in prefixes:
+		if column.begins_with(String(prefix_value)):
+			return true
+	return false
 
 
 static func _timing_line_sums(columns: Dictionary) -> Dictionary:
 	var sums := {}
 	for spec_value in TIMING_LINES:
 		var spec: Array = spec_value
+		var exact: Array = spec[2]
+		var prefixes: Array = spec[3]
 		var total := 0.0
-		for name in spec[2]:
-			var key := String(name)
-			if columns.has(key):
+		for column_key in columns:
+			var key := String(column_key)
+			if _timing_column_matches_line(key, exact, prefixes):
 				total += float(columns[key])
 		sums[String(spec[0])] = total
 	return sums
@@ -325,7 +358,68 @@ static func _timing_counter_block(rows: Array, counters_present: bool) -> Dictio
 			"p99": stats["p99"],
 			"n": stats["n"],
 		}
+	# Detail counters (#310): include when present on any row so default runs keep their exact keys.
+	for field_value in DETAIL_COUNTER_FIELDS:
+		var field: Array = field_value
+		var name := String(field[0])
+		var aliases: Array = field[1]
+		var any_present := false
+		for row_value in rows:
+			if _timing_has_counter_number(_timing_counters(row_value), aliases):
+				any_present = true
+				break
+		if not any_present:
+			continue
+		var samples := PackedFloat64Array()
+		for row_value in rows:
+			samples.append(_timing_counter_number(_timing_counters(row_value), aliases))
+		var stats: Dictionary = column_stats(samples)
+		block[name] = {
+			"p50": stats["p50"],
+			"p95": stats["p95"],
+			"p99": stats["p99"],
+			"n": stats["n"],
+		}
 	return block
+
+
+static func render_counters_csv(rows: Array) -> String:
+	var header := PackedStringArray(["frame"])
+	for field_value in DETAIL_COUNTER_FIELDS:
+		header.append(String((field_value as Array)[0]))
+	var lines: Array = [",".join(header)]
+	for index in rows.size():
+		var counters := _timing_counters(rows[index])
+		var cells: Array = [str(index)]
+		for field_value in DETAIL_COUNTER_FIELDS:
+			var aliases: Array = (field_value as Array)[1]
+			if _timing_has_counter_number(counters, aliases):
+				cells.append(str(int(round(_timing_counter_number(counters, aliases)))))
+			else:
+				cells.append("0")
+		lines.append(",".join(cells))
+	return "\n".join(lines) + "\n"
+
+
+## VSM quality and effective SMRT rays/steps record (#310), matching virtual_shadow_map_storage.h.
+static func vsm_settings_record(quality: int, rays_dir_setting: int, rays_local_setting: int, steps_setting: int, smrt_off: bool = false) -> Dictionary:
+	var q := clampi(quality, 0, VSM_QUALITY_NAMES.size() - 1)
+	var preset_rays := 2 if q == 0 else (4 if q <= 2 else 8)
+	var preset_steps := 4 if q <= 1 else 6
+	var eff_dir := preset_rays if rays_dir_setting < 0 else mini(rays_dir_setting, 32)
+	var eff_local := preset_rays if rays_local_setting < 0 else mini(rays_local_setting, 32)
+	var eff_steps := maxi(preset_steps if steps_setting < 0 else mini(steps_setting, 16), 1)
+	return {
+		"quality": q,
+		"quality_name": VSM_QUALITY_NAMES[q],
+		"smrt_rays_directional_setting": rays_dir_setting,
+		"smrt_rays_local_setting": rays_local_setting,
+		"smrt_steps_setting": steps_setting,
+		"smrt_rays_directional": eff_dir,
+		"smrt_rays_local": eff_local,
+		"smrt_steps": eff_steps,
+		"smrt_off": smrt_off,
+	}
 
 
 static func csv_header(rows: Array) -> PackedStringArray:
@@ -347,7 +441,8 @@ static func render_csv(rows: Array) -> String:
 		var row: Dictionary = rows[index]
 		var by_column := {}
 		for sample in row["passes"]:
-			by_column[String(sample["column"])] = float(sample["ms"])
+			var column_key := String(sample["column"])
+			by_column[column_key] = float(by_column.get(column_key, 0.0)) + float(sample["ms"])
 		var cells: Array = []
 		for column in header:
 			if column == "frame":

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Interleaved locked-clock UE 5.9 Vulkan SM6 (Nanite + Lumen HWRT High + VSM) vs.
 GodotNext Vulkan (NextGeo + NextGI HWRT High + VSM) comparison on real-world scenes."""
+
 import argparse
 import csv
 import json
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = Path(os.environ.get("GODOTNEXT_ROOT") or SCRIPT_DIR.parents[1])
@@ -19,9 +21,17 @@ GODOT_BIN = REPO_ROOT / "bin/godot.linuxbsd.editor.x86_64"
 REAL_ROOT = TOOLS_DIR / "ue59-real-scenes"
 GODOT_PROJ = REAL_ROOT / "godot_project"
 
+sys.path.insert(0, str(SCRIPT_DIR))
 sys.path.insert(0, str(REPO_ROOT / "godotnext/testbed/harness/metrics"))
-from godotnext_metrics.ue_bar import run_statistic
-from godotnext_metrics.ue_csv import read_csv_profile, group_ms
+
+from godotnext_metrics.ue_bar import run_statistic  # noqa: E402
+from godotnext_metrics.ue_csv import group_ms, read_csv_profile  # noqa: E402
+from timing_groups import (  # noqa: E402
+    COMPARISON_PAIRS,
+    UE_GROUPS,
+    gn_group_series,
+    read_project_vsm_settings,
+)
 
 UE_EXEC_CMDS = [
     "r.ScreenPercentage 100",
@@ -88,21 +98,6 @@ SCENES = {
     },
 }
 
-UE_GROUPS = {
-    "whole_frame_gpu": ["GPUTime"],
-    "lumen_total": [
-        "GPU/RayTracingScene",
-        "GPU/LumenSceneUpdate",
-        "GPU/UpdateLumenSceneBuffers",
-        "GPU/LumenSceneLighting",
-        "GPU/LumenScreenProbeGather",
-        "GPU/LumenReflections",
-    ],
-    "nanite_visbuffer": ["GPU/NaniteVisBuffer"],
-    "nanite_basepass": ["GPU/NaniteBasePass"],
-    "vsm_total": ["GPU/ShadowDepths", "GPU/ShadowProjection"],
-}
-
 
 def read_gn_csv(path: Path) -> dict[str, list[float | None]]:
     cols: dict[str, list[float | None]] = {}
@@ -120,15 +115,10 @@ def read_gn_csv(path: Path) -> dict[str, list[float | None]]:
     return cols
 
 
-def gn_group_p95(cols: dict[str, list[float | None]], select_fn, nframes: int) -> float | None:
-    pass_cols = [c for c in cols.keys() if c not in ("frame", "wall_ms") and select_fn(c)]
-    if not pass_cols:
+def gn_group_p95(cols: dict[str, list[float | None]], group_name: str, nframes: int) -> float | None:
+    totals = gn_group_series(cols, group_name)
+    if not totals:
         return None
-    n = len(cols.get("frame", []))
-    totals = []
-    for i in range(n):
-        vals = [cols[c][i] for c in pass_cols]
-        totals.append(None if all(v is None for v in vals) else sum(v or 0.0 for v in vals))
     val, _ = run_statistic(totals, "p95", nframes)
     return val
 
@@ -137,7 +127,9 @@ def ue_root() -> Path:
     """The Unreal Engine 5.9 install (the folder that holds Engine/), from UE_ROOT."""
     root = os.environ.get("UE_ROOT")
     if not root:
-        raise SystemExit("UE_ROOT is not set: point it at the Unreal Engine 5.9 install (the folder that holds Engine/).")
+        raise SystemExit(
+            "UE_ROOT is not set: point it at the Unreal Engine 5.9 install (the folder that holds Engine/)."
+        )
     return Path(root)
 
 
@@ -163,28 +155,84 @@ def newest_ue_csv(ue_project: Path, since_ts: float) -> Path | None:
     return best
 
 
-def run_gn(cfg, out_dir: Path, warmup: int, frames: int, capture_png: bool) -> int:
+def _write_temp_override(project_dir: Path, extra_settings: dict[str, str]) -> Path | None:
+    """Temporarily append report-only profiling settings to project_dir/override.cfg."""
+    if not extra_settings:
+        return None
+    override_path = project_dir / "override.cfg"
+    backup = override_path.read_text(encoding="utf-8") if override_path.is_file() else None
+    lines = []
+    if backup is not None:
+        lines.append(backup.rstrip("\n"))
+    sections: dict[str, list[str]] = {}
+    for key, val in extra_settings.items():
+        section, setting = key.split("/", 1)
+        sections.setdefault(section, []).append(f"{setting}={val}")
+    for section, entries in sections.items():
+        lines.append(f"[{section}]")
+        lines.extend(entries)
+    override_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return override_path
+
+
+def run_gn(
+    cfg,
+    out_dir: Path,
+    warmup: int,
+    frames: int,
+    capture_png: bool,
+    profile_detail: bool = False,
+    smrt_off: bool = False,
+) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
+    extra_user_args: list[str] = []
+    override_settings: dict[str, str] = {}
+    if profile_detail:
+        extra_user_args.append("--profile-detail=1")
+        override_settings["debug/settings/profiler/detail_timestamps"] = "true"
+        override_settings["debug/settings/profiler/max_timestamp_query_elements"] = "2048"
+    if smrt_off:
+        extra_user_args.append("--smrt-off=1")
+        override_settings["rendering/lights_and_shadows/virtual_shadows/smrt_rays_directional"] = "0"
+        override_settings["rendering/lights_and_shadows/virtual_shadows/smrt_rays_local"] = "0"
     cmd = [
-        "xvfb-run", "-a", "-s", "-screen 0 1920x1080x24",
+        "xvfb-run",
+        "-a",
+        "-s",
+        "-screen 0 1920x1080x24",
         str(GODOT_BIN),
-        "--rendering-driver", "vulkan",
+        "--rendering-driver",
+        "vulkan",
         "--disable-vsync",
         "--gpu-profile",
-        "--path", str(GODOT_PROJ),
+        "--path",
+        str(GODOT_PROJ),
         "--",
         *cfg["gn_args"],
         f"--warmup={warmup}",
         f"--frames={frames}",
         f"--out={out_dir}",
         f"--capture-png={'1' if capture_png else '0'}",
+        *extra_user_args,
     ]
     env = os.environ.copy()
     env.pop("DISPLAY", None)
     env.pop("WAYLAND_DISPLAY", None)
-    with open(out_dir / "godot.log", "w") as lf:
-        res = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=900)
-    return res.returncode
+    override_path = GODOT_PROJ / "override.cfg"
+    prev_override = override_path.read_text(encoding="utf-8") if override_path.is_file() else None
+    try:
+        if override_settings:
+            _write_temp_override(GODOT_PROJ, override_settings)
+        with open(out_dir / "godot.log", "w") as lf:
+            res = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, timeout=900)
+        return res.returncode
+    finally:
+        if override_settings:
+            if prev_override is None:
+                if override_path.is_file():
+                    override_path.unlink()
+            else:
+                override_path.write_text(prev_override, encoding="utf-8")
 
 
 def run_ue(cfg, out_dir: Path, warmup: int, frames: int, capture_png: bool, token: str) -> tuple[int, Path | None]:
@@ -229,19 +277,28 @@ def run_ue(cfg, out_dir: Path, warmup: int, frames: int, capture_png: bool, toke
     if capture_png:
         shot_dir = cfg["ue_project"].parent / "Saved/Screenshots/LinuxEditor"
         if shot_dir.is_dir():
-            shots = sorted([p for p in shot_dir.glob("*.png") if p.stat().st_mtime >= t0], key=lambda p: p.stat().st_mtime)
+            shots = sorted(
+                [p for p in shot_dir.glob("*.png") if p.stat().st_mtime >= t0], key=lambda p: p.stat().st_mtime
+            )
             if shots:
                 shutil.copy2(shots[-1], out_dir / "ue59_frame.png")
     return res.returncode, csv_dst
 
 
-def bench_scene(key: str, out_root: Path, runs: int, frames: int):
+def bench_scene(
+    key: str,
+    out_root: Path,
+    runs: int,
+    frames: int,
+    profile_detail: bool = False,
+    smrt_profile: bool = False,
+):
     cfg = SCENES[key]
     sdir = out_root / key
     sdir.mkdir(parents=True, exist_ok=True)
     print(f"\n=== REAL SCENE: {key} ({cfg['title']}) ===", flush=True)
     print("  [warmup] godotnext...", flush=True)
-    print("    rc=", run_gn(cfg, sdir / "warmup_gn", 60, 60, True), flush=True)
+    print("    rc=", run_gn(cfg, sdir / "warmup_gn", 60, 60, True, profile_detail=profile_detail), flush=True)
     print("  [warmup] ue59...", flush=True)
     urc, _ = run_ue(cfg, sdir / "warmup_ue", 60, 60, True, f"{key}_wu")
     print("    rc=", urc, flush=True)
@@ -250,7 +307,7 @@ def bench_scene(key: str, out_root: Path, runs: int, frames: int):
     for i in range(1, runs + 1):
         gdir = sdir / f"gn_{i}"
         print(f"  [run {i}/{runs}] godotnext...", flush=True)
-        grc = run_gn(cfg, gdir, 120, frames, i == 1)
+        grc = run_gn(cfg, gdir, 120, frames, i == 1, profile_detail=profile_detail)
         print(f"    gn rc={grc}", flush=True)
         if grc == 0 and (gdir / "timing.csv").is_file():
             gn_runs.append(gdir / "timing.csv")
@@ -263,40 +320,35 @@ def bench_scene(key: str, out_root: Path, runs: int, frames: int):
         if ucsv is not None and ucsv.is_file() and ucsv.stat().st_size > 1000:
             ue_runs.append(ucsv)
 
-    gn_metrics = {
-        "whole_frame_gpu": lambda c: True,
-        "nextgi_total": lambda c: (c.startswith("nextgi_") and c not in ("nextgi_2_ms", "nextgi_as_builds_ms")) or c == "skinned_refit_ms",
-        "nextgeo_cull_raster": lambda c: c in (
-            "nextgeo_instance_cull_ms", "nextgeo_bvh_ms", "nextgeo_cluster_cull_ms",
-            "nextgeo_raster_p1_ms", "nextgeo_hiz_ms", "nextgeo_phase2_cull_ms", "nextgeo_raster_p2_ms",
-        ),
-        "nextgeo_resolve": lambda c: c in ("nextgeo_stage_a_ms", "nextgeo_stage_b_ms"),
-        "vsm_total": lambda c: c.startswith("vsm_") or "virtual_shadow" in c or c in ("nextgeo_shadow_cull_ms", "nextgeo_shadow_raster_ms", "nextgeo_shadow_cull_2_ms", "nextgeo_shadow_raster_2_ms"),
+    vsm_settings = read_project_vsm_settings(GODOT_PROJ, smrt_off=False)
+    metrics: dict[str, Any] = {}
+    summary: dict[str, Any] = {
+        "scene": key,
+        "title": cfg["title"],
+        "gn_runs": len(gn_runs),
+        "ue_runs": len(ue_runs),
+        "report_only": bool(profile_detail or smrt_profile),
+        "profile_detail": bool(profile_detail),
+        "vsm_settings": vsm_settings,
+        "metrics": metrics,
     }
-    pairs = [
-        ("whole_frame_gpu", "whole_frame_gpu"),
-        ("nextgi_total", "lumen_total"),
-        ("nextgeo_cull_raster", "nanite_visbuffer"),
-        ("nextgeo_resolve", "nanite_basepass"),
-        ("vsm_total", "vsm_total"),
-    ]
-    summary = {"scene": key, "title": cfg["title"], "gn_runs": len(gn_runs), "ue_runs": len(ue_runs), "metrics": {}}
     gn_parsed = [read_gn_csv(p) for p in gn_runs]
     ue_parsed = [read_csv_profile(p) for p in ue_runs]
     if gn_parsed:
         summary["gn_columns"] = [c for c in gn_parsed[0].keys() if c not in ("frame", "wall_ms")]
-    for gname, uname in pairs:
-        gvals = [v for cols in gn_parsed if (v := gn_group_p95(cols, gn_metrics[gname], frames)) is not None]
+    for gname, uname in COMPARISON_PAIRS:
+        gvals = [v for cols in gn_parsed if (v := gn_group_p95(cols, gname, frames)) is not None]
         uvals = []
-        for prof in ue_parsed:
-            avail = [c for c in UE_GROUPS[uname] if prof.has_column(c)]
-            if avail:
-                try:
-                    series = group_ms(prof, avail, 300, frames)
-                    val, _ = run_statistic(series, "p95", frames)
-                    uvals.append(val)
-                except Exception:
-                    pass
+        if uname is not None:
+            for prof in ue_parsed:
+                avail = [c for c in UE_GROUPS[uname] if prof.has_column(c)]
+                if avail:
+                    try:
+                        series = group_ms(prof, avail, 300, frames)
+                        val, _ = run_statistic(series, "p95", frames)
+                        uvals.append(val)
+                    except Exception:
+                        pass
         gmed = statistics.median(gvals) if gvals else None
         umed = statistics.median(uvals) if uvals else None
         ratio = (gmed / umed) if (gmed is not None and umed is not None and umed > 0) else None
@@ -311,7 +363,37 @@ def bench_scene(key: str, out_root: Path, runs: int, frames: int):
         gs = f"{gmed:.3f} ms" if gmed is not None else "-"
         us = f"{umed:.3f} ms" if umed is not None else "-"
         rs = f"{ratio:.3f}x" if ratio is not None else "-"
-        print(f"  METRIC {gname:22s} vs {uname:18s} | GN={gs:10s} | UE={us:10s} | Ratio={rs}", flush=True)
+        ulbl = uname if uname is not None else "(breakdown)"
+        print(f"  METRIC {gname:26s} vs {ulbl:18s} | GN={gs:10s} | UE={us:10s} | Ratio={rs}", flush=True)
+
+    if smrt_profile:
+        # Report-only profiling run (#310): smrt_rays_{directional,local}=0 (single 2x2 tap)
+        # to size VSM SMRT projection cost by difference against baseline Stage B / whole frame.
+        smrt_dir = sdir / "gn_smrt_off"
+        print("  [report-only] godotnext SMRT=0...", flush=True)
+        src = run_gn(cfg, smrt_dir, 120, frames, False, profile_detail=profile_detail, smrt_off=True)
+        print(f"    smrt_off rc={src}", flush=True)
+        smrt_record: dict[str, Any] = {
+            "report_only": True,
+            "vsm_settings": read_project_vsm_settings(GODOT_PROJ, smrt_off=True),
+            "rc": src,
+        }
+        if src == 0 and (smrt_dir / "timing.csv").is_file():
+            scols = read_gn_csv(smrt_dir / "timing.csv")
+            smrt_whole = gn_group_p95(scols, "whole_frame_gpu", frames)
+            smrt_stage_b = gn_group_p95(scols, "nextgeo_stage_b", frames)
+            base_whole = metrics["whole_frame_gpu"]["gn_p95_ms"]
+            base_stage_b = metrics["nextgeo_stage_b"]["gn_p95_ms"]
+            smrt_record["smrt_off_whole_frame_p95_ms"] = smrt_whole
+            smrt_record["smrt_off_stage_b_p95_ms"] = smrt_stage_b
+            smrt_record["smrt_delta_whole_frame_ms"] = (
+                (base_whole - smrt_whole) if (base_whole is not None and smrt_whole is not None) else None
+            )
+            smrt_record["smrt_delta_stage_b_ms"] = (
+                (base_stage_b - smrt_stage_b) if (base_stage_b is not None and smrt_stage_b is not None) else None
+            )
+        summary["smrt_profile"] = smrt_record
+
     (sdir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     return summary
 
@@ -322,13 +404,32 @@ def main():
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--frames", type=int, default=600)
     ap.add_argument("--out", default=str(REAL_ROOT / "results"))
+    ap.add_argument(
+        "--profile-detail",
+        action="store_true",
+        help="Report-only run with per-dispatch detail timestamps and async counters.",
+    )
+    ap.add_argument(
+        "--smrt-profile",
+        action="store_true",
+        help="Report-only extra GodotNext run with SMRT rays=0 to size projection share by difference.",
+    )
     args = ap.parse_args()
     ue_root()  # fail before the first run when UE_ROOT is unset
     out_root = Path(args.out)
     out_root.mkdir(parents=True, exist_ok=True)
     all_res = []
     for s in args.scenes:
-        all_res.append(bench_scene(s, out_root, args.runs, args.frames))
+        all_res.append(
+            bench_scene(
+                s,
+                out_root,
+                args.runs,
+                args.frames,
+                profile_detail=args.profile_detail,
+                smrt_profile=args.smrt_profile,
+            )
+        )
         (out_root / "all_real_summary.json").write_text(json.dumps(all_res, indent=2) + "\n")
 
 

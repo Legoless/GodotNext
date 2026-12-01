@@ -31,6 +31,7 @@
 #include "rendering_server_default.h"
 
 #include "core/config/engine.h"
+#include "core/config/project_settings.h"
 #include "core/object/callable_mp.h"
 #include "core/os/latency_markers.h"
 #include "core/os/os.h"
@@ -129,6 +130,9 @@ void RenderingServerDefault::_draw(bool p_swap_buffers, double frame_step, doubl
 	RSG::frame_step_unscaled = p_frame_step_unscaled;
 	GodotProfileZoneGroupedFirst(_profile_zone, "rasterizer->begin_frame");
 	RSG::rasterizer->begin_frame(frame_step);
+
+	// GodotNext: timing_attribution (#310). Sync the per-dispatch detail stamp flag before frame stamps begin.
+	RSG::utilities->capturing_detail_timestamps = RSG::utilities->capturing_timestamps && GLOBAL_GET_CACHED(bool, "debug/settings/profiler/detail_timestamps");
 
 	TIMESTAMP_BEGIN()
 

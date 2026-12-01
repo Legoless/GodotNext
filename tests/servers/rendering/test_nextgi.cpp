@@ -60,6 +60,8 @@ TEST_FORCE_LINK(test_nextgi)
 #endif // MODULE_GLSLANG_ENABLED
 #include "servers/rendering/renderer_rd/environment/next_gi_bake_shaders.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_gather.h"
+#include "servers/rendering/renderer_rd/environment/next_gi_hit_lighting.h"
+#include "servers/rendering/renderer_rd/environment/next_gi_relight.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_wrc.h"
 // GodotNext: megalights_visibility (#146) / megalights_denoiser (#135) / megalights_fog_translucency (#137)
 #include "servers/rendering/renderer_rd/shaders/effects/ml_denoise_spatial.glsl.gen.h"
@@ -571,8 +573,12 @@ TEST_CASE("[NextGI] Dummy status agrees with the tier info, and counters stay ze
 		"swrt_trace_misses",
 		"swrt_shadow_rays",
 		"swrt_mode",
+		"wrc_vis_rays",
+		"src_coarse_vis_rays",
+		"src_relight_sep_rays",
+		"src_relight_wall_rays",
 	};
-	CHECK_EQ(counters.size(), 38);
+	CHECK_EQ(counters.size(), 42);
 	for (const char *key : keys) {
 		CHECK(counters.has(key));
 		CHECK_EQ(int64_t(counters[key]), int64_t(0));
@@ -5729,9 +5735,24 @@ TEST_CASE("[NextGI] P6f vendor-optional CLAS, PTLAS and OMM capability mocks and
 	const uint32_t indices[9] = { 0, 1, 2, 3, 4, 5, 6, 7, 8 };
 	// Tri 0: all opaque half of texture; Tri 1: all transparent; Tri 2: straddles alpha edge.
 	const float uvs[18] = {
-		0.05f, 0.05f, 0.40f, 0.05f, 0.05f, 0.40f,
-		0.60f, 0.60f, 0.95f, 0.60f, 0.60f, 0.95f,
-		0.05f, 0.05f, 0.95f, 0.05f, 0.05f, 0.95f,
+		0.05f,
+		0.05f,
+		0.40f,
+		0.05f,
+		0.05f,
+		0.40f,
+		0.60f,
+		0.60f,
+		0.95f,
+		0.60f,
+		0.60f,
+		0.95f,
+		0.05f,
+		0.05f,
+		0.95f,
+		0.05f,
+		0.05f,
+		0.95f,
 	};
 	Vector<uint8_t> alpha_tex;
 	alpha_tex.resize(8 * 8);
@@ -5862,3 +5883,33 @@ TEST_CASE("[NextGI][WRC] Full L1-SH projection feeds directional translucency vo
 		CHECK(source.contains("blue = imageLoad(sh_b_image, cell);"));
 	}
 }
+
+#ifdef RD_ENABLED
+TEST_CASE("[NextGI][Timing] Detail ray counters are gated behind NEXTGI_DETAIL_COUNTERS so default shaders stay unchanged") {
+	const String gather_default = RendererRD::NextGIGather::build_shader_source(0);
+	const String gather_detail = RendererRD::NextGIGather::build_detail_shader_source(0);
+	REQUIRE_FALSE(gather_default.is_empty());
+	REQUIRE_FALSE(gather_detail.is_empty());
+	CHECK_FALSE(gather_default.contains("#define NEXTGI_DETAIL_COUNTERS"));
+	CHECK(gather_detail.contains("#define NEXTGI_DETAIL_COUNTERS"));
+	CHECK(gather_detail.contains("atomicAdd(counters.wrc_vis_rays"));
+	CHECK(gather_detail.contains("atomicAdd(counters.src_coarse_vis_rays"));
+
+	const String relight_default = RendererRD::NextGIRelight::build_hardware_shader_source(false);
+	const String relight_detail = RendererRD::NextGIRelight::build_detail_shader_source(false);
+	REQUIRE_FALSE(relight_default.is_empty());
+	REQUIRE_FALSE(relight_detail.is_empty());
+	CHECK_FALSE(relight_default.contains("#define NEXTGI_DETAIL_COUNTERS"));
+	CHECK(relight_detail.contains("#define NEXTGI_DETAIL_COUNTERS"));
+	CHECK(relight_detail.contains("atomicAdd(counters.sep_rays"));
+	CHECK(relight_detail.contains("atomicAdd(counters.wall_rays"));
+
+	const String mark_default = RendererRD::NextGIHitLighting::build_mark_shader_source();
+	const String mark_detail = RendererRD::NextGIHitLighting::build_mark_detail_shader_source();
+	REQUIRE_FALSE(mark_default.is_empty());
+	REQUIRE_FALSE(mark_detail.is_empty());
+	CHECK_FALSE(mark_default.contains("#define NEXTGI_DETAIL_COUNTERS"));
+	CHECK(mark_detail.contains("#define NEXTGI_DETAIL_COUNTERS"));
+	CHECK(mark_detail.contains("hl_counters.data.wrc_vis_rays"));
+}
+#endif // RD_ENABLED

@@ -47,8 +47,8 @@
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_globals.h"
 // GodotNext: spline_meshes (#161).
-#include "servers/rendering/storage/spline_deform.h"
 #include "servers/rendering/storage/mesh_storage.h"
+#include "servers/rendering/storage/spline_deform.h"
 // GodotNext: vsm_nanite (#217).
 #include "servers/rendering/storage/virtual_shadow_map_storage.h"
 
@@ -4809,6 +4809,8 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 			memcpy(&vp.bin_features[65], &vthresh, sizeof(uint32_t));
 			vp.bin_features[66] = RendererRD::NEXTGEO_VSM_VOXEL_BRICK_CAPACITY;
 		}
+		// GodotNext: timing_attribution (#310). Per-chain VSM Nanite detail timestamps behind the profile flag.
+		RENDER_TIMESTAMP_DETAIL(chain == 0u ? "VSM Nanite Raster: Dir Seed" : "VSM Nanite Raster: Local Seed");
 		rd->buffer_update(vsm_params_buffer, 0, sizeof(vp), &vp);
 		// VSM_SETUP reads previous-frame overflow/dirty_pages/dirty_page_slice to adapt the slice,
 		// then zeros all per-frame counter words (0..30) in place.
@@ -4876,6 +4878,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 		}
 
 		// 3. VSM_BVH: level-synchronous indirect descent ping-ponging nodes & indirect args.
+		RENDER_TIMESTAMP_DETAIL(chain == 0u ? "VSM Nanite Raster: Dir BVH" : "VSM Nanite Raster: Local BVH");
 		for (uint32_t level = 0; level < max_levels; level++) {
 			const RID nodes_in = (level & 1u) == 0u ? vsm_nodes_a : vsm_nodes_b;
 			const RID nodes_out = (level & 1u) == 0u ? vsm_nodes_b : vsm_nodes_a;
@@ -4905,6 +4908,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 		}
 
 		// 4. VSM_CLUSTER_CULL: leaf groups -> (cluster, page) pairs routed to HW/SW + programmable bins.
+		RENDER_TIMESTAMP_DETAIL(chain == 0u ? "VSM Nanite Raster: Dir Cluster Cull" : "VSM Nanite Raster: Local Cluster Cull");
 		{
 			LocalVector<RD::Uniform> u;
 			push_common_vsm_uniforms(u, chain, vsm_groups);
@@ -4940,6 +4944,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 		}
 
 		// 5. Fixed-function SW raster (compute indirect, 1 workgroup per cluster-page pair).
+		RENDER_TIMESTAMP_DETAIL(chain == 0u ? "VSM Nanite Raster: Dir SW Raster" : "VSM Nanite Raster: Local SW Raster");
 		{
 			LocalVector<RD::Uniform> u;
 			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, records_buf));
@@ -4974,6 +4979,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 		}
 
 		// 6. Fixed-function HW raster (empty 64x64 FB, indirect-count draw #177 / mesh tasks #154).
+		RENDER_TIMESTAMP_DETAIL(chain == 0u ? "VSM Nanite Raster: Dir HW Raster" : "VSM Nanite Raster: Local HW Raster");
 		{
 			if (use_mesh_hw) {
 				// Copy hw_clusters (word 13) to a dedicated readonly buffer so vsm_counters stays
@@ -5031,6 +5037,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 
 		// 7. Programmable raster bins (Step 7, shared table with #155; tessellation #163 per chain).
 		if (use_bins) {
+			RENDER_TIMESTAMP_DETAIL(chain == 0u ? "VSM Nanite Raster: Dir Bins" : "VSM Nanite Raster: Local Bins");
 			_compact_vsm_bins();
 			_draw_vsm_bins(chain, p_inputs, chain_tess);
 			if (chain == 1u) {
@@ -5040,6 +5047,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 
 		// 8. GodotNext: nextgeo_voxels (#165). Depth-only SW voxel brick splat into dirty VSM pages.
 		if (vsm_voxels_active && vsm_voxel_pipeline.is_valid() && vsm_voxel_bricks.is_valid() && vsm_voxel_args.is_valid()) {
+			RENDER_TIMESTAMP_DETAIL(chain == 0u ? "VSM Nanite Raster: Dir Voxels" : "VSM Nanite Raster: Local Voxels");
 			const RID vox_sh = vsm_voxel_shader.version_get_shader(vsm_voxel_version, 0);
 			LocalVector<RD::Uniform> vu;
 			vu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, records_buf));
@@ -5067,6 +5075,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 	}
 
 	// Build 1-level 8x8 max-depth Hi-Z per cached dirty page after both non-Nanite and Nanite raster.
+	RENDER_TIMESTAMP_DETAIL("VSM Nanite Raster: Hi-Z");
 	_dispatch_vsm_hiz_build(p_inputs.pool_texture, p_inputs.dirty_buffer, p_inputs.alloc_state_buffer, p_inputs.indirect_buffer, p_inputs.table_maps, p_inputs.pool_pages, p_inputs.grid_width);
 
 	rd->draw_command_end_label();

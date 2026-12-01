@@ -30,6 +30,7 @@
 
 #include "next_gi_hit_lighting.h"
 
+#include "core/config/project_settings.h"
 #include "core/math/math_funcs.h"
 #include "core/object/callable_mp.h"
 #include "core/os/mutex.h"
@@ -429,6 +430,13 @@ struct NextGIHitLighting::ShaderState {
 	RID mark_version;
 	RID mark_shader_rid;
 	RID mark_pipeline;
+	// GodotNext: timing_attribution (#310). Lazy mark sibling with NEXTGI_DETAIL_COUNTERS enabled.
+	NextgiReflectShaderRD mark_detail_shader;
+	RID mark_detail_version;
+	RID mark_detail_shader_rid;
+	RID mark_detail_pipeline;
+	bool mark_detail_started = false;
+	bool mark_detail_failed = false;
 
 	NextgiHitSortShaderRD sort_shader;
 	RID sort_version;
@@ -497,6 +505,9 @@ void NextGIHitLighting::free_resources() {
 			if (shaders->mark_pipeline.is_valid()) {
 				rd->free_rid(shaders->mark_pipeline);
 			}
+			if (shaders->mark_detail_pipeline.is_valid()) {
+				rd->free_rid(shaders->mark_detail_pipeline);
+			}
 			for (int i = 0; i < SORT_VARIANT_MAX; i++) {
 				if (shaders->sort_pipelines[i].is_valid()) {
 					rd->free_rid(shaders->sort_pipelines[i]);
@@ -508,6 +519,9 @@ void NextGIHitLighting::free_resources() {
 		}
 		if (shaders->mark_version.is_valid()) {
 			shaders->mark_shader.version_free(shaders->mark_version);
+		}
+		if (shaders->mark_detail_version.is_valid()) {
+			shaders->mark_detail_shader.version_free(shaders->mark_detail_version);
 		}
 		if (shaders->sort_version.is_valid()) {
 			shaders->sort_shader.version_free(shaders->sort_version);
@@ -610,6 +624,37 @@ bool NextGIHitLighting::_ensure_shaders() {
 		}
 	}
 	return true;
+}
+
+// GodotNext: timing_attribution (#310). Lazy mark sibling with NEXTGI_DETAIL_COUNTERS enabled.
+bool NextGIHitLighting::_ensure_mark_detail_shader() {
+	if (shaders == nullptr || shaders->mark_detail_failed) {
+		return false;
+	}
+	if (!shaders->mark_detail_started) {
+		shaders->mark_detail_started = true;
+		RenderingDevice *rd = RenderingDevice::get_singleton();
+		NextGI *next_gi = NextGI::get_singleton();
+		if (rd == nullptr || next_gi == nullptr || !next_gi->can_initialize_ray_query_shaders()) {
+			shaders->mark_detail_failed = true;
+			return false;
+		}
+		shaders->mark_detail_shader.initialize(Vector<String>({ "#define NEXTGI_DETAIL_COUNTERS\n" }));
+		shaders->mark_detail_version = shaders->mark_detail_shader.version_create(false);
+		if (shaders->mark_detail_version.is_valid()) {
+			shaders->mark_detail_shader_rid = shaders->mark_detail_shader.version_get_shader(shaders->mark_detail_version, 0);
+		}
+		if (shaders->mark_detail_shader_rid.is_valid()) {
+			shaders->mark_detail_pipeline = rd->compute_pipeline_create(shaders->mark_detail_shader_rid);
+		}
+		if (shaders->mark_detail_pipeline.is_null()) {
+			shaders->mark_detail_failed = true;
+			ERR_PRINT("NextGI hit lighting: failed to compile detail-counter mark shader (nextgi_reflect.glsl).");
+			return false;
+		}
+		next_gi->notify_ray_query_shader_initialized();
+	}
+	return shaders->mark_detail_pipeline.is_valid();
 }
 
 bool NextGIHitLighting::_ensure_buffers(uint32_t p_max_rays, uint32_t p_light_count) {
@@ -889,11 +934,14 @@ bool NextGIHitLighting::_dispatch_mark(const ExecuteParams &p_params, uint32_t p
 		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, p_params.hit_distance_out.is_valid() ? p_params.hit_distance_out : p_params.reflection_out),
 		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, p_params.debug_out.is_valid() ? p_params.debug_out : p_params.reflection_out),
 	};
-	const RID mark_set = rd->uniform_set_create(VectorView<RD::Uniform>(mark_uniforms, 20), shaders->mark_shader_rid, 0);
+	const bool detail_counters = GLOBAL_GET_CACHED(bool, "debug/settings/profiler/detail_timestamps") && _ensure_mark_detail_shader();
+	const RID active_mark_shader = detail_counters ? shaders->mark_detail_shader_rid : shaders->mark_shader_rid;
+	const RID active_mark_pipeline = detail_counters ? shaders->mark_detail_pipeline : shaders->mark_pipeline;
+	const RID mark_set = rd->uniform_set_create(VectorView<RD::Uniform>(mark_uniforms, 20), active_mark_shader, 0);
 	ERR_FAIL_COND_V(mark_set.is_null(), false);
 	rd->draw_command_begin_label("NextGI Hit Mark");
 	const RD::ComputeListID list = rd->compute_list_begin();
-	rd->compute_list_bind_compute_pipeline(list, shaders->mark_pipeline);
+	rd->compute_list_bind_compute_pipeline(list, active_mark_pipeline);
 	rd->compute_list_bind_uniform_set(list, mark_set, 0);
 	rd->compute_list_dispatch(list, MAX((trace_w + 7u) / 8u, 1u), MAX((trace_h + 7u) / 8u, 1u), 1);
 	rd->compute_list_end();
@@ -1327,6 +1375,7 @@ void NextGIHitLighting::_counters_received(const Vector<uint8_t> &p_data, uint64
 	self->counters.last_gi_sorted_hits = got.gi_sorted_hits;
 	self->counters.last_gi_shaded_hits = got.gi_shaded_hits;
 	self->counters.last_gi_shadow_rays = got.gi_shadow_rays;
+	self->counters.last_wrc_vis_rays = got.wrc_vis_rays;
 	self->counters.last_shadow_rays = got.shadow_rays;
 	self->counters.last_unshadowed_lights = got.unshadowed_lights;
 	self->counters.last_bounce_rays = got.bounce_rays;
@@ -1354,9 +1403,28 @@ void NextGIHitLighting::fill_counters(Dictionary &r_counters, bool p_gi_active) 
 	r_counters["hit_lighting_indirect_dispatch"] = counters.indirect_dispatch;
 }
 
+uint32_t NextGIHitLighting::get_last_wrc_vis_rays() const {
+	MutexLock lock(nextgi_hl_counter_mutex);
+	return counters.last_wrc_vis_rays;
+}
+
 String NextGIHitLighting::build_mark_shader_source() {
 	NextgiReflectShaderRD mark_shader;
 	mark_shader.initialize(Vector<String>({ "" }));
+	const RID version = mark_shader.version_create(false);
+	ERR_FAIL_COND_V(!version.is_valid(), String());
+	const Vector<String> sources = mark_shader.version_build_variant_stage_sources(version, 0);
+	mark_shader.version_free(version);
+	if (sources.size() <= RenderingDevice::SHADER_STAGE_COMPUTE) {
+		return String();
+	}
+	return sources[RenderingDevice::SHADER_STAGE_COMPUTE];
+}
+
+// GodotNext: timing_attribution (#310)
+String NextGIHitLighting::build_mark_detail_shader_source() {
+	NextgiReflectShaderRD mark_shader;
+	mark_shader.initialize(Vector<String>({ "#define NEXTGI_DETAIL_COUNTERS\n" }));
 	const RID version = mark_shader.version_create(false);
 	ERR_FAIL_COND_V(!version.is_valid(), String());
 	const Vector<String> sources = mark_shader.version_build_variant_stage_sources(version, 0);

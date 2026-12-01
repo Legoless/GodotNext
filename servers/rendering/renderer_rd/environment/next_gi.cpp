@@ -1159,6 +1159,27 @@ Dictionary NextGI::get_counters() const {
 		counters["src_shadow_rays"] = int64_t(relight->get_last_rays());
 		counters["src_dirty_pages"] = int64_t(relight->get_dirty_pages());
 		counters["src_max_relight_age_frames"] = int64_t(relight->get_max_relight_age());
+		// GodotNext: timing_attribution (#310)
+		counters["src_relight_sep_rays"] = int64_t(relight->get_last_sep_rays());
+		counters["src_relight_wall_rays"] = int64_t(relight->get_last_wall_rays());
+	}
+	// GodotNext: timing_attribution (#310). Gated ray counts (0 when detail_timestamps is off).
+	{
+		uint64_t wrc_vis_rays = 0;
+		uint64_t src_coarse_vis_rays = 0;
+		if (gather != nullptr) {
+			wrc_vis_rays += gather->get_last_wrc_vis_rays();
+			src_coarse_vis_rays += gather->get_last_src_coarse_vis_rays();
+		}
+		if (front_layer != nullptr && front_layer->get_gather() != nullptr) {
+			wrc_vis_rays += front_layer->get_gather()->get_last_wrc_vis_rays();
+			src_coarse_vis_rays += front_layer->get_gather()->get_last_src_coarse_vis_rays();
+		}
+		if (hit_lighting != nullptr) {
+			wrc_vis_rays += hit_lighting->get_last_wrc_vis_rays();
+		}
+		counters["wrc_vis_rays"] = int64_t(wrc_vis_rays);
+		counters["src_coarse_vis_rays"] = int64_t(src_coarse_vis_rays);
 	}
 	// GodotNext: ps_voxel_lighting (#188)
 	if (voxel_lighting != nullptr) {
@@ -1771,6 +1792,9 @@ void NextGI::_integrate(RenderDataRD *p_render_data) {
 	ERR_FAIL_NULL(scene);
 	const uint32_t layers = rb->get_view_count();
 	const uint32_t mipmaps = rb->get_texture_format(RB_SCOPE_GI, RB_TEX_AMBIENT).mipmaps;
+	if (layers > 0 && mipmaps > 1) {
+		RENDER_TIMESTAMP_DETAIL("NextGI: Integration: Ambient mipmaps");
+	}
 	for (uint32_t layer = 0; layer < layers; layer++) {
 		RID source = rb->get_texture_slice(RB_SCOPE_GI, RB_TEX_AMBIENT, layer, 0);
 		for (uint32_t mip = 1; mip < mipmaps; mip++) {
@@ -1783,11 +1807,13 @@ void NextGI::_integrate(RenderDataRD *p_render_data) {
 
 void NextGI::_relight_src(RenderDataRD *p_render_data) {
 	if (relight != nullptr) {
+		RENDER_TIMESTAMP_DETAIL("NextGI: SRC relight: Relight");
 		relight->relight(p_render_data);
 	}
 	// GodotNext: ps_voxel_lighting (#188). Line 2b on both tiers, after this frame's relight, so the
 	// shade reads the pages just written. The software tier used to shade in the pre-render hook,
 	// outside every timestamp and one frame behind those pages.
+	RENDER_TIMESTAMP_DETAIL("NextGI: SRC relight: Voxel lighting");
 	update_voxel_lighting(p_render_data);
 	// GodotNext: ps_voxel_lighting (#188). AS updates filled the scene params before this shade.
 	// Rewrite them so the WRC and the gather trace this frame's clipmaps and volume. The relight's
@@ -2248,6 +2274,10 @@ void NextGI::render_frame(RenderDataRD *p_render_data, const RID *p_normal_rough
 		rd->draw_command_end_label();
 	}
 
+	// GodotNext: timing_attribution (#310). Close NextGI: Denoise before post-slot reference,
+	// path-tracer and verification passes.
+	RENDER_TIMESTAMP(nextgi_multiview_pass_name("NextGI: Post", view_index, multiview));
+
 	// The reference sample uses the TLAS built earlier in this frame, before compaction.
 	if (hwrt_frame && reference != nullptr) {
 		reference->render(p_render_data);
@@ -2275,6 +2305,8 @@ void NextGI::render_frame(RenderDataRD *p_render_data, const RID *p_normal_rough
 	// Compaction copies invalidate the TLAS when the device frame restarts. Card capture can
 	// force that restart with a readback, so the copy is queued only after this frame's traces.
 	if (rt_scene != nullptr && !p_defer_compact) {
+		// GodotNext: timing_attribution (#310). Name matches line 1b's compaction_copy_ms alias.
+		RENDER_TIMESTAMP("Compaction copy");
 		rt_scene->compact_after_traces();
 	}
 	// GodotNext: nextgi_frame_tier (#186). begin_frame() owns _ensure_rt_scene() on a tier change.

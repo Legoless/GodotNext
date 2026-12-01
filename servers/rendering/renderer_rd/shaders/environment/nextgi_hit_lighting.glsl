@@ -125,6 +125,9 @@ vec3 hl_wrc_sample(vec3 p_world, vec3 p_dir, out bool r_hit_cache) {
 	vec3 accum = vec3(0.0);
 	float weight_sum = 0.0;
 	bool any_probe_in_bounds = false;
+#ifdef NEXTGI_DETAIL_COUNTERS
+	uint wrc_vis_rays = 0u;
+#endif
 	for (uint i = 0u; i < 8u; i++) {
 		ivec3 offset = ivec3(i & 1u, (i >> 1u) & 1u, (i >> 2u) & 1u);
 		ivec3 cell = ivec3(base) + offset;
@@ -138,6 +141,9 @@ vec3 hl_wrc_sample(vec3 p_world, vec3 p_dir, out bool r_hit_cache) {
 		vec3 to_p = p_world - probe_pos;
 		float dist_to_p = length(to_p);
 		if (dist_to_p > 0.02) {
+#ifdef NEXTGI_DETAIL_COUNTERS
+			wrc_vis_rays++;
+#endif
 			rayQueryEXT vis_rq;
 			rayQueryInitializeEXT(vis_rq, hit_tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, NEXTGI_HL_MASK_GI, p_world, 0.0, -to_p / dist_to_p, dist_to_p - 0.01);
 			rayQueryProceedEXT(vis_rq);
@@ -152,6 +158,14 @@ vec3 hl_wrc_sample(vec3 p_world, vec3 p_dir, out bool r_hit_cache) {
 		accum += rad * weight;
 		weight_sum += weight;
 	}
+#ifdef NEXTGI_DETAIL_COUNTERS
+	if (wrc_vis_rays > 0u) {
+		uint wrc_prev = atomicAdd(hit_light_counters.data.wrc_vis_rays, wrc_vis_rays);
+		if (wrc_prev == 0xFFFFFFFFu) {
+			hit_light_counters.data.sink = wrc_prev;
+		}
+	}
+#endif
 	if (!any_probe_in_bounds) {
 		return vec3(0.0);
 	}

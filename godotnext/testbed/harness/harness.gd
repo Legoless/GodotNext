@@ -36,6 +36,9 @@ var _reference_pt: ReferencePTScript
 ## --nextgi=on (#229): NextGI is forced on in the scene's Environments, and how many were changed.
 var _force_nextgi := false
 var _nextgi_environments := 0
+## --profile-detail / --smrt-off (#310): report-only profiling flags.
+var _profile_detail := false
+var _smrt_off := false
 
 var _phase := Phase.BOOT
 var _wait_goal := WaitGoal.INITIAL
@@ -87,6 +90,18 @@ func _ready() -> void:
 	_hold_frame = int(args.get("hold_frame", -1))
 	_mask = String(args.get("mask", ""))
 	_force_nextgi = String(args.get("nextgi", "")) == "on"
+	_profile_detail = String(args.get("profile_detail", "0")) == "1"
+	_smrt_off = String(args.get("smrt_off", "0")) == "1"
+	if _profile_detail:
+		ProjectSettings.set_setting("debug/settings/profiler/detail_timestamps", true)
+		var current_max_ts := int(ProjectSettings.get_setting("debug/settings/profiler/max_timestamp_query_elements", 256))
+		if current_max_ts < 2048:
+			ProjectSettings.set_setting("debug/settings/profiler/max_timestamp_query_elements", 2048)
+	if _smrt_off:
+		# Report-only profiling run (#310): 0 rays takes a single 2x2 tap so SMRT projection
+		# cost can be sized by difference. Never used for verdict runs.
+		ProjectSettings.set_setting("rendering/lights_and_shadows/virtual_shadows/smrt_rays_directional", 0)
+		ProjectSettings.set_setting("rendering/lights_and_shadows/virtual_shadows/smrt_rays_local", 0)
 	if String(args.get("reference", "")) == "pt":
 		_reference_pt = ReferencePTScript.new(self, _out, _scene, _seed_value, int(args["spp"]), maxi(_hold_frame, 0))
 	_load_job()
@@ -540,12 +555,26 @@ func _read_passes() -> Array:
 
 
 func _read_nextgi_counters() -> Dictionary:
-	if not RenderingServer.has_method("nextgi_get_counters"):
-		return {}
-	var value = RenderingServer.call("nextgi_get_counters")
-	if typeof(value) != TYPE_DICTIONARY:
-		return {}
-	return (value as Dictionary).duplicate()
+	var result := {}
+	if RenderingServer.has_method("nextgi_get_counters"):
+		var value = RenderingServer.call("nextgi_get_counters")
+		if typeof(value) == TYPE_DICTIONARY:
+			result = (value as Dictionary).duplicate()
+	if _profile_detail:
+		# Async VSM page counts from RenderingServer.get_rendering_info (#310); never call
+		# virtual_shadow_maps_get_debug_info() which reads GPU buffers synchronously.
+		result["vsm_pages_allocated"] = int(RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_VSM_PAGES_ALLOCATED))
+		result["vsm_pages_requested"] = int(RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_VSM_PAGES_REQUESTED))
+		result["vsm_pages_rerendered"] = int(RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_VSM_PAGES_RERENDERED))
+		result["vsm_pages_overflow"] = int(RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_VSM_PAGES_OVERFLOW))
+		for ray_key in ["wrc_vis_rays", "src_coarse_vis_rays", "src_relight_sep_rays", "src_relight_wall_rays"]:
+			if not result.has(ray_key):
+				result[ray_key] = 0
+	else:
+		# Keep default runs' summary.json["counters"] keys unchanged when detail profiling is off.
+		for ray_key in ["wrc_vis_rays", "src_coarse_vis_rays", "src_relight_sep_rays", "src_relight_wall_rays"]:
+			result.erase(ray_key)
+	return result
 
 
 func _apply_capture_view() -> void:
@@ -739,7 +768,19 @@ func _build_manifest() -> Dictionary:
 		"video_memory_used": int(RenderingServer.get_rendering_info(RenderingServer.RENDERING_INFO_VIDEO_MEM_USED)),
 		# An editor binary, not a release export (§23.4 wants the export for the UE comparison).
 		"editor_binary": OS.has_feature("editor"),
+		# VSM quality and effective SMRT rays/steps (#310).
+		"vsm": ManifestScript.vsm_settings_record(
+			int(ProjectSettings.get_setting("rendering/lights_and_shadows/virtual_shadows/quality", 2)),
+			int(ProjectSettings.get_setting("rendering/lights_and_shadows/virtual_shadows/smrt_rays_directional", -1)),
+			int(ProjectSettings.get_setting("rendering/lights_and_shadows/virtual_shadows/smrt_rays_local", -1)),
+			int(ProjectSettings.get_setting("rendering/lights_and_shadows/virtual_shadows/smrt_steps", -1)),
+			_smrt_off,
+		),
 	}
+	if _profile_detail:
+		manifest["profile_detail"] = true
+	if _profile_detail or _smrt_off:
+		manifest["report_only"] = true
 	if _job.has("source") and typeof(_job["source"]) == TYPE_DICTIONARY:
 		manifest["runner"]["source"] = (_job["source"] as Dictionary).duplicate(true)
 	if _reference_pt != null:
@@ -802,6 +843,14 @@ func _write_timing_files() -> void:
 	summary_file.store_string(JSON.stringify(summary, "\t"))
 	summary_file.store_string("\n")
 	summary_file.close()
+	if _profile_detail:
+		var counters_path := _out.path_join("counters.csv")
+		var counters_file := FileAccess.open(counters_path, FileAccess.WRITE)
+		if counters_file == null:
+			_fail("cannot write %s" % counters_path)
+			return
+		counters_file.store_string(ManifestScript.render_counters_csv(_rows))
+		counters_file.close()
 	if not _failed:
 		print("harness: timing complete rows=%d columns=%d" % [_rows.size(), summary["columns"].size()])
 

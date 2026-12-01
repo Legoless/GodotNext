@@ -30,6 +30,7 @@
 
 #include "next_gi_hit_materials.h"
 
+#include "core/config/project_settings.h"
 #include "core/math/math_funcs.h"
 #include "core/os/os.h"
 #include "core/templates/hash_set.h"
@@ -1088,10 +1089,12 @@ bool NextGIHitMaterials::_initialize() {
 			hit_lighting_ser_requested = true;
 			hit_lighting_ser_label = "NV";
 		}
+		// GodotNext: timing_attribution (#310). Enable WRC visibility ray counting only under the detail profile flag.
+		const String detail_def = GLOBAL_GET_CACHED(bool, "debug/settings/profiler/detail_timestamps") ? "#define NEXTGI_DETAIL_COUNTERS\n" : "";
 		Vector<String> hl_defines;
-		hl_defines.push_back("");
-		hl_defines.push_back("#define NEXTGI_HIT_SER_EXT\n");
-		hl_defines.push_back("#define NEXTGI_HIT_SER_NV\n");
+		hl_defines.push_back(detail_def);
+		hl_defines.push_back(detail_def + "#define NEXTGI_HIT_SER_EXT\n");
+		hl_defines.push_back(detail_def + "#define NEXTGI_HIT_SER_NV\n");
 		in.hit_lighting_shader.initialize(hl_defines);
 		for (int v = 0; v < 3; v++) {
 			in.hit_lighting_shader.set_variant_enabled(v, v == ser_variant);
