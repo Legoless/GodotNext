@@ -279,6 +279,12 @@ layout(set = 0, binding = 25, std430) buffer restrict VSMCoarseMiss {
 }
 vsm_coarse_miss;
 layout(set = 0, binding = 26) uniform sampler vsm_nearest_sampler;
+// GodotNext: vsm_dynamic_layer_skip (#319). Per-physical-page bitmask of populated layer-1 pages (MODE_DENSITY only).
+layout(set = 0, binding = 31, std430) buffer restrict readonly VSMDynamicMask {
+	uint grid_width;
+	uint words[];
+}
+vsm_dynamic_mask;
 // GodotNext: light_source_parity (#140). IES profile atlas for volumetric fog light evaluation.
 layout(set = 0, binding = 29) uniform texture2DArray ies_profile_atlas;
 

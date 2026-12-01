@@ -4628,6 +4628,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 	if (p_storage == nullptr || p_inputs.pool_texture.is_null() || p_inputs.page_table_buffer.is_null() ||
 			p_inputs.map_data_buffer.is_null() || p_inputs.map_state_buffer.is_null() || p_inputs.dirty_buffer.is_null() ||
 			p_inputs.dirty_mask_buffer.is_null() || p_inputs.dirty_index_buffer.is_null() ||
+			p_inputs.dynamic_mask_buffer.is_null() ||
 			p_inputs.alloc_state_buffer.is_null() || p_inputs.indirect_buffer.is_null() ||
 			p_inputs.table_maps == 0u || p_inputs.pool_pages == 0u || p_inputs.grid_width == 0u) {
 		return false;
@@ -4992,6 +4993,8 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 			// GodotNext: nextgeo_voxels (#165). Bindings 29..30 (skipping 27..28 reserved for #152).
 			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 29, (vsm_voxels_active && vsm_voxel_bricks.is_valid()) ? vsm_voxel_bricks : dummy_rw_buf));
 			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 30, (vsm_voxels_active && vsm_voxel_args[chain].is_valid()) ? vsm_voxel_args[chain] : dummy_rw_buf));
+			// GodotNext: vsm_dynamic_layer_skip (#319). Per-physical-page dynamic-layer bitmask.
+			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 31, p_inputs.dynamic_mask_buffer));
 			const RID set = uniform_set_cache->get_cache_vec(leaf_sh, 0, u);
 			if (set.is_null()) {
 				continue;

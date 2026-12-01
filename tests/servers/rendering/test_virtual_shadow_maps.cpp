@@ -6635,3 +6635,72 @@ TEST_CASE("[VSM] Page management (#320): indirect request grids, marking dedupli
 	CHECK(RendererRD::nextgeo_vsm_next_dirty_page_slice(64u, 0u, 0u) == 128u);
 	CHECK(RendererRD::nextgeo_vsm_next_dirty_page_slice(2048u, 0u, 0u) == RendererRD::NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
 }
+
+TEST_CASE("[VSM] Per-page dynamic-layer bitmask skips layer-1 reads on static-only pages (#319)") {
+	using VSM = RendererVirtualShadowMapStorage;
+
+	// Buffer sizing: word 0 = grid_width, words 1.. = ceil(pool_pages / 32).
+	CHECK(VSM::dynamic_mask_words(0u) == 2u);
+	CHECK(VSM::dynamic_mask_words(1u) == 2u);
+	CHECK(VSM::dynamic_mask_words(32u) == 2u);
+	CHECK(VSM::dynamic_mask_words(33u) == 3u);
+	CHECK(VSM::dynamic_mask_words(8192u) == 1u + 256u);
+	CHECK(VSM::dynamic_mask_words(16384u) == 1u + 512u);
+
+	const uint32_t pool_pages = 2048u;
+	const uint32_t grid_width = uint32_t(VSM::pool_page_grid(pool_pages).x);
+	const uint32_t mask_words = VSM::dynamic_mask_words(pool_pages);
+	LocalVector<uint32_t> mask;
+	mask.resize(mask_words);
+	for (uint32_t i = 0; i < mask_words; i++) {
+		mask[i] = 0u;
+	}
+	mask[0] = grid_width;
+
+	// Mark physical page (3, 2) as containing dynamic geometry.
+	const uint32_t dyn_px = 3u;
+	const uint32_t dyn_py = 2u;
+	const uint32_t dyn_p = dyn_py * grid_width + dyn_px;
+	mask[1u + (dyn_p >> 5u)] |= (1u << (dyn_p & 31u));
+
+	const uint32_t static_near = VSM::depth_pack(8.0f);
+	const uint32_t static_far = VSM::depth_pack(20.0f);
+	const uint32_t dynamic_near = VSM::depth_pack(4.0f);
+
+	// Static-only page (1, 2): skips layer-1 read and unpacks layer-0 depth directly.
+	bool read_dyn = true;
+	const float d_static_only = VSM::pool_depth_with_dynamic_mask(
+			static_far, 0u, 1u * VSM::PAGE_SIZE + 17u, 2u * VSM::PAGE_SIZE + 5u, mask.ptr(), mask.size(), &read_dyn);
+	CHECK(!read_dyn);
+	CHECK(d_static_only == VSM::depth_unpack(static_far));
+
+	// Dynamic page (3, 2): reads layer 1 and takes max(static, dynamic) = nearest depth.
+	read_dyn = false;
+	const float d_dyn_wins = VSM::pool_depth_with_dynamic_mask(
+			static_far, dynamic_near, dyn_px * VSM::PAGE_SIZE + 9u, dyn_py * VSM::PAGE_SIZE + 63u, mask.ptr(), mask.size(), &read_dyn);
+	CHECK(read_dyn);
+	CHECK(d_dyn_wins == VSM::depth_unpack(dynamic_near));
+
+	// Dynamic page where static occluder is nearer than dynamic occluder still returns static depth.
+	read_dyn = false;
+	const float d_static_wins = VSM::pool_depth_with_dynamic_mask(
+			static_near, VSM::depth_pack(12.0f), dyn_px * VSM::PAGE_SIZE + 0u, dyn_py * VSM::PAGE_SIZE + 0u, mask.ptr(), mask.size(), &read_dyn);
+	CHECK(read_dyn);
+	CHECK(d_static_wins == VSM::depth_unpack(static_near));
+
+	// Clearing dynamic page bit (MODE_CLEAR on layer 1) returns page to static-only fast path.
+	mask[1u + (dyn_p >> 5u)] &= ~(1u << (dyn_p & 31u));
+	read_dyn = true;
+	const float d_after_clear = VSM::pool_depth_with_dynamic_mask(
+			static_far, 0u, dyn_px * VSM::PAGE_SIZE + 9u, dyn_py * VSM::PAGE_SIZE + 63u, mask.ptr(), mask.size(), &read_dyn);
+	CHECK(!read_dyn);
+	CHECK(d_after_clear == VSM::depth_unpack(static_far));
+
+	// Zeroed fallback buffer (grid_width == 0) disables the skip and always combines both layers.
+	uint32_t fallback_mask[2] = { 0u, 0u };
+	read_dyn = false;
+	const float d_fallback = VSM::pool_depth_with_dynamic_mask(
+			static_far, dynamic_near, 1u * VSM::PAGE_SIZE, 2u * VSM::PAGE_SIZE, fallback_mask, 2u, &read_dyn);
+	CHECK(read_dyn);
+	CHECK(d_fallback == VSM::depth_unpack(dynamic_near));
+}

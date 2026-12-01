@@ -466,6 +466,7 @@ bool Fog::VolumetricFog::sync_gi_dependent_sets_validity(bool p_ensure_freed) {
 		bound_vsm_page_table = RID();
 		bound_vsm_map_data = RID();
 		bound_vsm_coarse_miss = RID();
+		bound_vsm_dynamic_mask = RID();
 		bound_shadow_atlas_depth = RID();
 		bound_directional_shadow_depth = RID();
 		bound_light_function_atlas = RID();
@@ -829,6 +830,7 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 			fog->bound_vsm_page_table != p_settings.vsm_page_table ||
 			fog->bound_vsm_map_data != p_settings.vsm_map_data ||
 			fog->bound_vsm_coarse_miss != p_settings.vsm_coarse_miss ||
+			fog->bound_vsm_dynamic_mask != p_settings.vsm_dynamic_mask ||
 			fog->bound_shadow_atlas_depth != p_settings.shadow_atlas_depth ||
 			fog->bound_directional_shadow_depth != p_settings.directional_shadow_depth ||
 			fog->bound_light_function_atlas != lf_atlas ||
@@ -1139,10 +1141,19 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 				u.append_id(ml_froxel_tex);
 				uniforms.push_back(u);
 			}
+			// GodotNext: vsm_dynamic_layer_skip (#319). Per-physical-page dynamic-layer bitmask at Set 0 binding 31 (MODE_DENSITY only).
+			{
+				RD::Uniform u;
+				u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+				u.binding = 31;
+				u.append_id(p_settings.vsm_dynamic_mask);
+				uniforms.push_back(u);
+			}
 			fog->bound_vsm_pool_tex = p_settings.vsm_pool_tex;
 			fog->bound_vsm_page_table = p_settings.vsm_page_table;
 			fog->bound_vsm_map_data = p_settings.vsm_map_data;
 			fog->bound_vsm_coarse_miss = p_settings.vsm_coarse_miss;
+			fog->bound_vsm_dynamic_mask = p_settings.vsm_dynamic_mask;
 			fog->bound_shadow_atlas_depth = p_settings.shadow_atlas_depth;
 			fog->bound_directional_shadow_depth = p_settings.directional_shadow_depth;
 			fog->bound_light_function_atlas = lf_atlas;

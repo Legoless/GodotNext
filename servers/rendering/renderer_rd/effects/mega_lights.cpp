@@ -2958,7 +2958,7 @@ void MegaLights::_dispatch_visibility_chain(const FrameInputs &p_inputs, const R
 			vsm->get_table_capacity() > 0u && vsm->get_map_buffers_capacity() == vsm->get_table_capacity() &&
 			vsm->get_pool_texture().is_valid() && vsm->get_page_table_buffer().is_valid() &&
 			vsm->get_map_data_buffer().is_valid() && vsm->get_map_state_buffer().is_valid() &&
-			vsm->get_coarse_miss_buffer().is_valid() && _ensure_trace_vsm_shader();
+			vsm->get_coarse_miss_buffer().is_valid() && vsm->get_dynamic_mask_buffer().is_valid() && _ensure_trace_vsm_shader();
 
 	NextGIFarField *far_field = (hwrt_ready && want_far_field && rt_scene != nullptr) ? rt_scene->get_far_field() : nullptr;
 	const bool use_far_field = far_field != nullptr && far_field->is_trace_ready() && far_field->get_tlas().is_valid();
@@ -3237,6 +3237,7 @@ void MegaLights::_dispatch_visibility_chain(const FrameInputs &p_inputs, const R
 		vu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, p_view->get_vis_vsm_params_buffer()));
 		vu.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 18, vsm_bn));
 		vu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, vsm->get_coarse_miss_buffer()));
+		vu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, vsm->get_dynamic_mask_buffer()));
 		const RID vset = usc->get_cache_vec(shader_rid, 0, vu);
 		if (vset.is_valid()) {
 			RD::ComputeListID cl = rd->compute_list_begin();
@@ -4969,7 +4970,8 @@ MegaLights::FroxelResult MegaLights::render_froxel(const FroxelInputs &p_inputs,
 	const bool vsm_ready = p_inputs.vsm_sample_view && vsm != nullptr && vsm->is_active() &&
 			vsm->get_table_capacity() > 0u && vsm->get_map_buffers_capacity() == vsm->get_table_capacity() &&
 			vsm->get_pool_texture().is_valid() && vsm->get_page_table_buffer().is_valid() &&
-			vsm->get_map_data_buffer().is_valid() && vsm->get_coarse_miss_buffer().is_valid();
+			vsm->get_map_data_buffer().is_valid() && vsm->get_coarse_miss_buffer().is_valid() &&
+			vsm->get_dynamic_mask_buffer().is_valid();
 
 	const bool use_lf = p_inputs.light_function_atlas != nullptr && p_inputs.light_function_atlas->has_baked_atlas() && p_inputs.light_function_atlas->get_view_entry_count() > 0u;
 	const bool use_packed_grid = (rd_data->packed_light_grid_flags & 1u) != 0u && rd_data->packed_light_grid_headers_buffer.is_valid() && rd_data->packed_light_grid_index_buffer.is_valid();
@@ -5075,6 +5077,7 @@ MegaLights::FroxelResult MegaLights::render_froxel(const FroxelInputs &p_inputs,
 	const RID vsm_pt = vsm_ready ? vsm->get_page_table_buffer() : (p_inputs.vsm_default_buffer.is_valid() ? p_inputs.vsm_default_buffer : gpu->dummy_storage_buffer);
 	const RID vsm_maps_buf = vsm_ready ? vsm->get_map_data_buffer() : (p_inputs.vsm_default_buffer.is_valid() ? p_inputs.vsm_default_buffer : gpu->dummy_storage_buffer);
 	const RID vsm_miss = vsm_ready ? vsm->get_coarse_miss_buffer() : (p_inputs.vsm_default_miss_buffer.is_valid() ? p_inputs.vsm_default_miss_buffer : gpu->dummy_storage_buffer);
+	const RID vsm_dyn_mask = vsm_ready ? vsm->get_dynamic_mask_buffer() : (p_inputs.vsm_default_buffer.is_valid() ? p_inputs.vsm_default_buffer : gpu->dummy_storage_buffer);
 
 	// Select ping-pong input/output 3D targets (zero write aliasing via dummy_3d_storage_tex when unused).
 	const RID fog_prev = fog_active ? view->get_froxel_fog_texture() : default_black_3d;
@@ -5130,6 +5133,8 @@ MegaLights::FroxelResult MegaLights::render_froxel(const FroxelInputs &p_inputs,
 	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 25, sh_r_out));
 	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 26, sh_g_out));
 	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 27, sh_b_out));
+	// GodotNext: vsm_dynamic_layer_skip (#319). Per-physical-page dynamic-layer bitmask (after 28..35 RT/alpha bindings).
+	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 36, vsm_dyn_mask));
 
 	NextGIRTScene *rt_scene = p_inputs.next_gi != nullptr ? p_inputs.next_gi->get_rt_scene() : nullptr;
 	const bool hwrt_ready = rt_scene != nullptr && rt_scene->is_tlas_traceable() && rt_scene->get_tlas().is_valid() &&

@@ -126,6 +126,13 @@ public:
 	static constexpr uint64_t pool_bytes(uint32_t p_page_count) { return uint64_t(p_page_count) * POOL_PAGE_BYTES; }
 	// The page grid of a pool: a power-of-two width, then as many rows as needed.
 	static Vector2i pool_page_grid(uint32_t p_page_count);
+	// GodotNext: vsm_dynamic_layer_skip (#319). Word 0 holds the pool page-grid width (0 disables skip);
+	// words 1.. hold one bit per physical page, set when dynamic geometry is emitted to layer 1.
+	static constexpr uint32_t dynamic_mask_words(uint32_t p_pool_pages) {
+		return 1u + ((p_pool_pages > 0u ? p_pool_pages : 1u) + 31u) / 32u;
+	}
+	// CPU model of vsm_pool_depth() in vsm_coarse_inc.glsl with the per-page dynamic-layer bitmask.
+	static float pool_depth_with_dynamic_mask(uint32_t p_static_depth, uint32_t p_dynamic_depth, uint32_t p_texel_x, uint32_t p_texel_y, const uint32_t *p_dynamic_mask, uint32_t p_mask_words, bool *r_read_dynamic = nullptr);
 	static const char *pool_quality_name(PoolQuality p_quality);
 
 	// Virtual maps per light.

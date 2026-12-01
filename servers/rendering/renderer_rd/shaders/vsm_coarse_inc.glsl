@@ -8,11 +8,22 @@
 //
 // Include after vsm_mark_inc.glsl, vsm_page_table_inc.glsl and vsm_raster_inc.glsl. The including shader
 // declares vsm_page_table, vsm_maps (VSMMapData data[]), vsm_pool_tex (utexture2DArray), vsm_coarse_miss
-// (uint data[]), and defines VSM_COARSE_NEAREST_SAMPLER to a NEAREST clamp sampler.
+// (uint data[]), vsm_dynamic_mask (uint grid_width; uint words[]), and defines VSM_COARSE_NEAREST_SAMPLER
+// to a NEAREST clamp sampler.
 
 // The nearest depth of a pool texel: the larger packed value of the static and dynamic layers.
+// GodotNext: vsm_dynamic_layer_skip (#319). Static-only physical pages have bit 0 in vsm_dynamic_mask
+// and skip the layer-1 texelFetch (layer 1 is guaranteed 0u after MODE_CLEAR with no dynamic writes).
 float vsm_pool_depth(uvec2 p_texel) {
 	uint static_depth = texelFetch(usampler2DArray(vsm_pool_tex, VSM_COARSE_NEAREST_SAMPLER), ivec3(ivec2(p_texel), 0), 0).r;
+	uint grid_width = vsm_dynamic_mask.grid_width;
+	if (grid_width != 0u) {
+		uvec2 page = p_texel >> VSM_PAGE_SIZE_SHIFT;
+		uint p = page.y * grid_width + page.x;
+		if ((vsm_dynamic_mask.words[p >> 5u] & (1u << (p & 31u))) == 0u) {
+			return vsm_depth_unpack(static_depth);
+		}
+	}
 	uint dynamic_depth = texelFetch(usampler2DArray(vsm_pool_tex, VSM_COARSE_NEAREST_SAMPLER), ivec3(ivec2(p_texel), 1), 0).r;
 	return vsm_depth_unpack(max(static_depth, dynamic_depth));
 }

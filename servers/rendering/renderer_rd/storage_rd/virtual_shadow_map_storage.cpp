@@ -1622,6 +1622,17 @@ void VirtualShadowMapStorage::clear_view_coarse_miss_counters() {
 	}
 }
 
+void VirtualShadowMapStorage::_reset_dynamic_mask_buffer(uint32_t p_page_count) {
+	RenderingDevice *rd = RD::get_singleton();
+	if (rd == nullptr || dynamic_mask_buffer.is_null()) {
+		return;
+	}
+	const uint32_t words = dynamic_mask_words(p_page_count);
+	const uint32_t grid_width = p_page_count > 0u ? uint32_t(pool_page_grid(p_page_count).x) : 0u;
+	rd->buffer_clear(dynamic_mask_buffer, 0, words * uint32_t(sizeof(uint32_t)));
+	rd->buffer_update(dynamic_mask_buffer, 0, uint32_t(sizeof(uint32_t)), &grid_width);
+}
+
 void VirtualShadowMapStorage::_ensure_page_buffers() {
 	RenderingDevice *rd = RD::get_singleton();
 	ensure_coarse_miss_buffer();
@@ -1649,7 +1660,7 @@ void VirtualShadowMapStorage::_ensure_page_buffers() {
 		rd->set_resource_name(invalidation_map_buffer, "VSM Invalidation Maps");
 	}
 	if (page_buffers_pages != page_count) {
-		for (RID *buffer : { &pages_buffer, &free_list_buffer, &dirty_buffer, &dirty_index_buffer, &request_buffer, &page_coverage_buffer }) {
+		for (RID *buffer : { &pages_buffer, &free_list_buffer, &dirty_buffer, &dirty_index_buffer, &dynamic_mask_buffer, &request_buffer, &page_coverage_buffer }) {
 			if (buffer->is_valid()) {
 				rd->free_rid(*buffer);
 			}
@@ -1667,6 +1678,9 @@ void VirtualShadowMapStorage::_ensure_page_buffers() {
 		dirty_index_buffer = rd->storage_buffer_create(MAX(page_count, 1u) * uint32_t(sizeof(uint32_t)));
 		rd->set_resource_name(dirty_index_buffer, "VSM Dirty Page Index");
 		rd->buffer_clear(dirty_index_buffer, 0, MAX(page_count, 1u) * uint32_t(sizeof(uint32_t)));
+		dynamic_mask_buffer = rd->storage_buffer_create(dynamic_mask_words(page_count) * uint32_t(sizeof(uint32_t)));
+		rd->set_resource_name(dynamic_mask_buffer, "VSM Dynamic Page Mask");
+		_reset_dynamic_mask_buffer(page_count);
 		request_buffer = rd->storage_buffer_create(request_buffer_capacity * uint32_t(sizeof(uint32_t)));
 		rd->set_resource_name(request_buffer, "VSM Requests");
 		page_coverage_buffer = rd->storage_buffer_create(MAX(page_count, 1u) * uint32_t(sizeof(uint32_t)));
@@ -1681,7 +1695,7 @@ void VirtualShadowMapStorage::_free_marking_resources() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *buffer : { &pages_buffer, &free_list_buffer, &dirty_buffer, &dirty_index_buffer, &request_buffer, &page_coverage_buffer, &state_buffer, &view_buffer, &indirect_buffer, &box_buffer, &coarse_miss_buffer, &invalidation_box_buffer, &invalidation_map_buffer, &capture_depth_buffer }) {
+	for (RID *buffer : { &pages_buffer, &free_list_buffer, &dirty_buffer, &dirty_index_buffer, &dynamic_mask_buffer, &request_buffer, &page_coverage_buffer, &state_buffer, &view_buffer, &indirect_buffer, &box_buffer, &coarse_miss_buffer, &invalidation_box_buffer, &invalidation_map_buffer, &capture_depth_buffer }) {
 		if (buffer->is_valid()) {
 			rd->free_rid(*buffer);
 		}
@@ -1802,6 +1816,7 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 		// A new pool holds none of the old pages: every entry and every page record starts over.
 		rd->buffer_clear(table_buffer, 0, uint32_t(table_buffer_bytes));
 		rd->buffer_clear(pages_buffer, 0, page_count * 4 * uint32_t(sizeof(uint32_t)));
+		_reset_dynamic_mask_buffer(page_count);
 		processed_pool_reallocations = get_pool_reallocation_count();
 	}
 	_upload_map_data();
@@ -2116,6 +2131,7 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 	allocate_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, page_coverage_buffer));
 	allocate_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, dirty_mask_buffer));
 	allocate_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, dirty_index_buffer));
+	allocate_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, dynamic_mask_buffer));
 	AllocatePushConstant push;
 	push.frame = view_frame;
 	push.cache_frames = active_cache_frames;

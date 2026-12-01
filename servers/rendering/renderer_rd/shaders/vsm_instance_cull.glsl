@@ -195,6 +195,13 @@ layout(set = 0, binding = 17, std430) restrict readonly buffer VSMDirtyIndex {
 }
 vsm_dirty_index;
 
+// GodotNext: vsm_dynamic_layer_skip (#319). Per-physical-page bitmask set when layer-1 pairs are emitted.
+layout(set = 0, binding = 18, std430) restrict buffer VSMDynamicMask {
+	uint grid_width;
+	uint words[];
+}
+vsm_dynamic_mask;
+
 #if defined(MODE_COUNT_INSTANCES) || defined(MODE_WRITE_INSTANCES)
 layout(set = 1, binding = 0, std430) restrict readonly buffer SubTransforms {
 	vec4 data[];
@@ -222,6 +229,20 @@ void vsm_write_pair(uint group_index, uint group_base, uint group_cap, uint elem
 	if (local_slot < group_cap) {
 		uint pair = group_base + local_slot;
 		pairs.data[pair] = uvec4(element_index, sub_index, d | (is_dynamic << 31u), caster_id);
+		if (is_dynamic != 0u) {
+			uvec2 phys = vsm_entry_page(rec.z);
+			uint p = phys.y * params.grid_width + phys.x;
+			if (p < params.pool_pages) {
+				uint bit = 1u << (p & 31u);
+				if ((vsm_dynamic_mask.words[p >> 5u] & bit) == 0u) {
+					uint prev_mask = atomicOr(vsm_dynamic_mask.words[p >> 5u], bit);
+					// Keep the atomic result live for D3D12 GBV (#277) without tripping VSM_CULL_STATE_SINK when all 32 pages in a word are dynamic (0xFFFFFFFFu).
+					if (prev_mask == 0xFFFFFFFFu && params.pool_pages == 0xFFFFFFFFu) {
+						cull_state.data[VSM_CULL_STATE_SINK] = prev_mask;
+					}
+				}
+			}
+		}
 		if ((params.flags & VSM_CULL_FLAG_CAPTURE) != 0u) {
 			pair_boxes.data[pair * 2u + 0u] = vec4(box_min, 0.0);
 			pair_boxes.data[pair * 2u + 1u] = vec4(box_max, 0.0);

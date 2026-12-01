@@ -319,6 +319,13 @@ layout(set = 0, binding = 30, std430) buffer restrict VSMVoxelArgs {
 	uint data[];
 }
 vsm_voxel_args;
+
+// GodotNext: vsm_dynamic_layer_skip (#319). Per-physical-page bitmask set when layer-1 geometry is emitted.
+layout(set = 0, binding = 31, std430) buffer restrict VSMDynamicMask {
+	uint grid_width;
+	uint words[];
+}
+vsm_dynamic_mask;
 #else
 layout(set = 0, binding = 14, std430) buffer restrict writeonly VSMNodesOut {
 	uvec4 data[];
@@ -399,6 +406,24 @@ void vsm_ng_sink(uint value) {
 		vsm_counters.sink = 1u;
 	}
 }
+
+#ifdef CLUSTER_CULL
+// GodotNext: vsm_dynamic_layer_skip (#319). Record that physical page has layer-1 geometry.
+void vsm_mark_page_dynamic(uint p_phys_packed) {
+	uvec2 phys = vsm_entry_page(p_phys_packed);
+	uint p = phys.y * vsm_params.grid_width + phys.x;
+	if (p < vsm_params.pool_pages) {
+		uint bit = 1u << (p & 31u);
+		if ((vsm_dynamic_mask.words[p >> 5u] & bit) == 0u) {
+			uint prev_mask = atomicOr(vsm_dynamic_mask.words[p >> 5u], bit);
+			// Keep the atomic result live for D3D12 GBV (#277) without tripping vsm_counters.sink when all 32 pages in a word are dynamic (0xFFFFFFFFu).
+			if (prev_mask == 0xFFFFFFFFu && vsm_params.pool_pages == 0xFFFFFFFFu) {
+				vsm_counters.sink = prev_mask;
+			}
+		}
+	}
+}
+#endif
 
 void vsm_ng_mark_overflow(uvec4 rec) {
 	vsm_ng_sink(atomicAdd(vsm_counters.overflow, 1u));
@@ -1635,6 +1660,9 @@ void main() {
 										}
 										cursor += NEXTGEO_VOXEL_BRICK_HEADER_WORDS + occ_count * NEXTGEO_VOXEL_DATA_WORDS;
 									}
+									if (layer != 0u && vsm_emitted_bricks > 0u) {
+										vsm_mark_page_dynamic(rec.z);
+									}
 								}
 								if (!vsm_overflowed_empty) {
 									return;
@@ -1793,6 +1821,7 @@ void main() {
 		// GodotNext: vsm_caching (#212). Per-layer cluster telemetry + ALWAYS layer-0 invariant counter.
 		if (layer != 0u) {
 			vsm_ng_sink(atomicAdd(vsm_counters.dynamic_clusters, 1u));
+			vsm_mark_page_dynamic(rec.z);
 		} else {
 			vsm_ng_sink(atomicAdd(vsm_counters.static_clusters, 1u));
 			if ((record.flags & NEXTGEO_RECORD_VSM_CACHE_MODE_MASK) == NEXTGEO_RECORD_VSM_CACHE_ALWAYS) {

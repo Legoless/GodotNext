@@ -124,6 +124,12 @@ indirect;
 
 #ifdef MODE_CLEAR
 layout(r32ui, set = 0, binding = 9) uniform restrict writeonly uimage2DArray pool;
+// GodotNext: vsm_dynamic_layer_skip (#319). Per-physical-page bitmask cleared when layer 1 is cleared.
+layout(set = 0, binding = 13, std430) restrict buffer VSMDynamicMask {
+	uint grid_width;
+	uint words[];
+}
+dynamic_mask;
 #endif
 
 #ifdef MODE_EMIT
@@ -653,9 +659,20 @@ void main() {
 		return;
 	}
 	uvec4 page = dirty.data[record];
-	ivec2 base = ivec2(vsm_entry_page(page.z) * VSM_PAGE_SIZE);
+	uvec2 phys = vsm_entry_page(page.z);
+	ivec2 base = ivec2(phys * VSM_PAGE_SIZE);
 	bool static_layer = (page.w & VSM_ENTRY_DIRTY_STATIC) != 0u;
 	bool dynamic_layer = (page.w & VSM_ENTRY_DIRTY_DYNAMIC) != 0u;
+	if (dynamic_layer && gl_LocalInvocationID.x == 0u) {
+		uint p = phys.y * params.grid_width + phys.x;
+		if (p < params.pool_pages) {
+			uint prev_mask = atomicAnd(dynamic_mask.words[p >> 5u], ~(1u << (p & 31u)));
+			// Keep the atomic result live for D3D12 GBV (#277) without tripping VSM_STATE_SINK when a full 32-page word is 0xFFFFFFFFu.
+			if (prev_mask == 0xFFFFFFFFu && params.pool_pages == 0xFFFFFFFFu) {
+				state.data[VSM_STATE_SINK] = prev_mask;
+			}
+		}
+	}
 	for (uint y = 0u; y < VSM_PAGE_SIZE; y++) {
 		for (uint x = gl_LocalInvocationID.x; x < VSM_PAGE_SIZE; x += 64u) {
 			ivec2 texel = base + ivec2(x, y);

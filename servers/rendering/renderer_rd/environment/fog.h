@@ -359,6 +359,7 @@ public:
 		RID bound_vsm_page_table;
 		RID bound_vsm_map_data;
 		RID bound_vsm_coarse_miss;
+		RID bound_vsm_dynamic_mask;
 		RID bound_shadow_atlas_depth;
 		RID bound_directional_shadow_depth;
 		// GodotNext: light_function_atlas (#138). Last bound atlas/buffer RIDs for density uniform-set invalidation.
@@ -422,6 +423,7 @@ public:
 		RID vsm_page_table;
 		RID vsm_map_data;
 		RID vsm_coarse_miss;
+		RID vsm_dynamic_mask;
 		uint32_t vsm_table_maps = 0;
 
 		// GodotNext: light_function_atlas (#138, plan §21.3 contract M8).

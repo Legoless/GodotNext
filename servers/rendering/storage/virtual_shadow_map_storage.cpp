@@ -4001,6 +4001,28 @@ RendererVirtualShadowMapStorage::TranslucentQuality RendererVirtualShadowMapStor
 	return clamp_translucent_quality(int64_t(settings->get_setting_with_override(name)));
 }
 
+float RendererVirtualShadowMapStorage::pool_depth_with_dynamic_mask(uint32_t p_static_depth, uint32_t p_dynamic_depth, uint32_t p_texel_x, uint32_t p_texel_y, const uint32_t *p_dynamic_mask, uint32_t p_mask_words, bool *r_read_dynamic) {
+	if (p_dynamic_mask != nullptr && p_mask_words > 1u) {
+		const uint32_t grid_width = p_dynamic_mask[0];
+		if (grid_width != 0u) {
+			const uint32_t page_x = p_texel_x >> PAGE_SIZE_SHIFT;
+			const uint32_t page_y = p_texel_y >> PAGE_SIZE_SHIFT;
+			const uint32_t page = page_y * grid_width + page_x;
+			const uint32_t word_index = 1u + (page >> 5u);
+			if (word_index < p_mask_words && (p_dynamic_mask[word_index] & (1u << (page & 31u))) == 0u) {
+				if (r_read_dynamic != nullptr) {
+					*r_read_dynamic = false;
+				}
+				return depth_unpack(p_static_depth);
+			}
+		}
+	}
+	if (r_read_dynamic != nullptr) {
+		*r_read_dynamic = true;
+	}
+	return depth_unpack(MAX(p_static_depth, p_dynamic_depth));
+}
+
 float RendererVirtualShadowMapStorage::fog_shadow_coarse_directional(const ProjectionInput &p_in, uint32_t p_map_base, uint32_t p_light_flags, const Vector3 &p_world, float p_view_depth, float p_inv_fog_fade, uint32_t *r_missing_coarse_pages) {
 	const uint32_t count = (p_light_flags >> LIGHT_FLAGS_COUNT_SHIFT) & LIGHT_FLAGS_COUNT_MASK;
 	const uint32_t first = light_map(p_map_base, p_light_flags, 0);

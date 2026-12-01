@@ -148,6 +148,7 @@ struct NextGeoVSMInputs {
 	RID dirty_buffer;
 	RID dirty_mask_buffer; // GodotNext: vsm_footprint_culling (#317).
 	RID dirty_index_buffer; // GodotNext: vsm_footprint_culling (#317).
+	RID dynamic_mask_buffer; // GodotNext: vsm_dynamic_layer_skip (#319).
 	RID alloc_state_buffer;
 	RID indirect_buffer;
 	uint32_t table_maps = 0;

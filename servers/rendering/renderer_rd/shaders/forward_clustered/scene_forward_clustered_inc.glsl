@@ -757,6 +757,12 @@ layout(set = 1, binding = 73) uniform texture3D megalights_translucency_g;
 layout(set = 1, binding = 74) uniform texture3D megalights_translucency_b;
 layout(set = 1, binding = 75) uniform texture2D megalights_front_layer_diffuse;
 layout(set = 1, binding = 76) uniform texture2D megalights_front_layer_specular;
+// GodotNext: vsm_dynamic_layer_skip (#319). Per-physical-page bitmask of populated layer-1 pages.
+layout(set = 1, binding = 77, std430) buffer restrict readonly VSMDynamicMask {
+	uint grid_width;
+	uint words[];
+}
+vsm_dynamic_mask;
 
 #define FORWARD_CLUSTERED_LIGHT_GRID
 

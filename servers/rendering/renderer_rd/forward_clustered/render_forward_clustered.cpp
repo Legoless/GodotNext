@@ -2118,11 +2118,13 @@ void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_
 		const bool vsm_ready = vsm_sample_view && vsm != nullptr && vsm->is_active() &&
 				vsm->get_table_capacity() > 0 && vsm->get_map_buffers_capacity() == vsm->get_table_capacity() &&
 				vsm->get_pool_texture().is_valid() && vsm->get_page_table_buffer().is_valid() &&
-				vsm->get_map_data_buffer().is_valid() && vsm->get_coarse_miss_buffer().is_valid();
+				vsm->get_map_data_buffer().is_valid() && vsm->get_coarse_miss_buffer().is_valid() &&
+				vsm->get_dynamic_mask_buffer().is_valid();
 		settings.vsm_pool_tex = vsm_ready ? vsm->get_pool_texture() : vsm_projection_default_pool;
 		settings.vsm_page_table = vsm_ready ? vsm->get_page_table_buffer() : vsm_projection_default_buffer;
 		settings.vsm_map_data = vsm_ready ? vsm->get_map_data_buffer() : vsm_projection_default_buffer;
 		settings.vsm_coarse_miss = vsm_ready ? vsm->get_coarse_miss_buffer() : vsm_projection_default_miss_buffer;
+		settings.vsm_dynamic_mask = vsm_ready ? vsm->get_dynamic_mask_buffer() : vsm_projection_default_buffer;
 		settings.vsm_table_maps = vsm_ready ? vsm->get_table_capacity() : 0u;
 		// GodotNext: light_source_parity (#140). IES profile atlas for volumetric fog light evaluation.
 		settings.ies_profile_atlas = RendererRD::LightStorage::get_singleton()->get_ies_atlas_texture();
@@ -3168,7 +3170,7 @@ static bool _vsm_projection_buffers_ready(const RendererRD::VirtualShadowMapStor
 	return table_maps > 0 && p_vsm->get_map_buffers_capacity() == table_maps &&
 			p_vsm->get_pool_texture().is_valid() && p_vsm->get_page_table_buffer().is_valid() &&
 			p_vsm->get_map_data_buffer().is_valid() && p_vsm->get_map_state_buffer().is_valid() &&
-			p_vsm->get_coarse_miss_buffer().is_valid();
+			p_vsm->get_coarse_miss_buffer().is_valid() && p_vsm->get_dynamic_mask_buffer().is_valid();
 }
 
 bool RenderForwardClustered::vsm_raster_check_armed() const {
@@ -4384,10 +4386,11 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 	const RID dirty_buf = vsm->get_dirty_buffer();
 	const RID dirty_mask_buf = vsm->get_dirty_mask_buffer();
 	const RID dirty_index_buf = vsm->get_dirty_index_buffer();
+	const RID dynamic_mask_buf = vsm->get_dynamic_mask_buffer();
 	const RID alloc_state_buf = vsm->get_state_buffer();
 	const uint32_t table_maps = vsm->get_map_buffers_capacity();
 	const uint32_t pool_pages = vsm->get_page_buffers_capacity();
-	if (pool_tex.is_null() || map_data_buf.is_null() || map_state_buf.is_null() || dirty_buf.is_null() || dirty_mask_buf.is_null() || dirty_index_buf.is_null() || alloc_state_buf.is_null() || vsm->get_page_table_buffer().is_null() || table_maps == 0 || pool_pages == 0) {
+	if (pool_tex.is_null() || map_data_buf.is_null() || map_state_buf.is_null() || dirty_buf.is_null() || dirty_mask_buf.is_null() || dirty_index_buf.is_null() || dynamic_mask_buf.is_null() || alloc_state_buf.is_null() || vsm->get_page_table_buffer().is_null() || table_maps == 0 || pool_pages == 0) {
 		return;
 	}
 	if (!_ensure_vsm_cull_shader()) {
@@ -5578,6 +5581,8 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 		// GodotNext: vsm_footprint_culling (#317). Per-map dirty mask and physical-page -> dirty-index table.
 		cull_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, dirty_mask_buf));
 		cull_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, dirty_index_buf));
+		// GodotNext: vsm_dynamic_layer_skip (#319). Per-physical-page dynamic-layer bitmask.
+		cull_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, dynamic_mask_buf));
 
 		VSMCullPushConstant push;
 		push.table_maps = table_maps;
@@ -5874,6 +5879,7 @@ void RenderForwardClustered::_vsm_raster_nanite(RenderDataRD *p_render_data) {
 	if (table_maps == 0u || pool_pages == 0u || vsm->get_pool_texture().is_null() || vsm->get_page_table_buffer().is_null() ||
 			vsm->get_map_data_buffer().is_null() || vsm->get_map_state_buffer().is_null() || vsm->get_dirty_buffer().is_null() ||
 			vsm->get_dirty_mask_buffer().is_null() || vsm->get_dirty_index_buffer().is_null() ||
+			vsm->get_dynamic_mask_buffer().is_null() ||
 			vsm->get_state_buffer().is_null() || vsm->get_indirect_buffer().is_null()) {
 		sync_hiz_without_nanite();
 		return;
@@ -5894,6 +5900,7 @@ void RenderForwardClustered::_vsm_raster_nanite(RenderDataRD *p_render_data) {
 	inputs.dirty_buffer = vsm->get_dirty_buffer();
 	inputs.dirty_mask_buffer = vsm->get_dirty_mask_buffer();
 	inputs.dirty_index_buffer = vsm->get_dirty_index_buffer();
+	inputs.dynamic_mask_buffer = vsm->get_dynamic_mask_buffer();
 	inputs.alloc_state_buffer = vsm->get_state_buffer();
 	inputs.indirect_buffer = vsm->get_indirect_buffer();
 	inputs.table_maps = table_maps;
@@ -10846,6 +10853,12 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 74, bind_ml_d17 ? ml_bind_d17_b : default_ml_black_3d));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 75, bind_ml_fl ? ml_bind_front_layer_diffuse : default_ml_black));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 76, bind_ml_fl ? ml_bind_front_layer_specular : default_ml_black));
+	}
+	{
+		// GodotNext: vsm_dynamic_layer_skip (#319). Per-physical-page dynamic-layer bitmask (zeroed default when VSM is off).
+		RendererRD::VirtualShadowMapStorage *vsm = RendererRD::VirtualShadowMapStorage::get_singleton();
+		const bool vsm_ready = _vsm_projection_buffers_ready(vsm);
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 77, vsm_ready ? vsm->get_dynamic_mask_buffer() : vsm_projection_default_buffer));
 	}
 
 	// GodotNext: nextgeo_shading_bins (#158)

@@ -138,6 +138,12 @@ layout(set = 0, binding = 19, std430) restrict readonly buffer VSMCoarseMiss {
 	uint data[];
 }
 vsm_coarse_miss;
+// GodotNext: vsm_dynamic_layer_skip (#319). Per-physical-page bitmask of populated layer-1 pages (after 28..35 RT/alpha bindings).
+layout(set = 0, binding = 36, std430) restrict readonly buffer VSMDynamicMask {
+	uint grid_width;
+	uint words[];
+}
+vsm_dynamic_mask;
 
 #define VSM_NO_COARSE_MISS_ATOMICS
 #define VSM_COARSE_NEAREST_SAMPLER ml_sampler_nearest_clamp

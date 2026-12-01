@@ -190,6 +190,7 @@ class VirtualShadowMapStorage : public RendererVirtualShadowMapStorage {
 	RID free_list_buffer;
 	RID dirty_buffer;
 	RID dirty_index_buffer; // GodotNext: vsm_footprint_culling (#317). Physical page -> dirty-list index (pool_pages uints).
+	RID dynamic_mask_buffer; // GodotNext: vsm_dynamic_layer_skip (#319). Word 0 = grid_width; words 1.. = 1 bit per physical page with layer-1 geometry.
 	RID request_buffer;
 	RID page_coverage_buffer; // GodotNext: vsm_caching (#212). Screen pixels per physical page.
 	uint32_t page_buffers_pages = 0;
@@ -287,6 +288,7 @@ class VirtualShadowMapStorage : public RendererVirtualShadowMapStorage {
 	bool _ensure_marking_shaders();
 	void _resize_map_buffers(uint32_t p_maps);
 	void _ensure_page_buffers();
+	void _reset_dynamic_mask_buffer(uint32_t p_page_count);
 	void _set_map_data(uint32_t p_map, const MapData &p_data);
 	// GodotNext: vsm_caching (#212).
 	void _set_map_cull_mask(uint32_t p_map, uint32_t p_mask);
@@ -503,6 +505,8 @@ public:
 	// GodotNext: vsm_footprint_culling (#317). Per-map dirty-page bitmask and physical-page -> dirty-list index table.
 	RID get_dirty_mask_buffer() const { return dirty_mask_buffer; }
 	RID get_dirty_index_buffer() const { return dirty_index_buffer; }
+	// GodotNext: vsm_dynamic_layer_skip (#319). Per-physical-page bitmask of populated layer-1 pages.
+	RID get_dynamic_mask_buffer() const { return dynamic_mask_buffer; }
 	RID get_state_buffer() const { return state_buffer; }
 	// GodotNext: vsm_nanite (#217). Indirect dispatch args written by MODE_MAPS (VSM_INDIRECT_ALL).
 	RID get_indirect_buffer() const { return indirect_buffer; }
