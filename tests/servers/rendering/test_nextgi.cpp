@@ -5912,4 +5912,46 @@ TEST_CASE("[NextGI][Timing] Detail ray counters are gated behind NEXTGI_DETAIL_C
 	CHECK(mark_detail.contains("#define NEXTGI_DETAIL_COUNTERS"));
 	CHECK(mark_detail.contains("hl_counters.data.wrc_vis_rays"));
 }
+
+TEST_CASE("[NextGI] Probe mean reduction texture contract, variant defines, and shader sources (#313)") {
+	CHECK_EQ(RendererRD::nextgi_probe_mean_size(0u, 0u), Size2i(1, 1));
+	CHECK_EQ(RendererRD::nextgi_probe_mean_size(1u, 1u), Size2i(1, 1));
+	CHECK_EQ(RendererRD::nextgi_probe_mean_size(16u, 16u), Size2i(1, 1));
+	CHECK_EQ(RendererRD::nextgi_probe_mean_size(17u, 33u), Size2i(2, 3));
+	CHECK_EQ(RendererRD::nextgi_probe_mean_size(1920u, 1080u), Size2i(120, 68));
+	CHECK_EQ(RendererRD::nextgi_probe_mean_size(3840u, 2160u), Size2i(240, 135));
+	CHECK_EQ(RendererRD::nextgi_probe_mean_format(), RenderingDevice::DATA_FORMAT_R32G32B32A32_SFLOAT);
+
+	const Vector<String> defines = RendererRD::NextGIGather::get_shader_variant_defines();
+	REQUIRE_EQ(defines.size(), 13);
+	CHECK_EQ(defines[1], String("#define MODE_INTEGRATE\n"));
+	CHECK_EQ(defines[12], String("#define MODE_PROBE_MEAN\n"));
+
+	const String hw_mean = RendererRD::NextGIGather::build_shader_source(12);
+	const String sw_mean = RendererRD::NextGIGather::build_swrt_shader_source(12);
+	const String hw_detail_mean = RendererRD::NextGIGather::build_detail_shader_source(12);
+	for (const String &src : { hw_mean, sw_mean, hw_detail_mean }) {
+		REQUIRE_FALSE(src.is_empty());
+		CHECK(src.contains("#define MODE_PROBE_MEAN"));
+		CHECK(src.contains("layout(rgba32f, set = 0, binding = 21) uniform image2D probe_mean_image;"));
+		CHECK(src.contains("void nextgi_probe_mean_main()"));
+		CHECK(src.contains("imageStore(probe_mean_image, id, vec4(irradiance, probe_dist));"));
+	}
+
+	const String hw_int = RendererRD::NextGIGather::build_shader_source(1);
+	const String sw_int = RendererRD::NextGIGather::build_swrt_shader_source(1);
+	for (const String &src : { hw_int, sw_int }) {
+		REQUIRE_FALSE(src.is_empty());
+		CHECK(src.contains("#define MODE_INTEGRATE"));
+		CHECK(src.contains("vec4 probe = imageLoad(probe_mean_image, id);"));
+		// Per-texel averaging must stay inside nextgi_probe_mean_main(), not nextgi_integrate_main().
+		const int int_pos = src.find("void nextgi_integrate_main()");
+		REQUIRE_GE(int_pos, 0);
+		const int end_pos = src.find("void nextgi_feedback_main()", int_pos);
+		REQUIRE_GT(end_pos, int_pos);
+		const String integrate_body = src.substr(int_pos, end_pos - int_pos);
+		CHECK(integrate_body.contains("imageLoad(probe_mean_image, id)"));
+		CHECK_FALSE(integrate_body.contains("imageLoad(probe_image"));
+	}
+}
 #endif // RD_ENABLED

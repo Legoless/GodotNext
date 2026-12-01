@@ -193,7 +193,8 @@ static Mutex nextgi_gather_counter_mutex;
 static HashMap<uint64_t, NextGIGather *> nextgi_gather_counter_registry;
 static uint64_t nextgi_gather_counter_next_token = 1;
 
-static constexpr int NEXTGI_GATHER_VARIANT_COUNT = 12;
+static constexpr int NEXTGI_GATHER_VARIANT_COUNT = 13;
+static constexpr uint32_t NEXTGI_GATHER_BASE_UNIFORM_COUNT = 37;
 
 struct NextGIGather::ShaderState {
 	NextgiGatherShaderRD shader;
@@ -222,9 +223,11 @@ static Vector<String> _nextgi_gather_variant_defines() {
 	// GodotNext: nextgi_world_cache (#294). HWRT-only variants sampling the sparse World Cache instead of SRC.
 	defines.push_back("#define MODE_WORLD_CACHE\n");
 	defines.push_back("#define MODE_REFLECT\n#define MODE_WORLD_CACHE\n");
-	// Per-ray diffuse gather post-clamp (10) and HWRT per-probe anchor pre-pass (11).
+	// Per-ray diffuse gather post-clamp (10), HWRT per-probe anchor pre-pass (11),
+	// and per-probe mean reduction for integration (12, #313).
 	defines.push_back("#define MODE_CLAMP\n");
 	defines.push_back("#define MODE_ANCHOR\n");
+	defines.push_back("#define MODE_PROBE_MEAN\n");
 	return defines;
 }
 
@@ -372,7 +375,7 @@ void NextGIGather::free_resources() {
 		rd->free_rid(readback_buffer);
 		readback_buffer = RID();
 	}
-	RID resources[31] = { blue_noise_texture, specular_debug_variance, specular_debug_rejected, probe_image, probe_scratch, probe_history, history_length, debug_raw, debug_variance, debug_history, debug_rejected, reflect_counter_buffer, specular_debug, clamp_totals_buffer, specular_raw, specular_history, specular_scratch, specular_denoised, specular_history_length, front_hit_distance, reset_mask_buffer, ambient_scratch, prev_ambient, params_buffer, counter_buffer, feedback_buffer, confidence_buffer, dummy_color, dummy_storage, dummy_buffer, dummy_rw_buffer };
+	RID resources[32] = { blue_noise_texture, specular_debug_variance, specular_debug_rejected, probe_image, probe_mean_image, probe_scratch, probe_history, history_length, debug_raw, debug_variance, debug_history, debug_rejected, reflect_counter_buffer, specular_debug, clamp_totals_buffer, specular_raw, specular_history, specular_scratch, specular_denoised, specular_history_length, front_hit_distance, reset_mask_buffer, ambient_scratch, prev_ambient, params_buffer, counter_buffer, feedback_buffer, confidence_buffer, dummy_color, dummy_storage, dummy_buffer, dummy_rw_buffer };
 	for (RID resource : resources) {
 		if (resource.is_valid()) {
 			rd->free_rid(resource);
@@ -385,6 +388,7 @@ void NextGIGather::free_resources() {
 		rd->free_rid(sampler_nearest);
 	}
 	probe_image = RID();
+	probe_mean_image = RID();
 	debug_raw = RID();
 	debug_variance = RID();
 	debug_history = RID();
@@ -624,15 +628,19 @@ bool NextGIGather::_ensure_targets(uint32_t p_screen_w, uint32_t p_screen_h) {
 		ambient_history_valid = false;
 	}
 
-	if (probe_image.is_valid() && probe_w == probes_x && probe_h == probes_y && target_stride == ray_stride) {
+	if (probe_image.is_valid() && probe_mean_image.is_valid() && probe_w == probes_x && probe_h == probes_y && target_stride == ray_stride) {
 		if (!confidence_buffer.is_valid()) {
 			confidence_buffer = rd->storage_buffer_create(sizeof(float) * MAX(probes_x * probes_y, 1u));
 		}
-		return probe_image.is_valid() && confidence_buffer.is_valid();
+		return probe_image.is_valid() && probe_mean_image.is_valid() && confidence_buffer.is_valid();
 	}
 	_free_uniform_set();
 	if (probe_image.is_valid()) {
 		rd->free_rid(probe_image);
+	}
+	if (probe_mean_image.is_valid()) {
+		rd->free_rid(probe_mean_image);
+		probe_mean_image = RID();
 	}
 	if (probe_scratch.is_valid()) {
 		rd->free_rid(probe_scratch);
@@ -686,6 +694,17 @@ bool NextGIGather::_ensure_targets(uint32_t p_screen_w, uint32_t p_screen_h) {
 	probe_history = rd->texture_create(tf, RD::TextureView());
 	ERR_FAIL_COND_V(probe_history.is_null(), false);
 	rd->texture_clear(probe_history, Color(0, 0, 0, 0), 0, 1, 0, 1);
+
+	// GodotNext: nextgi_probe_mean (#313). One RGBA32F texel per probe: rgb = float32 mean irradiance, a = probe distance.
+	const Size2i mean_size = nextgi_probe_mean_size(p_screen_w, p_screen_h);
+	RD::TextureFormat tf_mean;
+	tf_mean.width = uint32_t(mean_size.width);
+	tf_mean.height = uint32_t(mean_size.height);
+	tf_mean.format = nextgi_probe_mean_format();
+	tf_mean.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+	probe_mean_image = rd->texture_create(tf_mean, RD::TextureView());
+	ERR_FAIL_COND_V(probe_mean_image.is_null(), false);
+	rd->texture_clear(probe_mean_image, Color(0, 0, 0, 0), 0, 1, 0, 1);
 
 	RD::TextureFormat tf_length;
 	tf_length.width = MAX(probes_x, 1u);
@@ -1133,7 +1152,7 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 	// GodotNext: pu_dlss_rr (#206). Capture per-rb bypass state for this frame's line-8 passes.
 	current_frame_rr_bypass = DenoiserBypass::is_bypassed(rb.ptr());
 	const bool stabilizer_active = rr_stabilizer_enabled && !current_frame_rr_bypass;
-	RD::Uniform uniforms[39] = {
+	RD::Uniform uniforms[NEXTGI_GATHER_BASE_UNIFORM_COUNT + 1] = {
 		RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, tlas),
 		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ sampler_nearest, depth })),
 		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ sampler, radiance })),
@@ -1155,6 +1174,7 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, params_buffer),
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, counter_buffer),
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, feedback_buffer),
+		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 21, probe_mean_image),
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 23, ref_materials),
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 24, ref_lights),
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 25, ref_params),
@@ -1179,8 +1199,8 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 		// view's params; detail mode builds the froxel object grid first.
 		NextGIVoxelLighting *voxel_lighting = next_gi->get_voxel_lighting();
 		const RID swrt_rid = swrt_shader->shader.version_get_shader(swrt_shader->version, 0);
-		uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, 36), swrt_rid, 0);
-		reflect_uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, 36), swrt_shader->shader.version_get_shader(swrt_shader->version, 5), 0);
+		uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, NEXTGI_GATHER_BASE_UNIFORM_COUNT), swrt_rid, 0);
+		reflect_uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, NEXTGI_GATHER_BASE_UNIFORM_COUNT), swrt_shader->shader.version_get_shader(swrt_shader->version, 5), 0);
 		swrt_tracer->prepare_view_params(p_render_data, voxel_lighting);
 		swrt_tracer->build_detail_froxels(p_render_data, voxel_lighting);
 		swrt_trace_set = swrt_tracer->create_trace_uniform_set(swrt_rid, 1, true, voxel_lighting);
@@ -1193,25 +1213,25 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 	ShaderState *active_hwrt = (want_detail && _ensure_detail_shader()) ? detail_shader : shader;
 	bound_detail = (active_hwrt == detail_shader);
 	const RID shader_rid = active_hwrt->shader.version_get_shader(active_hwrt->version, 0);
-	uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, 36), shader_rid, 0);
+	uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, NEXTGI_GATHER_BASE_UNIFORM_COUNT), shader_rid, 0);
 	// Snapshot base gather uniforms (bindings 0..38) for optional MODE_HIT_LIGHTING_GI binding (#128).
 	last_gather_uniforms.clear();
-	last_gather_uniforms.reserve(40);
-	for (uint32_t i = 0; i < 36; i++) {
+	last_gather_uniforms.reserve(NEXTGI_GATHER_BASE_UNIFORM_COUNT + 4);
+	for (uint32_t i = 0; i < NEXTGI_GATHER_BASE_UNIFORM_COUNT; i++) {
 		last_gather_uniforms.push_back(uniforms[i]);
 	}
 	// GodotNext: nextgi_reflect (#60). The reflect variant takes the same set plus the reflection image.
 	const RID reflect_shader_rid = active_hwrt->shader.version_get_shader(active_hwrt->version, 5);
-	reflect_uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, 36), reflect_shader_rid, 0);
+	reflect_uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, NEXTGI_GATHER_BASE_UNIFORM_COUNT), reflect_shader_rid, 0);
 	const RID reflect_far_shader_rid = active_hwrt->shader.version_get_shader(active_hwrt->version, 6);
-	reflect_far_uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, 39), reflect_far_shader_rid, 0);
+	reflect_far_uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, NEXTGI_GATHER_BASE_UNIFORM_COUNT + 1), reflect_far_shader_rid, 0);
 	// GodotNext: nextgi_world_cache (#294). When World Cache is active, bind variants 8 (gather) and 9 (reflect)
 	// with bindings 44..45 pointing at the sparse World Cache buffers. Zero extra sets when World Cache is off.
 	NextGIWorldCache *wc = next_gi->is_world_cache_active() ? next_gi->get_world_cache() : nullptr;
 	if (wc != nullptr && wc->is_ready()) {
 		LocalVector<RD::Uniform> wc_uniforms;
-		wc_uniforms.reserve(38);
-		for (uint32_t i = 0; i < 36; i++) {
+		wc_uniforms.reserve(NEXTGI_GATHER_BASE_UNIFORM_COUNT + 2);
+		for (uint32_t i = 0; i < NEXTGI_GATHER_BASE_UNIFORM_COUNT; i++) {
 			wc_uniforms.push_back(uniforms[i]);
 		}
 		wc_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 44, wc->get_keys_buffer()));
@@ -1420,7 +1440,7 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 	if (hl_gi_eligible) {
 		hl = hl_next_gi->ensure_hit_lighting();
 		const uint32_t gi_max_rays = probe_w * probe_h * ray_count;
-		if (hl != nullptr && hl->begin_combined(ep, gi_max_rays) && shader != nullptr && last_gather_uniforms.size() == 36) {
+		if (hl != nullptr && hl->begin_combined(ep, gi_max_rays) && shader != nullptr && last_gather_uniforms.size() == NEXTGI_GATHER_BASE_UNIFORM_COUNT) {
 			const uint32_t hit_mat_count = ep.hit_materials->get_material_count();
 			const uint32_t hit_max_rays = hl->get_combined_max_rays();
 			const uint32_t hit_rec_count = ep.hit_materials->get_record_count();
@@ -1429,7 +1449,7 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 			rd->buffer_update(params_buffer, offsetof(GatherParamsGPU, front_pad), sizeof(uint32_t), &hit_rec_count);
 
 			LocalVector<RD::Uniform> gi_hl_uniforms;
-			gi_hl_uniforms.reserve(40);
+			gi_hl_uniforms.reserve(NEXTGI_GATHER_BASE_UNIFORM_COUNT + 4);
 			for (uint32_t i = 0; i < last_gather_uniforms.size(); i++) {
 				gi_hl_uniforms.push_back(last_gather_uniforms[i]);
 			}
@@ -1553,6 +1573,19 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 	// The temporal pass replaces the gather's own history blend when it lands (#53 step 4).
 	if (p_diffuse) {
 		_denoise_probes();
+		// GodotNext: nextgi_probe_mean (#313). Reduce each probe's denoised texels to its mean
+		// once per probe right after _denoise_probes() so integration reads one RGBA32F texel
+		// per probe instead of averaging ray_stride^2 texels per pixel. Skipped when integration
+		// does not run (reflections-only, front layer, Lumen Lite).
+		if (!front_layer && !NextGI::is_lumen_lite()) {
+			stamp_detail("Probe mean");
+			const RD::ComputeListID list = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(list, _pipeline(12));
+			rd->compute_list_bind_uniform_set(list, uniform_set, 0);
+			_bind_trace_set(list);
+			rd->compute_list_dispatch(list, groups_x, groups_y, 1);
+			rd->compute_list_end();
+		}
 	}
 	// GodotNext: nextgi_reflect (#60). One specular trace per trace pixel.
 	// GodotNext: nextgi_reflect_divisor (#274). The trace size follows the preset's reflection_divisor.

@@ -630,10 +630,8 @@ TEST_CASE("[NextGI][SWRT] The software siblings trace the SDF and carry no ray q
 
 	CHECK(_spirv_declares_ray_query(_swrt_test_compile(RendererRD::NextGIGather::build_shader_source(0), "the hardware gather")));
 	CHECK(_spirv_declares_ray_query(_swrt_test_compile(RendererRD::NextGIWRC::build_update_shader_source(0), "the hardware WRC update")));
-	for (int variant = 0; variant < 6; variant++) {
-		if (variant == 4) {
-			continue; // The hit-radiance reference is hardware-only; the sibling disables it.
-		}
+	const int swrt_variants[] = { 0, 1, 2, 3, 5, 10, 11, 12 };
+	for (int variant : swrt_variants) {
 		const Vector<uint8_t> spirv = _swrt_test_compile(RendererRD::NextGIGather::build_swrt_shader_source(variant), "software gather v" + itos(variant));
 		REQUIRE_GE(spirv.size(), 20);
 		CHECK_FALSE_MESSAGE(_spirv_declares_ray_query(spirv), ("software gather v" + itos(variant) + " declares ray query").utf8().get_data());

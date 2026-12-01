@@ -911,6 +911,27 @@ void nextgi_gather_main() {
 	imageStore(probe_image, ivec2(gid), vec4(radiance, queued_hl ? -1.0 : ray_confidence));
 }
 
+// GodotNext: nextgi_probe_mean (#313). Reduce each probe's denoised texels to its mean once per
+// probe in 32-bit float in texel order so integration matches the inline sum bit-for-bit.
+void nextgi_probe_mean_main() {
+	ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+	if (id.x >= int(params.probes_x) || id.y >= int(params.probes_y)) {
+		return;
+	}
+	ivec2 probe_base = id * int(params.ray_stride);
+	float probe_dist = imageLoad(probe_image, probe_base).a;
+	if (probe_dist <= 0.0) {
+		imageStore(probe_mean_image, id, vec4(0.0, 0.0, 0.0, probe_dist));
+		return;
+	}
+	vec3 irradiance = vec3(0.0);
+	for (uint i = 0u; i < params.ray_stride * params.ray_stride; i++) {
+		irradiance += imageLoad(probe_image, probe_base + ivec2(i % params.ray_stride, i / params.ray_stride)).rgb;
+	}
+	irradiance /= float(params.ray_stride * params.ray_stride);
+	imageStore(probe_mean_image, id, vec4(irradiance, probe_dist));
+}
+
 void nextgi_integrate_main() {
 	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 ambient_size = imageSize(ambient_image);
@@ -945,7 +966,7 @@ void nextgi_integrate_main() {
 				continue;
 			}
 			float bilinear = (ox == 0 ? 1.0 - fract_p.x : fract_p.x) * (oy == 0 ? 1.0 - fract_p.y : fract_p.y);
-			vec4 probe = imageLoad(probe_image, id * int(params.ray_stride));
+			vec4 probe = imageLoad(probe_mean_image, id);
 			if (probe.a <= 0.0) {
 				continue;
 			}
@@ -959,11 +980,7 @@ void nextgi_integrate_main() {
 			float plane_dist = abs(dot(p_world - world, normal));
 			float depth_weight = 1.0 / (1.0 + (plane_dist / (0.05 * view_dist)) + abs(view_dist - probe.a) * 0.5);
 			float normal_weight = pow(max(dot(normal, p_normal), 0.0), 4.0);
-			vec3 irradiance = vec3(0.0);
-			for (uint i = 0u; i < params.ray_stride * params.ray_stride; i++) {
-				irradiance += imageLoad(probe_image, id * int(params.ray_stride) + ivec2(i % params.ray_stride, i / params.ray_stride)).rgb;
-			}
-			irradiance /= float(params.ray_stride * params.ray_stride);
+			vec3 irradiance = probe.rgb;
 			float probe_confidence = confidence_data.data[uint(id.y) * params.probes_x + uint(id.x)];
 			float w = bilinear * depth_weight * normal_weight;
 			accum += irradiance * w;
@@ -987,7 +1004,7 @@ void nextgi_integrate_main() {
 				if (id.x < 0 || id.y < 0 || id.x >= int(params.probes_x) || id.y >= int(params.probes_y)) {
 					continue;
 				}
-				vec4 probe = imageLoad(probe_image, id * int(params.ray_stride));
+				vec4 probe = imageLoad(probe_mean_image, id);
 				if (probe.a <= 0.0) {
 					continue;
 				}
@@ -999,11 +1016,7 @@ void nextgi_integrate_main() {
 				vec3 p_world = nextgi_unproject(vec2(p_anchor), p_depth);
 				float plane_dist = abs(dot(p_world - world, normal));
 				float depth_weight = 1.0 / (1.0 + (plane_dist / (0.05 * view_dist)) + abs(view_dist - probe.a) * 0.5);
-				vec3 irradiance = vec3(0.0);
-				for (uint i = 0u; i < params.ray_stride * params.ray_stride; i++) {
-					irradiance += imageLoad(probe_image, id * int(params.ray_stride) + ivec2(i % params.ray_stride, i / params.ray_stride)).rgb;
-				}
-				irradiance /= float(params.ray_stride * params.ray_stride);
+				vec3 irradiance = probe.rgb;
 				float probe_confidence = confidence_data.data[uint(id.y) * params.probes_x + uint(id.x)];
 				fallback_accum += irradiance * depth_weight;
 				fallback_conf += probe_confidence * depth_weight;
@@ -1338,6 +1351,8 @@ void main() {
 	nextgi_clamp_main();
 #elif defined(MODE_ANCHOR)
 	nextgi_anchor_main();
+#elif defined(MODE_PROBE_MEAN)
+	nextgi_probe_mean_main();
 #else
 	nextgi_gather_main();
 #endif

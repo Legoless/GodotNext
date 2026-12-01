@@ -69,6 +69,8 @@ layout(set = 0, binding = 14, std430) restrict readonly buffer NextGIPageRects {
 page_rects;
 
 layout(rgba16f, set = 0, binding = 15) uniform image2D probe_image;
+// GodotNext: nextgi_probe_mean (#313). Per-probe RGBA32F mean irradiance (rgb) and probe distance (a).
+layout(rgba32f, set = 0, binding = 21) uniform image2D probe_mean_image;
 layout(rgba16f, set = 0, binding = 16) uniform image2D ambient_image;
 layout(rgba16f, set = 0, binding = 17) uniform image2D indirect_image;
 

@@ -56,6 +56,16 @@ _FORCE_INLINE_ uint32_t nextgi_gather_ray_count(uint32_t p_width, uint32_t p_hei
 	return nextgi_gather_probe_count_axis(p_width) * nextgi_gather_probe_count_axis(p_height) * 16u;
 }
 
+// GodotNext: nextgi_probe_mean (#313). Per-probe reduced mean irradiance (rgb) and probe distance (a).
+// Stored at probe resolution in full 32-bit float so integration is bit-identical to summing texels inline.
+_FORCE_INLINE_ Size2i nextgi_probe_mean_size(uint32_t p_width, uint32_t p_height) {
+	return Size2i(int32_t(MAX(nextgi_gather_probe_count_axis(p_width), 1u)), int32_t(MAX(nextgi_gather_probe_count_axis(p_height), 1u)));
+}
+
+_FORCE_INLINE_ RenderingDevice::DataFormat nextgi_probe_mean_format() {
+	return RenderingDevice::DATA_FORMAT_R32G32B32A32_SFLOAT;
+}
+
 // GodotNext: nextgi_reflect_divisor (#274). The specular trace has one pixel per
 // reflection_divisor x reflection_divisor block of the internal size, rounded down and at least
 // 1x1: Epic (1) traces every pixel, High (2) halves each axis, Medium (4) quarters it. The trace
@@ -122,6 +132,7 @@ class NextGIGather {
 	String bound_tier = "NONE";
 
 	RID probe_image;
+	RID probe_mean_image; // GodotNext: nextgi_probe_mean (#313). Per-probe RGBA32F mean irradiance + distance.
 	RID probe_scratch;
 	RID probe_history;
 	RID history_length;
