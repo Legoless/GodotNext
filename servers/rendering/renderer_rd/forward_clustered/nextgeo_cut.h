@@ -144,7 +144,10 @@ struct NextGeoVSMInputs {
 	RID pool_texture;
 	RID page_table_buffer;
 	RID map_data_buffer;
+	RID map_state_buffer; // GodotNext: vsm_footprint_culling (#317).
 	RID dirty_buffer;
+	RID dirty_mask_buffer; // GodotNext: vsm_footprint_culling (#317).
+	RID dirty_index_buffer; // GodotNext: vsm_footprint_culling (#317).
 	RID alloc_state_buffer;
 	RID indirect_buffer;
 	uint32_t table_maps = 0;
@@ -516,6 +519,7 @@ private:
 	ClusterCullShaderRD vsm_cluster_shader;
 	RID vsm_cluster_version;
 	RID vsm_setup_pipeline;
+	RID vsm_defer_pipeline; // GodotNext: vsm_footprint_culling (#317). One thread per slice-deferred dirty page.
 	RID vsm_seed_pipeline;
 	RID vsm_bvh_pipeline;
 	RID vsm_leaf_pipeline;

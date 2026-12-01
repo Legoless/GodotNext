@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  cluster_cull.glsl                                                     */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #[compute]
 #version 460
 #VERSION_DEFINES
@@ -24,7 +54,7 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #include "voxel_inc.glsl"
 // clang-format on
 
-#if !defined(CUT_HASH) && !defined(VSM_SETUP)
+#if !defined(CUT_HASH) && !defined(VSM_SETUP) && !defined(VSM_DEFER)
 // GodotNext: nextgeo_foliage_wind (#152). Bindings 27..28 hold wind params and per-mesh wind skeletons (29..30 reserved).
 layout(set = 0, binding = 27, std430) buffer restrict readonly NextGeoWindParams {
 	vec4 direction_strength;
@@ -58,7 +88,7 @@ bool nextgeo_wind_mesh_active(uint p_mesh_idx) {
 	}
 	return nextgeo_wind_meshes.data[p_mesh_idx].header.x > 0u;
 }
-#elif defined(VSM_SETUP)
+#elif defined(VSM_SETUP) || defined(VSM_DEFER)
 float nextgeo_wind_mesh_max_sway(uint p_mesh_idx) {
 	return 0.0;
 }
@@ -98,9 +128,12 @@ nextgeo_cluster_skin;
 // cull for Virtual Shadow Maps. One indirect dispatch chain handles all directional dirty pages, a
 // second handles all local dirty pages.
 // Variants (with VSM_VIEW defined):
-//   VSM_SETUP:    1 thread. Builds VSM_SEED indirect dispatch args from vsm_alloc_state dirty counts.
-//   VSM_SEED:     Tests (instance, dirty_page) pairs against map cull mask, layer dirty bit, page
-//                 rect and previous-frame static Hi-Z (cached pages only); seeds BVH root nodes.
+//   VSM_SETUP:    1 thread. Builds VSM_SEED (active dirty maps) and VSM_DEFER (deferred pages)
+//                 indirect dispatch args from vsm_alloc_state and vsm_map_state (#317).
+//   VSM_DEFER:    1 thread per dirty page past the adaptive dirty-page slice; marks it scrolled (#317).
+//   VSM_SEED:     Walks each instance's per-map page footprint against the dirty-page mask (or scans
+//                 the map's dirty range when shorter), tests layer dirty bit, page rect and
+//                 previous-frame static Hi-Z (cached pages only); seeds BVH root nodes (#317).
 //   (none)        VSM_BVH: level-synchronous BVH8 traversal with page-mip error (<= 1 shadow texel),
 //                 per-node AABB vs page rect and cached-page Hi-Z test.
 //   CLUSTER_CULL: Tests leaf groups and clusters against page-mip error, page rect and cached-page
@@ -186,7 +219,7 @@ layout(set = 0, binding = 5, std430) buffer restrict VSMCounters {
 	uint vertex_offset_clamped; // #164: vertices clamped to Material.vertex_offset_max
 	uint voxel_bricks; // #165: visible VSM (voxel brick, page) pairs
 	uint voxel_writes; // #165: VSM voxel SW texel writes
-	uint dirty_page_slice; // Persistent adaptive per-chain dirty-page slice (1..128) updated in VSM_SETUP.
+	uint dirty_page_slice; // Persistent adaptive per-chain dirty-page slice (1..4096) updated in VSM_SETUP.
 }
 vsm_counters;
 
@@ -307,7 +340,27 @@ layout(set = 0, binding = 17, std430) buffer restrict VSMGroupArgsOut {
 }
 vsm_group_args_out;
 
-#if !defined(VSM_SETUP) && !defined(VSM_SEED)
+#if defined(VSM_SETUP) || defined(VSM_SEED)
+// GodotNext: vsm_footprint_culling (#317). Per-map state (dirty counts, offsets, compact dirty-map list).
+layout(set = 0, binding = 18, std430) buffer restrict readonly VSMMapState {
+	uint data[];
+}
+vsm_map_state;
+#endif
+
+#ifdef VSM_SEED
+layout(set = 0, binding = 19, std430) buffer restrict readonly VSMDirtyMask {
+	uint data[];
+}
+vsm_dirty_mask;
+
+layout(set = 0, binding = 20, std430) buffer restrict readonly VSMDirtyIndex {
+	uint data[];
+}
+vsm_dirty_index;
+#endif
+
+#if !defined(VSM_SETUP) && !defined(VSM_SEED) && !defined(VSM_DEFER)
 layout(set = 0, binding = 24, std430) buffer restrict readonly NextGeoSkinInstances {
 	uvec4 data[];
 }
@@ -325,7 +378,7 @@ float vsm_skin_instance_max_scale(uint p_record_idx) {
 #endif
 
 // GodotNext: spline_meshes (#161). Bound in VSM_BVH and VSM CLUSTER_CULL (binding 26, after 23..25 skinning).
-#if !defined(VSM_SETUP) && !defined(VSM_SEED)
+#if !defined(VSM_SETUP) && !defined(VSM_SEED) && !defined(VSM_DEFER)
 layout(set = 0, binding = 26, std430) buffer restrict readonly NextGeoSplines {
 	SplineDeformEntry data[];
 }
@@ -414,7 +467,7 @@ float vsm_projected_error_skinned(NextGeoInstanceRecord p_record, vec4 p_lod_sph
 	if (p_error >= 3.4e38) {
 		return vsm_params.max_texel_error + 1.0;
 	}
-#if !defined(VSM_SETUP) && !defined(VSM_SEED)
+#if !defined(VSM_SETUP) && !defined(VSM_SEED) && !defined(VSM_DEFER)
 	// GodotNext: spline_meshes (#161). Deform LOD sphere, scale error by max stretch, and add monotonic curve sag.
 	if ((p_record.flags & NEXTGEO_RECORD_HAS_SPLINE) != 0u) {
 		SplineDeformPose sp = spline_deforms.data[p_record.flags >> NEXTGEO_RECORD_SPLINE_INDEX_SHIFT].current;
@@ -587,7 +640,7 @@ bool vsm_local_aabb_page_bounds(NextGeoInstanceRecord p_record, vec3 lmin, vec3 
 		r_straddles_near = false;
 		return false;
 	}
-#if !defined(VSM_SETUP) && !defined(VSM_SEED)
+#if !defined(VSM_SETUP) && !defined(VSM_SEED) && !defined(VSM_DEFER)
 	// GodotNext: spline_meshes (#161). Deform local BVH/group AABB along the Hermite segment.
 	if ((p_record.flags & NEXTGEO_RECORD_HAS_SPLINE) != 0u) {
 		SplineDeformPose sp = spline_deforms.data[p_record.flags >> NEXTGEO_RECORD_SPLINE_INDEX_SHIFT].current;
@@ -693,6 +746,9 @@ void main() {
 	uint d_begin = (vsm_params.chain_index == 0u) ? 0u : dir_dirty;
 	uint d_end = (vsm_params.chain_index == 0u) ? dir_dirty : total_dirty;
 	uint d_count = d_end > d_begin ? (d_end - d_begin) : 0u;
+	uint slice_end = min(d_begin + next_slice, d_end);
+	uint active_pages = slice_end > d_begin ? (slice_end - d_begin) : 0u;
+	uint deferred_pages = d_end > slice_end ? (d_end - slice_end) : 0u;
 
 	vsm_counters.dirty_pages = d_count;
 	vsm_counters.seeded_pairs = 0u;
@@ -722,46 +778,206 @@ void main() {
 	vsm_counters.voxel_writes = 0u;
 	vsm_counters.dirty_page_slice = next_slice;
 
+	// GodotNext: vsm_footprint_culling (#317). Launch VSM_SEED over the compact dirty-map list
+	// capped to maps with at least one dirty page inside [d_begin, slice_end), and launch VSM_DEFER
+	// with one thread per deferred page past slice_end.
+	uint dir_dirty_maps = min(vsm_alloc_state.data[VSM_STATE_DIRTY_MAPS_DIRECTIONAL], vsm_params.table_maps);
+	uint local_dirty_maps = min(vsm_alloc_state.data[VSM_STATE_DIRTY_MAPS_LOCAL], vsm_params.table_maps - dir_dirty_maps);
+	uint map_begin = (vsm_params.chain_index == 0u) ? 0u : dir_dirty_maps;
+	uint map_count = (vsm_params.chain_index == 0u) ? dir_dirty_maps : local_dirty_maps;
+	uint active_maps = 0u;
+	if (active_pages > 0u && map_count > 0u) {
+		// MAP_STATE_DIRTY_MAPS is sorted by strictly increasing MAP_STATE_DIRTY_OFFSET within each chain.
+		uint lo = 0u;
+		uint hi = map_count;
+		while (lo < hi) {
+			uint mid = (lo + hi) >> 1u;
+			uint m = vsm_map_state.data[VSM_MAP_STATE_DIRTY_MAPS * vsm_params.table_maps + map_begin + mid];
+			uint m_off = (m < vsm_params.table_maps) ? vsm_map_state.data[VSM_MAP_STATE_DIRTY_OFFSET * vsm_params.table_maps + m] : slice_end;
+			if (m_off < slice_end) {
+				lo = mid + 1u;
+			} else {
+				hi = mid;
+			}
+		}
+		active_maps = lo;
+	}
+
 	uint inst_groups = (vsm_params.record_count + 63u) / 64u;
-	vsm_args_out.data[0] = uvec4((d_count > 0u && vsm_params.record_count > 0u) ? inst_groups : 0u, d_count, 1u, 0u);
+	vsm_args_out.data[0] = uvec4((active_maps > 0u && vsm_params.record_count > 0u) ? inst_groups : 0u, active_maps, 1u, 0u);
+	vsm_args_out.data[1] = uvec4((deferred_pages > 0u && vsm_params.record_count > 0u) ? ((deferred_pages + 63u) / 64u) : 0u, 1u, 1u, 0u);
 }
-#elif defined(VSM_SEED)
+#elif defined(VSM_DEFER)
+// GodotNext: vsm_footprint_culling (#317). Dedicated slice-deferral pass: 1 thread per dirty page
+// past the adaptive slice so deferred pages never launch record groups.
 void main() {
 	uint total_dirty = min(vsm_alloc_state.data[VSM_STATE_DIRTY], vsm_params.pool_pages);
 	uint dir_dirty = min(vsm_alloc_state.data[VSM_STATE_DIRTY_DIRECTIONAL], total_dirty);
 	uint d_begin = (vsm_params.chain_index == 0u) ? 0u : dir_dirty;
 	uint d_end = (vsm_params.chain_index == 0u) ? dir_dirty : total_dirty;
-
-	uint record_idx = gl_GlobalInvocationID.x;
-	uint dirty_idx = d_begin + gl_WorkGroupID.y;
-	if (record_idx >= vsm_params.record_count || dirty_idx >= d_end) {
-		return;
-	}
-
-	// Cap Nanite VSM dirty pages per chain per frame using the adaptive slice computed by
-	// VSM_SETUP so dense multi-million-triangle scenes halve on queue overflow and drain cleanly
-	// across frames instead of livelocking and leaving unshadowed 128x128 tile holes.
 	uint dirty_page_slice = max(vsm_counters.dirty_page_slice, 1u);
-	if (dirty_idx >= d_begin + dirty_page_slice) {
-		if (record_idx == 0u) {
-			uvec4 deferred_rec = vsm_dirty.data[dirty_idx];
-			uint d_map = deferred_rec.x;
-			uint d_mip = deferred_rec.y & 0xFFu;
-			if (d_map < vsm_params.table_maps && d_mip < VSM_MIP_COUNT) {
-				uvec2 d_slot = uvec2((deferred_rec.y >> 8u) & 0xFFu, (deferred_rec.y >> 16u) & 0xFFu);
-				vsm_ng_sink(atomicOr(vsm_page_table.entries[vsm_entry_index(d_map, d_mip, d_slot)], VSM_ENTRY_SCROLLED));
-				vsm_ng_sink(atomicAdd(vsm_counters.redraw_marks, 1u));
-			}
+	uint slice_end = min(d_begin + dirty_page_slice, d_end);
+
+	uint dirty_idx = slice_end + gl_GlobalInvocationID.x;
+	if (dirty_idx >= d_end) {
+		return;
+	}
+	uvec4 deferred_rec = vsm_dirty.data[dirty_idx];
+	uint d_map = deferred_rec.x;
+	uint d_mip = deferred_rec.y & 0xFFu;
+	if (d_map < vsm_params.table_maps && d_mip < VSM_MIP_COUNT) {
+		uvec2 d_slot = uvec2((deferred_rec.y >> 8u) & 0xFFu, (deferred_rec.y >> 16u) & 0xFFu);
+		vsm_ng_sink(atomicOr(vsm_page_table.entries[vsm_entry_index(d_map, d_mip, d_slot)], VSM_ENTRY_SCROLLED));
+		vsm_ng_sink(atomicAdd(vsm_counters.redraw_marks, 1u));
+	}
+}
+#elif defined(VSM_SEED)
+// GodotNext: vsm_footprint_culling (#317). Exact page-bounds helpers from pre-projected AABB corners
+// (bit-identical to vsm_corners_page_bounds() without re-projecting the 8 corners per dirty page).
+bool vsm_dir_projected_page_bounds(float min_tx, float max_tx, float min_ty, float max_ty, float min_d, VSMMapData md, uint mip, uvec2 slot, out vec2 r_px_min, out vec2 r_px_max, out float r_min_depth) {
+	uint mask = (VSM_PAGES_PER_SIDE >> mip) - 1u;
+	ivec2 mip_origin = md.origin >> int(mip);
+	ivec2 abs_p = mip_origin + ivec2((slot - uvec2(mip_origin)) & uvec2(mask));
+	float page_texels = float(VSM_PAGE_SIZE << mip);
+	float inv_mip_scale = 1.0 / float(1u << mip);
+	vec2 pmin = vec2(abs_p) * page_texels;
+	r_px_min = (vec2(min_tx, min_ty) - pmin) * inv_mip_scale;
+	r_px_max = (vec2(max_tx, max_ty) - pmin) * inv_mip_scale;
+	r_min_depth = min_d;
+	return r_px_max.x >= 0.0 && r_px_min.x <= float(VSM_PAGE_SIZE) && r_px_max.y >= 0.0 && r_px_min.y <= float(VSM_PAGE_SIZE);
+}
+
+bool vsm_local_projected_page_bounds(float p_lx[8], float p_ly[8], float p_lw[8], float p_min_w, VSMMapData md, uint mip, uvec2 slot, out vec2 r_px_min, out vec2 r_px_max, out float r_min_depth, out bool r_straddles_near) {
+	r_straddles_near = false;
+	float n = float(VSM_PAGES_PER_SIDE >> mip);
+	float ox = n - 2.0 * float(slot.x) - 1.0;
+	float oy = n - 2.0 * float(slot.y) - 1.0;
+	uint out_near = 0u;
+	uint out_far = 0u;
+	uint out_left = 0u;
+	uint out_right = 0u;
+	uint out_bottom = 0u;
+	uint out_top = 0u;
+	float cx[8];
+	float cy[8];
+	for (int c = 0; c < 8; c++) {
+		float w = p_lw[c];
+		float xc = p_lx[c] * n + w * ox;
+		float yc = p_ly[c] * n + w * oy;
+		cx[c] = xc;
+		cy[c] = yc;
+		out_near += w < md.near_w ? 1u : 0u;
+		out_far += w > md.max_distance ? 1u : 0u;
+		out_left += xc < -w ? 1u : 0u;
+		out_right += xc > w ? 1u : 0u;
+		out_bottom += yc < -w ? 1u : 0u;
+		out_top += yc > w ? 1u : 0u;
+	}
+	if (out_near == 8u || out_far == 8u || out_left == 8u || out_right == 8u || out_bottom == 8u || out_top == 8u) {
+		r_px_min = vec2(0.0);
+		r_px_max = vec2(-1.0);
+		r_min_depth = 0.0;
+		return false;
+	}
+	if (p_min_w <= md.near_w) {
+		r_straddles_near = true;
+		r_px_min = vec2(0.0);
+		r_px_max = vec2(float(VSM_PAGE_SIZE));
+		r_min_depth = md.near_w;
+		return true;
+	}
+	float min_px = 0.0;
+	float max_px = 0.0;
+	float min_py = 0.0;
+	float max_py = 0.0;
+	for (int c = 0; c < 8; c++) {
+		float px = ((cx[c] / p_lw[c]) * 0.5 + 0.5) * float(VSM_PAGE_SIZE);
+		float py = ((cy[c] / p_lw[c]) * 0.5 + 0.5) * float(VSM_PAGE_SIZE);
+		if (c == 0) {
+			min_px = px;
+			max_px = px;
+			min_py = py;
+			max_py = py;
+		} else {
+			min_px = min(min_px, px);
+			max_px = max(max_px, px);
+			min_py = min(min_py, py);
+			max_py = max(max_py, py);
 		}
+	}
+	r_px_min = vec2(min_px, min_py);
+	r_px_max = vec2(max_px, max_py);
+	r_min_depth = p_min_w;
+	return max_px >= 0.0 && min_px <= float(VSM_PAGE_SIZE) && max_py >= 0.0 && min_py <= float(VSM_PAGE_SIZE);
+}
+
+bool vsm_seed_resolve_dirty_idx(uint map_entry_base, uint local, uint d_offset, uint map_d_end, out uint r_dirty_idx) {
+	uint entry = vsm_page_table.entries[map_entry_base + local];
+	if ((entry & VSM_ENTRY_ALLOCATED) == 0u) {
+		return false;
+	}
+	uvec2 phys = vsm_entry_page(entry);
+	uint p = phys.y * vsm_params.grid_width + phys.x;
+	if (p >= vsm_params.pool_pages) {
+		return false;
+	}
+	uint dirty_idx = vsm_dirty_index.data[p];
+	if (dirty_idx < d_offset || dirty_idx >= map_d_end) {
+		return false;
+	}
+	r_dirty_idx = dirty_idx;
+	return true;
+}
+
+void vsm_seed_emit_page(uint record_idx, uint dirty_idx, uvec4 rec, uint map, uint mip, uvec2 slot, vec2 px_min, vec2 px_max, float min_depth, bool straddles_near, bool has_prog_surface) {
+	if (!has_prog_surface && vsm_hiz_occluded(rec, map, mip, slot, px_min, px_max, min_depth, straddles_near)) {
+		vsm_ng_sink(atomicAdd(vsm_counters.hiz_culled_nodes, 1u));
+		return;
+	}
+	uint node_slot = atomicAdd(vsm_counters.bvh_level_counts[0], 1u);
+	if (node_slot >= vsm_params.node_capacity) {
+		vsm_ng_mark_overflow(rec);
+		return;
+	}
+	vsm_ng_sink(atomicAdd(vsm_counters.seeded_pairs, 1u));
+	vsm_nodes_out.data[node_slot] = uvec4(record_idx, 0u, dirty_idx, 0u);
+	uint groups = (node_slot + 64u) / 64u;
+	vsm_ng_sink(atomicMax(vsm_args_out.data[0].x, groups));
+}
+
+void main() {
+	uint record_idx = gl_GlobalInvocationID.x;
+	uint dirty_map_slot = gl_WorkGroupID.y;
+	if (record_idx >= vsm_params.record_count) {
 		return;
 	}
 
-	uvec4 rec = vsm_dirty.data[dirty_idx];
-	uint map = rec.x;
-	uint mip = rec.y & 0xFFu;
-	if (map >= vsm_params.table_maps || mip >= VSM_MIP_COUNT) {
+	uint total_dirty = min(vsm_alloc_state.data[VSM_STATE_DIRTY], vsm_params.pool_pages);
+	uint dir_dirty = min(vsm_alloc_state.data[VSM_STATE_DIRTY_DIRECTIONAL], total_dirty);
+	uint d_begin = (vsm_params.chain_index == 0u) ? 0u : dir_dirty;
+	uint d_end = (vsm_params.chain_index == 0u) ? dir_dirty : total_dirty;
+	uint slice_end = min(d_begin + max(vsm_counters.dirty_page_slice, 1u), d_end);
+
+	uint dir_dirty_maps = min(vsm_alloc_state.data[VSM_STATE_DIRTY_MAPS_DIRECTIONAL], vsm_params.table_maps);
+	uint local_dirty_maps = min(vsm_alloc_state.data[VSM_STATE_DIRTY_MAPS_LOCAL], vsm_params.table_maps - dir_dirty_maps);
+	uint map_begin = (vsm_params.chain_index == 0u) ? 0u : dir_dirty_maps;
+	uint map_count = (vsm_params.chain_index == 0u) ? dir_dirty_maps : local_dirty_maps;
+	if (dirty_map_slot >= map_count) {
 		return;
 	}
+
+	uint map = vsm_map_state.data[VSM_MAP_STATE_DIRTY_MAPS * vsm_params.table_maps + map_begin + dirty_map_slot];
+	if (map >= vsm_params.table_maps) {
+		return;
+	}
+	uint d_offset = vsm_map_state.data[VSM_MAP_STATE_DIRTY_OFFSET * vsm_params.table_maps + map];
+	uint d_count = vsm_map_state.data[VSM_MAP_STATE_DIRTY_COUNT * vsm_params.table_maps + map];
+	uint map_d_end = min(d_offset + d_count, slice_end);
+	if (d_count == 0u || d_offset >= map_d_end) {
+		return;
+	}
+	uint map_active_dirty = map_d_end - d_offset;
+
 	uvec4 meta = vsm_map_meta.data[map];
 	if ((meta.y & NEXTGEO_VSM_MAP_META_ACTIVE) == 0u) {
 		return;
@@ -788,16 +1004,12 @@ void main() {
 	// GodotNext: vsm_caching (#212). Only AUTO instances with programmable surfaces can mix static
 	// and dynamic surfaces; ALWAYS/RIGID/STATIC route every surface to one deterministic layer.
 	uint cache_mode = record.flags & NEXTGEO_RECORD_VSM_CACHE_MODE_MASK;
+	uint req_dirty;
 	if (has_prog_surface && cache_mode == NEXTGEO_RECORD_VSM_CACHE_AUTO && (vsm_params.cull_flags & NEXTGEO_VSM_CULL_FLAG_DYNAMIC_HOOK) != 0u) {
-		if ((rec.w & (VSM_ENTRY_DIRTY_STATIC | VSM_ENTRY_DIRTY_DYNAMIC)) == 0u) {
-			return;
-		}
+		req_dirty = VSM_ENTRY_DIRTY_STATIC | VSM_ENTRY_DIRTY_DYNAMIC;
 	} else {
 		uint layer = vsm_instance_layer(record, vsm_params.cull_flags, false);
-		uint req_dirty = layer != 0u ? VSM_ENTRY_DIRTY_DYNAMIC : VSM_ENTRY_DIRTY_STATIC;
-		if ((rec.w & req_dirty) == 0u) {
-			return;
-		}
+		req_dirty = layer != 0u ? VSM_ENTRY_DIRTY_DYNAMIC : VSM_ENTRY_DIRTY_STATIC;
 	}
 
 	NextGeoMeshRecord mesh = meshes.data[record.virtual_mesh];
@@ -805,31 +1017,417 @@ void main() {
 		return;
 	}
 
-	VSMMapData md = vsm_maps.data[map];
-	uvec2 slot = uvec2((rec.y >> 8u) & 0xFFu, (rec.y >> 16u) & 0xFFu);
-	vec2 px_min;
-	vec2 px_max;
-	float min_depth;
-	bool straddles_near;
 	// GodotNext: nextgeo_vertex_offset (#164), nextgeo_foliage_wind (#152). Inflate instance AABB by (vertex_offset_max + wind_max_sway) * max_scale.
 	float wpo_margin = (nextgeo_record_vertex_offset_bound(record) + nextgeo_wind_mesh_max_sway(record.virtual_mesh)) * abs(record.world_aabb_min.w);
-	if (!vsm_world_aabb_page_bounds(record.world_aabb_min.xyz - vec3(wpo_margin), record.world_aabb_max.xyz + vec3(wpo_margin), md, mip, slot, px_min, px_max, min_depth, straddles_near)) {
-		return;
-	}
-	if (!has_prog_surface && vsm_hiz_occluded(rec, map, mip, slot, px_min, px_max, min_depth, straddles_near)) {
-		vsm_ng_sink(atomicAdd(vsm_counters.hiz_culled_nodes, 1u));
+	vec3 bmin = record.world_aabb_min.xyz - vec3(wpo_margin);
+	vec3 bmax = record.world_aabb_max.xyz + vec3(wpo_margin);
+	if (!(bmax.x >= bmin.x && bmax.y >= bmin.y && bmax.z >= bmin.z)) {
 		return;
 	}
 
-	uint node_slot = atomicAdd(vsm_counters.bvh_level_counts[0], 1u);
-	if (node_slot >= vsm_params.node_capacity) {
-		vsm_ng_mark_overflow(rec);
+	VSMMapData md = vsm_maps.data[map];
+	if (md.kind >= VSM_MAP_KIND_NONE) {
 		return;
 	}
-	vsm_ng_sink(atomicAdd(vsm_counters.seeded_pairs, 1u));
-	vsm_nodes_out.data[node_slot] = uvec4(record_idx, 0u, dirty_idx, 0u);
-	uint groups = (node_slot + 64u) / 64u;
-	vsm_ng_sink(atomicMax(vsm_args_out.data[0].x, groups));
+
+	uint map_mask_base = map * VSM_DIRTY_MASK_WORDS_PER_MAP;
+	uint map_entry_base = map * VSM_ENTRIES_PER_MAP;
+
+	if (md.kind == VSM_MAP_KIND_DIRECTIONAL) {
+		float min_tx = 0.0;
+		float max_tx = 0.0;
+		float min_ty = 0.0;
+		float max_ty = 0.0;
+		float min_d = 0.0;
+		for (int c = 0; c < 8; c++) {
+			vec3 cp = vec3((c & 1) != 0 ? bmax.x : bmin.x, (c & 2) != 0 ? bmax.y : bmin.y, (c & 4) != 0 ? bmax.z : bmin.z);
+			float tx = vsm_row(md.row0, cp);
+			float ty = vsm_row(md.row1, cp);
+			float tz = vsm_row(md.row2, cp);
+			if (c == 0) {
+				min_tx = tx;
+				max_tx = tx;
+				min_ty = ty;
+				max_ty = ty;
+				min_d = tz;
+			} else {
+				min_tx = min(min_tx, tx);
+				max_tx = max(max_tx, tx);
+				min_ty = min(min_ty, ty);
+				max_ty = max(max_ty, ty);
+				min_d = min(min_d, tz);
+			}
+		}
+
+		ivec2 mip_p0[VSM_MIP_COUNT];
+		ivec2 mip_p1[VSM_MIP_COUNT];
+		uint mip_xm0[VSM_MIP_COUNT];
+		uint mip_xm1[VSM_MIP_COUNT];
+		uint rect_pages = 0u;
+		uint mask_words = 0u;
+		for (uint mip = 0u; mip < VSM_MIP_COUNT; mip++) {
+			uint side = VSM_PAGES_PER_SIDE >> mip;
+			uint mask = side - 1u;
+			ivec2 mip_origin = md.origin >> int(mip);
+			float page_texels = float(VSM_PAGE_SIZE << mip);
+			vec2 win_lo = vec2(mip_origin) * page_texels;
+			vec2 win_hi = vec2(mip_origin + ivec2(int(side))) * page_texels;
+			if (!(max_tx >= win_lo.x && min_tx <= win_hi.x && max_ty >= win_lo.y && min_ty <= win_hi.y)) {
+				mip_p0[mip] = ivec2(1);
+				mip_p1[mip] = ivec2(0);
+				mip_xm0[mip] = 0u;
+				mip_xm1[mip] = 0u;
+				continue;
+			}
+			float inv_page_texels = 1.0 / page_texels;
+			vec2 clamped_lo = clamp(vec2(min_tx, min_ty), win_lo, win_hi);
+			vec2 clamped_hi = clamp(vec2(max_tx, max_ty), win_lo, win_hi);
+			ivec2 p0 = max(ivec2(ceil(clamped_lo * inv_page_texels)) - ivec2(1), mip_origin);
+			ivec2 p1 = min(ivec2(floor(clamped_hi * inv_page_texels)), mip_origin + ivec2(int(side) - 1));
+			mip_p0[mip] = p0;
+			mip_p1[mip] = p1;
+			if (p0.x > p1.x || p0.y > p1.y) {
+				mip_xm0[mip] = 0u;
+				mip_xm1[mip] = 0u;
+				continue;
+			}
+			uint xm0 = 0u;
+			uint xm1 = 0u;
+			vsm_dirty_mask_x_masks(side, uint(p0.x) & mask, uint(p1.x) & mask, xm0, xm1);
+			mip_xm0[mip] = xm0;
+			mip_xm1[mip] = xm1;
+			uint w = uint(p1.x - p0.x + 1);
+			uint h = uint(p1.y - p0.y + 1);
+			rect_pages += w * h;
+			uint words_per_row = (side > 32u) ? ((xm0 != 0u ? 1u : 0u) + (xm1 != 0u ? 1u : 0u)) : 1u;
+			mask_words += h * words_per_row;
+		}
+		if (rect_pages == 0u) {
+			return;
+		}
+		if (map_active_dirty <= mask_words || rect_pages >= 1800u) {
+			for (uint dirty_idx = d_offset; dirty_idx < map_d_end; dirty_idx++) {
+				uvec4 rec = vsm_dirty.data[dirty_idx];
+				if ((rec.w & req_dirty) == 0u) {
+					continue;
+				}
+				uint mip = rec.y & 0xFFu;
+				if (mip >= VSM_MIP_COUNT) {
+					continue;
+				}
+				uvec2 slot = uvec2((rec.y >> 8u) & 0xFFu, (rec.y >> 16u) & 0xFFu);
+				vec2 px_min;
+				vec2 px_max;
+				float min_depth;
+				if (!vsm_dir_projected_page_bounds(min_tx, max_tx, min_ty, max_ty, min_d, md, mip, slot, px_min, px_max, min_depth)) {
+					continue;
+				}
+				vsm_seed_emit_page(record_idx, dirty_idx, rec, map, mip, slot, px_min, px_max, min_depth, false, has_prog_surface);
+			}
+			return;
+		}
+		for (uint mip = 0u; mip < VSM_MIP_COUNT; mip++) {
+			ivec2 p0 = mip_p0[mip];
+			ivec2 p1 = mip_p1[mip];
+			if (p0.x > p1.x || p0.y > p1.y) {
+				continue;
+			}
+			uint side = VSM_PAGES_PER_SIDE >> mip;
+			uint mask = side - 1u;
+			uint mip_off = vsm_mip_entry_offset(mip);
+			uint xm0 = mip_xm0[mip];
+			uint xm1 = mip_xm1[mip];
+			for (int ay = p0.y; ay <= p1.y; ay++) {
+				uint sy = uint(ay) & mask;
+				uint row_base = mip_off + sy * side;
+				if (side > 32u) {
+					uint row_word = map_mask_base + (row_base >> 5u);
+					if (xm0 != 0u) {
+						uint bits = vsm_dirty_mask.data[row_word] & xm0;
+						while (bits != 0u) {
+							uint b = uint(findLSB(bits));
+							bits &= bits - 1u;
+							uint dirty_idx;
+							if (!vsm_seed_resolve_dirty_idx(map_entry_base, row_base + b, d_offset, map_d_end, dirty_idx)) {
+								continue;
+							}
+							uvec4 rec = vsm_dirty.data[dirty_idx];
+							if ((rec.w & req_dirty) == 0u) {
+								continue;
+							}
+							uvec2 slot = uvec2(b, sy);
+							vec2 px_min;
+							vec2 px_max;
+							float min_depth;
+							if (!vsm_dir_projected_page_bounds(min_tx, max_tx, min_ty, max_ty, min_d, md, mip, slot, px_min, px_max, min_depth)) {
+								continue;
+							}
+							vsm_seed_emit_page(record_idx, dirty_idx, rec, map, mip, slot, px_min, px_max, min_depth, false, has_prog_surface);
+						}
+					}
+					if (xm1 != 0u) {
+						uint bits = vsm_dirty_mask.data[row_word + 1u] & xm1;
+						while (bits != 0u) {
+							uint b = uint(findLSB(bits));
+							bits &= bits - 1u;
+							uint sx = 32u + b;
+							uint dirty_idx;
+							if (!vsm_seed_resolve_dirty_idx(map_entry_base, row_base + sx, d_offset, map_d_end, dirty_idx)) {
+								continue;
+							}
+							uvec4 rec = vsm_dirty.data[dirty_idx];
+							if ((rec.w & req_dirty) == 0u) {
+								continue;
+							}
+							uvec2 slot = uvec2(sx, sy);
+							vec2 px_min;
+							vec2 px_max;
+							float min_depth;
+							if (!vsm_dir_projected_page_bounds(min_tx, max_tx, min_ty, max_ty, min_d, md, mip, slot, px_min, px_max, min_depth)) {
+								continue;
+							}
+							vsm_seed_emit_page(record_idx, dirty_idx, rec, map, mip, slot, px_min, px_max, min_depth, false, has_prog_surface);
+						}
+					}
+				} else {
+					uint shift = row_base & 31u;
+					uint bits = (vsm_dirty_mask.data[map_mask_base + (row_base >> 5u)] >> shift) & xm0;
+					while (bits != 0u) {
+						uint b = uint(findLSB(bits));
+						bits &= bits - 1u;
+						uint dirty_idx;
+						if (!vsm_seed_resolve_dirty_idx(map_entry_base, row_base + b, d_offset, map_d_end, dirty_idx)) {
+							continue;
+						}
+						uvec4 rec = vsm_dirty.data[dirty_idx];
+						if ((rec.w & req_dirty) == 0u) {
+							continue;
+						}
+						uvec2 slot = uvec2(b, sy);
+						vec2 px_min;
+						vec2 px_max;
+						float min_depth;
+						if (!vsm_dir_projected_page_bounds(min_tx, max_tx, min_ty, max_ty, min_d, md, mip, slot, px_min, px_max, min_depth)) {
+							continue;
+						}
+						vsm_seed_emit_page(record_idx, dirty_idx, rec, map, mip, slot, px_min, px_max, min_depth, false, has_prog_surface);
+					}
+				}
+			}
+		}
+		return;
+	}
+
+	// Local perspective face (spot, omni or area).
+	float lx[8];
+	float ly[8];
+	float lw[8];
+	uint out_near = 0u;
+	uint out_far = 0u;
+	uint out_left = 0u;
+	uint out_right = 0u;
+	uint out_bottom = 0u;
+	uint out_top = 0u;
+	float min_w = 0.0;
+	for (int c = 0; c < 8; c++) {
+		vec3 cp = vec3((c & 1) != 0 ? bmax.x : bmin.x, (c & 2) != 0 ? bmax.y : bmin.y, (c & 4) != 0 ? bmax.z : bmin.z);
+		float x = vsm_row(md.row0, cp);
+		float y = vsm_row(md.row1, cp);
+		float w = vsm_row(md.row3, cp);
+		lx[c] = x;
+		ly[c] = y;
+		lw[c] = w;
+		min_w = c == 0 ? w : min(min_w, w);
+		out_near += w < md.near_w ? 1u : 0u;
+		out_far += w > md.max_distance ? 1u : 0u;
+		out_left += x < -w ? 1u : 0u;
+		out_right += x > w ? 1u : 0u;
+		out_bottom += y < -w ? 1u : 0u;
+		out_top += y > w ? 1u : 0u;
+	}
+	if (out_near == 8u || out_far == 8u) {
+		return;
+	}
+	if (min_w <= md.near_w) {
+		// Box straddles the near plane: conservatively test the map's active dirty range directly.
+		for (uint dirty_idx = d_offset; dirty_idx < map_d_end; dirty_idx++) {
+			uvec4 rec = vsm_dirty.data[dirty_idx];
+			if ((rec.w & req_dirty) == 0u) {
+				continue;
+			}
+			uint mip = rec.y & 0xFFu;
+			if (mip >= VSM_MIP_COUNT) {
+				continue;
+			}
+			uvec2 slot = uvec2((rec.y >> 8u) & 0xFFu, (rec.y >> 16u) & 0xFFu);
+			vec2 px_min;
+			vec2 px_max;
+			float min_depth;
+			bool straddles_near;
+			if (!vsm_local_projected_page_bounds(lx, ly, lw, min_w, md, mip, slot, px_min, px_max, min_depth, straddles_near)) {
+				continue;
+			}
+			vsm_seed_emit_page(record_idx, dirty_idx, rec, map, mip, slot, px_min, px_max, min_depth, straddles_near, has_prog_surface);
+		}
+		return;
+	}
+	if (out_left == 8u || out_right == 8u || out_bottom == 8u || out_top == 8u) {
+		return;
+	}
+
+	float min_u = (lx[0] / lw[0]) * 0.5 + 0.5;
+	float max_u = min_u;
+	float min_v = (ly[0] / lw[0]) * 0.5 + 0.5;
+	float max_v = min_v;
+	for (int c = 1; c < 8; c++) {
+		float u = (lx[c] / lw[c]) * 0.5 + 0.5;
+		float v = (ly[c] / lw[c]) * 0.5 + 0.5;
+		min_u = min(min_u, u);
+		max_u = max(max_u, u);
+		min_v = min(min_v, v);
+		max_v = max(max_v, v);
+	}
+	float cu0 = clamp(min_u, 0.0, 1.0);
+	float cu1 = clamp(max_u, 0.0, 1.0);
+	float cv0 = clamp(min_v, 0.0, 1.0);
+	float cv1 = clamp(max_v, 0.0, 1.0);
+
+	uvec2 mip_s0[VSM_MIP_COUNT];
+	uvec2 mip_s1[VSM_MIP_COUNT];
+	uint mip_xm0[VSM_MIP_COUNT];
+	uint mip_xm1[VSM_MIP_COUNT];
+	uint rect_pages = 0u;
+	uint mask_words = 0u;
+	for (uint mip = 0u; mip < VSM_MIP_COUNT; mip++) {
+		uint side = VSM_PAGES_PER_SIDE >> mip;
+		float fn = float(side);
+		int max_slot = int(side) - 1;
+		uint sx0 = uint(clamp(int(floor(cu0 * fn)) - 1, 0, max_slot));
+		uint sx1 = uint(clamp(int(floor(cu1 * fn)) + 1, 0, max_slot));
+		uint sy0 = uint(clamp(int(floor(cv0 * fn)) - 1, 0, max_slot));
+		uint sy1 = uint(clamp(int(floor(cv1 * fn)) + 1, 0, max_slot));
+		mip_s0[mip] = uvec2(sx0, sy0);
+		mip_s1[mip] = uvec2(sx1, sy1);
+		uint xm0 = 0u;
+		uint xm1 = 0u;
+		vsm_dirty_mask_x_masks(side, sx0, sx1, xm0, xm1);
+		mip_xm0[mip] = xm0;
+		mip_xm1[mip] = xm1;
+		uint w = sx1 - sx0 + 1u;
+		uint h = sy1 - sy0 + 1u;
+		rect_pages += w * h;
+		uint words_per_row = (side > 32u) ? ((xm0 != 0u ? 1u : 0u) + (xm1 != 0u ? 1u : 0u)) : 1u;
+		mask_words += h * words_per_row;
+	}
+	if (map_active_dirty <= mask_words || rect_pages >= 1800u) {
+		for (uint dirty_idx = d_offset; dirty_idx < map_d_end; dirty_idx++) {
+			uvec4 rec = vsm_dirty.data[dirty_idx];
+			if ((rec.w & req_dirty) == 0u) {
+				continue;
+			}
+			uint mip = rec.y & 0xFFu;
+			if (mip >= VSM_MIP_COUNT) {
+				continue;
+			}
+			uvec2 slot = uvec2((rec.y >> 8u) & 0xFFu, (rec.y >> 16u) & 0xFFu);
+			vec2 px_min;
+			vec2 px_max;
+			float min_depth;
+			bool straddles_near;
+			if (!vsm_local_projected_page_bounds(lx, ly, lw, min_w, md, mip, slot, px_min, px_max, min_depth, straddles_near)) {
+				continue;
+			}
+			vsm_seed_emit_page(record_idx, dirty_idx, rec, map, mip, slot, px_min, px_max, min_depth, straddles_near, has_prog_surface);
+		}
+		return;
+	}
+	for (uint mip = 0u; mip < VSM_MIP_COUNT; mip++) {
+		uint side = VSM_PAGES_PER_SIDE >> mip;
+		uint mip_off = vsm_mip_entry_offset(mip);
+		uvec2 s0 = mip_s0[mip];
+		uvec2 s1 = mip_s1[mip];
+		uint xm0 = mip_xm0[mip];
+		uint xm1 = mip_xm1[mip];
+		for (uint sy = s0.y; sy <= s1.y; sy++) {
+			uint row_base = mip_off + sy * side;
+			if (side > 32u) {
+				uint row_word = map_mask_base + (row_base >> 5u);
+				if (xm0 != 0u) {
+					uint bits = vsm_dirty_mask.data[row_word] & xm0;
+					while (bits != 0u) {
+						uint b = uint(findLSB(bits));
+						bits &= bits - 1u;
+						uint dirty_idx;
+						if (!vsm_seed_resolve_dirty_idx(map_entry_base, row_base + b, d_offset, map_d_end, dirty_idx)) {
+							continue;
+						}
+						uvec4 rec = vsm_dirty.data[dirty_idx];
+						if ((rec.w & req_dirty) == 0u) {
+							continue;
+						}
+						uvec2 slot = uvec2(b, sy);
+						vec2 px_min;
+						vec2 px_max;
+						float min_depth;
+						bool straddles_near;
+						if (!vsm_local_projected_page_bounds(lx, ly, lw, min_w, md, mip, slot, px_min, px_max, min_depth, straddles_near)) {
+							continue;
+						}
+						vsm_seed_emit_page(record_idx, dirty_idx, rec, map, mip, slot, px_min, px_max, min_depth, straddles_near, has_prog_surface);
+					}
+				}
+				if (xm1 != 0u) {
+					uint bits = vsm_dirty_mask.data[row_word + 1u] & xm1;
+					while (bits != 0u) {
+						uint b = uint(findLSB(bits));
+						bits &= bits - 1u;
+						uint sx = 32u + b;
+						uint dirty_idx;
+						if (!vsm_seed_resolve_dirty_idx(map_entry_base, row_base + sx, d_offset, map_d_end, dirty_idx)) {
+							continue;
+						}
+						uvec4 rec = vsm_dirty.data[dirty_idx];
+						if ((rec.w & req_dirty) == 0u) {
+							continue;
+						}
+						uvec2 slot = uvec2(sx, sy);
+						vec2 px_min;
+						vec2 px_max;
+						float min_depth;
+						bool straddles_near;
+						if (!vsm_local_projected_page_bounds(lx, ly, lw, min_w, md, mip, slot, px_min, px_max, min_depth, straddles_near)) {
+							continue;
+						}
+						vsm_seed_emit_page(record_idx, dirty_idx, rec, map, mip, slot, px_min, px_max, min_depth, straddles_near, has_prog_surface);
+					}
+				}
+			} else {
+				uint shift = row_base & 31u;
+				uint bits = (vsm_dirty_mask.data[map_mask_base + (row_base >> 5u)] >> shift) & xm0;
+				while (bits != 0u) {
+					uint b = uint(findLSB(bits));
+					bits &= bits - 1u;
+					uint dirty_idx;
+					if (!vsm_seed_resolve_dirty_idx(map_entry_base, row_base + b, d_offset, map_d_end, dirty_idx)) {
+						continue;
+					}
+					uvec4 rec = vsm_dirty.data[dirty_idx];
+					if ((rec.w & req_dirty) == 0u) {
+						continue;
+					}
+					uvec2 slot = uvec2(b, sy);
+					vec2 px_min;
+					vec2 px_max;
+					float min_depth;
+					bool straddles_near;
+					if (!vsm_local_projected_page_bounds(lx, ly, lw, min_w, md, mip, slot, px_min, px_max, min_depth, straddles_near)) {
+						continue;
+					}
+					vsm_seed_emit_page(record_idx, dirty_idx, rec, map, mip, slot, px_min, px_max, min_depth, straddles_near, has_prog_surface);
+				}
+			}
+		}
+	}
 }
 #elif defined(CLUSTER_CULL)
 bool vsm_sw_raster_route(NextGeoInstanceRecord p_record, float p_scale, vec4 p_bounds, float p_max_edge, VSMMapData md, uint mip) {

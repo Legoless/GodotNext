@@ -174,9 +174,10 @@ class VirtualShadowMapStorage : public RendererVirtualShadowMapStorage {
 	bool marking_failed = false;
 
 	// Sized by the page table's map count, and grown with it in _table_resize().
-	static constexpr uint32_t MAP_BUFFER_BYTES_PER_MAP = sizeof(MapData) + MAP_STATE_REGIONS * sizeof(uint32_t);
+	static constexpr uint32_t MAP_BUFFER_BYTES_PER_MAP = sizeof(MapData) + MAP_STATE_REGIONS * sizeof(uint32_t) + DIRTY_MASK_WORDS_PER_MAP * sizeof(uint32_t);
 	RID map_data_buffer;
 	RID map_state_buffer;
+	RID dirty_mask_buffer; // GodotNext: vsm_footprint_culling (#317). Per-map dirty-page bitmask (DIRTY_MASK_WORDS_PER_MAP uints per map).
 	uint32_t map_buffers_maps = 0;
 	LocalVector<MapData> map_data;
 	uint32_t map_data_dirty_begin = 0;
@@ -188,6 +189,7 @@ class VirtualShadowMapStorage : public RendererVirtualShadowMapStorage {
 	RID pages_buffer;
 	RID free_list_buffer;
 	RID dirty_buffer;
+	RID dirty_index_buffer; // GodotNext: vsm_footprint_culling (#317). Physical page -> dirty-list index (pool_pages uints).
 	RID request_buffer;
 	RID page_coverage_buffer; // GodotNext: vsm_caching (#212). Screen pixels per physical page.
 	uint32_t page_buffers_pages = 0;
@@ -261,6 +263,8 @@ class VirtualShadowMapStorage : public RendererVirtualShadowMapStorage {
 		RID state_after;
 		RID map_state_after;
 		RID dirty;
+		RID dirty_mask; // GodotNext: vsm_footprint_culling (#317).
+		RID dirty_index; // GodotNext: vsm_footprint_culling (#317).
 		RID indirect;
 		RID page_coverage; // GodotNext: vsm_caching (#212).
 		// GodotNext: vsm_caching (#212). The invalidation pass (vsm_invalidate.glsl): its inputs, and the page
@@ -496,6 +500,9 @@ public:
 	RID get_map_data_buffer() const { return map_data_buffer; }
 	RID get_map_state_buffer() const { return map_state_buffer; }
 	RID get_dirty_buffer() const { return dirty_buffer; }
+	// GodotNext: vsm_footprint_culling (#317). Per-map dirty-page bitmask and physical-page -> dirty-list index table.
+	RID get_dirty_mask_buffer() const { return dirty_mask_buffer; }
+	RID get_dirty_index_buffer() const { return dirty_index_buffer; }
 	RID get_state_buffer() const { return state_buffer; }
 	// GodotNext: vsm_nanite (#217). Indirect dispatch args written by MODE_MAPS (VSM_INDIRECT_ALL).
 	RID get_indirect_buffer() const { return indirect_buffer; }

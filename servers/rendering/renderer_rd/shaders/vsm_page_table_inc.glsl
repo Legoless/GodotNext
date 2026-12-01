@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  vsm_page_table_inc.glsl                                               */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 // GodotNext: vsm_page_pool (#220, plan §21.3 contract S2). The Virtual Shadow Map page-table
 // lookup. The VSM_* defines come from RendererVirtualShadowMapStorage::get_glsl_defines(), and
 // the including shader declares the page-table buffer as `vsm_page_table` with a `uint entries[]`
@@ -111,4 +141,42 @@ VSMLookup vsm_lookup_clipmap(uint table_maps, uint map, ivec2 level_origin, ivec
 		}
 	}
 	return result;
+}
+
+// GodotNext: vsm_footprint_culling (#317). Bitmask helpers for walking a per-map dirty-page mask
+// laid out like the page table (VSM_DIRTY_MASK_WORDS_PER_MAP uint32 words per map).
+uint vsm_dirty_mask_bit_range_32(uint p_lo, uint p_hi) {
+	uint width = p_hi - p_lo + 1u;
+	return width >= 32u ? 0xFFFFFFFFu : (((1u << width) - 1u) << p_lo);
+}
+
+void vsm_dirty_mask_interval_64(uint p_lo, uint p_hi, inout uint r_m0, inout uint r_m1) {
+	if (p_lo < 32u) {
+		r_m0 |= vsm_dirty_mask_bit_range_32(p_lo, min(p_hi, 31u));
+	}
+	if (p_hi >= 32u) {
+		r_m1 |= vsm_dirty_mask_bit_range_32(max(p_lo, 32u) - 32u, p_hi - 32u);
+	}
+}
+
+// Builds the per-row X bitmask for wrapped or unwrapped slot range [p_sx0, p_sx1] in [0, p_side - 1].
+// At mip 0 (p_side == 64), r_m0 covers x in [0, 31] and r_m1 covers x in [32, 63].
+// At mip >= 1 (p_side <= 32), r_m0 covers x in [0, p_side - 1] and r_m1 is 0.
+void vsm_dirty_mask_x_masks(uint p_side, uint p_sx0, uint p_sx1, out uint r_m0, out uint r_m1) {
+	r_m0 = 0u;
+	r_m1 = 0u;
+	if (p_side > 32u) {
+		if (p_sx0 <= p_sx1) {
+			vsm_dirty_mask_interval_64(p_sx0, p_sx1, r_m0, r_m1);
+		} else {
+			vsm_dirty_mask_interval_64(0u, p_sx1, r_m0, r_m1);
+			vsm_dirty_mask_interval_64(p_sx0, p_side - 1u, r_m0, r_m1);
+		}
+	} else {
+		if (p_sx0 <= p_sx1) {
+			r_m0 = vsm_dirty_mask_bit_range_32(p_sx0, p_sx1);
+		} else {
+			r_m0 = vsm_dirty_mask_bit_range_32(0u, p_sx1) | vsm_dirty_mask_bit_range_32(p_sx0, p_side - 1u);
+		}
+	}
 }

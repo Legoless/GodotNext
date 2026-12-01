@@ -242,8 +242,12 @@ VirtualShadowMapStorage::~VirtualShadowMapStorage() {
 	if (rd != nullptr && map_state_buffer.is_valid()) {
 		rd->free_rid(map_state_buffer);
 	}
+	if (rd != nullptr && dirty_mask_buffer.is_valid()) {
+		rd->free_rid(dirty_mask_buffer);
+	}
 	map_data_buffer = RID();
 	map_state_buffer = RID();
+	dirty_mask_buffer = RID();
 	map_buffers_maps = 0;
 	table_buffer = RID();
 	table_buffer_bytes = 0;
@@ -1409,7 +1413,7 @@ Dictionary VirtualShadowMapStorage::run_self_check(uint32_t p_seed, uint32_t p_q
 	// GodotNext: vsm_page_marking (#219). The per-map buffers grow with the table.
 	result["expected_buffer_delta"] = int64_t(table_bytes(capacity_after)) - int64_t(table_bytes(capacity_before)) + (int64_t(capacity_after) - int64_t(capacity_before)) * int64_t(MAP_BUFFER_BYTES_PER_MAP);
 	result["expected_texture_delta"] = int64_t(0);
-	result["expected_buffer_count_delta"] = int64_t(capacity_before == 0 && capacity_after > 0 ? 3 : 0);
+	result["expected_buffer_count_delta"] = int64_t(capacity_before == 0 && capacity_after > 0 ? 4 : 0);
 	return result;
 }
 
@@ -1511,20 +1515,38 @@ void VirtualShadowMapStorage::_resize_map_buffers(uint32_t p_maps) {
 	}
 	const RID new_data = rd->storage_buffer_create(p_maps * uint32_t(sizeof(MapData)));
 	const RID new_state = rd->storage_buffer_create(p_maps * MAP_STATE_REGIONS * uint32_t(sizeof(uint32_t)));
-	ERR_FAIL_COND(new_data.is_null() || new_state.is_null());
+	const RID new_dirty_mask = rd->storage_buffer_create(p_maps * DIRTY_MASK_WORDS_PER_MAP * uint32_t(sizeof(uint32_t)));
+	if (new_data.is_null() || new_state.is_null() || new_dirty_mask.is_null()) {
+		if (new_data.is_valid()) {
+			rd->free_rid(new_data);
+		}
+		if (new_state.is_valid()) {
+			rd->free_rid(new_state);
+		}
+		if (new_dirty_mask.is_valid()) {
+			rd->free_rid(new_dirty_mask);
+		}
+		ERR_FAIL();
+	}
 	rd->set_resource_name(new_data, "VSM Map Data");
 	rd->set_resource_name(new_state, "VSM Map State");
+	rd->set_resource_name(new_dirty_mask, "VSM Dirty Mask");
 	// The regions' offsets follow the map count, so the state (requests, dirty places and the overflow
 	// bias) starts over; the data is uploaded again whole.
 	rd->buffer_clear(new_state, 0, p_maps * MAP_STATE_REGIONS * uint32_t(sizeof(uint32_t)));
+	rd->buffer_clear(new_dirty_mask, 0, p_maps * DIRTY_MASK_WORDS_PER_MAP * uint32_t(sizeof(uint32_t)));
 	if (map_data_buffer.is_valid()) {
 		rd->free_rid(map_data_buffer);
 	}
 	if (map_state_buffer.is_valid()) {
 		rd->free_rid(map_state_buffer);
 	}
+	if (dirty_mask_buffer.is_valid()) {
+		rd->free_rid(dirty_mask_buffer);
+	}
 	map_data_buffer = new_data;
 	map_state_buffer = new_state;
+	dirty_mask_buffer = new_dirty_mask;
 	map_buffers_maps = p_maps;
 	map_data_dirty_begin = 0;
 	map_data_dirty_end = p_maps;
@@ -1621,7 +1643,7 @@ void VirtualShadowMapStorage::_ensure_page_buffers() {
 		rd->set_resource_name(invalidation_map_buffer, "VSM Invalidation Maps");
 	}
 	if (page_buffers_pages != page_count) {
-		for (RID *buffer : { &pages_buffer, &free_list_buffer, &dirty_buffer, &request_buffer, &page_coverage_buffer }) {
+		for (RID *buffer : { &pages_buffer, &free_list_buffer, &dirty_buffer, &dirty_index_buffer, &request_buffer, &page_coverage_buffer }) {
 			if (buffer->is_valid()) {
 				rd->free_rid(*buffer);
 			}
@@ -1636,6 +1658,9 @@ void VirtualShadowMapStorage::_ensure_page_buffers() {
 		rd->set_resource_name(free_list_buffer, "VSM Free List");
 		dirty_buffer = rd->storage_buffer_create(MAX(page_count, 1u) * 4 * uint32_t(sizeof(uint32_t)));
 		rd->set_resource_name(dirty_buffer, "VSM Dirty Pages");
+		dirty_index_buffer = rd->storage_buffer_create(MAX(page_count, 1u) * uint32_t(sizeof(uint32_t)));
+		rd->set_resource_name(dirty_index_buffer, "VSM Dirty Page Index");
+		rd->buffer_clear(dirty_index_buffer, 0, MAX(page_count, 1u) * uint32_t(sizeof(uint32_t)));
 		request_buffer = rd->storage_buffer_create(request_buffer_capacity * uint32_t(sizeof(uint32_t)));
 		rd->set_resource_name(request_buffer, "VSM Requests");
 		page_coverage_buffer = rd->storage_buffer_create(MAX(page_count, 1u) * uint32_t(sizeof(uint32_t)));
@@ -1650,7 +1675,7 @@ void VirtualShadowMapStorage::_free_marking_resources() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *buffer : { &pages_buffer, &free_list_buffer, &dirty_buffer, &request_buffer, &page_coverage_buffer, &state_buffer, &view_buffer, &indirect_buffer, &box_buffer, &coarse_miss_buffer, &invalidation_box_buffer, &invalidation_map_buffer, &capture_depth_buffer }) {
+	for (RID *buffer : { &pages_buffer, &free_list_buffer, &dirty_buffer, &dirty_index_buffer, &request_buffer, &page_coverage_buffer, &state_buffer, &view_buffer, &indirect_buffer, &box_buffer, &coarse_miss_buffer, &invalidation_box_buffer, &invalidation_map_buffer, &capture_depth_buffer }) {
 		if (buffer->is_valid()) {
 			rd->free_rid(*buffer);
 		}
@@ -1669,7 +1694,7 @@ void VirtualShadowMapStorage::_free_check_buffers() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *buffer : { &check.cluster, &check.lights[0], &check.lights[1], &check.lights[2], &check.bias_before, &check.table_marked, &check.pages_before, &check.state_marked, &check.requests, &check.map_state_marked, &check.table_after, &check.pages_after, &check.state_after, &check.map_state_after, &check.dirty, &check.indirect, &check.page_coverage, &check.table_before_invalidation, &check.pages_before_invalidation, &check.table_after_invalidation, &check.pages_after_invalidation, &check.pool_saved, &check.pool_cleared }) {
+	for (RID *buffer : { &check.cluster, &check.lights[0], &check.lights[1], &check.lights[2], &check.bias_before, &check.table_marked, &check.pages_before, &check.state_marked, &check.requests, &check.map_state_marked, &check.table_after, &check.pages_after, &check.state_after, &check.map_state_after, &check.dirty, &check.dirty_mask, &check.dirty_index, &check.indirect, &check.page_coverage, &check.table_before_invalidation, &check.pages_before_invalidation, &check.table_after_invalidation, &check.pages_after_invalidation, &check.pool_saved, &check.pool_cleared }) {
 		if (buffer->is_valid()) {
 			rd->free_rid(*buffer);
 		}
@@ -1898,6 +1923,8 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 	rd->buffer_clear(state_buffer, STATE_BUCKETS * uint32_t(sizeof(uint32_t)), (STATE_SIZE - STATE_BUCKETS) * uint32_t(sizeof(uint32_t)));
 	rd->buffer_clear(map_state_buffer, 0, 2 * table_maps * uint32_t(sizeof(uint32_t)));
 	rd->buffer_clear(map_state_buffer, MAP_STATE_DIRTY_CURSOR * table_maps * uint32_t(sizeof(uint32_t)), table_maps * uint32_t(sizeof(uint32_t)));
+	// GodotNext: vsm_footprint_culling (#317). Clear the per-map dirty-page bitmask each view.
+	rd->buffer_clear(dirty_mask_buffer, 0, table_maps * DIRTY_MASK_WORDS_PER_MAP * uint32_t(sizeof(uint32_t)));
 	if (defer_budget > 0u) {
 		rd->buffer_clear(page_coverage_buffer, 0, MAX(page_count, 1u) * uint32_t(sizeof(uint32_t)));
 	}
@@ -2081,6 +2108,8 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 	allocate_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, indirect_buffer));
 	allocate_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 9, pool_texture));
 	allocate_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, page_coverage_buffer));
+	allocate_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, dirty_mask_buffer));
+	allocate_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, dirty_index_buffer));
 	AllocatePushConstant push;
 	push.frame = view_frame;
 	push.cache_frames = active_cache_frames;
@@ -2157,6 +2186,8 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 		check.state_after = _snapshot(state_buffer, 0, STATE_SIZE * uint32_t(sizeof(uint32_t)), "State After");
 		check.map_state_after = _snapshot(map_state_buffer, 0, table_maps * MAP_STATE_REGIONS * uint32_t(sizeof(uint32_t)), "Map State After");
 		check.dirty = _snapshot(dirty_buffer, 0, page_count * 4 * uint32_t(sizeof(uint32_t)), "Dirty");
+		check.dirty_mask = _snapshot(dirty_mask_buffer, 0, table_maps * DIRTY_MASK_WORDS_PER_MAP * uint32_t(sizeof(uint32_t)), "Dirty Mask");
+		check.dirty_index = _snapshot(dirty_index_buffer, 0, page_count * uint32_t(sizeof(uint32_t)), "Dirty Index");
 		check.indirect = _snapshot(indirect_buffer, 0, INDIRECT_WORDS * uint32_t(sizeof(uint32_t)), "Indirect");
 		check.armed = false;
 		check.captured = true;
@@ -2243,6 +2274,8 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 	const LocalVector<uint32_t> state_after = _read_words(check.state_after);
 	const LocalVector<uint32_t> map_state_after = _read_words(check.map_state_after);
 	const LocalVector<uint32_t> dirty = _read_words(check.dirty);
+	const LocalVector<uint32_t> dirty_mask = _read_words(check.dirty_mask);
+	const LocalVector<uint32_t> dirty_index = _read_words(check.dirty_index);
 	const LocalVector<uint32_t> indirect = _read_words(check.indirect);
 	const LocalVector<uint32_t> page_coverage = _read_words(check.page_coverage);
 	// GodotNext: vsm_caching (#212).
@@ -2982,6 +3015,68 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 	for (uint32_t i = 0; i < INDIRECT_WORDS; i++) {
 		args_wrong += (i >= indirect.size() || indirect[i] != expected_args[i]) ? 1 : 0;
 	}
+	// GodotNext: vsm_footprint_culling (#317). Verify dirty-page mask, physical-page -> dirty-index
+	// table, and compact active dirty-map list written by MODE_MAPS / MODE_EMIT.
+	uint32_t mask_wrong = 0;
+	uint32_t index_wrong = 0;
+	uint32_t dirty_maps_wrong = 0;
+	if (dirty_mask.size() != uint64_t(table_maps) * DIRTY_MASK_WORDS_PER_MAP || dirty_index.size() != check.pool_pages) {
+		mask_wrong++;
+	} else {
+		LocalVector<uint32_t> expected_mask;
+		expected_mask.resize(uint64_t(table_maps) * DIRTY_MASK_WORDS_PER_MAP);
+		memset(expected_mask.ptr(), 0, expected_mask.size() * sizeof(uint32_t));
+		for (uint32_t r = 0; r < dirty_count && (r + 1) * 4 <= dirty.size(); r++) {
+			const uint32_t map = dirty[r * 4];
+			const uint32_t packed = dirty[r * 4 + 1];
+			const uint32_t mip = packed & 0xFFu;
+			if (map >= table_maps || mip >= MIP_COUNT) {
+				continue;
+			}
+			const uint32_t local = mip_entry_offset(mip) + ((packed >> 16) & 0xFFu) * (PAGES_PER_SIDE >> mip) + ((packed >> 8) & 0xFFu);
+			expected_mask[uint64_t(map) * DIRTY_MASK_WORDS_PER_MAP + (local >> 5u)] |= 1u << (local & 31u);
+			const uint32_t phys_entry = dirty[r * 4 + 2];
+			const uint32_t p = entry_page_y(phys_entry) * check.grid_width + entry_page_x(phys_entry);
+			if (p >= check.pool_pages || dirty_index[p] != r) {
+				index_wrong++;
+			}
+		}
+		for (uint64_t w = 0; w < expected_mask.size(); w++) {
+			if (dirty_mask[w] != expected_mask[w]) {
+				mask_wrong++;
+			}
+		}
+	}
+	{
+		LocalVector<uint32_t> expected_dir_maps;
+		LocalVector<uint32_t> expected_local_maps;
+		for (uint32_t m = 0; m < table_maps; m++) {
+			if (map_state_after[MAP_STATE_DIRTY_COUNT * table_maps + m] == 0u) {
+				continue;
+			}
+			if (maps[m].kind == MAP_KIND_DIRECTIONAL) {
+				expected_dir_maps.push_back(m);
+			} else {
+				expected_local_maps.push_back(m);
+			}
+		}
+		const uint32_t gpu_dir_maps = state_after[STATE_DIRTY_MAPS_DIRECTIONAL];
+		const uint32_t gpu_local_maps = state_after[STATE_DIRTY_MAPS_LOCAL];
+		if (gpu_dir_maps != expected_dir_maps.size() || gpu_local_maps != expected_local_maps.size()) {
+			dirty_maps_wrong++;
+		} else {
+			for (uint32_t i = 0; i < expected_dir_maps.size(); i++) {
+				if (map_state_after[MAP_STATE_DIRTY_MAPS * table_maps + i] != expected_dir_maps[i]) {
+					dirty_maps_wrong++;
+				}
+			}
+			for (uint32_t i = 0; i < expected_local_maps.size(); i++) {
+				if (map_state_after[MAP_STATE_DIRTY_MAPS * table_maps + expected_dir_maps.size() + i] != expected_local_maps[i]) {
+					dirty_maps_wrong++;
+				}
+			}
+		}
+	}
 	Dictionary dirty_info;
 	dirty_info["pages"] = int64_t(dirty_count);
 	dirty_info["directional_pages"] = int64_t(dirty_directional);
@@ -2990,9 +3085,12 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 	dirty_info["misplaced"] = int64_t(dirty_misplaced);
 	dirty_info["missing"] = int64_t(dirty_missing);
 	dirty_info["indirect_args_wrong"] = int64_t(args_wrong);
+	dirty_info["mask_wrong"] = int64_t(mask_wrong);
+	dirty_info["index_wrong"] = int64_t(index_wrong);
+	dirty_info["dirty_maps_wrong"] = int64_t(dirty_maps_wrong);
 	result["dirty"] = dirty_info;
-	if (dirty_wrong + dirty_misplaced + dirty_missing + args_wrong > 0 || dirty_count != expected_dirty.size()) {
-		failures.push_back(vformat("dirty list: %d pages for %d expected, %d wrong, %d misplaced, %d missing, %d indirect words wrong", dirty_count, expected_dirty.size(), dirty_wrong, dirty_misplaced, dirty_missing, args_wrong));
+	if (dirty_wrong + dirty_misplaced + dirty_missing + args_wrong + mask_wrong + index_wrong + dirty_maps_wrong > 0 || dirty_count != expected_dirty.size()) {
+		failures.push_back(vformat("dirty list: %d pages for %d expected, %d wrong, %d misplaced, %d missing, %d indirect words wrong, %d mask words wrong, %d index wrong, %d dirty-maps wrong", dirty_count, expected_dirty.size(), dirty_wrong, dirty_misplaced, dirty_missing, args_wrong, mask_wrong, index_wrong, dirty_maps_wrong));
 	}
 
 	// 5. The page clear: the layers each dirty record names are 0, every other texel of the pool keeps

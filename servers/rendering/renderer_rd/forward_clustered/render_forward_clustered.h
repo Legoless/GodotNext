@@ -1093,7 +1093,8 @@ private:
 		uint32_t sub_record_index = 0;
 		float min_caster_texels = 1.0f;
 		uint32_t flags = 0; // VSM_CULL_FLAG_*.
-		float camera_pos_unused[4] = {}; // xyz: main camera world position for DF far-caster handoff culling.
+		float camera_pos[3] = {}; // Main camera world position for DF far-caster handoff culling (#214).
+		uint32_t grid_width = 0; // Physical pool page grid width for dirty-index lookup (#317).
 	};
 	static_assert(sizeof(VSMCullPushConstant) == 48, "VSMCullPushConstant must match vsm_instance_cull.glsl.");
 

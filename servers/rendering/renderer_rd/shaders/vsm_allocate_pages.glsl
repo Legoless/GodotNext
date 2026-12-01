@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  vsm_allocate_pages.glsl                                               */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #[compute]
 
 #version 450
@@ -93,6 +123,20 @@ indirect;
 
 #ifdef MODE_CLEAR
 layout(r32ui, set = 0, binding = 9) uniform restrict writeonly uimage2DArray pool;
+#endif
+
+#ifdef MODE_EMIT
+// GodotNext: vsm_footprint_culling (#317). Per-map dirty-page bitmask (laid out like the page
+// table) and physical-page -> dirty-list index table populated alongside dirty.data.
+layout(set = 0, binding = 11, std430) restrict buffer VSMDirtyMask {
+	uint data[];
+}
+dirty_mask;
+
+layout(set = 0, binding = 12, std430) restrict writeonly buffer VSMDirtyIndex {
+	uint data[];
+}
+dirty_index;
 #endif
 
 #ifdef MODE_ASSIGN
@@ -460,34 +504,51 @@ void main() {
 	uint biased_total = shared_values[255];
 	barrier();
 
-	// Dirty list places: directional maps first, then the others.
+	// Dirty list places and compact dirty-map list: directional maps first, then the others.
 	uint totals[2];
+	uint map_totals[2];
 	uint before = 0u;
+	uint map_before = 0u;
 	for (uint pass = 0u; pass < 2u; pass++) {
 		uint local_sum = 0u;
+		uint local_maps = 0u;
 		for (uint m = begin; m < end; m++) {
 			bool directional = vsm_maps.data[m].kind == VSM_MAP_KIND_DIRECTIONAL;
 			if (directional == (pass == 0u)) {
-				local_sum += map_state.data[vsm_map_state(VSM_MAP_STATE_DIRTY_COUNT, m)];
+				uint c = map_state.data[vsm_map_state(VSM_MAP_STATE_DIRTY_COUNT, m)];
+				local_sum += c;
+				local_maps += c > 0u ? 1u : 0u;
 			}
 		}
 		uint offset = before + vsm_scan(local_sum);
 		totals[pass] = shared_values[255];
 		barrier();
+		uint map_offset = map_before + vsm_scan(local_maps);
+		map_totals[pass] = shared_values[255];
+		barrier();
 		for (uint m = begin; m < end; m++) {
 			bool directional = vsm_maps.data[m].kind == VSM_MAP_KIND_DIRECTIONAL;
 			if (directional == (pass == 0u)) {
+				uint c = map_state.data[vsm_map_state(VSM_MAP_STATE_DIRTY_COUNT, m)];
 				map_state.data[vsm_map_state(VSM_MAP_STATE_DIRTY_OFFSET, m)] = offset;
-				offset += map_state.data[vsm_map_state(VSM_MAP_STATE_DIRTY_COUNT, m)];
+				offset += c;
+				if (c > 0u) {
+					map_state.data[vsm_map_state(VSM_MAP_STATE_DIRTY_MAPS, map_offset)] = m;
+					map_offset++;
+				}
 			}
 		}
 		before += totals[pass];
+		map_before += map_totals[pass];
 	}
 
 	if (id == 0u) {
 		uint total = totals[0] + totals[1];
 		state.data[VSM_STATE_DIRTY] = total;
 		state.data[VSM_STATE_DIRTY_DIRECTIONAL] = totals[0];
+		// GodotNext: vsm_footprint_culling (#317). Active dirty-map counts per chain.
+		state.data[VSM_STATE_DIRTY_MAPS_DIRECTIONAL] = map_totals[0];
+		state.data[VSM_STATE_DIRTY_MAPS_LOCAL] = map_totals[1];
 		state.data[VSM_STATE_MAX_MAP_REQUESTS] = max_requests;
 		state.data[VSM_STATE_BIASED_MAPS] = biased_total;
 		state.data[VSM_STATE_TOTAL_OVERFLOW] += overflow;
@@ -554,6 +615,11 @@ void main() {
 		uint page_y = in_mip / pages_per_side;
 		if (position < params.pool_pages) {
 			dirty.data[position] = uvec4(map, mip | (page_x << 8u) | (page_y << 16u), entry & ~VSM_ENTRY_FLAGS_MASK, emit_flags);
+			// GodotNext: vsm_footprint_culling (#317). Record the dirty bit and physical-page -> dirty-index mapping.
+			if (p < params.pool_pages) {
+				vsm_sink(atomicOr(dirty_mask.data[map * VSM_DIRTY_MASK_WORDS_PER_MAP + (local >> 5u)], 1u << (local & 31u)));
+				dirty_index.data[p] = position;
+			}
 		}
 		if ((emit_flags & VSM_ENTRY_DIRTY_DYNAMIC) != 0u && p < params.pool_pages) {
 			// GodotNext: vsm_caching (#212). Layer 1 is cleared and re-rendered now: retain

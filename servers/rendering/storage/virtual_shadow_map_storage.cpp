@@ -45,6 +45,7 @@
 // GodotNext: vsm_page_pool (#220).
 
 static_assert(RendererVirtualShadowMapStorage::ENTRIES_PER_MAP == 5461, "64 x 64 pages, 7 mips.");
+static_assert(RendererVirtualShadowMapStorage::DIRTY_MASK_WORDS_PER_MAP * 32u >= RendererVirtualShadowMapStorage::ENTRIES_PER_MAP, "The per-map dirty mask covers every entry.");
 static_assert(RendererVirtualShadowMapStorage::PAGES_PER_SIDE <= (1u << RendererVirtualShadowMapStorage::ENTRY_PAGE_BITS), "A page coordinate fits its entry field.");
 static_assert(RendererVirtualShadowMapStorage::POOL_MAX_PAGES_PER_SIDE <= (1u << RendererVirtualShadowMapStorage::ENTRY_PAGE_BITS), "Every pool page is addressable.");
 static_assert(RendererVirtualShadowMapStorage::CLIPMAP_MAX_LEVELS <= RendererVirtualShadowMapStorage::LIGHT_FLAGS_COUNT_MASK, "The level count fits vsm_flags.");
@@ -327,6 +328,7 @@ String RendererVirtualShadowMapStorage::get_glsl_defines() {
 	defines += "#define VSM_PAGES_PER_SIDE " + itos(PAGES_PER_SIDE) + "u\n";
 	defines += "#define VSM_MIP_COUNT " + itos(MIP_COUNT) + "u\n";
 	defines += "#define VSM_ENTRIES_PER_MAP " + itos(ENTRIES_PER_MAP) + "u\n";
+	defines += "#define VSM_DIRTY_MASK_WORDS_PER_MAP " + itos(DIRTY_MASK_WORDS_PER_MAP) + "u\n";
 	defines += "#define VSM_ENTRY_PAGE_BITS " + itos(ENTRY_PAGE_BITS) + "u\n";
 	defines += "#define VSM_ENTRY_PAGE_MASK " + itos(ENTRY_PAGE_MASK) + "u\n";
 	defines += "#define VSM_ENTRY_ALLOCATED " + itos(ENTRY_ALLOCATED) + "u\n";
@@ -358,8 +360,8 @@ String RendererVirtualShadowMapStorage::get_glsl_defines() {
 	defines += "#define VSM_MAX_DIRECTIONAL_LIGHTS " + itos(MAX_DIRECTIONAL_LIGHTS) + "u\n";
 	defines += "#define VSM_CLIPMAP_TEXEL0_EXPONENT (" + itos(CLIPMAP_TEXEL0_EXPONENT) + ")\n";
 	defines += "#define VSM_CLIPMAP_RESIDENT_MIP " + itos(CLIPMAP_RESIDENT_MIP) + "u\n";
-	const char *state_names[] = { "REQUESTS", "REQUESTS_DROPPED", "AVAILABLE", "CURSOR", "OVERFLOW", "NEW", "KEPT", "EVICTED", "ORPHANED", "STOLEN", "DIRTY", "DIRTY_DIRECTIONAL", "COARSE", "CACHED", "MAX_MAP_REQUESTS", "BIASED_MAPS", "RESIDENT", "RESIDENT_OVERFLOW", "SINK", "DIRTY_STATIC", "DIRTY_DYNAMIC", "DEFERRED_STATIC", "INVALIDATED_STATIC", "INVALIDATED_DYNAMIC" };
-	static_assert(sizeof(state_names) / sizeof(state_names[0]) == STATE_INVALIDATED_DYNAMIC + 1, "One name per per-view counter.");
+	const char *state_names[] = { "REQUESTS", "REQUESTS_DROPPED", "AVAILABLE", "CURSOR", "OVERFLOW", "NEW", "KEPT", "EVICTED", "ORPHANED", "STOLEN", "DIRTY", "DIRTY_DIRECTIONAL", "COARSE", "CACHED", "MAX_MAP_REQUESTS", "BIASED_MAPS", "RESIDENT", "RESIDENT_OVERFLOW", "SINK", "DIRTY_STATIC", "DIRTY_DYNAMIC", "DEFERRED_STATIC", "INVALIDATED_STATIC", "INVALIDATED_DYNAMIC", "DIRTY_MAPS_DIRECTIONAL", "DIRTY_MAPS_LOCAL" };
+	static_assert(sizeof(state_names) / sizeof(state_names[0]) == STATE_DIRTY_MAPS_LOCAL + 1, "One name per per-view counter.");
 	for (uint32_t i = 0; i < sizeof(state_names) / sizeof(state_names[0]); i++) {
 		defines += "#define VSM_STATE_" + String(state_names[i]) + " " + itos(i) + "u\n";
 	}
@@ -385,7 +387,7 @@ String RendererVirtualShadowMapStorage::get_glsl_defines() {
 	defines += "#define VSM_STATE_DEFER_BUCKETS " + itos(STATE_DEFER_BUCKETS) + "u\n";
 	defines += "#define VSM_STATE_DEFER_ALLOW " + itos(STATE_DEFER_ALLOW) + "u\n";
 	defines += "#define VSM_STATE_DEFER_USED " + itos(STATE_DEFER_USED) + "u\n";
-	const char *map_state_names[] = { "REQUESTS", "DIRTY_COUNT", "DIRTY_OFFSET", "DIRTY_CURSOR", "BIAS", "CULL_MASK" };
+	const char *map_state_names[] = { "REQUESTS", "DIRTY_COUNT", "DIRTY_OFFSET", "DIRTY_CURSOR", "BIAS", "CULL_MASK", "DIRTY_MAPS" };
 	static_assert(sizeof(map_state_names) / sizeof(map_state_names[0]) == MAP_STATE_REGIONS, "One name per map state region.");
 	for (uint32_t i = 0; i < MAP_STATE_REGIONS; i++) {
 		defines += "#define VSM_MAP_STATE_" + String(map_state_names[i]) + " " + itos(i) + "u\n";
@@ -765,7 +767,7 @@ static_assert(RendererVirtualShadowMapStorage::CLIPMAP_LEVEL0_EXTENT / float(Ren
 static_assert(RendererVirtualShadowMapStorage::CLIPMAP_TEXEL0_EXPONENT == -10, "A clipmap level 0 texel is 2^CLIPMAP_TEXEL0_EXPONENT meters.");
 static_assert(RendererVirtualShadowMapStorage::cache_frames(RendererVirtualShadowMapStorage::POOL_QUALITY_EPIC) <= RendererVirtualShadowMapStorage::MAX_CACHE_FRAMES, "Every quality's cache frames fit the buckets.");
 static_assert(RendererVirtualShadowMapStorage::MAX_CACHE_FRAMES < RendererVirtualShadowMapStorage::BUCKET_COUNT, "Bucket 0 and one bucket per cached age.");
-static_assert(RendererVirtualShadowMapStorage::STATE_INVALIDATED_DYNAMIC < RendererVirtualShadowMapStorage::STATE_VIEW_END, "Per-view counters fit their region.");
+static_assert(RendererVirtualShadowMapStorage::STATE_DIRTY_MAPS_LOCAL < RendererVirtualShadowMapStorage::STATE_VIEW_END, "Per-view counters fit their region.");
 static_assert(RendererVirtualShadowMapStorage::STATE_TOTAL_INVALIDATED_DYNAMIC < RendererVirtualShadowMapStorage::STATE_BUCKETS, "Totals fit their region.");
 static_assert(sizeof(RendererVirtualShadowMapStorage::InvalidationBox) == 32, "InvalidationBox matches VSMInvalidationBox in vsm_invalidate.glsl.");
 // A level's window lies within pages [16, 48] of the next level's; the next level's window at the
@@ -2228,6 +2230,508 @@ void RendererVirtualShadowMapStorage::cull_box_dirty_pages(const MapData *p_maps
 					continue;
 				}
 				r_dirty_indices.push_back(d);
+			}
+		}
+	}
+}
+
+// GodotNext: vsm_footprint_culling (#317). CPU models of the per-map dirty-page bitmask,
+// physical-page -> dirty-list index table, compact dirty-map list, and footprint mask-walk cull.
+static _FORCE_INLINE_ uint32_t _vsm_ctz32(uint32_t p_bits) {
+#if defined(__GNUC__) || defined(__clang__)
+	return uint32_t(__builtin_ctz(p_bits));
+#else
+	uint32_t bit = 0u;
+	while (((p_bits >> bit) & 1u) == 0u) {
+		bit++;
+	}
+	return bit;
+#endif
+}
+
+static _FORCE_INLINE_ uint32_t _vsm_dirty_mask_bit_range_32(uint32_t p_lo, uint32_t p_hi) {
+	const uint32_t width = p_hi - p_lo + 1u;
+	return width >= 32u ? 0xFFFFFFFFu : (((1u << width) - 1u) << p_lo);
+}
+
+static _FORCE_INLINE_ void _vsm_dirty_mask_interval_64(uint32_t p_lo, uint32_t p_hi, uint32_t &r_m0, uint32_t &r_m1) {
+	if (p_lo < 32u) {
+		r_m0 |= _vsm_dirty_mask_bit_range_32(p_lo, MIN(p_hi, 31u));
+	}
+	if (p_hi >= 32u) {
+		r_m1 |= _vsm_dirty_mask_bit_range_32(MAX(p_lo, 32u) - 32u, p_hi - 32u);
+	}
+}
+
+void RendererVirtualShadowMapStorage::dirty_mask_x_masks(uint32_t p_side, uint32_t p_sx0, uint32_t p_sx1, uint32_t &r_m0, uint32_t &r_m1) {
+	r_m0 = 0u;
+	r_m1 = 0u;
+	if (p_side > 32u) {
+		if (p_sx0 <= p_sx1) {
+			_vsm_dirty_mask_interval_64(p_sx0, p_sx1, r_m0, r_m1);
+		} else {
+			_vsm_dirty_mask_interval_64(0u, p_sx1, r_m0, r_m1);
+			_vsm_dirty_mask_interval_64(p_sx0, p_side - 1u, r_m0, r_m1);
+		}
+	} else {
+		if (p_sx0 <= p_sx1) {
+			r_m0 = _vsm_dirty_mask_bit_range_32(p_sx0, p_sx1);
+		} else {
+			r_m0 = _vsm_dirty_mask_bit_range_32(0u, p_sx1) | _vsm_dirty_mask_bit_range_32(p_sx0, p_side - 1u);
+		}
+	}
+}
+
+void RendererVirtualShadowMapStorage::build_compact_dirty_maps(const MapData *p_maps, uint32_t p_table_maps, const uint32_t *p_map_dirty_counts, uint32_t *r_dirty_offsets, uint32_t *r_dirty_maps, uint32_t &r_dir_pages, uint32_t &r_local_pages, uint32_t &r_dir_maps, uint32_t &r_local_maps) {
+	r_dir_pages = 0u;
+	r_local_pages = 0u;
+	r_dir_maps = 0u;
+	r_local_maps = 0u;
+	if (p_maps == nullptr || p_map_dirty_counts == nullptr || r_dirty_offsets == nullptr || r_dirty_maps == nullptr) {
+		return;
+	}
+	uint32_t page_offset = 0u;
+	uint32_t map_offset = 0u;
+	for (uint32_t pass = 0u; pass < 2u; pass++) {
+		const uint32_t pass_pages_start = page_offset;
+		const uint32_t pass_maps_start = map_offset;
+		for (uint32_t m = 0u; m < p_table_maps; m++) {
+			const bool directional = p_maps[m].kind == MAP_KIND_DIRECTIONAL;
+			if (directional != (pass == 0u)) {
+				continue;
+			}
+			const uint32_t c = p_map_dirty_counts[m];
+			r_dirty_offsets[m] = page_offset;
+			page_offset += c;
+			if (c > 0u) {
+				r_dirty_maps[map_offset++] = m;
+			}
+		}
+		if (pass == 0u) {
+			r_dir_pages = page_offset - pass_pages_start;
+			r_dir_maps = map_offset - pass_maps_start;
+		} else {
+			r_local_pages = page_offset - pass_pages_start;
+			r_local_maps = map_offset - pass_maps_start;
+		}
+	}
+}
+
+void RendererVirtualShadowMapStorage::build_dirty_mask_and_index(const DirtyPageRecord *p_dirty, uint32_t p_dirty_count, uint32_t p_table_maps, uint32_t p_pool_pages, uint32_t p_grid_width, uint32_t *r_page_table, uint32_t *r_dirty_mask, uint32_t *r_dirty_index) {
+	if (r_dirty_mask != nullptr && p_table_maps > 0u) {
+		memset(r_dirty_mask, 0, size_t(p_table_maps) * DIRTY_MASK_WORDS_PER_MAP * sizeof(uint32_t));
+	}
+	if (p_dirty == nullptr || p_grid_width == 0u || r_page_table == nullptr || r_dirty_mask == nullptr || r_dirty_index == nullptr) {
+		return;
+	}
+	const uint32_t limit = MIN(p_dirty_count, p_pool_pages);
+	for (uint32_t pos = 0u; pos < limit; pos++) {
+		const DirtyPageRecord &rec = p_dirty[pos];
+		const uint32_t mip = rec.packed_page & 0xFFu;
+		if (rec.map >= p_table_maps || mip >= MIP_COUNT) {
+			continue;
+		}
+		const uint32_t px = (rec.packed_page >> 8u) & 0xFFu;
+		const uint32_t py = (rec.packed_page >> 16u) & 0xFFu;
+		const uint32_t side = PAGES_PER_SIDE >> mip;
+		if (px >= side || py >= side) {
+			continue;
+		}
+		const uint32_t local = mip_entry_offset(mip) + py * side + px;
+		const uint32_t phys_x = entry_page_x(rec.phys_entry);
+		const uint32_t phys_y = entry_page_y(rec.phys_entry);
+		const uint32_t p = phys_y * p_grid_width + phys_x;
+		if (p >= p_pool_pages) {
+			continue;
+		}
+		r_page_table[rec.map * ENTRIES_PER_MAP + local] = entry_pack(phys_x, phys_y, ENTRY_ALLOCATED);
+		r_dirty_mask[rec.map * DIRTY_MASK_WORDS_PER_MAP + (local >> 5u)] |= 1u << (local & 31u);
+		r_dirty_index[p] = pos;
+	}
+}
+
+void RendererVirtualShadowMapStorage::cull_box_dirty_pages_masked(const MapData *p_maps, uint32_t p_table_maps, const uint32_t *p_map_dirty_counts, const uint32_t *p_map_dirty_offsets, const DirtyPageRecord *p_dirty, uint32_t p_dirty_limit, const uint32_t *p_page_table, const uint32_t *p_dirty_mask, const uint32_t *p_dirty_index, uint32_t p_pool_pages, uint32_t p_grid_width, uint32_t p_map_base, uint32_t p_light_flags, const AABB &p_box, bool p_dynamic, float p_min_texels, LocalVector<uint32_t> &r_dirty_indices, uint32_t &r_small_culled, const Vector3 &p_camera_position, float p_df_handoff_start, uint32_t *r_df_far_culled, bool p_force_mask_walk) {
+	r_dirty_indices.clear();
+	r_small_culled = 0u;
+	if (r_df_far_culled != nullptr) {
+		*r_df_far_culled = 0u;
+	}
+	if (p_maps == nullptr || p_map_dirty_counts == nullptr || p_map_dirty_offsets == nullptr || p_dirty == nullptr || p_dirty_limit == 0u || p_map_base == MAP_NONE || p_page_table == nullptr || p_dirty_mask == nullptr || p_dirty_index == nullptr || p_grid_width == 0u) {
+		return;
+	}
+	const Vector3 box_min = p_box.position;
+	const Vector3 box_max = p_box.position + p_box.size;
+	if (!(box_max.x >= box_min.x && box_max.y >= box_min.y && box_max.z >= box_min.z)) {
+		return;
+	}
+	if ((p_light_flags & LIGHT_FLAGS_KIND_MASK) == MAP_KIND_DIRECTIONAL && df_directional_caster_culled(p_box, p_camera_position, p_df_handoff_start)) {
+		if (r_df_far_culled != nullptr) {
+			(*r_df_far_culled)++;
+		}
+		return;
+	}
+	const float dx = float(box_max.x) - float(box_min.x);
+	const float dy = float(box_max.y) - float(box_min.y);
+	const float dz = float(box_max.z) - float(box_min.z);
+	const float box_extent = MAX(MAX(dx, dy), dz);
+	const uint32_t req_dirty = p_dynamic ? ENTRY_DIRTY_DYNAMIC : ENTRY_DIRTY_STATIC;
+	const uint32_t map_count = (p_light_flags >> LIGHT_FLAGS_COUNT_SHIFT) & LIGHT_FLAGS_COUNT_MASK;
+
+	auto resolve_dirty = [&](uint32_t p_map_entry_base, uint32_t p_local, uint32_t p_d_offset, uint32_t p_d_end, uint32_t &r_d) -> bool {
+		const uint32_t entry = p_page_table[p_map_entry_base + p_local];
+		if ((entry & ENTRY_ALLOCATED) == 0u) {
+			return false;
+		}
+		const uint32_t p = entry_page_y(entry) * p_grid_width + entry_page_x(entry);
+		if (p >= p_pool_pages) {
+			return false;
+		}
+		const uint32_t d = p_dirty_index[p];
+		if (d < p_d_offset || d >= p_d_end) {
+			return false;
+		}
+		r_d = d;
+		return true;
+	};
+
+	for (uint32_t m_idx = 0u; m_idx < map_count; m_idx++) {
+		const uint32_t map = light_map(p_map_base, p_light_flags, m_idx);
+		if (map >= p_table_maps) {
+			continue;
+		}
+		const uint32_t d_offset = p_map_dirty_offsets[map];
+		const uint32_t d_count = p_map_dirty_counts[map];
+		if (d_count == 0u || d_offset >= p_dirty_limit) {
+			continue;
+		}
+		const uint32_t d_end = MIN(d_offset + d_count, p_dirty_limit);
+		const uint32_t map_dirty = d_end - d_offset;
+		const MapData &md = p_maps[map];
+		if (md.kind == MAP_KIND_MAX) {
+			continue;
+		}
+		const uint32_t map_mask_base = map * DIRTY_MASK_WORDS_PER_MAP;
+		const uint32_t map_entry_base = map * ENTRIES_PER_MAP;
+
+		if (md.kind == MAP_KIND_DIRECTIONAL) {
+			float min_tx = 1.0e30f;
+			float max_tx = -1.0e30f;
+			float min_ty = 1.0e30f;
+			float max_ty = -1.0e30f;
+			for (uint32_t c = 0u; c < 8u; c++) {
+				const Vector3 cp((c & 1u) ? box_max.x : box_min.x, (c & 2u) ? box_max.y : box_min.y, (c & 4u) ? box_max.z : box_min.z);
+				const float tx = row_dot(md.rows[0], cp);
+				const float ty = row_dot(md.rows[1], cp);
+				if (c == 0u) {
+					min_tx = max_tx = tx;
+					min_ty = max_ty = ty;
+				} else {
+					min_tx = MIN(min_tx, tx);
+					max_tx = MAX(max_tx, tx);
+					min_ty = MIN(min_ty, ty);
+					max_ty = MAX(max_ty, ty);
+				}
+			}
+			min_tx = CLAMP(min_tx, -1073741824.0f, 1073741824.0f);
+			max_tx = CLAMP(max_tx, -1073741824.0f, 1073741824.0f);
+			min_ty = CLAMP(min_ty, -1073741824.0f, 1073741824.0f);
+			max_ty = CLAMP(max_ty, -1073741824.0f, 1073741824.0f);
+			const int32_t t_min_x = int32_t(std::floor(min_tx));
+			const int32_t t_max_x = int32_t(std::floor(max_tx));
+			const int32_t t_min_y = int32_t(std::floor(min_ty));
+			const int32_t t_max_y = int32_t(std::floor(max_ty));
+			const int32_t win_min_x = md.origin[0] * int32_t(PAGE_SIZE);
+			const int32_t win_max_x = (md.origin[0] + int32_t(PAGES_PER_SIDE)) * int32_t(PAGE_SIZE) - 1;
+			const int32_t win_min_y = md.origin[1] * int32_t(PAGE_SIZE);
+			const int32_t win_max_y = (md.origin[1] + int32_t(PAGES_PER_SIDE)) * int32_t(PAGE_SIZE) - 1;
+			if (t_max_x < win_min_x || t_min_x > win_max_x || t_max_y < win_min_y || t_min_y > win_max_y) {
+				continue;
+			}
+			Vector2i mip_p0[MIP_COUNT];
+			Vector2i mip_p1[MIP_COUNT];
+			uint32_t mip_xm0[MIP_COUNT] = {};
+			uint32_t mip_xm1[MIP_COUNT] = {};
+			uint32_t rect_pages = 0u;
+			uint32_t mask_words = 0u;
+			for (uint32_t mip = 0u; mip < MIP_COUNT; mip++) {
+				const uint32_t side = PAGES_PER_SIDE >> mip;
+				const uint32_t mask = side - 1u;
+				const uint32_t shift = PAGE_SIZE_SHIFT + mip;
+				const Vector2i mip_origin = clipmap_mip_origin(Vector2i(md.origin[0], md.origin[1]), mip);
+				const Vector2i p0(MAX(_floor_shift(t_min_x, shift), mip_origin.x), MAX(_floor_shift(t_min_y, shift), mip_origin.y));
+				const Vector2i p1(MIN(_floor_shift(t_max_x, shift), mip_origin.x + int32_t(side) - 1), MIN(_floor_shift(t_max_y, shift), mip_origin.y + int32_t(side) - 1));
+				mip_p0[mip] = p0;
+				mip_p1[mip] = p1;
+				if (p0.x > p1.x || p0.y > p1.y) {
+					continue;
+				}
+				dirty_mask_x_masks(side, uint32_t(p0.x) & mask, uint32_t(p1.x) & mask, mip_xm0[mip], mip_xm1[mip]);
+				const uint32_t w = uint32_t(p1.x - p0.x + 1);
+				const uint32_t h = uint32_t(p1.y - p0.y + 1);
+				rect_pages += w * h;
+				const uint32_t words_per_row = (side > 32u) ? ((mip_xm0[mip] != 0u ? 1u : 0u) + (mip_xm1[mip] != 0u ? 1u : 0u)) : 1u;
+				mask_words += h * words_per_row;
+			}
+			if (rect_pages == 0u) {
+				continue;
+			}
+			if (!p_force_mask_walk && (map_dirty <= mask_words || rect_pages >= 1800u)) {
+				for (uint32_t d = d_offset; d < d_end; d++) {
+					const DirtyPageRecord &rec = p_dirty[d];
+					if ((rec.flags & req_dirty) == 0u) {
+						continue;
+					}
+					const uint32_t mip = rec.packed_page & 0xFFu;
+					if (mip >= MIP_COUNT) {
+						continue;
+					}
+					const uint32_t slot_x = (rec.packed_page >> 8u) & 0xFFu;
+					const uint32_t slot_y = (rec.packed_page >> 16u) & 0xFFu;
+					const uint32_t mask = (PAGES_PER_SIDE >> mip) - 1u;
+					const Vector2i mip_origin = clipmap_mip_origin(Vector2i(md.origin[0], md.origin[1]), mip);
+					const int32_t abs_px = mip_origin.x + int32_t((slot_x - uint32_t(mip_origin.x)) & mask);
+					const int32_t abs_py = mip_origin.y + int32_t((slot_y - uint32_t(mip_origin.y)) & mask);
+					const int32_t page_texels = int32_t(PAGE_SIZE << mip);
+					const int32_t p_min_x = abs_px * page_texels;
+					const int32_t p_max_x = p_min_x + page_texels - 1;
+					const int32_t p_min_y = abs_py * page_texels;
+					const int32_t p_max_y = p_min_y + page_texels - 1;
+					if (t_max_x < p_min_x || t_min_x > p_max_x || t_max_y < p_min_y || t_min_y > p_max_y) {
+						continue;
+					}
+					const float mip_texel = md.texel_scale * float(1u << mip);
+					if (p_min_texels > 0.0f && box_extent < p_min_texels * mip_texel) {
+						r_small_culled++;
+						continue;
+					}
+					r_dirty_indices.push_back(d);
+				}
+			} else {
+				for (uint32_t mip = 0u; mip < MIP_COUNT; mip++) {
+					const Vector2i p0 = mip_p0[mip];
+					const Vector2i p1 = mip_p1[mip];
+					if (p0.x > p1.x || p0.y > p1.y) {
+						continue;
+					}
+					const uint32_t side = PAGES_PER_SIDE >> mip;
+					const uint32_t mask = side - 1u;
+					const uint32_t mip_off = mip_entry_offset(mip);
+					const uint32_t xm0 = mip_xm0[mip];
+					const uint32_t xm1 = mip_xm1[mip];
+					const float mip_texel = md.texel_scale * float(1u << mip);
+					const bool is_small = p_min_texels > 0.0f && box_extent < p_min_texels * mip_texel;
+					for (int32_t ay = p0.y; ay <= p1.y; ay++) {
+						const uint32_t sy = uint32_t(ay) & mask;
+						const uint32_t row_base = mip_off + sy * side;
+						auto emit_local = [&](uint32_t p_local) {
+							uint32_t d = 0u;
+							if (!resolve_dirty(map_entry_base, p_local, d_offset, d_end, d)) {
+								return;
+							}
+							if ((p_dirty[d].flags & req_dirty) == 0u) {
+								return;
+							}
+							if (is_small) {
+								r_small_culled++;
+								return;
+							}
+							r_dirty_indices.push_back(d);
+						};
+						if (side > 32u) {
+							const uint32_t row_word = map_mask_base + (row_base >> 5u);
+							if (xm0 != 0u) {
+								uint32_t bits = p_dirty_mask[row_word] & xm0;
+								while (bits != 0u) {
+									const uint32_t b = _vsm_ctz32(bits);
+									bits &= bits - 1u;
+									emit_local(row_base + b);
+								}
+							}
+							if (xm1 != 0u) {
+								uint32_t bits = p_dirty_mask[row_word + 1u] & xm1;
+								while (bits != 0u) {
+									const uint32_t b = _vsm_ctz32(bits);
+									bits &= bits - 1u;
+									emit_local(row_base + 32u + b);
+								}
+							}
+						} else {
+							const uint32_t shift = row_base & 31u;
+							uint32_t bits = (p_dirty_mask[map_mask_base + (row_base >> 5u)] >> shift) & xm0;
+							while (bits != 0u) {
+								const uint32_t b = _vsm_ctz32(bits);
+								bits &= bits - 1u;
+								emit_local(row_base + b);
+							}
+						}
+					}
+				}
+			}
+		} else {
+			float cx[8] = {};
+			float cy[8] = {};
+			float cw[8] = {};
+			uint32_t out_near = 0u;
+			uint32_t out_far = 0u;
+			uint32_t out_left = 0u;
+			uint32_t out_right = 0u;
+			uint32_t out_bottom = 0u;
+			uint32_t out_top = 0u;
+			float min_w = 0.0f;
+			for (uint32_t c = 0u; c < 8u; c++) {
+				const Vector3 cp((c & 1u) ? box_max.x : box_min.x, (c & 2u) ? box_max.y : box_min.y, (c & 4u) ? box_max.z : box_min.z);
+				const float x = row_dot(md.rows[0], cp);
+				const float y = row_dot(md.rows[1], cp);
+				const float w = row_dot(md.rows[3], cp);
+				cx[c] = x;
+				cy[c] = y;
+				cw[c] = w;
+				min_w = c == 0u ? w : MIN(min_w, w);
+				out_near += w < md.near_w ? 1u : 0u;
+				out_far += w > md.max_distance ? 1u : 0u;
+				out_left += x < -w ? 1u : 0u;
+				out_right += x > w ? 1u : 0u;
+				out_bottom += y < -w ? 1u : 0u;
+				out_top += y > w ? 1u : 0u;
+			}
+			if (out_near == 8u || out_far == 8u || out_left == 8u || out_right == 8u || out_bottom == 8u || out_top == 8u) {
+				continue;
+			}
+			uint32_t t_min_x = 0u;
+			uint32_t t_max_x = VIRTUAL_SIZE - 1u;
+			uint32_t t_min_y = 0u;
+			uint32_t t_max_y = VIRTUAL_SIZE - 1u;
+			const bool straddles_near = !(min_w > md.near_w);
+			if (!straddles_near) {
+				float min_u = 0.0f;
+				float max_u = 0.0f;
+				float min_v = 0.0f;
+				float max_v = 0.0f;
+				for (uint32_t c = 0u; c < 8u; c++) {
+					const float u = (cx[c] / cw[c]) * 0.5f + 0.5f;
+					const float v = (cy[c] / cw[c]) * 0.5f + 0.5f;
+					if (c == 0u) {
+						min_u = max_u = u;
+						min_v = max_v = v;
+					} else {
+						min_u = MIN(min_u, u);
+						max_u = MAX(max_u, u);
+						min_v = MIN(min_v, v);
+						max_v = MAX(max_v, v);
+					}
+				}
+				if (max_u < 0.0f || min_u > 1.0f || max_v < 0.0f || min_v > 1.0f) {
+					continue;
+				}
+				t_min_x = MIN(uint32_t(CLAMP(min_u, 0.0f, 1.0f) * float(VIRTUAL_SIZE)), VIRTUAL_SIZE - 1u);
+				t_max_x = MIN(uint32_t(CLAMP(max_u, 0.0f, 1.0f) * float(VIRTUAL_SIZE)), VIRTUAL_SIZE - 1u);
+				t_min_y = MIN(uint32_t(CLAMP(min_v, 0.0f, 1.0f) * float(VIRTUAL_SIZE)), VIRTUAL_SIZE - 1u);
+				t_max_y = MIN(uint32_t(CLAMP(max_v, 0.0f, 1.0f) * float(VIRTUAL_SIZE)), VIRTUAL_SIZE - 1u);
+			}
+			const float closest_w = MAX(min_w, md.near_w);
+
+			uint32_t mip_sy0[MIP_COUNT] = {};
+			uint32_t mip_sy1[MIP_COUNT] = {};
+			uint32_t mip_xm0[MIP_COUNT] = {};
+			uint32_t mip_xm1[MIP_COUNT] = {};
+			uint32_t rect_pages = 0u;
+			uint32_t mask_words = 0u;
+			if (!straddles_near || p_force_mask_walk) {
+				for (uint32_t mip = 0u; mip < MIP_COUNT; mip++) {
+					const uint32_t side = PAGES_PER_SIDE >> mip;
+					const uint32_t bx0 = (t_min_x >> mip) >> PAGE_SIZE_SHIFT;
+					const uint32_t bx1 = (t_max_x >> mip) >> PAGE_SIZE_SHIFT;
+					const uint32_t by0 = (t_min_y >> mip) >> PAGE_SIZE_SHIFT;
+					const uint32_t by1 = (t_max_y >> mip) >> PAGE_SIZE_SHIFT;
+					mip_sy0[mip] = by0;
+					mip_sy1[mip] = by1;
+					dirty_mask_x_masks(side, bx0, bx1, mip_xm0[mip], mip_xm1[mip]);
+					const uint32_t w = bx1 - bx0 + 1u;
+					const uint32_t h = by1 - by0 + 1u;
+					rect_pages += w * h;
+					const uint32_t words_per_row = (side > 32u) ? ((mip_xm0[mip] != 0u ? 1u : 0u) + (mip_xm1[mip] != 0u ? 1u : 0u)) : 1u;
+					mask_words += h * words_per_row;
+				}
+			}
+			if (!p_force_mask_walk && (straddles_near || map_dirty <= mask_words || rect_pages >= 1800u)) {
+				for (uint32_t d = d_offset; d < d_end; d++) {
+					const DirtyPageRecord &rec = p_dirty[d];
+					if ((rec.flags & req_dirty) == 0u) {
+						continue;
+					}
+					const uint32_t mip = rec.packed_page & 0xFFu;
+					if (mip >= MIP_COUNT) {
+						continue;
+					}
+					const uint32_t page_x = (rec.packed_page >> 8u) & 0xFFu;
+					const uint32_t page_y = (rec.packed_page >> 16u) & 0xFFu;
+					const uint32_t bp_min_x = (t_min_x >> mip) >> PAGE_SIZE_SHIFT;
+					const uint32_t bp_max_x = (t_max_x >> mip) >> PAGE_SIZE_SHIFT;
+					const uint32_t bp_min_y = (t_min_y >> mip) >> PAGE_SIZE_SHIFT;
+					const uint32_t bp_max_y = (t_max_y >> mip) >> PAGE_SIZE_SHIFT;
+					if (page_x < bp_min_x || page_x > bp_max_x || page_y < bp_min_y || page_y > bp_max_y) {
+						continue;
+					}
+					const float mip_texel = (md.texel_scale * closest_w) * float(1u << mip);
+					if (p_min_texels > 0.0f && box_extent < p_min_texels * mip_texel) {
+						r_small_culled++;
+						continue;
+					}
+					r_dirty_indices.push_back(d);
+				}
+			} else {
+				for (uint32_t mip = 0u; mip < MIP_COUNT; mip++) {
+					const uint32_t side = PAGES_PER_SIDE >> mip;
+					const uint32_t mip_off = mip_entry_offset(mip);
+					const uint32_t xm0 = mip_xm0[mip];
+					const uint32_t xm1 = mip_xm1[mip];
+					const float mip_texel = (md.texel_scale * closest_w) * float(1u << mip);
+					const bool is_small = p_min_texels > 0.0f && box_extent < p_min_texels * mip_texel;
+					for (uint32_t sy = mip_sy0[mip]; sy <= mip_sy1[mip]; sy++) {
+						const uint32_t row_base = mip_off + sy * side;
+						auto emit_local = [&](uint32_t p_local) {
+							uint32_t d = 0u;
+							if (!resolve_dirty(map_entry_base, p_local, d_offset, d_end, d)) {
+								return;
+							}
+							if ((p_dirty[d].flags & req_dirty) == 0u) {
+								return;
+							}
+							if (is_small) {
+								r_small_culled++;
+								return;
+							}
+							r_dirty_indices.push_back(d);
+						};
+						if (side > 32u) {
+							const uint32_t row_word = map_mask_base + (row_base >> 5u);
+							if (xm0 != 0u) {
+								uint32_t bits = p_dirty_mask[row_word] & xm0;
+								while (bits != 0u) {
+									const uint32_t b = _vsm_ctz32(bits);
+									bits &= bits - 1u;
+									emit_local(row_base + b);
+								}
+							}
+							if (xm1 != 0u) {
+								uint32_t bits = p_dirty_mask[row_word + 1u] & xm1;
+								while (bits != 0u) {
+									const uint32_t b = _vsm_ctz32(bits);
+									bits &= bits - 1u;
+									emit_local(row_base + 32u + b);
+								}
+							}
+						} else {
+							const uint32_t shift = row_base & 31u;
+							uint32_t bits = (p_dirty_mask[map_mask_base + (row_base >> 5u)] >> shift) & xm0;
+							while (bits != 0u) {
+								const uint32_t b = _vsm_ctz32(bits);
+								bits &= bits - 1u;
+								emit_local(row_base + b);
+							}
+						}
+					}
+				}
 			}
 		}
 	}

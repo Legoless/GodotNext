@@ -4401,10 +4401,12 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 	const RID map_data_buf = vsm->get_map_data_buffer();
 	const RID map_state_buf = vsm->get_map_state_buffer();
 	const RID dirty_buf = vsm->get_dirty_buffer();
+	const RID dirty_mask_buf = vsm->get_dirty_mask_buffer();
+	const RID dirty_index_buf = vsm->get_dirty_index_buffer();
 	const RID alloc_state_buf = vsm->get_state_buffer();
 	const uint32_t table_maps = vsm->get_map_buffers_capacity();
 	const uint32_t pool_pages = vsm->get_page_buffers_capacity();
-	if (pool_tex.is_null() || map_data_buf.is_null() || map_state_buf.is_null() || dirty_buf.is_null() || alloc_state_buf.is_null() || vsm->get_page_table_buffer().is_null() || table_maps == 0 || pool_pages == 0) {
+	if (pool_tex.is_null() || map_data_buf.is_null() || map_state_buf.is_null() || dirty_buf.is_null() || dirty_mask_buf.is_null() || dirty_index_buf.is_null() || alloc_state_buf.is_null() || vsm->get_page_table_buffer().is_null() || table_maps == 0 || pool_pages == 0) {
 		return;
 	}
 	if (!_ensure_vsm_cull_shader()) {
@@ -5098,6 +5100,9 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 		cull_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, vsm_cull_state_buffer));
 		cull_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, vsm->get_page_table_buffer()));
 		cull_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, vsm_pair_boxes_buffer));
+		// GodotNext: vsm_footprint_culling (#317). Per-map dirty mask and physical-page -> dirty-index table.
+		cull_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, dirty_mask_buf));
+		cull_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, dirty_index_buf));
 
 		VSMCullPushConstant push;
 		push.table_maps = table_maps;
@@ -5109,10 +5114,10 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 		push.min_caster_texels = min_caster_texels;
 		push.flags = capture ? VSM_CULL_FLAG_CAPTURE : 0u;
 		const Vector3 cam_origin = p_render_data->scene_data->cam_transform.origin;
-		push.camera_pos_unused[0] = float(cam_origin.x);
-		push.camera_pos_unused[1] = float(cam_origin.y);
-		push.camera_pos_unused[2] = float(cam_origin.z);
-		push.camera_pos_unused[3] = 0.0f;
+		push.camera_pos[0] = float(cam_origin.x);
+		push.camera_pos[1] = float(cam_origin.y);
+		push.camera_pos[2] = float(cam_origin.z);
+		push.grid_width = uint32_t(RendererVirtualShadowMapStorage::pool_page_grid(pool_pages).x);
 
 		auto bind_cull = [&](RD::ComputeListID p_list, VSMCullMode p_mode) -> RID {
 			const RID shader_rid = vsm_cull_shader.version_get_shader(vsm_cull_version, p_mode);
@@ -5376,7 +5381,9 @@ void RenderForwardClustered::_vsm_raster_nanite(RenderDataRD *p_render_data) {
 	const uint32_t table_maps = vsm->get_map_buffers_capacity();
 	const uint32_t pool_pages = vsm->get_page_buffers_capacity();
 	if (table_maps == 0u || pool_pages == 0u || vsm->get_pool_texture().is_null() || vsm->get_page_table_buffer().is_null() ||
-			vsm->get_map_data_buffer().is_null() || vsm->get_dirty_buffer().is_null() || vsm->get_state_buffer().is_null() || vsm->get_indirect_buffer().is_null()) {
+			vsm->get_map_data_buffer().is_null() || vsm->get_map_state_buffer().is_null() || vsm->get_dirty_buffer().is_null() ||
+			vsm->get_dirty_mask_buffer().is_null() || vsm->get_dirty_index_buffer().is_null() ||
+			vsm->get_state_buffer().is_null() || vsm->get_indirect_buffer().is_null()) {
 		sync_hiz_without_nanite();
 		return;
 	}
@@ -5392,7 +5399,10 @@ void RenderForwardClustered::_vsm_raster_nanite(RenderDataRD *p_render_data) {
 	inputs.pool_texture = vsm->get_pool_texture();
 	inputs.page_table_buffer = vsm->get_page_table_buffer();
 	inputs.map_data_buffer = vsm->get_map_data_buffer();
+	inputs.map_state_buffer = vsm->get_map_state_buffer();
 	inputs.dirty_buffer = vsm->get_dirty_buffer();
+	inputs.dirty_mask_buffer = vsm->get_dirty_mask_buffer();
+	inputs.dirty_index_buffer = vsm->get_dirty_index_buffer();
 	inputs.alloc_state_buffer = vsm->get_state_buffer();
 	inputs.indirect_buffer = vsm->get_indirect_buffer();
 	inputs.table_maps = table_maps;

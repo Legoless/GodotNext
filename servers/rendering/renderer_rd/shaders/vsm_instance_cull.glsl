@@ -1,3 +1,33 @@
+/**************************************************************************/
+/*  vsm_instance_cull.glsl                                                */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
 #[compute]
 
 #version 450
@@ -67,7 +97,10 @@ layout(push_constant, std430) uniform Params {
 	uint sub_record_index;
 	float min_caster_texels;
 	uint flags; // VSM_CULL_FLAG_*.
-	vec4 camera_pos_unused; // GodotNext: df_shadows (#214). xyz: camera world position for directional DF handoff cull.
+	float camera_pos_x; // GodotNext: df_shadows (#214). Camera world position for directional DF handoff cull.
+	float camera_pos_y;
+	float camera_pos_z;
+	uint grid_width; // GodotNext: vsm_footprint_culling (#317). Physical pool page grid width.
 }
 params;
 
@@ -146,6 +179,17 @@ layout(set = 0, binding = 15, std430) restrict writeonly buffer PairBoxes {
 }
 pair_boxes;
 
+// GodotNext: vsm_footprint_culling (#317). Per-map dirty-page bitmask and physical-page -> dirty-list index table.
+layout(set = 0, binding = 16, std430) restrict readonly buffer VSMDirtyMask {
+	uint data[];
+}
+vsm_dirty_mask;
+
+layout(set = 0, binding = 17, std430) restrict readonly buffer VSMDirtyIndex {
+	uint data[];
+}
+vsm_dirty_index;
+
 #if defined(MODE_COUNT_INSTANCES) || defined(MODE_WRITE_INSTANCES)
 layout(set = 1, binding = 0, std430) restrict readonly buffer SubTransforms {
 	vec4 data[];
@@ -189,6 +233,24 @@ void vsm_write_pair(uint group_index, uint group_base, uint group_cap, uint elem
 	vsm_cull_sink(atomicAdd(cull_state.data[VSM_CULL_STATE_REDRAW_MARKS], 1u));
 }
 
+bool vsm_cull_resolve_dirty_idx(uint map_entry_base, uint local, uint d_offset, uint d_end, out uint r_dirty_idx) {
+	uint entry = vsm_page_table.entries[map_entry_base + local];
+	if ((entry & VSM_ENTRY_ALLOCATED) == 0u) {
+		return false;
+	}
+	uvec2 phys = vsm_entry_page(entry);
+	uint p = phys.y * params.grid_width + phys.x;
+	if (p >= params.pool_pages) {
+		return false;
+	}
+	uint d = vsm_dirty_index.data[p];
+	if (d < d_offset || d >= d_end) {
+		return false;
+	}
+	r_dirty_idx = d;
+	return true;
+}
+
 void vsm_emit_or_count_box(uint element_index, uint sub_index, uint group_index, uint map_base, uint light_flags, uint is_dynamic, uint caster_id, vec3 box_min, vec3 box_max, float df_handoff_start, bool write_pairs) {
 	uint dirty_limit = min(vsm_alloc_state.data[VSM_STATE_DIRTY], params.pool_pages);
 	if (dirty_limit == 0u || map_base == VSM_MAP_NONE) {
@@ -200,7 +262,7 @@ void vsm_emit_or_count_box(uint element_index, uint sub_index, uint group_index,
 	// GodotNext: df_shadows (#214, plan §21.3 contract S7). Drop non-Nanite casters from directional maps
 	// beyond distance_field_shadow_start when DF far-shadow handoff is active.
 	if ((light_flags & VSM_LIGHT_FLAGS_KIND_MASK) == VSM_MAP_KIND_DIRECTIONAL && df_handoff_start > 0.0) {
-		vec3 cam = params.camera_pos_unused.xyz;
+		vec3 cam = vec3(params.camera_pos_x, params.camera_pos_y, params.camera_pos_z);
 		vec3 closest = clamp(cam, box_min, box_max);
 		vec3 delta = closest - cam;
 		if (dot(delta, delta) > df_handoff_start * df_handoff_start) {
@@ -233,10 +295,13 @@ void vsm_emit_or_count_box(uint element_index, uint sub_index, uint group_index,
 			continue;
 		}
 		uint d_end = min(d_offset + d_count, dirty_limit);
+		uint map_dirty = d_end - d_offset;
 		VSMMapData md = vsm_maps.data[map];
 		if (md.kind == VSM_MAP_KIND_NONE) {
 			continue;
 		}
+		uint map_mask_base = map * VSM_DIRTY_MASK_WORDS_PER_MAP;
+		uint map_entry_base = map * VSM_ENTRIES_PER_MAP;
 
 		if (md.kind == VSM_MAP_KIND_DIRECTIONAL) {
 			float min_tx = 1.0e30;
@@ -270,34 +335,167 @@ void vsm_emit_or_count_box(uint element_index, uint sub_index, uint group_index,
 			if (t_max.x < win_min.x || t_min.x > win_max.x || t_max.y < win_min.y || t_min.y > win_max.y) {
 				continue;
 			}
-			for (uint d = d_offset; d < d_end; d++) {
-				uvec4 rec = vsm_dirty.data[d];
-				if ((rec.w & req_dirty) == 0u) {
-					continue;
-				}
-				uint mip = rec.y & 0xFFu;
-				if (mip >= VSM_MIP_COUNT) {
-					continue;
-				}
-				uvec2 slot = uvec2((rec.y >> 8u) & 0xFFu, (rec.y >> 16u) & 0xFFu);
-				uint mask = (VSM_PAGES_PER_SIDE >> mip) - 1u;
+
+			// GodotNext: vsm_footprint_culling (#317). Walk the box's per-mip page footprint against
+			// vsm_dirty_mask, falling back to scanning [d_offset, d_end) when shorter.
+			ivec2 mip_p0[VSM_MIP_COUNT];
+			ivec2 mip_p1[VSM_MIP_COUNT];
+			uint mip_xm0[VSM_MIP_COUNT];
+			uint mip_xm1[VSM_MIP_COUNT];
+			uint rect_pages = 0u;
+			uint mask_words = 0u;
+			for (uint mip = 0u; mip < VSM_MIP_COUNT; mip++) {
+				uint side = VSM_PAGES_PER_SIDE >> mip;
+				uint mask = side - 1u;
+				int shift = int(VSM_PAGE_SIZE_SHIFT + mip);
 				ivec2 mip_origin = md.origin >> int(mip);
-				ivec2 abs_p = mip_origin + ivec2((slot - uvec2(mip_origin)) & uvec2(mask));
-				int page_texels = int(VSM_PAGE_SIZE << mip);
-				ivec2 p_min = abs_p * page_texels;
-				ivec2 p_max = p_min + ivec2(page_texels - 1);
-				if (t_max.x < p_min.x || t_min.x > p_max.x || t_max.y < p_min.y || t_min.y > p_max.y) {
+				ivec2 p0 = max(t_min >> shift, mip_origin);
+				ivec2 p1 = min(t_max >> shift, mip_origin + ivec2(int(side) - 1));
+				mip_p0[mip] = p0;
+				mip_p1[mip] = p1;
+				if (p0.x > p1.x || p0.y > p1.y) {
+					mip_xm0[mip] = 0u;
+					mip_xm1[mip] = 0u;
 					continue;
 				}
-				float mip_texel = md.texel_scale * float(1u << mip);
-				if (params.min_caster_texels > 0.0 && box_extent < params.min_caster_texels * mip_texel) {
-					small_culled++;
-					continue;
+				uint xm0 = 0u;
+				uint xm1 = 0u;
+				vsm_dirty_mask_x_masks(side, uint(p0.x) & mask, uint(p1.x) & mask, xm0, xm1);
+				mip_xm0[mip] = xm0;
+				mip_xm1[mip] = xm1;
+				uint w = uint(p1.x - p0.x + 1);
+				uint h = uint(p1.y - p0.y + 1);
+				rect_pages += w * h;
+				uint words_per_row = (side > 32u) ? ((xm0 != 0u ? 1u : 0u) + (xm1 != 0u ? 1u : 0u)) : 1u;
+				mask_words += h * words_per_row;
+			}
+			if (rect_pages == 0u) {
+				continue;
+			}
+			if (map_dirty <= mask_words || rect_pages >= 1800u || params.grid_width == 0u) {
+				for (uint d = d_offset; d < d_end; d++) {
+					uvec4 rec = vsm_dirty.data[d];
+					if ((rec.w & req_dirty) == 0u) {
+						continue;
+					}
+					uint mip = rec.y & 0xFFu;
+					if (mip >= VSM_MIP_COUNT) {
+						continue;
+					}
+					uvec2 slot = uvec2((rec.y >> 8u) & 0xFFu, (rec.y >> 16u) & 0xFFu);
+					uint mask = (VSM_PAGES_PER_SIDE >> mip) - 1u;
+					ivec2 mip_origin = md.origin >> int(mip);
+					ivec2 abs_p = mip_origin + ivec2((slot - uvec2(mip_origin)) & uvec2(mask));
+					int page_texels = int(VSM_PAGE_SIZE << mip);
+					ivec2 p_min = abs_p * page_texels;
+					ivec2 p_max = p_min + ivec2(page_texels - 1);
+					if (t_max.x < p_min.x || t_min.x > p_max.x || t_max.y < p_min.y || t_min.y > p_max.y) {
+						continue;
+					}
+					float mip_texel = md.texel_scale * float(1u << mip);
+					if (params.min_caster_texels > 0.0 && box_extent < params.min_caster_texels * mip_texel) {
+						small_culled++;
+						continue;
+					}
+					if (write_pairs) {
+						vsm_write_pair(group_index, group_base, group_cap, element_index, sub_index, d, rec, is_dynamic, caster_id, box_min, box_max);
+					} else {
+						matched++;
+					}
 				}
-				if (write_pairs) {
-					vsm_write_pair(group_index, group_base, group_cap, element_index, sub_index, d, rec, is_dynamic, caster_id, box_min, box_max);
-				} else {
-					matched++;
+			} else {
+				for (uint mip = 0u; mip < VSM_MIP_COUNT; mip++) {
+					ivec2 p0 = mip_p0[mip];
+					ivec2 p1 = mip_p1[mip];
+					if (p0.x > p1.x || p0.y > p1.y) {
+						continue;
+					}
+					uint side = VSM_PAGES_PER_SIDE >> mip;
+					uint mask = side - 1u;
+					uint mip_off = vsm_mip_entry_offset(mip);
+					uint xm0 = mip_xm0[mip];
+					uint xm1 = mip_xm1[mip];
+					float mip_texel = md.texel_scale * float(1u << mip);
+					bool is_small = params.min_caster_texels > 0.0 && box_extent < params.min_caster_texels * mip_texel;
+					for (int ay = p0.y; ay <= p1.y; ay++) {
+						uint sy = uint(ay) & mask;
+						uint row_base = mip_off + sy * side;
+						if (side > 32u) {
+							uint row_word = map_mask_base + (row_base >> 5u);
+							if (xm0 != 0u) {
+								uint bits = vsm_dirty_mask.data[row_word] & xm0;
+								while (bits != 0u) {
+									uint b = uint(findLSB(bits));
+									bits &= bits - 1u;
+									uint d;
+									if (!vsm_cull_resolve_dirty_idx(map_entry_base, row_base + b, d_offset, d_end, d)) {
+										continue;
+									}
+									uvec4 rec = vsm_dirty.data[d];
+									if ((rec.w & req_dirty) == 0u) {
+										continue;
+									}
+									if (is_small) {
+										small_culled++;
+										continue;
+									}
+									if (write_pairs) {
+										vsm_write_pair(group_index, group_base, group_cap, element_index, sub_index, d, rec, is_dynamic, caster_id, box_min, box_max);
+									} else {
+										matched++;
+									}
+								}
+							}
+							if (xm1 != 0u) {
+								uint bits = vsm_dirty_mask.data[row_word + 1u] & xm1;
+								while (bits != 0u) {
+									uint b = uint(findLSB(bits));
+									bits &= bits - 1u;
+									uint d;
+									if (!vsm_cull_resolve_dirty_idx(map_entry_base, row_base + 32u + b, d_offset, d_end, d)) {
+										continue;
+									}
+									uvec4 rec = vsm_dirty.data[d];
+									if ((rec.w & req_dirty) == 0u) {
+										continue;
+									}
+									if (is_small) {
+										small_culled++;
+										continue;
+									}
+									if (write_pairs) {
+										vsm_write_pair(group_index, group_base, group_cap, element_index, sub_index, d, rec, is_dynamic, caster_id, box_min, box_max);
+									} else {
+										matched++;
+									}
+								}
+							}
+						} else {
+							uint shift = row_base & 31u;
+							uint bits = (vsm_dirty_mask.data[map_mask_base + (row_base >> 5u)] >> shift) & xm0;
+							while (bits != 0u) {
+								uint b = uint(findLSB(bits));
+								bits &= bits - 1u;
+								uint d;
+								if (!vsm_cull_resolve_dirty_idx(map_entry_base, row_base + b, d_offset, d_end, d)) {
+									continue;
+								}
+								uvec4 rec = vsm_dirty.data[d];
+								if ((rec.w & req_dirty) == 0u) {
+									continue;
+								}
+								if (is_small) {
+									small_culled++;
+									continue;
+								}
+								if (write_pairs) {
+									vsm_write_pair(group_index, group_base, group_cap, element_index, sub_index, d, rec, is_dynamic, caster_id, box_min, box_max);
+								} else {
+									matched++;
+								}
+							}
+						}
+					}
 				}
 			}
 		} else {
@@ -332,7 +530,8 @@ void vsm_emit_or_count_box(uint element_index, uint sub_index, uint group_index,
 			}
 			uvec2 t_min = uvec2(0u);
 			uvec2 t_max = uvec2(VSM_VIRTUAL_SIZE - 1u);
-			if (min_w > md.near_w) {
+			bool straddles_near = !(min_w > md.near_w);
+			if (!straddles_near) {
 				float min_u = 0.0;
 				float max_u = 0.0;
 				float min_v = 0.0;
@@ -359,30 +558,148 @@ void vsm_emit_or_count_box(uint element_index, uint sub_index, uint group_index,
 				t_max = min(uvec2(clamp(vec2(max_u, max_v), vec2(0.0), vec2(1.0)) * float(VSM_VIRTUAL_SIZE)), uvec2(VSM_VIRTUAL_SIZE - 1u));
 			}
 			float closest_w = max(min_w, md.near_w);
-			for (uint d = d_offset; d < d_end; d++) {
-				uvec4 rec = vsm_dirty.data[d];
-				if ((rec.w & req_dirty) == 0u) {
-					continue;
+
+			uvec2 mip_s0[VSM_MIP_COUNT];
+			uvec2 mip_s1[VSM_MIP_COUNT];
+			uint mip_xm0[VSM_MIP_COUNT];
+			uint mip_xm1[VSM_MIP_COUNT];
+			uint rect_pages = 0u;
+			uint mask_words = 0u;
+			if (!straddles_near) {
+				for (uint mip = 0u; mip < VSM_MIP_COUNT; mip++) {
+					uint side = VSM_PAGES_PER_SIDE >> mip;
+					uvec2 bp_min = (t_min >> mip) >> VSM_PAGE_SIZE_SHIFT;
+					uvec2 bp_max = (t_max >> mip) >> VSM_PAGE_SIZE_SHIFT;
+					mip_s0[mip] = bp_min;
+					mip_s1[mip] = bp_max;
+					uint xm0 = 0u;
+					uint xm1 = 0u;
+					vsm_dirty_mask_x_masks(side, bp_min.x, bp_max.x, xm0, xm1);
+					mip_xm0[mip] = xm0;
+					mip_xm1[mip] = xm1;
+					uint w = bp_max.x - bp_min.x + 1u;
+					uint h = bp_max.y - bp_min.y + 1u;
+					rect_pages += w * h;
+					uint words_per_row = (side > 32u) ? ((xm0 != 0u ? 1u : 0u) + (xm1 != 0u ? 1u : 0u)) : 1u;
+					mask_words += h * words_per_row;
 				}
-				uint mip = rec.y & 0xFFu;
-				if (mip >= VSM_MIP_COUNT) {
-					continue;
+			}
+
+			if (straddles_near || map_dirty <= mask_words || rect_pages >= 1800u || params.grid_width == 0u) {
+				for (uint d = d_offset; d < d_end; d++) {
+					uvec4 rec = vsm_dirty.data[d];
+					if ((rec.w & req_dirty) == 0u) {
+						continue;
+					}
+					uint mip = rec.y & 0xFFu;
+					if (mip >= VSM_MIP_COUNT) {
+						continue;
+					}
+					uvec2 page = uvec2((rec.y >> 8u) & 0xFFu, (rec.y >> 16u) & 0xFFu);
+					uvec2 bp_min = (t_min >> mip) >> VSM_PAGE_SIZE_SHIFT;
+					uvec2 bp_max = (t_max >> mip) >> VSM_PAGE_SIZE_SHIFT;
+					if (page.x < bp_min.x || page.x > bp_max.x || page.y < bp_min.y || page.y > bp_max.y) {
+						continue;
+					}
+					float mip_texel = (md.texel_scale * closest_w) * float(1u << mip);
+					if (params.min_caster_texels > 0.0 && box_extent < params.min_caster_texels * mip_texel) {
+						small_culled++;
+						continue;
+					}
+					if (write_pairs) {
+						vsm_write_pair(group_index, group_base, group_cap, element_index, sub_index, d, rec, is_dynamic, caster_id, box_min, box_max);
+					} else {
+						matched++;
+					}
 				}
-				uvec2 page = uvec2((rec.y >> 8u) & 0xFFu, (rec.y >> 16u) & 0xFFu);
-				uvec2 bp_min = (t_min >> mip) >> VSM_PAGE_SIZE_SHIFT;
-				uvec2 bp_max = (t_max >> mip) >> VSM_PAGE_SIZE_SHIFT;
-				if (page.x < bp_min.x || page.x > bp_max.x || page.y < bp_min.y || page.y > bp_max.y) {
-					continue;
-				}
-				float mip_texel = (md.texel_scale * closest_w) * float(1u << mip);
-				if (params.min_caster_texels > 0.0 && box_extent < params.min_caster_texels * mip_texel) {
-					small_culled++;
-					continue;
-				}
-				if (write_pairs) {
-					vsm_write_pair(group_index, group_base, group_cap, element_index, sub_index, d, rec, is_dynamic, caster_id, box_min, box_max);
-				} else {
-					matched++;
+			} else {
+				for (uint mip = 0u; mip < VSM_MIP_COUNT; mip++) {
+					uint side = VSM_PAGES_PER_SIDE >> mip;
+					uint mip_off = vsm_mip_entry_offset(mip);
+					uvec2 s0 = mip_s0[mip];
+					uvec2 s1 = mip_s1[mip];
+					uint xm0 = mip_xm0[mip];
+					uint xm1 = mip_xm1[mip];
+					float mip_texel = (md.texel_scale * closest_w) * float(1u << mip);
+					bool is_small = params.min_caster_texels > 0.0 && box_extent < params.min_caster_texels * mip_texel;
+					for (uint sy = s0.y; sy <= s1.y; sy++) {
+						uint row_base = mip_off + sy * side;
+						if (side > 32u) {
+							uint row_word = map_mask_base + (row_base >> 5u);
+							if (xm0 != 0u) {
+								uint bits = vsm_dirty_mask.data[row_word] & xm0;
+								while (bits != 0u) {
+									uint b = uint(findLSB(bits));
+									bits &= bits - 1u;
+									uint d;
+									if (!vsm_cull_resolve_dirty_idx(map_entry_base, row_base + b, d_offset, d_end, d)) {
+										continue;
+									}
+									uvec4 rec = vsm_dirty.data[d];
+									if ((rec.w & req_dirty) == 0u) {
+										continue;
+									}
+									if (is_small) {
+										small_culled++;
+										continue;
+									}
+									if (write_pairs) {
+										vsm_write_pair(group_index, group_base, group_cap, element_index, sub_index, d, rec, is_dynamic, caster_id, box_min, box_max);
+									} else {
+										matched++;
+									}
+								}
+							}
+							if (xm1 != 0u) {
+								uint bits = vsm_dirty_mask.data[row_word + 1u] & xm1;
+								while (bits != 0u) {
+									uint b = uint(findLSB(bits));
+									bits &= bits - 1u;
+									uint d;
+									if (!vsm_cull_resolve_dirty_idx(map_entry_base, row_base + 32u + b, d_offset, d_end, d)) {
+										continue;
+									}
+									uvec4 rec = vsm_dirty.data[d];
+									if ((rec.w & req_dirty) == 0u) {
+										continue;
+									}
+									if (is_small) {
+										small_culled++;
+										continue;
+									}
+									if (write_pairs) {
+										vsm_write_pair(group_index, group_base, group_cap, element_index, sub_index, d, rec, is_dynamic, caster_id, box_min, box_max);
+									} else {
+										matched++;
+									}
+								}
+							}
+						} else {
+							uint shift = row_base & 31u;
+							uint bits = (vsm_dirty_mask.data[map_mask_base + (row_base >> 5u)] >> shift) & xm0;
+							while (bits != 0u) {
+								uint b = uint(findLSB(bits));
+								bits &= bits - 1u;
+								uint d;
+								if (!vsm_cull_resolve_dirty_idx(map_entry_base, row_base + b, d_offset, d_end, d)) {
+									continue;
+								}
+								uvec4 rec = vsm_dirty.data[d];
+								if ((rec.w & req_dirty) == 0u) {
+									continue;
+								}
+								if (is_small) {
+									small_culled++;
+									continue;
+								}
+								if (write_pairs) {
+									vsm_write_pair(group_index, group_base, group_cap, element_index, sub_index, d, rec, is_dynamic, caster_id, box_min, box_max);
+								} else {
+									matched++;
+								}
+							}
+						}
+					}
 				}
 			}
 		}

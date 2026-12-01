@@ -2834,6 +2834,212 @@ TEST_CASE("[VSM] Per-page box culling handles toroidal clipmaps, perspective fac
 	}
 }
 
+TEST_CASE("[VSM] Dirty-page mask walk matches brute-force box culling over random boxes, directional wrap, and local faces (#317)") {
+	auto same_dirty_set = [](const LocalVector<uint32_t> &p_a, const LocalVector<uint32_t> &p_b) -> bool {
+		if (p_a.size() != p_b.size()) {
+			return false;
+		}
+		LocalVector<uint32_t> sa(p_a);
+		LocalVector<uint32_t> sb(p_b);
+		sa.sort();
+		sb.sort();
+		for (uint32_t i = 0u; i < sa.size(); i++) {
+			if (sa[i] != sb[i]) {
+				return false;
+			}
+		}
+		return true;
+	};
+
+	// 1. X-bitmask edge cases: single bit, word-31/32 crossing, toroidal wrap, full width, mips 0..6.
+	{
+		uint32_t m0 = 0u;
+		uint32_t m1 = 0u;
+		VSM::dirty_mask_x_masks(64u, 0u, 63u, m0, m1);
+		CHECK_EQ(m0, 0xFFFFFFFFu);
+		CHECK_EQ(m1, 0xFFFFFFFFu);
+
+		VSM::dirty_mask_x_masks(64u, 31u, 32u, m0, m1);
+		CHECK_EQ(m0, 1u << 31u);
+		CHECK_EQ(m1, 1u);
+
+		VSM::dirty_mask_x_masks(64u, 63u, 0u, m0, m1);
+		CHECK_EQ(m0, 1u);
+		CHECK_EQ(m1, 1u << 31u);
+
+		VSM::dirty_mask_x_masks(64u, 10u, 9u, m0, m1);
+		CHECK_EQ(m0, 0xFFFFFFFFu);
+		CHECK_EQ(m1, 0xFFFFFFFFu);
+
+		VSM::dirty_mask_x_masks(64u, 32u, 31u, m0, m1);
+		CHECK_EQ(m0, 0xFFFFFFFFu);
+		CHECK_EQ(m1, 0xFFFFFFFFu);
+
+		VSM::dirty_mask_x_masks(32u, 30u, 2u, m0, m1);
+		CHECK_EQ(m0, (0x3u << 30u) | 0x7u);
+		CHECK_EQ(m1, 0u);
+
+		VSM::dirty_mask_x_masks(16u, 14u, 1u, m0, m1);
+		CHECK_EQ(m0, (0x3u << 14u) | 0x3u);
+		CHECK_EQ(m1, 0u);
+
+		VSM::dirty_mask_x_masks(1u, 0u, 0u, m0, m1);
+		CHECK_EQ(m0, 1u);
+		CHECK_EQ(m1, 0u);
+	}
+
+	// 2. Build a mixed table: 4 directional clipmap levels (negative odd origins) + 1 spot + 6 omni + 5 area maps = 16 maps.
+	constexpr uint32_t TABLE_MAPS = 16u;
+	constexpr uint32_t POOL_PAGES = 4096u;
+	const uint32_t grid_width = uint32_t(VSM::pool_page_grid(POOL_PAGES).x);
+	VSM::MapData maps[TABLE_MAPS];
+	const Basis sun_basis = Basis::from_euler(Vector3(Math::deg_to_rad(-52.0f), Math::deg_to_rad(31.0f), 0.0f));
+	const Vector2i dir_origins[4] = { Vector2i(-31, 63), Vector2i(-17, -33), Vector2i(61, -7), Vector2i(-3, 5) };
+	for (uint32_t lvl = 0u; lvl < 4u; lvl++) {
+		maps[lvl] = VSM::map_data_clipmap(sun_basis, lvl, dir_origins[lvl], 150.0f);
+	}
+	const Transform3D spot_xf(Basis::from_euler(Vector3(Math::deg_to_rad(-65.0f), Math::deg_to_rad(15.0f), 0.0f)), Vector3(1.2f, 5.5f, -0.8f));
+	maps[4] = VSM::map_data_face(VSM::MAP_KIND_SPOT, 0u, spot_xf, 18.0f, 38.0f);
+	const Transform3D omni_xf(Basis(), Vector3(-2.4f, 3.1f, 1.7f));
+	for (uint32_t f = 0u; f < 6u; f++) {
+		maps[5 + f] = VSM::map_data_face(VSM::MAP_KIND_OMNI, f, omni_xf, 14.0f, 0.0f);
+	}
+	const Transform3D area_xf(Basis::from_euler(Vector3(Math::deg_to_rad(-40.0f), Math::deg_to_rad(-25.0f), 0.0f)), Vector3(0.5f, 4.0f, 2.5f));
+	for (uint32_t f = 0u; f < 5u; f++) {
+		maps[11 + f] = VSM::map_data_face(VSM::MAP_KIND_AREA, f, area_xf, 16.0f, 0.0f);
+	}
+
+	// Populate unique dirty pages across all mips (0..6) of all maps (leaving map 2 and map 7 empty).
+	RandomPCG rng(0x317B0C01ull);
+	LocalVector<VSM::DirtyPageRecord> dirty;
+	uint32_t counts[TABLE_MAPS] = {};
+	uint32_t offsets[TABLE_MAPS] = {};
+	uint32_t compact_maps[TABLE_MAPS] = {};
+	uint32_t next_phys = 0u;
+	LocalVector<uint8_t> used_entry;
+	used_entry.resize(TABLE_MAPS * VSM::ENTRIES_PER_MAP);
+	memset(used_entry.ptr(), 0, used_entry.size());
+
+	for (uint32_t m = 0u; m < TABLE_MAPS; m++) {
+		if (m == 2u || m == 7u) {
+			continue; // Deliberately empty maps to test compact dirty-map skipping.
+		}
+		const uint32_t target = (m < 4u) ? 90u : 45u;
+		uint32_t added = 0u;
+		for (uint32_t attempt = 0u; attempt < target * 4u && added < target && next_phys < POOL_PAGES; attempt++) {
+			const uint32_t mip = rng.rand(VSM::MIP_COUNT);
+			const uint32_t side = VSM::PAGES_PER_SIDE >> mip;
+			const uint32_t sx = rng.rand(side);
+			const uint32_t sy = rng.rand(side);
+			const uint32_t entry_idx = VSM::entry_index(m, mip, sx, sy);
+			if (used_entry[entry_idx] != 0u) {
+				continue;
+			}
+			used_entry[entry_idx] = 1u;
+			const uint32_t layer_pick = rng.rand(3u);
+			const uint32_t dflags = layer_pick == 0u ? VSM::ENTRY_DIRTY_STATIC : (layer_pick == 1u ? VSM::ENTRY_DIRTY_DYNAMIC : (VSM::ENTRY_DIRTY_STATIC | VSM::ENTRY_DIRTY_DYNAMIC));
+			const uint32_t p = next_phys++;
+			VSM::DirtyPageRecord rec;
+			rec.map = m;
+			rec.packed_page = mip | (sx << 8u) | (sy << 16u);
+			rec.phys_entry = VSM::entry_pack(p % grid_width, p / grid_width, 0u);
+			rec.flags = dflags;
+			dirty.push_back(rec);
+			added++;
+		}
+		counts[m] = added;
+	}
+
+	uint32_t dir_pages = 0u;
+	uint32_t local_pages = 0u;
+	uint32_t dir_maps = 0u;
+	uint32_t local_maps = 0u;
+	VSM::build_compact_dirty_maps(maps, TABLE_MAPS, counts, offsets, compact_maps, dir_pages, local_pages, dir_maps, local_maps);
+	CHECK_EQ(dir_maps, 3u); // Maps 0, 1, 3.
+	CHECK_EQ(local_maps, 11u); // Maps 4..6, 8..15.
+	CHECK_EQ(compact_maps[0], 0u);
+	CHECK_EQ(compact_maps[1], 1u);
+	CHECK_EQ(compact_maps[2], 3u);
+	CHECK_EQ(dir_pages + local_pages, dirty.size());
+
+	LocalVector<uint32_t> page_table;
+	page_table.resize(TABLE_MAPS * VSM::ENTRIES_PER_MAP);
+	memset(page_table.ptr(), 0, page_table.size() * sizeof(uint32_t));
+	LocalVector<uint32_t> dirty_mask;
+	dirty_mask.resize(TABLE_MAPS * VSM::DIRTY_MASK_WORDS_PER_MAP);
+	LocalVector<uint32_t> dirty_index;
+	dirty_index.resize(POOL_PAGES);
+	memset(dirty_index.ptr(), 0xFF, dirty_index.size() * sizeof(uint32_t));
+	VSM::build_dirty_mask_and_index(dirty.ptr(), dirty.size(), TABLE_MAPS, POOL_PAGES, grid_width, page_table.ptr(), dirty_mask.ptr(), dirty_index.ptr());
+
+	struct LightSpec {
+		uint32_t map_base;
+		uint32_t flags;
+		Vector3 center;
+		float span;
+	};
+	const LightSpec lights[4] = {
+		{ 0u, VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, 4u), Vector3(0.0f, 0.0f, 0.0f), 14.0f },
+		{ 4u, VSM::light_flags(VSM::MAP_KIND_SPOT, 1u), spot_xf.origin + Vector3(0.0f, -3.5f, 0.0f), 8.0f },
+		{ 5u, VSM::light_flags(VSM::MAP_KIND_OMNI, 6u), omni_xf.origin, 10.0f },
+		{ 11u, VSM::light_flags(VSM::MAP_KIND_AREA, 5u), area_xf.origin + Vector3(0.0f, -3.0f, 0.0f), 10.0f },
+	};
+
+	uint64_t total_matched_pairs = 0u;
+	uint64_t total_small_culled = 0u;
+	LocalVector<uint32_t> brute_hits;
+	LocalVector<uint32_t> forced_hits;
+	LocalVector<uint32_t> adaptive_hits;
+
+	for (uint32_t l = 0u; l < 4u; l++) {
+		for (uint32_t i = 0u; i < 120u; i++) {
+			// Include tiny boxes, medium boxes, huge wrap-spanning boxes, and boxes straddling local light origins.
+			Vector3 pos;
+			Vector3 size;
+			if (i < 10u) {
+				// Straddle light origin / clipmap seam.
+				pos = lights[l].center + Vector3(rng.random(-0.5f, 0.5f), rng.random(-0.5f, 0.5f), rng.random(-0.5f, 0.5f));
+				size = Vector3(rng.random(0.5f, 2.5f), rng.random(0.5f, 2.5f), rng.random(0.5f, 2.5f));
+			} else if (i < 25u) {
+				// Huge box spanning toroidal boundaries or multiple cube faces.
+				pos = lights[l].center + Vector3(rng.random(-12.0f, 4.0f), rng.random(-12.0f, 4.0f), rng.random(-12.0f, 4.0f));
+				size = Vector3(rng.random(4.0f, 16.0f), rng.random(4.0f, 16.0f), rng.random(4.0f, 16.0f));
+			} else {
+				const float s = lights[l].span;
+				pos = lights[l].center + Vector3(rng.random(-s, s), rng.random(-s, s), rng.random(-s, s));
+				const float max_dim = (i % 5u == 0u) ? 0.08f : 3.0f;
+				size = Vector3(rng.random(0.005f, max_dim), rng.random(0.005f, max_dim), rng.random(0.005f, max_dim));
+			}
+			const AABB box(pos, size);
+			const bool is_dyn = (i & 1u) != 0u;
+			const float min_tex = (i % 3u == 0u) ? 0.0f : 1.0f;
+			const float df_start = (l == 0u && (i % 7u == 0u)) ? 6.0f : 0.0f;
+
+			uint32_t brute_small = 0u;
+			uint32_t forced_small = 0u;
+			uint32_t adaptive_small = 0u;
+			uint32_t brute_df = 0u;
+			uint32_t forced_df = 0u;
+			uint32_t adaptive_df = 0u;
+
+			VSM::cull_box_dirty_pages(maps, TABLE_MAPS, counts, offsets, dirty.ptr(), dirty.size(), lights[l].map_base, lights[l].flags, box, is_dyn, min_tex, brute_hits, brute_small, Vector3(), df_start, &brute_df);
+			VSM::cull_box_dirty_pages_masked(maps, TABLE_MAPS, counts, offsets, dirty.ptr(), dirty.size(), page_table.ptr(), dirty_mask.ptr(), dirty_index.ptr(), POOL_PAGES, grid_width, lights[l].map_base, lights[l].flags, box, is_dyn, min_tex, forced_hits, forced_small, Vector3(), df_start, &forced_df, true);
+			VSM::cull_box_dirty_pages_masked(maps, TABLE_MAPS, counts, offsets, dirty.ptr(), dirty.size(), page_table.ptr(), dirty_mask.ptr(), dirty_index.ptr(), POOL_PAGES, grid_width, lights[l].map_base, lights[l].flags, box, is_dyn, min_tex, adaptive_hits, adaptive_small, Vector3(), df_start, &adaptive_df, false);
+
+			REQUIRE(same_dirty_set(brute_hits, forced_hits));
+			REQUIRE_EQ(brute_small, forced_small);
+			REQUIRE_EQ(brute_df, forced_df);
+			REQUIRE(same_dirty_set(brute_hits, adaptive_hits));
+			REQUIRE_EQ(brute_small, adaptive_small);
+			REQUIRE_EQ(brute_df, adaptive_df);
+			total_matched_pairs += brute_hits.size();
+			total_small_culled += brute_small;
+		}
+	}
+	CHECK(total_matched_pairs > 500u);
+	CHECK(total_small_culled > 0u);
+}
+
 TEST_CASE("[VSM] SceneShaderForwardClustered VSM shader group layout and pair capacity (#218)") {
 	using Shader = RendererSceneRenderImplementation::SceneShaderForwardClustered;
 	using Version = Shader::ShaderVersion;
@@ -3992,6 +4198,104 @@ TEST_CASE("[VSM][NextGeo] Adaptive dirty-page slice backs off on overflow and ho
 	CHECK_EQ(slice, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
 }
 
+TEST_CASE("[VSM][NextGeo] Compact dirty-map slice cap and dedicated deferral pass mark only deferred pages (#317)") {
+	using namespace RendererRD;
+
+	// 4 directional maps (map 0: 10 dirty, map 1: 0 dirty, map 2: 15 dirty, map 3: 5 dirty -> 30 dir pages across 3 active maps)
+	// + 3 local maps (map 4: 8 dirty, map 5: 0 dirty, map 6: 12 dirty -> 20 local pages across 2 active maps).
+	constexpr uint32_t TABLE_MAPS = 7u;
+	constexpr uint32_t POOL_PAGES = 256u;
+	const uint32_t grid_width = uint32_t(VSM::pool_page_grid(POOL_PAGES).x);
+	VSM::MapData maps[TABLE_MAPS];
+	const Basis sun_basis;
+	for (uint32_t m = 0u; m < 4u; m++) {
+		maps[m] = VSM::map_data_clipmap(sun_basis, m, Vector2i(-32, -32), 100.0f);
+	}
+	const Transform3D spot_xf(Basis::from_euler(Vector3(Math::deg_to_rad(-90.0f), 0.0f, 0.0f)), Vector3(0.0f, 6.0f, 0.0f));
+	for (uint32_t m = 4u; m < TABLE_MAPS; m++) {
+		maps[m] = VSM::map_data_face(VSM::MAP_KIND_SPOT, 0u, spot_xf, 16.0f, 45.0f);
+	}
+
+	const uint32_t counts[TABLE_MAPS] = { 10u, 0u, 15u, 5u, 8u, 0u, 12u };
+	uint32_t offsets[TABLE_MAPS] = {};
+	uint32_t compact_maps[TABLE_MAPS] = {};
+	uint32_t dir_pages = 0u;
+	uint32_t local_pages = 0u;
+	uint32_t dir_maps = 0u;
+	uint32_t local_maps = 0u;
+	VSM::build_compact_dirty_maps(maps, TABLE_MAPS, counts, offsets, compact_maps, dir_pages, local_pages, dir_maps, local_maps);
+	CHECK_EQ(dir_pages, 30u);
+	CHECK_EQ(local_pages, 20u);
+	CHECK_EQ(dir_maps, 3u);
+	CHECK_EQ(local_maps, 2u);
+
+	LocalVector<VSM::DirtyPageRecord> dirty;
+	dirty.resize(dir_pages + local_pages);
+	uint32_t phys = 0u;
+	for (uint32_t m = 0u; m < TABLE_MAPS; m++) {
+		for (uint32_t i = 0u; i < counts[m]; i++) {
+			VSM::DirtyPageRecord &rec = dirty[offsets[m] + i];
+			rec.map = m;
+			rec.packed_page = 0u | ((i & 63u) << 8u) | (0u << 16u);
+			rec.phys_entry = VSM::entry_pack(phys % grid_width, phys / grid_width, 0u);
+			rec.flags = VSM::ENTRY_DIRTY_STATIC;
+			phys++;
+		}
+	}
+
+	LocalVector<uint32_t> page_table;
+	page_table.resize(TABLE_MAPS * VSM::ENTRIES_PER_MAP);
+	memset(page_table.ptr(), 0, page_table.size() * sizeof(uint32_t));
+	LocalVector<uint32_t> dirty_mask;
+	dirty_mask.resize(TABLE_MAPS * VSM::DIRTY_MASK_WORDS_PER_MAP);
+	LocalVector<uint32_t> dirty_index;
+	dirty_index.resize(POOL_PAGES);
+	memset(dirty_index.ptr(), 0xFF, dirty_index.size() * sizeof(uint32_t));
+	VSM::build_dirty_mask_and_index(dirty.ptr(), dirty.size(), TABLE_MAPS, POOL_PAGES, grid_width, page_table.ptr(), dirty_mask.ptr(), dirty_index.ptr());
+
+	// VSM_SETUP binary search for directional chain (d_begin=0, d_end=30, map offsets 0, 10, 25):
+	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, 0u, dir_maps, 0u, 0u), 0u);
+	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, 0u, dir_maps, 5u, 5u), 1u); // Mid map 0.
+	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, 0u, dir_maps, 10u, 10u), 1u); // Exact end of map 0.
+	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, 0u, dir_maps, 11u, 11u), 2u); // 1 page into map 2.
+	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, 0u, dir_maps, 25u, 25u), 2u); // Exact end of map 2.
+	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, 0u, dir_maps, 26u, 26u), 3u); // Into map 3.
+	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, 0u, dir_maps, 30u, 30u), 3u); // All maps.
+
+	// Local chain (d_begin=30, d_end=50, map offsets 30, 38):
+	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, dir_maps, local_maps, 8u, 38u), 1u);
+	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, dir_maps, local_maps, 9u, 39u), 2u);
+	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, dir_maps, local_maps, 20u, 50u), 2u);
+
+	// Dedicated VSM_DEFER on directional chain with slice = 14 (splits boundary map 2 at dirty_idx = 14):
+	// Pages [14, 30) (16 pages) must receive ENTRY_SCROLLED; pages [0, 14) and local pages [30, 50) stay untouched.
+	const uint32_t dir_slice = 14u;
+	const uint32_t redraw_marks = nextgeo_vsm_defer_slice_pages(dirty.ptr(), 0u, dir_pages, dir_slice, TABLE_MAPS, page_table.ptr());
+	CHECK_EQ(redraw_marks, dir_pages - dir_slice);
+	for (uint32_t idx = 0u; idx < dirty.size(); idx++) {
+		const VSM::DirtyPageRecord &rec = dirty[idx];
+		const uint32_t sx = (rec.packed_page >> 8u) & 0xFFu;
+		const uint32_t sy = (rec.packed_page >> 16u) & 0xFFu;
+		const uint32_t entry = page_table[VSM::entry_index(rec.map, rec.packed_page & 0xFFu, sx, sy)];
+		const bool expect_scrolled = idx >= dir_slice && idx < dir_pages;
+		CHECK_EQ((entry & VSM::ENTRY_SCROLLED) != 0u, expect_scrolled);
+		// Physical page bits and ENTRY_ALLOCATED remain intact after deferral so VSM_SEED can still resolve active pages.
+		CHECK((entry & VSM::ENTRY_ALLOCATED) != 0u);
+		CHECK_EQ(entry & ~VSM::ENTRY_FLAGS_MASK, rec.phys_entry);
+	}
+
+	// Boundary map 2 (offsets[2]=10, count=15, map_d_end = min(25, 14) = 14) must seed ONLY dirty indices [10, 14),
+	// skipping [14, 25) even though dirty_mask has bits set for all 15 pages of map 2.
+	LocalVector<uint32_t> seeded;
+	const AABB huge_box(Vector3(-100.0f, -100.0f, -100.0f), Vector3(200.0f, 200.0f, 200.0f));
+	nextgeo_vsm_seed_aabb_masked(huge_box.position, huge_box.position + huge_box.size, 2u, maps[2], offsets[2], MIN(offsets[2] + counts[2], dir_slice), VSM::ENTRY_DIRTY_STATIC, dirty.ptr(), page_table.ptr(), dirty_mask.ptr(), dirty_index.ptr(), POOL_PAGES, grid_width, seeded, true);
+	CHECK_EQ(seeded.size(), 4u);
+	seeded.sort();
+	for (uint32_t i = 0u; i < seeded.size(); i++) {
+		CHECK_EQ(seeded[i], 10u + i);
+	}
+}
+
 TEST_CASE("[VSM][NextGeo] Page-mip projected error matches P5 at mip 0 and scales by 2^mip (#217)") {
 	using namespace RendererRD;
 	using namespace TestVSMNanite;
@@ -4126,6 +4430,143 @@ TEST_CASE("[VSM][NextGeo] Per-page AABB overlap culling across directional wrap 
 	CHECK(nextgeo_vsm_local_aabb_page_bounds(box_rows, Vector3(-0.2f, -0.5f, -0.2f), Vector3(0.2f, 0.5f, 0.2f), spot, VSM::MIP_COUNT - 1, root_slot, px_min, px_max, min_depth, straddles_near));
 	CHECK_FALSE(straddles_near);
 	CHECK(min_depth == doctest::Approx(4.0f).epsilon(1e-4f));
+}
+
+TEST_CASE("[VSM][NextGeo] Footprint mask-walk seed matches brute-force per-page AABB culling across directional wrap and local faces (#317)") {
+	using namespace RendererRD;
+
+	auto same_dirty_set = [](const LocalVector<uint32_t> &p_a, const LocalVector<uint32_t> &p_b) -> bool {
+		if (p_a.size() != p_b.size()) {
+			return false;
+		}
+		LocalVector<uint32_t> sa(p_a);
+		LocalVector<uint32_t> sb(p_b);
+		sa.sort();
+		sb.sort();
+		for (uint32_t i = 0u; i < sa.size(); i++) {
+			if (sa[i] != sb[i]) {
+				return false;
+			}
+		}
+		return true;
+	};
+
+	constexpr uint32_t TABLE_MAPS = 10u;
+	constexpr uint32_t POOL_PAGES = 4096u;
+	const uint32_t grid_width = uint32_t(VSM::pool_page_grid(POOL_PAGES).x);
+	VSM::MapData maps[TABLE_MAPS];
+	const Basis sun = Basis::from_euler(Vector3(Math::deg_to_rad(-60.0f), Math::deg_to_rad(22.0f), 0.0f));
+	maps[0] = VSM::map_data_clipmap(sun, 0u, Vector2i(-31, 63), 120.0f);
+	maps[1] = VSM::map_data_clipmap(sun, 1u, Vector2i(-17, -33), 120.0f);
+	maps[2] = VSM::map_data_clipmap(sun, 3u, Vector2i(5, -9), 120.0f);
+	const Transform3D spot_xf(Basis::from_euler(Vector3(Math::deg_to_rad(-70.0f), Math::deg_to_rad(18.0f), 0.0f)), Vector3(0.8f, 6.2f, -1.1f));
+	maps[3] = VSM::map_data_face(VSM::MAP_KIND_SPOT, 0u, spot_xf, 16.0f, 36.0f);
+	const Transform3D omni_xf(Basis(), Vector3(-1.5f, 3.0f, 1.0f));
+	for (uint32_t f = 0u; f < 6u; f++) {
+		maps[4 + f] = VSM::map_data_face(VSM::MAP_KIND_OMNI, f, omni_xf, 14.0f, 0.0f);
+	}
+
+	RandomPCG rng(0x317A11C0ull);
+	LocalVector<VSM::DirtyPageRecord> dirty;
+	uint32_t counts[TABLE_MAPS] = {};
+	uint32_t offsets[TABLE_MAPS] = {};
+	uint32_t compact_maps[TABLE_MAPS] = {};
+	uint32_t next_phys = 0u;
+	LocalVector<uint8_t> used;
+	used.resize(TABLE_MAPS * VSM::ENTRIES_PER_MAP);
+	memset(used.ptr(), 0, used.size());
+
+	for (uint32_t m = 0u; m < TABLE_MAPS; m++) {
+		const uint32_t target = 80u;
+		uint32_t added = 0u;
+		for (uint32_t attempt = 0u; attempt < target * 4u && added < target && next_phys < POOL_PAGES; attempt++) {
+			const uint32_t mip = rng.rand(VSM::MIP_COUNT);
+			const uint32_t side = VSM::PAGES_PER_SIDE >> mip;
+			const uint32_t sx = rng.rand(side);
+			const uint32_t sy = rng.rand(side);
+			const uint32_t idx = VSM::entry_index(m, mip, sx, sy);
+			if (used[idx] != 0u) {
+				continue;
+			}
+			used[idx] = 1u;
+			const uint32_t p = next_phys++;
+			const uint32_t dflags = (rng.rand(3u) == 0u) ? VSM::ENTRY_DIRTY_DYNAMIC : VSM::ENTRY_DIRTY_STATIC;
+			dirty.push_back({ m, mip | (sx << 8u) | (sy << 16u), VSM::entry_pack(p % grid_width, p / grid_width, 0u), dflags });
+			added++;
+		}
+		counts[m] = added;
+	}
+
+	uint32_t dir_pages = 0u;
+	uint32_t local_pages = 0u;
+	uint32_t dir_maps = 0u;
+	uint32_t local_maps = 0u;
+	VSM::build_compact_dirty_maps(maps, TABLE_MAPS, counts, offsets, compact_maps, dir_pages, local_pages, dir_maps, local_maps);
+
+	LocalVector<uint32_t> page_table;
+	page_table.resize(TABLE_MAPS * VSM::ENTRIES_PER_MAP);
+	memset(page_table.ptr(), 0, page_table.size() * sizeof(uint32_t));
+	LocalVector<uint32_t> dirty_mask;
+	dirty_mask.resize(TABLE_MAPS * VSM::DIRTY_MASK_WORDS_PER_MAP);
+	LocalVector<uint32_t> dirty_index;
+	dirty_index.resize(POOL_PAGES);
+	memset(dirty_index.ptr(), 0xFF, dirty_index.size() * sizeof(uint32_t));
+	VSM::build_dirty_mask_and_index(dirty.ptr(), dirty.size(), TABLE_MAPS, POOL_PAGES, grid_width, page_table.ptr(), dirty_mask.ptr(), dirty_index.ptr());
+
+	LocalVector<uint32_t> brute_hits;
+	LocalVector<uint32_t> forced_hits;
+	LocalVector<uint32_t> adaptive_hits;
+	uint64_t total_hits = 0u;
+
+	for (uint32_t m = 0u; m < TABLE_MAPS; m++) {
+		const Vector3 anchor = (m < 3u) ? Vector3(0.0f, 0.0f, 0.0f) : ((m == 3u) ? spot_xf.origin : omni_xf.origin);
+		const float span = (m < 3u) ? 10.0f : 9.0f;
+		for (uint32_t i = 0u; i < 40u; i++) {
+			Vector3 bmin;
+			Vector3 bmax;
+			if (i < 5u) {
+				// Straddle light origin / exact clipmap page boundary.
+				bmin = anchor + Vector3(rng.random(-0.6f, 0.2f), rng.random(-0.6f, 0.2f), rng.random(-0.6f, 0.2f));
+				bmax = bmin + Vector3(rng.random(0.6f, 2.0f), rng.random(0.6f, 2.0f), rng.random(0.6f, 2.0f));
+			} else if (i < 10u) {
+				// Huge box wrapping around the full toroidal clipmap or multiple faces.
+				bmin = anchor + Vector3(rng.random(-10.0f, 2.0f), rng.random(-10.0f, 2.0f), rng.random(-10.0f, 2.0f));
+				bmax = bmin + Vector3(rng.random(4.0f, 16.0f), rng.random(4.0f, 16.0f), rng.random(4.0f, 16.0f));
+			} else {
+				bmin = anchor + Vector3(rng.random(-span, span), rng.random(-span, span), rng.random(-span, span));
+				bmax = bmin + Vector3(rng.random(0.02f, 3.0f), rng.random(0.02f, 3.0f), rng.random(0.02f, 3.0f));
+			}
+			const uint32_t req_dirty = (i % 3u == 0u) ? (VSM::ENTRY_DIRTY_STATIC | VSM::ENTRY_DIRTY_DYNAMIC) : ((i & 1u) ? VSM::ENTRY_DIRTY_DYNAMIC : VSM::ENTRY_DIRTY_STATIC);
+			const uint32_t d_begin = offsets[m];
+			const uint32_t d_end = offsets[m] + counts[m];
+
+			// Brute-force reference over every dirty page in map m.
+			brute_hits.clear();
+			for (uint32_t d = d_begin; d < d_end; d++) {
+				const VSM::DirtyPageRecord &rec = dirty[d];
+				if ((rec.flags & req_dirty) == 0u) {
+					continue;
+				}
+				const uint32_t mip = rec.packed_page & 0xFFu;
+				const Vector2i slot(int32_t((rec.packed_page >> 8u) & 0xFFu), int32_t((rec.packed_page >> 16u) & 0xFFu));
+				Vector2 pmin;
+				Vector2 pmax;
+				float md_out = 0.0f;
+				bool sn = false;
+				if (nextgeo_vsm_aabb_page_bounds(bmin, bmax, maps[m], mip, slot, pmin, pmax, md_out, sn)) {
+					brute_hits.push_back(d);
+				}
+			}
+
+			nextgeo_vsm_seed_aabb_masked(bmin, bmax, m, maps[m], d_begin, d_end, req_dirty, dirty.ptr(), page_table.ptr(), dirty_mask.ptr(), dirty_index.ptr(), POOL_PAGES, grid_width, forced_hits, true);
+			nextgeo_vsm_seed_aabb_masked(bmin, bmax, m, maps[m], d_begin, d_end, req_dirty, dirty.ptr(), page_table.ptr(), dirty_mask.ptr(), dirty_index.ptr(), POOL_PAGES, grid_width, adaptive_hits, false);
+
+			REQUIRE(same_dirty_set(brute_hits, forced_hits));
+			REQUIRE(same_dirty_set(brute_hits, adaptive_hits));
+			total_hits += brute_hits.size();
+		}
+	}
+	CHECK(total_hits > 500u);
 }
 
 TEST_CASE("[VSM][NextGeo] Per-page 1-level 8x8 max-depth Hi-Z build and conservative occlusion (#217)") {

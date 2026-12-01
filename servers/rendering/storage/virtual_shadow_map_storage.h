@@ -77,6 +77,8 @@ public:
 	}
 	// mip_entry_offset(MIP_COUNT); a constant cannot call a member function of its own class.
 	static constexpr uint32_t ENTRIES_PER_MAP = ((1u << (2 * MIP_COUNT)) - 1u) / 3u;
+	// GodotNext: vsm_footprint_culling (#317). One bit per (mip, page) entry in a map, laid out like the page table.
+	static constexpr uint32_t DIRTY_MASK_WORDS_PER_MAP = (ENTRIES_PER_MAP + 31u) / 32u;
 	static constexpr uint32_t ENTRY_BYTES = 4;
 	static constexpr uint64_t MAP_TABLE_BYTES = uint64_t(ENTRIES_PER_MAP) * ENTRY_BYTES;
 
@@ -392,6 +394,9 @@ public:
 		STATE_DEFERRED_STATIC, // DIRTY_STATIC pages deferred by deferred_invalidation_budget.
 		STATE_INVALIDATED_STATIC, // Allocated entries newly marked DIRTY_STATIC by vsm_invalidate.
 		STATE_INVALIDATED_DYNAMIC, // Allocated entries newly marked DIRTY_DYNAMIC by vsm_invalidate.
+		// GodotNext: vsm_footprint_culling (#317). Active dirty-map counts written by MODE_MAPS.
+		STATE_DIRTY_MAPS_DIRECTIONAL, // Directional maps with DIRTY_COUNT > 0.
+		STATE_DIRTY_MAPS_LOCAL, // Local maps with DIRTY_COUNT > 0.
 		STATE_VIEW_END = 32,
 		STATE_TOTAL_OVERFLOW = STATE_VIEW_END, // Requests left without a page since start.
 		STATE_OVERFLOW_VIEWS, // Views with overflow since start.
@@ -428,6 +433,7 @@ public:
 		MAP_STATE_DIRTY_CURSOR, // Records written so far.
 		MAP_STATE_BIAS, // The overflow bias state (overflow_bias_update()); kept across views.
 		MAP_STATE_CULL_MASK, // GodotNext: vsm_caching (#212). Shadow caster mask per map; kept across views.
+		MAP_STATE_DIRTY_MAPS, // GodotNext: vsm_footprint_culling (#317). Compact list of maps with DIRTY_COUNT > 0 (directional first, then local).
 		MAP_STATE_REGIONS,
 	};
 	// The dirty list's indirect arguments (uints): dispatch (count, 1, 1) for the directional pages,
@@ -705,6 +711,12 @@ public:
 	// p_df_handoff_start > 0, non-Nanite casters whose closest point to p_camera_position exceeds
 	// p_df_handoff_start are dropped (counted in r_df_far_culled).
 	static void cull_box_dirty_pages(const MapData *p_maps, uint32_t p_table_maps, const uint32_t *p_map_dirty_counts, const uint32_t *p_map_dirty_offsets, const DirtyPageRecord *p_dirty, uint32_t p_dirty_limit, uint32_t p_map_base, uint32_t p_light_flags, const AABB &p_box, bool p_dynamic, float p_min_texels, LocalVector<uint32_t> &r_dirty_indices, uint32_t &r_small_culled, const Vector3 &p_camera_position = Vector3(), float p_df_handoff_start = 0.0f, uint32_t *r_df_far_culled = nullptr);
+	// GodotNext: vsm_footprint_culling (#317). CPU models of vsm_dirty_mask_x_masks(), MODE_MAPS compact
+	// dirty-map list, MODE_EMIT dirty-page mask + dirty-index population, and footprint mask-walk box culling.
+	static void dirty_mask_x_masks(uint32_t p_side, uint32_t p_sx0, uint32_t p_sx1, uint32_t &r_m0, uint32_t &r_m1);
+	static void build_compact_dirty_maps(const MapData *p_maps, uint32_t p_table_maps, const uint32_t *p_map_dirty_counts, uint32_t *r_dirty_offsets, uint32_t *r_dirty_maps, uint32_t &r_dir_pages, uint32_t &r_local_pages, uint32_t &r_dir_maps, uint32_t &r_local_maps);
+	static void build_dirty_mask_and_index(const DirtyPageRecord *p_dirty, uint32_t p_dirty_count, uint32_t p_table_maps, uint32_t p_pool_pages, uint32_t p_grid_width, uint32_t *r_page_table, uint32_t *r_dirty_mask, uint32_t *r_dirty_index);
+	static void cull_box_dirty_pages_masked(const MapData *p_maps, uint32_t p_table_maps, const uint32_t *p_map_dirty_counts, const uint32_t *p_map_dirty_offsets, const DirtyPageRecord *p_dirty, uint32_t p_dirty_limit, const uint32_t *p_page_table, const uint32_t *p_dirty_mask, const uint32_t *p_dirty_index, uint32_t p_pool_pages, uint32_t p_grid_width, uint32_t p_map_base, uint32_t p_light_flags, const AABB &p_box, bool p_dynamic, float p_min_texels, LocalVector<uint32_t> &r_dirty_indices, uint32_t &r_small_culled, const Vector3 &p_camera_position = Vector3(), float p_df_handoff_start = 0.0f, uint32_t *r_df_far_culled = nullptr, bool p_force_mask_walk = false);
 
 	/* PRODUCT SURFACE (#221, plan §21.3.2 S1, budget V6) */
 

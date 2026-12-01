@@ -3760,6 +3760,7 @@ bool NextGeoCut::_ensure_vsm() {
 				vsm_base + "\n#define VSM_SEED\n",
 				vsm_base,
 				vsm_base + "\n#define CLUSTER_CULL\n",
+				vsm_base + "\n#define VSM_DEFER\n",
 		}));
 	}
 	if (vsm_hw_shader.get_variant_count() == 0) {
@@ -3784,16 +3785,18 @@ bool NextGeoCut::_ensure_vsm() {
 	const RID seed_sh = vsm_cluster_shader.version_get_shader(vsm_cluster_version, 1);
 	const RID bvh_sh = vsm_cluster_shader.version_get_shader(vsm_cluster_version, 2);
 	const RID leaf_sh = vsm_cluster_shader.version_get_shader(vsm_cluster_version, 3);
+	const RID defer_sh = vsm_cluster_shader.version_get_shader(vsm_cluster_version, 4);
 	const RID hw_sh = vsm_hw_shader.version_get_shader(vsm_hw_version, 0);
 	const RID sw_sh = vsm_sw_shader.version_get_shader(vsm_sw_version, 0);
 	const RID hiz_sh = vsm_sw_shader.version_get_shader(vsm_sw_version, 1);
 	const RID dyn_sh = vsm_sw_shader.version_get_shader(vsm_sw_version, 2);
-	if (setup_sh.is_null() || seed_sh.is_null() || bvh_sh.is_null() || leaf_sh.is_null() || hw_sh.is_null() || sw_sh.is_null() || hiz_sh.is_null() || dyn_sh.is_null()) {
+	if (setup_sh.is_null() || seed_sh.is_null() || bvh_sh.is_null() || leaf_sh.is_null() || defer_sh.is_null() || hw_sh.is_null() || sw_sh.is_null() || hiz_sh.is_null() || dyn_sh.is_null()) {
 		_free_vsm_resources();
 		vsm_failed = true;
 		return false;
 	}
 	vsm_setup_pipeline = rd->compute_pipeline_create(setup_sh);
+	vsm_defer_pipeline = rd->compute_pipeline_create(defer_sh);
 	vsm_seed_pipeline = rd->compute_pipeline_create(seed_sh);
 	vsm_bvh_pipeline = rd->compute_pipeline_create(bvh_sh);
 	vsm_leaf_pipeline = rd->compute_pipeline_create(leaf_sh);
@@ -3816,7 +3819,8 @@ bool NextGeoCut::_ensure_vsm() {
 		vsm_counters_ring_pending[ring] = false;
 	}
 	vsm_counters_ring_cursor = 0;
-	vsm_seed_args = rd->storage_buffer_create(4u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+	// Words 0..3: VSM_SEED dispatch; words 4..7: VSM_DEFER dispatch (#317).
+	vsm_seed_args = rd->storage_buffer_create(8u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 	vsm_bvh_args[0] = rd->storage_buffer_create(8u * 4u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 	vsm_bvh_args[1] = rd->storage_buffer_create(8u * 4u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 	vsm_group_args = rd->storage_buffer_create(4u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
@@ -3828,7 +3832,7 @@ bool NextGeoCut::_ensure_vsm() {
 	vsm_groups = _storage(RendererRD::NEXTGEO_VSM_GROUP_CAPACITY * 4u * sizeof(uint32_t));
 	vsm_raster_lists = _storage(RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY * sizeof(uint32_t));
 
-	const bool ok = vsm_setup_pipeline.is_valid() && vsm_seed_pipeline.is_valid() && vsm_bvh_pipeline.is_valid() && vsm_leaf_pipeline.is_valid() &&
+	const bool ok = vsm_setup_pipeline.is_valid() && vsm_defer_pipeline.is_valid() && vsm_seed_pipeline.is_valid() && vsm_bvh_pipeline.is_valid() && vsm_leaf_pipeline.is_valid() &&
 			vsm_sw_pipeline.is_valid() && vsm_hiz_build_pipeline.is_valid() && vsm_mark_dynamic_pipeline.is_valid() &&
 			vsm_empty_fb.is_valid() && vsm_params_buffer.is_valid() &&
 			vsm_counters[0].is_valid() && vsm_counters[1].is_valid() &&
@@ -4615,7 +4619,8 @@ void NextGeoCut::mark_vsm_dynamic_test(RID p_page_table, uint32_t p_table_maps, 
 
 bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextGeoVSMInputs &p_inputs, Dictionary *r_stats) {
 	if (p_storage == nullptr || p_inputs.pool_texture.is_null() || p_inputs.page_table_buffer.is_null() ||
-			p_inputs.map_data_buffer.is_null() || p_inputs.dirty_buffer.is_null() ||
+			p_inputs.map_data_buffer.is_null() || p_inputs.map_state_buffer.is_null() || p_inputs.dirty_buffer.is_null() ||
+			p_inputs.dirty_mask_buffer.is_null() || p_inputs.dirty_index_buffer.is_null() ||
 			p_inputs.alloc_state_buffer.is_null() || p_inputs.indirect_buffer.is_null() ||
 			p_inputs.table_maps == 0u || p_inputs.pool_pages == 0u || p_inputs.grid_width == 0u) {
 		return false;
@@ -4708,7 +4713,8 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 		cull_flags |= RendererRD::NEXTGEO_VSM_CULL_FLAG_COUNT_SW_WRITES;
 	}
 
-	const uint32_t seed_init[4] = { 0u, 0u, 1u, 0u };
+	// Words 0..3: VSM_SEED (inst_groups, active_dirty_maps, 1, 0); words 4..7: VSM_DEFER (defer_groups, 1, 1, 0).
+	const uint32_t seed_init[8] = { 0u, 0u, 1u, 0u, 0u, 1u, 1u, 0u };
 	uint32_t bvh_init[8 * 4] = {};
 	for (uint32_t lvl = 0; lvl < 8; lvl++) {
 		bvh_init[lvl * 4 + 0] = 0u;
@@ -4726,6 +4732,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 	const RID seed_sh = vsm_cluster_shader.version_get_shader(vsm_cluster_version, 1);
 	const RID bvh_sh = vsm_cluster_shader.version_get_shader(vsm_cluster_version, 2);
 	const RID leaf_sh = vsm_cluster_shader.version_get_shader(vsm_cluster_version, 3);
+	const RID defer_sh = vsm_cluster_shader.version_get_shader(vsm_cluster_version, 4);
 	const RID hw_sh = use_mesh_hw ? vsm_hw_mesh_shader.version_get_shader(vsm_hw_mesh_version, 0) : vsm_hw_shader.version_get_shader(vsm_hw_version, 0);
 	const RID sw_sh = vsm_sw_shader.version_get_shader(vsm_sw_version, 0);
 
@@ -4833,7 +4840,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 			rd->buffer_clear(vsm_bin_hw_counts, 0, RendererRD::NEXTGEO_RASTER_BIN_HW_COUNTS_WORDS * sizeof(uint32_t));
 		}
 
-		// 1. VSM_SETUP: compute indirect dispatch grid for VSM_SEED from vsm_alloc_state.
+		// 1. VSM_SETUP: compute indirect dispatch grids for VSM_SEED (active dirty maps) and VSM_DEFER (pages past slice).
 		{
 			LocalVector<RD::Uniform> u;
 			push_common_vsm_uniforms(u, chain, vsm_nodes_b);
@@ -4841,6 +4848,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, vsm_groups));
 			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, vsm_seed_args));
 			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, vsm_group_args));
+			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, p_inputs.map_state_buffer));
 			const RID set = uniform_set_cache->get_cache_vec(setup_sh, 0, u);
 			if (set.is_null()) {
 				continue;
@@ -4854,7 +4862,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 			rd->compute_list_end();
 		}
 
-		// 2. VSM_SEED: cull (instance, dirty_page) pairs -> vsm_nodes_a + vsm_bvh_args[0].
+		// 1b. VSM_DEFER (#317): mark dirty pages past the adaptive slice as scrolled, 1 thread per deferred page.
 		{
 			LocalVector<RD::Uniform> u;
 			push_common_vsm_uniforms(u, chain, vsm_nodes_b);
@@ -4862,6 +4870,30 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, vsm_groups));
 			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, vsm_bvh_args[0]));
 			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, vsm_group_args));
+			const RID set = uniform_set_cache->get_cache_vec(defer_sh, 0, u);
+			if (set.is_null()) {
+				continue;
+			}
+			const uint32_t push[4] = { 0u, 0u, 0u, 0u };
+			RD::ComputeListID list = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(list, vsm_defer_pipeline);
+			rd->compute_list_bind_uniform_set(list, set, 0);
+			rd->compute_list_set_push_constant(list, push, sizeof(push));
+			rd->compute_list_dispatch_indirect(list, vsm_seed_args, 4u * sizeof(uint32_t));
+			rd->compute_list_end();
+		}
+
+		// 2. VSM_SEED (#317): walk each instance's per-map page footprint against the dirty-page mask -> vsm_nodes_a + vsm_bvh_args[0].
+		{
+			LocalVector<RD::Uniform> u;
+			push_common_vsm_uniforms(u, chain, vsm_nodes_b);
+			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, vsm_nodes_a));
+			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, vsm_groups));
+			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, vsm_bvh_args[0]));
+			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, vsm_group_args));
+			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, p_inputs.map_state_buffer));
+			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, p_inputs.dirty_mask_buffer));
+			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, p_inputs.dirty_index_buffer));
 			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 27, wind_params_buf));
 			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 28, wind_meshes_buf));
 			const RID set = uniform_set_cache->get_cache_vec(seed_sh, 0, u);
@@ -5199,6 +5231,7 @@ void NextGeoCut::_free_vsm_resources() {
 		vsm_sw_version = RID();
 	}
 	vsm_setup_pipeline = RID();
+	vsm_defer_pipeline = RID();
 	vsm_seed_pipeline = RID();
 	vsm_bvh_pipeline = RID();
 	vsm_leaf_pipeline = RID();
