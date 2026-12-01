@@ -47,6 +47,7 @@
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_wrc_update_swrt.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
+#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_globals.h"
 
@@ -323,43 +324,7 @@ NextGIWRC::~NextGIWRC() {
 	}
 }
 
-void NextGIWRC::_free_uniform_set() {
-	RenderingDevice *rd = RenderingDevice::get_singleton();
-	if (rd != nullptr) {
-		if (uniform_set.is_valid() && rd->uniform_set_is_valid(uniform_set)) {
-			rd->free_rid(uniform_set);
-		}
-		if (volume_uniform_set.is_valid() && rd->uniform_set_is_valid(volume_uniform_set)) {
-			rd->free_rid(volume_uniform_set);
-		}
-		if (translucency_uniform_set.is_valid() && rd->uniform_set_is_valid(translucency_uniform_set)) {
-			rd->free_rid(translucency_uniform_set);
-		}
-		if (translucency_mark_uniform_set.is_valid() && rd->uniform_set_is_valid(translucency_mark_uniform_set)) {
-			rd->free_rid(translucency_mark_uniform_set);
-		}
-		if (trace_wc_uniform_set.is_valid() && rd->uniform_set_is_valid(trace_wc_uniform_set)) {
-			rd->free_rid(trace_wc_uniform_set);
-		}
-		if (translucency_trace_wc_uniform_set.is_valid() && rd->uniform_set_is_valid(translucency_trace_wc_uniform_set)) {
-			rd->free_rid(translucency_trace_wc_uniform_set);
-		}
-	}
-	// GodotNext: ps_swrt_trace (#186)
-	if (rd != nullptr && swrt_trace_set.is_valid() && rd->uniform_set_is_valid(swrt_trace_set)) {
-		rd->free_rid(swrt_trace_set);
-	}
-	swrt_trace_set = RID();
-	uniform_set = RID();
-	volume_uniform_set = RID();
-	translucency_uniform_set = RID();
-	translucency_mark_uniform_set = RID();
-	trace_wc_uniform_set = RID();
-	translucency_trace_wc_uniform_set = RID();
-}
-
 void NextGIWRC::free_resources() {
-	_free_uniform_set();
 	// GodotNext: nextgi_wrc_per_view (#253). The update shaders are shared: free_shared() frees them.
 	swrt_shader = nullptr;
 	{
@@ -1011,7 +976,10 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 	auto valid_tex = [&](RID p_texture) {
 		return p_texture.is_valid() ? p_texture : dummy_tex;
 	};
-	_free_uniform_set();
+	// GodotNext: nextgi_overhead (#316 item 2). Cache WRC uniform sets via UniformSetCacheRD instead of
+	// creating and freeing up to 7 sets every frame.
+	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
+	ERR_FAIL_NULL(usc);
 	RD::Uniform uniforms[36] = {
 		RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, swrt ? RID() : next_gi->get_rt_scene()->get_tlas()),
 		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, radiance),
@@ -1051,45 +1019,58 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 		// GodotNext: ps_lumen_lite (#183). Every variant declares the sky.
 		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 35, Vector<RID>({ sampler, valid_tex(sky_radiance) })),
 	};
-	Vector<RD::Uniform> trace_uniforms;
-	for (int i = 0; i < 22; i++) {
+	const int uniform_start = swrt ? 1 : 0;
+	LocalVector<RD::Uniform> trace_uniforms;
+	trace_uniforms.reserve(25);
+	for (int i = uniform_start; i < 22; i++) {
 		trace_uniforms.push_back(uniforms[i]);
 	}
 	trace_uniforms.push_back(uniforms[35]);
-	uniform_set = rd->uniform_set_create(trace_uniforms, active_shader.version_get_shader(active.version, 0), 0);
-	volume_uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, 36), active_shader.version_get_shader(active.version, 2), 0);
-	translucency_mark_uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, 36), active_shader.version_get_shader(active.version, 3), 0);
-	rd->set_resource_name(translucency_mark_uniform_set, "NextGI Translucency Mark Uniforms");
-	uniforms[1] = RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, translucency_radiance);
-	uniforms[2] = RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, translucency_visibility);
-	uniforms[6] = RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, translucency_offsets);
-	uniforms[7] = RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, translucency_mip4);
-	uniforms[8] = RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, translucency_mip2);
-	translucency_uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, 36), active_shader.version_get_shader(active.version, 4), 0);
+	const RID uniform_set = usc->get_cache_vec(active_shader.version_get_shader(active.version, 0), 0, trace_uniforms);
+
+	LocalVector<RD::Uniform> all_uniforms;
+	all_uniforms.reserve(38);
+	for (int i = uniform_start; i < 36; i++) {
+		all_uniforms.push_back(uniforms[i]);
+	}
+	const RID volume_uniform_set = translucency_r.is_valid() ? usc->get_cache_vec(active_shader.version_get_shader(active.version, 2), 0, all_uniforms) : RID();
+
 	// GodotNext: nextgi_world_cache (#294). When World Cache replaces SRC on HWRT, WRC and translucency
 	// probe traces sample the sparse World Cache (variants 6 & 7) instead of SRC.
 	NextGIWorldCache *wc = (!swrt && next_gi->is_world_cache_active()) ? next_gi->get_world_cache() : nullptr;
 	const bool use_wc = wc != nullptr && wc->is_ready() && active.trace_wc.is_valid() && active.translucency_trace_wc.is_valid();
+	RID trace_wc_uniform_set;
 	if (use_wc) {
-		Vector<RD::Uniform> wc_trace_uniforms = trace_uniforms;
-		wc_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 36, wc->get_keys_buffer()));
-		wc_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 37, wc->get_radiance_buffer()));
-		trace_wc_uniform_set = rd->uniform_set_create(wc_trace_uniforms, active_shader.version_get_shader(active.version, 6), 0);
+		trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 36, wc->get_keys_buffer()));
+		trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 37, wc->get_radiance_buffer()));
+		trace_wc_uniform_set = usc->get_cache_vec(active_shader.version_get_shader(active.version, 6), 0, trace_uniforms);
+	}
 
-		Vector<RD::Uniform> wc_trans_uniforms;
-		for (int i = 0; i < 36; i++) {
-			wc_trans_uniforms.push_back(uniforms[i]);
+	const bool run_translucency_probes = uses_translucency_probes() && translucency_mark_texture.is_valid();
+	RID translucency_mark_uniform_set;
+	RID translucency_uniform_set;
+	RID translucency_trace_wc_uniform_set;
+	if (run_translucency_probes) {
+		translucency_mark_uniform_set = usc->get_cache_vec(active_shader.version_get_shader(active.version, 3), 0, all_uniforms);
+		const int idx_offset = uniform_start;
+		all_uniforms[1 - idx_offset] = RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, translucency_radiance);
+		all_uniforms[2 - idx_offset] = RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, translucency_visibility);
+		all_uniforms[6 - idx_offset] = RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, translucency_offsets);
+		all_uniforms[7 - idx_offset] = RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, translucency_mip4);
+		all_uniforms[8 - idx_offset] = RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, translucency_mip2);
+		translucency_uniform_set = usc->get_cache_vec(active_shader.version_get_shader(active.version, 4), 0, all_uniforms);
+		if (use_wc) {
+			all_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 36, wc->get_keys_buffer()));
+			all_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 37, wc->get_radiance_buffer()));
+			translucency_trace_wc_uniform_set = usc->get_cache_vec(active_shader.version_get_shader(active.version, 7), 0, all_uniforms);
 		}
-		wc_trans_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 36, wc->get_keys_buffer()));
-		wc_trans_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 37, wc->get_radiance_buffer()));
-		translucency_trace_wc_uniform_set = rd->uniform_set_create(wc_trans_uniforms, active_shader.version_get_shader(active.version, 7), 0);
 	}
 	// GodotNext: ps_swrt_trace (#186). Set 1 is the SDF trace with the frame's scene params
 	// (NextGISWRTTrace::prepare_scene_params() in the AS-updates slot); every variant declares it.
+	RID swrt_trace_set;
 	if (swrt) {
-		swrt_trace_set = swrt_tracer->create_trace_uniform_set(active_shader.version_get_shader(active.version, 0), 1, false, next_gi->get_voxel_lighting());
+		swrt_trace_set = swrt_tracer->get_cached_trace_uniform_set(active_shader.version_get_shader(active.version, 0), 1, false, next_gi->get_voxel_lighting());
 		if (!swrt_trace_set.is_valid()) {
-			_free_uniform_set();
 			return;
 		}
 	}
@@ -1325,7 +1306,6 @@ void NextGIWRC::free_shared() {
 	for (NextGIWRC *wrc : nextgi_wrc_live) {
 		wrc->shader = nullptr;
 		wrc->swrt_shader = nullptr;
-		wrc->_free_uniform_set();
 	}
 	if (shared_shader != nullptr) {
 		if (shared_shader->version.is_valid()) {

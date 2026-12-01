@@ -5,6 +5,8 @@
 #VERSION_DEFINES
 
 #extension GL_EXT_ray_query : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 
 // HWRT diffuse gather (#25). 8x8, no workgroup memory. One opaque proceed per query,
 // via nextgi_trace. Arena positions are read from the chunk storage buffers

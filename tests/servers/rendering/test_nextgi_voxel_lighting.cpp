@@ -34,6 +34,7 @@ TEST_FORCE_LINK(test_nextgi_voxel_lighting)
 
 #include "core/math/mesh_sdf_builder.h"
 #include "scene/resources/3d/primitive_meshes.h"
+#include "servers/rendering/renderer_rd/environment/next_gi.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_global_sdf.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_src.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_voxel_lighting.h"
@@ -1425,4 +1426,47 @@ TEST_CASE("[NextGI] Voxel lighting fills a new volume nearest the camera first")
 	const uint32_t more = lighting.retrace(traces, 2);
 	CHECK_LE(more, NextGIVoxelLighting::RAYS_PER_FRAME);
 	CHECK_GT(more, 0u);
+}
+
+TEST_CASE("[NextGI][VoxelLighting] Voxel lighting HWRT skip and GI target clear policies (#316)") {
+	using RendererRD::NextGI;
+
+	// Item 6: Software tier always updates voxel lighting; HWRT runs only when a debug check requests it.
+	CHECK_FALSE(NextGI::should_update_voxel_lighting(NextGI::TIER_DISABLED, true, true));
+	CHECK_FALSE(NextGI::should_update_voxel_lighting(NextGI::TIER_UNSUPPORTED_RENDERER, true, true));
+	CHECK(NextGI::should_update_voxel_lighting(NextGI::TIER_SOFTWARE, false, false));
+	CHECK(NextGI::should_update_voxel_lighting(NextGI::TIER_SOFTWARE, true, false));
+	CHECK_FALSE(NextGI::should_update_voxel_lighting(NextGI::TIER_HWRT, false, false));
+	CHECK(NextGI::should_update_voxel_lighting(NextGI::TIER_HWRT, true, false));
+	CHECK(NextGI::should_update_voxel_lighting(NextGI::TIER_HWRT, false, true));
+	CHECK(NextGI::should_update_voxel_lighting(NextGI::TIER_HWRT, true, true));
+
+	// Item 4: Full chain skips all 3 redundant clears; early returns clear only unwritten targets.
+	{
+		const NextGI::ClearDecision full = NextGI::decide_gi_clears(true, true, true, false);
+		CHECK_FALSE(full.clear_reflection);
+		CHECK_FALSE(full.clear_specular_hit);
+		CHECK_FALSE(full.clear_ambient);
+	}
+	{
+		// Bind failure / early return in gather(): clear everything (ambient, reflection, specular hit).
+		const NextGI::ClearDecision skipped = NextGI::decide_gi_clears(false, false, true, false);
+		CHECK(skipped.clear_reflection);
+		CHECK(skipped.clear_specular_hit);
+		CHECK(skipped.clear_ambient);
+	}
+	{
+		// Missing normal_roughness skips _denoise_specular() -> clear reflection, keep written specular hit.
+		const NextGI::ClearDecision no_nr = NextGI::decide_gi_clears(true, true, false, false);
+		CHECK(no_nr.clear_reflection);
+		CHECK_FALSE(no_nr.clear_specular_hit);
+		CHECK_FALSE(no_nr.clear_ambient);
+	}
+	{
+		// Reflections-only mode: never clears ambient; skips reflection/hit clears when reflect ran.
+		const NextGI::ClearDecision refl_only = NextGI::decide_gi_clears(false, true, true, true);
+		CHECK_FALSE(refl_only.clear_reflection);
+		CHECK_FALSE(refl_only.clear_specular_hit);
+		CHECK_FALSE(refl_only.clear_ambient);
+	}
 }

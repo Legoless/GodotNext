@@ -4,6 +4,9 @@
 
 #VERSION_DEFINES
 
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
 // GodotNext: ps_swrt_trace (#186, #188). The software tier's sibling of nextgi_src_relight.glsl:
 // the same SRC world-space relight kernel (nextgi_src_relight_inc.glsl, #31, D14, §2.1 line 2b)
 // without a ray query, so this ShaderRD compiles on every Forward+ driver. Shadow rays toward a

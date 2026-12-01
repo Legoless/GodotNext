@@ -31,6 +31,7 @@ const MIRROR_CENTER := Vector2(0.5, 0.8)
 const MIRROR_RADIUS := 0.3
 const SPHERE_CENTER := Vector3(3.2, 1.2, 1.0)
 const SPHERE_RADIUS := 0.6
+const HWRT_VOXEL := "rendering/global_illumination/nextgi/debug/voxel_lighting_on_hwrt"
 const READBACK := "rendering/global_illumination/nextgi/debug/voxel_lighting_readback"
 const QUIET_FRAMES := 240
 const PROBE_FROM_FRAME := 300
@@ -44,6 +45,7 @@ var _last_stats := {}
 
 
 func _ready() -> void:
+	ProjectSettings.set_setting(HWRT_VOXEL, true)
 	ProjectSettings.set_setting(READBACK, false)
 	var environment := Environment.new()
 	environment.background_mode = Environment.BG_COLOR
@@ -98,6 +100,7 @@ func _add_box(p_name: String, p_center: Vector3, p_scale: Vector3, p_material: M
 
 
 func _fail(p_reason: String) -> void:
+	ProjectSettings.set_setting(HWRT_VOXEL, false)
 	ProjectSettings.set_setting(READBACK, false)
 	push_error(p_reason)
 	print("VOXEL_SLOTS_FAIL %s %s" % [p_reason, JSON.stringify(_last_stats)])
@@ -243,6 +246,7 @@ func _check_toggle(p_info: Dictionary) -> void:
 	if tier == "SWRT" and stored > 0:
 		print("VOXEL_SLOTS toggle tier=SWRT stored_hits=%d frames=%d" % [stored, _frames - _toggle_frame])
 		print("VOXEL_SLOTS_PASS")
+		ProjectSettings.set_setting(HWRT_VOXEL, false)
 		get_tree().quit(0)
 		return
 	if _frames - _toggle_frame > TOGGLE_FRAMES:

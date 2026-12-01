@@ -1930,7 +1930,8 @@ TEST_CASE("[NextGI][SWRT] Both tiers resume after the screen march with a pull-b
 	CHECK(software.contains("hit.front_face = (traced.flags & SWRT_HIT_BACKFACE) == 0u;"));
 	// A resumed ray's near-origin count and hit distance are measured from the surface it left.
 	CHECK(software.contains("return nextgi_sdf_last_clean() && nextgi_sdf_resume + nextgi_sdf_last.t < 2.0 * nextgi_sdf_voxel_at(surface_origin);"));
-	CHECK(software.contains("atomicAdd(counters.sdf_hit_cm_sum, uint(min(nextgi_sdf_resume + nextgi_sdf_last.t, 100.0) * 100.0));"));
+	CHECK(software.contains("nextgi_sdf_add_hit_cm += uint(min(nextgi_sdf_resume + nextgi_sdf_last.t, 100.0) * 100.0);"));
+	CHECK(software.contains("NEXTGI_SUBGROUP_ATOMIC_ADD(counters.sdf_hit_cm_sum, nextgi_sdf_add_hit_cm);"));
 }
 
 TEST_CASE("[NextGI][SWRT] Per-ray level slab tracking and 3D texture brick pool contracts") {

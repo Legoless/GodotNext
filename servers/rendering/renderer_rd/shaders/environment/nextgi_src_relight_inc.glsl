@@ -11,6 +11,17 @@
 #include "../ies_inc.glsl"
 #include "../light_function_inc.glsl"
 
+// GodotNext: nextgi_overhead (#316 item 5). Reduce counter increments once per subgroup.
+#ifndef NEXTGI_SUBGROUP_ATOMIC_ADD
+#define NEXTGI_SUBGROUP_ATOMIC_ADD(p_dst, p_val) \
+	{ \
+		uint _nextgi_sg_sum = subgroupAdd(p_val); \
+		if (_nextgi_sg_sum > 0u && subgroupElect()) { \
+			atomicAdd(p_dst, _nextgi_sg_sum); \
+		} \
+	}
+#endif
+
 #ifdef NEXTGI_RADIANCE_RGBA16F
 layout(rgba16f, set = 0, binding = 1) uniform image2D radiance_image;
 #else
@@ -259,6 +270,8 @@ void main() {
 		}
 	}
 
+	uint local_traced = 0u;
+	uint local_skipped = 0u;
 	if (owner) {
 #ifdef NEXTGI_SHADOW_RETRACE_BINDING
 		// GodotNext: nextgi_shadow_policy (#145). A mask texel appends at most one retrace record per frame, for the
@@ -295,7 +308,7 @@ void main() {
 				}
 				uint prev = atomicAdd(counters.reserved, 1u);
 				if (prev < params.ray_budget) {
-					atomicAdd(counters.traced, 1u);
+					local_traced += 1u;
 #ifdef NEXTGI_TRACE_SDF
 					// GodotNext: ps_swrt_trace (#186 step 6). 1.5 voxels of the level that holds the texel.
 					vec3 origin = swrt_offset_origin(world, normal);
@@ -335,14 +348,14 @@ void main() {
 						if (!retrace_recorded && atomicAdd(counters.reserved, 1u) < params.ray_budget) {
 							retrace_recorded = nextgi_shadow_retrace_append(origin, to_light, tmax, light_shadows.data[light_index].x, uint(mask_coord.x) | (uint(mask_coord.y) << 16u), light_slot);
 							if (retrace_recorded) {
-								atomicAdd(counters.traced, 1u);
+								local_traced += 1u;
 							}
 						}
 					}
 #endif
 #endif
 				} else {
-					atomicAdd(counters.skipped, 1u);
+					local_skipped += 1u;
 					lit = (mask & (1u << light_slot)) != 0u;
 				}
 			}
@@ -354,6 +367,8 @@ void main() {
 		}
 		imageStore(mask_image, mask_coord, uvec4(mask, 0u, 0u, 0u));
 	}
+	NEXTGI_SUBGROUP_ATOMIC_ADD(counters.traced, local_traced);
+	NEXTGI_SUBGROUP_ATOMIC_ADD(counters.skipped, local_skipped);
 #ifndef NEXTGI_TRACE_SDF
 	// Half-resolution shadow masks share one bit across 2x2 radiance texels. On coarse cards
 	// (e.g. large single-mesh halls), a 2x2 block can straddle a thin interior partition wall and

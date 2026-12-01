@@ -5,6 +5,8 @@
 #VERSION_DEFINES
 
 #extension GL_EXT_ray_query : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 
 // SRC world-space relight (#31, D14, §2.1 line 2b). One 8x8 workgroup.
 // GodotNext: nextgi_shadow_policy (#145). nextgi_shadow_ray below traces through the shared shadow-ray include,

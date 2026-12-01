@@ -123,7 +123,6 @@ class NextGIWRC {
 	// GodotNext: nextgi_wrc_per_view (#253). The states every view's WRC points at.
 	static ShaderState *shared_shader;
 	static SWRTShaderState *shared_swrt_shader;
-	RID swrt_trace_set;
 
 	RID radiance;
 	RID mip4;
@@ -162,16 +161,9 @@ class NextGIWRC {
 	RID translucency_mark_framebuffer;
 	RID translucency_marks;
 	RID translucency_indices;
-	RID translucency_uniform_set;
-	RID translucency_mark_uniform_set;
 	Size2i translucency_mark_size;
 	Vector3i translucency_size;
 	RID counter_buffer;
-	RID uniform_set;
-	RID volume_uniform_set;
-	// GodotNext: nextgi_world_cache (#294). World Cache trace & translucency trace uniform sets (variants 6 & 7).
-	RID trace_wc_uniform_set;
-	RID translucency_trace_wc_uniform_set;
 	RID sampler;
 	RID dummy_tex;
 	RID dummy_buffer;
@@ -212,7 +204,6 @@ class NextGIWRC {
 	bool _ensure_translucency_cache();
 	bool _ensure_shader();
 	bool _ensure_swrt_shader();
-	void _free_uniform_set();
 	// GodotNext: nextgi_async_counters (#186). One asynchronous read of the previous frame's
 	// counters (fog included) before the slot zeroes them; a synchronous read inside the frame
 	// block restarts the device frame and drops the block's timestamps.

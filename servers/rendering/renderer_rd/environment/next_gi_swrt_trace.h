@@ -213,6 +213,8 @@ public:
 	// A uniform set for p_set of p_shader with the trace's resources and the scene or view params.
 	// The caller frees it after its dispatches.
 	RID create_trace_uniform_set(RID p_shader, uint32_t p_set, bool p_view, NextGIVoxelLighting *p_lighting) const;
+	// GodotNext: nextgi_overhead (#316). Cached equivalent owned by UniformSetCacheRD; caller must NOT free it.
+	RID get_cached_trace_uniform_set(RID p_shader, uint32_t p_set, bool p_view, NextGIVoxelLighting *p_lighting) const;
 	// Detail mode: the froxel object grid of this view, marked from the gather's screen-probe
 	// positions (one per 16 px tile) and culled with mesh-SDF samples. Needs prepare_view_params().
 	void build_detail_froxels(RenderDataRD *p_render_data, NextGIVoxelLighting *p_lighting);

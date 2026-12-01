@@ -31,14 +31,14 @@
 #include "rendering_server.h"
 #include "rendering_server.compat.inc"
 
-#include <atomic>
-
 #include "core/config/project_settings.h"
 #include "core/math/geometry_3d.h"
 #include "core/object/class_db.h"
 #include "core/os/os.h"
 #include "core/variant/typed_array.h"
 #include "servers/rendering/renderer_rd/effects/temporal_upscaler.h"
+
+#include <atomic>
 // GodotNext: pt_temporal_upscaler_extension (#192).
 #include "servers/rendering/renderer_rd/forward_clustered/nextgeo_cut.h"
 #include "servers/rendering/renderer_rd/forward_clustered/nextgeo_route.h"
@@ -4648,7 +4648,9 @@ void RenderingServer::init() {
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/nextgi/debug/swrt_coarse_levels", PROPERTY_HINT_RANGE, "-1,16191,1"), -1);
 	// GodotNext: nextgi_frame_tier (#186). Lowers the AS memory budget so a check can exceed it.
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/nextgi/debug/as_budget_bytes", PROPERTY_HINT_RANGE, "0,1073741824,1,or_greater"), 0);
-	// GodotNext: ps_voxel_lighting (#188). Off keeps the voxel shade free of GPU readbacks.
+	// GodotNext: ps_voxel_lighting (#188, #316). Off keeps the voxel shade free of GPU readbacks,
+	// and on HWRT voxel lighting runs only while a debug check enables it.
+	GLOBAL_DEF("rendering/global_illumination/nextgi/debug/voxel_lighting_on_hwrt", false);
 	GLOBAL_DEF("rendering/global_illumination/nextgi/debug/voxel_lighting_readback", false);
 	// GodotNext: ps_swrt_trace (#186, #188). Runs as a device without ray query, so the software
 	// tier's checks prove it needs none.

@@ -17,6 +17,17 @@
 #define NEXTGI_FLUSH_WRC_VIS_RAYS()
 #endif
 
+// GodotNext: nextgi_overhead (#316 item 5). Reduce counter increments once per subgroup.
+#ifndef NEXTGI_SUBGROUP_ATOMIC_ADD
+#define NEXTGI_SUBGROUP_ATOMIC_ADD(p_dst, p_val) \
+	{ \
+		uint _nextgi_sg_sum = subgroupAdd(p_val); \
+		if (_nextgi_sg_sum > 0u && subgroupElect()) { \
+			atomicAdd(p_dst, _nextgi_sg_sum); \
+		} \
+	}
+#endif
+
 // D6 helpers. They stay in this shader: the RD header builder pastes an include once, and these
 // functions need the buffers declared above. nextgi_trace stays in nextgi_rt_inc.glsl.
 // GodotNext: ps_swrt_trace (#186). The arena and the D6 triangle lookup are the hardware tier's.
@@ -787,6 +798,11 @@ void nextgi_gather_main() {
 		stratum_jitter = nextgi_blue_noise_sample(ivec2(probe), params.frame);
 	}
 	uint uncovered_count = 0u;
+	uint add_screen_hits = 0u;
+	uint add_sky = 0u;
+	uint add_wrc = 0u;
+	uint add_misses = 0u;
+	uint add_miss_lum = 0u;
 	uint ix = local.x;
 	uint iy = local.y;
 	// Exact stratified polar cosine-weighted hemisphere (Malley's method):
@@ -800,7 +816,6 @@ void nextgi_gather_main() {
 	vec3 radiance;
 	float ray_confidence = 0.0;
 	bool queued_hl = false;
-	atomicAdd(counters.rays, 1u);
 	float handoff = nextgi_wrc_handoff(origin);
 #ifdef MODE_HIT_RADIANCE_REFERENCE
 	// Reference hit-radiance diagnostic isolates gather+denoise from both SRC and WRC handoff.
@@ -831,7 +846,7 @@ void nextgi_gather_main() {
 		// cannot inject 1000-nit fireflies into nearby screen probes.
 		radiance = clamp(screen_color, vec3(0.0), vec3(16.0));
 		ray_confidence = 1.0;
-		atomicAdd(counters.screen_hits, 1u);
+		add_screen_hits = 1u;
 #ifdef NEXTGI_TRACE_SDF
 	} else if (nextgi_sdf_trace_noted(trace_origin, dir, trace_tmax, world, false, resume, hit)) {
 #else
@@ -895,19 +910,25 @@ void nextgi_gather_main() {
 		if (!nextgi_wrc_hit_cache) {
 			radiance = nextgi_miss_radiance(dir);
 			ray_confidence = 1.0;
-			atomicAdd(counters.sky_samples, 1u);
+			add_sky = 1u;
 		} else {
 			ray_confidence = 1.0;
-			atomicAdd(counters.wrc_samples, 1u);
+			add_wrc = 1u;
 			uncovered_count++;
 		}
-		atomicAdd(counters.misses, 1u);
-		uint lum = uint(clamp(dot(radiance, vec3(0.2126, 0.7152, 0.0722)) * 64.0, 0.0, 4095.0));
-		atomicAdd(counters.miss_radiance_bits, lum);
+		add_misses = 1u;
+		add_miss_lum = uint(clamp(dot(radiance, vec3(0.2126, 0.7152, 0.0722)) * 64.0, 0.0, 4095.0));
 	}
-	if (uncovered_count > 0u) {
-		atomicAdd(counters.uncovered, uncovered_count);
-	}
+	NEXTGI_SUBGROUP_ATOMIC_ADD(counters.rays, 1u);
+	NEXTGI_SUBGROUP_ATOMIC_ADD(counters.screen_hits, add_screen_hits);
+	NEXTGI_SUBGROUP_ATOMIC_ADD(counters.sky_samples, add_sky);
+	NEXTGI_SUBGROUP_ATOMIC_ADD(counters.wrc_samples, add_wrc);
+	NEXTGI_SUBGROUP_ATOMIC_ADD(counters.misses, add_misses);
+	NEXTGI_SUBGROUP_ATOMIC_ADD(counters.miss_radiance_bits, add_miss_lum);
+	NEXTGI_SUBGROUP_ATOMIC_ADD(counters.uncovered, uncovered_count);
+#ifdef NEXTGI_TRACE_SDF
+	nextgi_sdf_flush_counters(false);
+#endif
 	imageStore(probe_image, ivec2(gid), vec4(radiance, queued_hl ? -1.0 : ray_confidence));
 }
 
@@ -1195,7 +1216,8 @@ void nextgi_reflect_main() {
 		imageStore(specular_hit_image, pixel, vec4(65504.0));
 		return;
 	}
-	atomicAdd(reflect_counters.traced, 1u);
+	uint add_hits = 0u;
+	uint add_misses = 0u;
 	vec4 guide = texelFetch(normal_roughness_tex, full, 0);
 	float roughness = nextgi_reflect_decode_roughness(guide.a);
 	vec3 normal = nextgi_view_world_normal(mat3(params.view_to_world[0].xyz, params.view_to_world[1].xyz, params.view_to_world[2].xyz), guide.xyz);
@@ -1257,7 +1279,7 @@ void nextgi_reflect_main() {
 			radiance = screen_color;
 			confidence = 1.0;
 			hit_distance = traveled;
-			atomicAdd(reflect_counters.hits, 1u);
+			add_hits = 1u;
 		} else {
 			bool hit_result;
 #ifdef MODE_FAR_FIELD
@@ -1281,7 +1303,7 @@ void nextgi_reflect_main() {
 #endif
 			missed = !hit_result;
 			if (hit_result) {
-				atomicAdd(reflect_counters.hits, 1u);
+				add_hits = 1u;
 #ifdef MODE_FAR_FIELD
 				if (params.far_occlusion_only != 0u && (records.data[hit.custom_index].rt_flags & 8u) != 0u) {
 					radiance = vec3(0.0);
@@ -1308,7 +1330,7 @@ void nextgi_reflect_main() {
 				}
 				confidence = 1.0;
 #endif
-				atomicAdd(reflect_counters.misses, 1u);
+				add_misses = 1u;
 			}
 		}
 #ifdef MODE_FAR_FIELD
@@ -1330,6 +1352,12 @@ void nextgi_reflect_main() {
 		}
 		confidence = 1.0;
 	}
+	NEXTGI_SUBGROUP_ATOMIC_ADD(reflect_counters.traced, 1u);
+	NEXTGI_SUBGROUP_ATOMIC_ADD(reflect_counters.hits, add_hits);
+	NEXTGI_SUBGROUP_ATOMIC_ADD(reflect_counters.misses, add_misses);
+#ifdef NEXTGI_TRACE_SDF
+	nextgi_sdf_flush_counters(true);
+#endif
 	imageStore(reflection_image, pixel, vec4(radiance, clamp(confidence, 0.0, 1.0)));
 	imageStore(specular_hit_image, pixel, vec4(hit_distance));
 	if (params.reflect_debug != 0u) {

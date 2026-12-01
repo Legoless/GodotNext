@@ -56,6 +56,7 @@
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
+#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_server_globals.h"
 
 #include <cstddef>
@@ -1147,6 +1148,22 @@ RID NextGISWRTTrace::create_trace_uniform_set(RID p_shader, uint32_t p_set, bool
 	Vector<RD::Uniform> uniforms;
 	_append_core_uniforms(uniforms, p_view ? gpu->view_params_buffer : gpu->scene_params_buffer, p_lighting, false);
 	return RenderingDevice::get_singleton()->uniform_set_create(uniforms, p_shader, p_set);
+}
+
+// GodotNext: nextgi_overhead (#316). Reuse SWRT trace uniform sets through UniformSetCacheRD.
+RID NextGISWRTTrace::get_cached_trace_uniform_set(RID p_shader, uint32_t p_set, bool p_view, NextGIVoxelLighting *p_lighting) const {
+	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
+	if (!is_ready() || !p_shader.is_valid() || usc == nullptr) {
+		return RID();
+	}
+	Vector<RD::Uniform> tmp_uniforms;
+	_append_core_uniforms(tmp_uniforms, p_view ? gpu->view_params_buffer : gpu->scene_params_buffer, p_lighting, false);
+	LocalVector<RD::Uniform> uniforms;
+	uniforms.resize(tmp_uniforms.size());
+	for (int i = 0; i < tmp_uniforms.size(); i++) {
+		uniforms[i] = tmp_uniforms[i];
+	}
+	return usc->get_cache_vec(p_shader, p_set, uniforms);
 }
 
 void NextGISWRTTrace::build_detail_froxels(RenderDataRD *p_render_data, NextGIVoxelLighting *p_lighting) {

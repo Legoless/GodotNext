@@ -4,6 +4,9 @@
 
 #VERSION_DEFINES
 
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
 // GodotNext: ps_swrt_trace (#186). The software tier's sibling of nextgi_gather.glsl: the same
 // gather, integrate, SRC feedback, coverage and reflect kernels (nextgi_gather_body_inc.glsl),
 // with nextgi_trace() from the global-SDF trace (nextgi_sdf_hit_inc.glsl) instead of a ray query
@@ -67,10 +70,27 @@ const float CARD_DEPTH_TEXELS = 2.0;
 // The last trace was a gather ray (nextgi_sdf_trace_noted): its D6 resolves are counted beside
 // gather_sdf_detail_hits, which counts gather rays only.
 bool nextgi_sdf_gather_ray = false;
+// GodotNext: nextgi_overhead (#316 item 5). Per-invocation SWRT counter deltas flushed once per subgroup.
+uint nextgi_sdf_add_d6 = 0u;
+uint nextgi_sdf_add_hits = 0u;
+uint nextgi_sdf_add_exhausted = 0u;
+uint nextgi_sdf_add_near = 0u;
+uint nextgi_sdf_add_detail_hits = 0u;
+uint nextgi_sdf_add_hit_cm = 0u;
+
+#ifndef NEXTGI_SUBGROUP_ATOMIC_ADD
+#define NEXTGI_SUBGROUP_ATOMIC_ADD(p_dst, p_val) \
+	{ \
+		uint _nextgi_sg_sum = subgroupAdd(p_val); \
+		if (_nextgi_sg_sum > 0u && subgroupElect()) { \
+			atomicAdd(p_dst, _nextgi_sg_sum); \
+		} \
+	}
+#endif
 
 void nextgi_sdf_note_d6() {
 	if (nextgi_sdf_gather_ray) {
-		atomicAdd(counters.sdf_d6_resolved, 1u);
+		nextgi_sdf_add_d6 += 1u;
 	}
 }
 
@@ -82,27 +102,35 @@ void nextgi_sdf_note_gather(bool p_reflect) {
 	}
 	bool exhausted = (nextgi_sdf_last.flags & SWRT_HIT_EXHAUSTED) != 0u;
 	bool near = nextgi_sdf_last_near();
-	if (p_reflect) {
-		atomicAdd(reflect_counters.sdf_hits, 1u);
-		if (exhausted) {
-			atomicAdd(reflect_counters.sdf_exhausted, 1u);
-		}
-		if (near) {
-			atomicAdd(reflect_counters.sdf_near, 1u);
-		}
-		return;
-	}
-	atomicAdd(counters.sdf_hits, 1u);
+	nextgi_sdf_add_hits += 1u;
 	if (exhausted) {
-		atomicAdd(counters.sdf_exhausted, 1u);
+		nextgi_sdf_add_exhausted += 1u;
 	}
 	if (near) {
-		atomicAdd(counters.sdf_near, 1u);
+		nextgi_sdf_add_near += 1u;
+	}
+	if (p_reflect) {
+		return;
 	}
 	if ((nextgi_sdf_last.flags & SWRT_HIT_DETAIL) != 0u && nextgi_sdf_last.instance != SWRT_NO_INSTANCE) {
-		atomicAdd(counters.sdf_detail_hits, 1u);
+		nextgi_sdf_add_detail_hits += 1u;
 	}
-	atomicAdd(counters.sdf_hit_cm_sum, uint(min(nextgi_sdf_resume + nextgi_sdf_last.t, 100.0) * 100.0));
+	nextgi_sdf_add_hit_cm += uint(min(nextgi_sdf_resume + nextgi_sdf_last.t, 100.0) * 100.0);
+}
+
+void nextgi_sdf_flush_counters(bool p_reflect) {
+	if (p_reflect) {
+		NEXTGI_SUBGROUP_ATOMIC_ADD(reflect_counters.sdf_hits, nextgi_sdf_add_hits);
+		NEXTGI_SUBGROUP_ATOMIC_ADD(reflect_counters.sdf_exhausted, nextgi_sdf_add_exhausted);
+		NEXTGI_SUBGROUP_ATOMIC_ADD(reflect_counters.sdf_near, nextgi_sdf_add_near);
+		return;
+	}
+	NEXTGI_SUBGROUP_ATOMIC_ADD(counters.sdf_d6_resolved, nextgi_sdf_add_d6);
+	NEXTGI_SUBGROUP_ATOMIC_ADD(counters.sdf_hits, nextgi_sdf_add_hits);
+	NEXTGI_SUBGROUP_ATOMIC_ADD(counters.sdf_exhausted, nextgi_sdf_add_exhausted);
+	NEXTGI_SUBGROUP_ATOMIC_ADD(counters.sdf_near, nextgi_sdf_add_near);
+	NEXTGI_SUBGROUP_ATOMIC_ADD(counters.sdf_detail_hits, nextgi_sdf_add_detail_hits);
+	NEXTGI_SUBGROUP_ATOMIC_ADD(counters.sdf_hit_cm_sum, nextgi_sdf_add_hit_cm);
 }
 
 // A gather or reflection ray: the detail froxel of its surface, the trace and its counters.

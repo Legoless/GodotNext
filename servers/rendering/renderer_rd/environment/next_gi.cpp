@@ -1783,11 +1783,16 @@ void NextGI::_gather(RenderDataRD *p_render_data) {
 	}
 }
 
-void NextGI::_integrate(RenderDataRD *p_render_data) {
+void NextGI::_integrate(RenderDataRD *p_render_data, bool p_clear_ambient_if_skipped) {
 	if (gather != nullptr) {
 		gather->integrate(p_render_data);
 	}
 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
+	// GodotNext: nextgi_overhead (#316 item 4). Only clear RB_TEX_AMBIENT when gather/integrate
+	// skipped writing it; do so before mipmap generation so mips 1..N stay consistent.
+	if (p_clear_ambient_if_skipped && rb.is_valid() && rb->has_texture(RB_SCOPE_GI, RB_TEX_AMBIENT)) {
+		_clear_gi_buffers(rb.ptr());
+	}
 	if (rb.is_null() || is_reflections_only() || is_reflections_enabled()) {
 		return;
 	}
@@ -1813,10 +1818,11 @@ void NextGI::_relight_src(RenderDataRD *p_render_data) {
 		RENDER_TIMESTAMP_DETAIL("NextGI: SRC relight: Relight");
 		relight->relight(p_render_data);
 	}
-	// GodotNext: ps_voxel_lighting (#188). Line 2b on both tiers, after this frame's relight, so the
-	// shade reads the pages just written. The software tier used to shade in the pre-render hook,
-	// outside every timestamp and one frame behind those pages.
-	RENDER_TIMESTAMP_DETAIL("NextGI: SRC relight: Voxel lighting");
+	// GodotNext: ps_voxel_lighting (#188, #316). Line 2b after this frame's relight. On HWRT, voxel
+	// lighting runs only when a debug setting requests it (no production HWRT shader reads the volume).
+	if (_should_run_voxel_lighting()) {
+		RENDER_TIMESTAMP_DETAIL("NextGI: SRC relight: Voxel lighting");
+	}
 	update_voxel_lighting(p_render_data);
 	// GodotNext: ps_voxel_lighting (#188). AS updates filled the scene params before this shade.
 	// Rewrite them so the WRC and the gather trace this frame's clipmaps and volume. The relight's
@@ -1891,10 +1897,33 @@ String NextGI::get_active_slot_name() const {
 	return active_slot > PASS_SLOT_BEGIN && active_slot < PASS_SLOT_END ? String(PASS_SLOTS[active_slot].name) : String("none");
 }
 
-// GodotNext: ps_voxel_lighting (#188)
+// GodotNext: ps_voxel_lighting (#188, #316).
+bool NextGI::_should_run_voxel_lighting() const {
+	bool debug_on_hwrt = false;
+	bool debug_readback = false;
+	ProjectSettings *ps = ProjectSettings::get_singleton();
+	if (ps != nullptr) {
+		if (ps->has_setting("rendering/global_illumination/nextgi/debug/voxel_lighting_on_hwrt")) {
+			debug_on_hwrt = bool(ps->get_setting("rendering/global_illumination/nextgi/debug/voxel_lighting_on_hwrt"));
+		}
+		if (ps->has_setting("rendering/global_illumination/nextgi/debug/voxel_lighting_readback")) {
+			debug_readback = bool(ps->get_setting("rendering/global_illumination/nextgi/debug/voxel_lighting_readback"));
+		}
+	}
+	return should_update_voxel_lighting(result.tier, debug_on_hwrt, debug_readback);
+}
+
 void NextGI::update_voxel_lighting(RenderDataRD *p_render_data) {
-	// GodotNext: nextgi_frame_tier (#186). begin_frame() drops the volume on a tier change.
-	if (result.tier != TIER_HWRT && result.tier != TIER_SOFTWARE) {
+	// GodotNext: nextgi_frame_tier (#186) / nextgi_overhead (#316 item 6).
+	// On HWRT, voxel lighting runs only while a debug setting requests it; release any existing
+	// volume cleanly if toggled off at runtime.
+	if (!_should_run_voxel_lighting()) {
+		if (voxel_lighting != nullptr) {
+			memdelete(voxel_lighting);
+			voxel_lighting = nullptr;
+			voxel_lighting_frame = UINT64_MAX;
+			voxel_lighting_slot = "none";
+		}
 		return;
 	}
 	// Empty scenes and reflection probes are not the scenario view. Stamp the
@@ -2013,14 +2042,16 @@ void NextGI::_clear_gi_buffers(RenderSceneBuffersRD *p_render_buffers) const {
 	rd->texture_clear(p_render_buffers->get_texture(RB_SCOPE_GI, RB_TEX_AMBIENT), Color(0, 0, 0, 0), 0, 1, 0, layers);
 }
 
-void NextGI::_clear_gi_reflection(RenderSceneBuffersRD *p_render_buffers) const {
+void NextGI::_clear_gi_reflection(RenderSceneBuffersRD *p_render_buffers, bool p_clear_reflection, bool p_clear_hit) const {
 	ERR_FAIL_COND(!p_render_buffers->has_texture(RB_SCOPE_GI, RB_TEX_REFLECTION));
-	// The reflect pass (#60) writes every trace pixel, so the clear only covers frames where the
-	// specular trace is unavailable. Alpha 0 keeps the opaque pass's own specular.
+	// The reflect pass (#60) and specular upsample overwrite every pixel when they run; clears only
+	// cover frames where the specular trace or denoiser returned early (#316 item 4).
 	RenderingDevice *rd = RenderingDevice::get_singleton();
 	const uint32_t layers = p_render_buffers->get_view_count();
-	rd->texture_clear(p_render_buffers->get_texture(RB_SCOPE_GI, RB_TEX_REFLECTION), Color(0, 0, 0, 0), 0, 1, 0, layers);
-	if (p_render_buffers->has_texture(RB_SCOPE_GI, RB_TEX_SPECULAR_HIT)) {
+	if (p_clear_reflection) {
+		rd->texture_clear(p_render_buffers->get_texture(RB_SCOPE_GI, RB_TEX_REFLECTION), Color(0, 0, 0, 0), 0, 1, 0, layers);
+	}
+	if (p_clear_hit && p_render_buffers->has_texture(RB_SCOPE_GI, RB_TEX_SPECULAR_HIT)) {
 		// Misses are 65504 in the trace; clear to the same value so a skipped frame stays a miss.
 		rd->texture_clear(p_render_buffers->get_texture(RB_SCOPE_GI, RB_TEX_SPECULAR_HIT), Color(65504.0, 0, 0, 0), 0, 1, 0, layers);
 	}
@@ -2189,6 +2220,7 @@ void NextGI::render_frame(RenderDataRD *p_render_data, const RID *p_normal_rough
 	const bool bypass_line8 = DenoiserBypass::is_bypassed(rb.ptr());
 
 	// Every slot emits its timestamp, also while it has no work yet.
+	bool diffuse_gathered = false;
 	for (int slot = PASS_SLOT_BEGIN + 1; slot < PASS_SLOT_END; slot++) {
 		// GodotNext: nextgi_wrc_per_view (#253). The WRC update is per view (G3-8): each view traces
 		// its own WRC around its own camera.
@@ -2256,10 +2288,20 @@ void NextGI::render_frame(RenderDataRD *p_render_data, const RID *p_normal_rough
 		} else if (slot == PASS_SLOT_WRC_UPDATE) {
 			ensure_wrc(rb.ptr())->update(p_render_data);
 		} else if (slot == PASS_SLOT_DIFFUSE_GATHER) {
-			// GodotNext: ps_lumen_lite (#183). Lite records the empty gather and reflection slots.
+			// GodotNext: ps_lumen_lite (#183) / nextgi_overhead (#316 item 4).
+			// Lite records the empty gather and reflection slots. On full frames, skip clearing
+			// RB_TEX_REFLECTION and RB_TEX_SPECULAR_HIT when their writers ran in full.
 			if (!lite) {
-				_clear_gi_reflection(rb.ptr());
+				const uint64_t prev_gather = gather_dispatches;
+				const uint64_t prev_refl = reflection_dispatches;
 				_gather(p_render_data);
+				diffuse_gathered = gather_dispatches > prev_gather;
+				const bool refl_dispatched = reflection_dispatches > prev_refl;
+				const bool nr_valid = rb->has_texture(SNAME("forward_clustered"), SNAME("normal_roughness")) && rb->get_texture(SNAME("forward_clustered"), SNAME("normal_roughness")).is_valid();
+				const ClearDecision cd = decide_gi_clears(diffuse_gathered, refl_dispatched, nr_valid, is_reflections_only());
+				if (cd.clear_reflection || cd.clear_specular_hit) {
+					_clear_gi_reflection(rb.ptr(), cd.clear_reflection, cd.clear_specular_hit);
+				}
 			}
 		} else if (slot == PASS_SLOT_INTEGRATION) {
 			// Integration (§2.1 line 7) writes RB_TEX_AMBIENT from the gather probes. Reflection stays cleared.
@@ -2269,8 +2311,8 @@ void NextGI::render_frame(RenderDataRD *p_render_data, const RID *p_normal_rough
 					ensure_irradiance_field()->integrate(p_render_data);
 				}
 			} else if (!is_reflections_only()) {
-				_clear_gi_buffers(rb.ptr());
-				_integrate(p_render_data);
+				const ClearDecision cd = decide_gi_clears(diffuse_gathered, true, true, false);
+				_integrate(p_render_data, cd.clear_ambient);
 			}
 		}
 		active_slot = -1;

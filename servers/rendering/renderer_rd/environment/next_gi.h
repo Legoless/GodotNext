@@ -330,8 +330,9 @@ private:
 
 	void _report(const String &p_line, const TierResult &p_result) const;
 	void _clear_gi_buffers(RenderSceneBuffersRD *p_render_buffers) const;
-	// #60: the specular trace writes RB_TEX_REFLECTION after the gather, so clear it up front.
-	void _clear_gi_reflection(RenderSceneBuffersRD *p_render_buffers) const;
+	// #60 / #316: clear reflection and/or specular hit targets only when their writer did not run.
+	void _clear_gi_reflection(RenderSceneBuffersRD *p_render_buffers, bool p_clear_reflection = true, bool p_clear_hit = true) const;
+	bool _should_run_voxel_lighting() const;
 	void _apply_safety_net(TierInputs &r_inputs);
 	static bool _deny_ray_query(); // GodotNext: ps_swrt_trace (#186, #188)
 	void _select_swrt_auto_quality();
@@ -461,7 +462,7 @@ private:
 	uint32_t rough_reflection_mip_count = 1;
 	void _gather(RenderDataRD *p_render_data);
 	void _settings_changed();
-	void _integrate(RenderDataRD *p_render_data);
+	void _integrate(RenderDataRD *p_render_data, bool p_clear_ambient_if_skipped = false);
 
 public:
 	static NextGI *get_singleton() { return singleton; }
@@ -606,7 +607,22 @@ public:
 	// Counters whose producer has not merged are 0. TLAS instances come from the RT scene.
 	Dictionary get_counters() const;
 
-	// GodotNext: ps_voxel_lighting (#188). Line 2b, after the SRC relight, on both tiers.
+	// GodotNext: ps_voxel_lighting (#188, #316). Line 2b, after the SRC relight; skipped on HWRT unless debug-enabled.
+	struct ClearDecision {
+		bool clear_reflection = true;
+		bool clear_specular_hit = true;
+		bool clear_ambient = true;
+	};
+	static ClearDecision decide_gi_clears(bool p_gather_dispatched, bool p_reflection_dispatched, bool p_normal_roughness_valid, bool p_reflections_only) {
+		ClearDecision d;
+		d.clear_specular_hit = !p_reflection_dispatched;
+		d.clear_reflection = !(p_reflection_dispatched && p_normal_roughness_valid);
+		d.clear_ambient = !p_reflections_only && !p_gather_dispatched;
+		return d;
+	}
+	static bool should_update_voxel_lighting(Tier p_tier, bool p_debug_on_hwrt, bool p_debug_readback) {
+		return p_tier == TIER_SOFTWARE || (p_tier == TIER_HWRT && (p_debug_on_hwrt || p_debug_readback));
+	}
 	void update_voxel_lighting(RenderDataRD *p_render_data);
 
 	// GodotNext: nextgi_frame_tier (#186). Runs once per render frame number before the first NextGI
