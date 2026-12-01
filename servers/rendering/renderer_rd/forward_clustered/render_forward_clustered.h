@@ -809,6 +809,10 @@ private:
 		SplineDeformPose prev_spline_deform;
 		uint64_t prev_spline_change_frame = 0;
 		bool spline_changed_this_frame = false;
+		// GodotNext: vsm_non_nanite_cache (#318). Per-caster change-stamp identity and epochs.
+		uint64_t vsm_uid = 0;
+		uint64_t vsm_surface_epoch = 0;
+		uint64_t vsm_spline_generation = 0;
 		RID voxel_gi_instances[MAX_VOXEL_GI_INSTANCESS_PER_INSTANCE];
 		RID warned_vgd_mesh;
 		GeometryInstanceSurfaceDataCache *surface_caches = nullptr;
@@ -1075,6 +1079,7 @@ private:
 		uint32_t meta0[4] = {};
 		uint32_t meta1[4] = {};
 		uint32_t meta2[4] = {};
+		uint32_t meta3[4] = {}; // GodotNext: vsm_non_nanite_cache (#318). x: batch_sub_begin, y: batch_sub_end, z: 0, w: 0.
 		float local_min[4] = {};
 		float local_max[4] = {};
 		float model_row0[4] = {};
@@ -1082,7 +1087,7 @@ private:
 		float model_row2[4] = {};
 		float df_params[4] = {}; // x: directional DF handoff start (>0 drops non-Nanite casters beyond it).
 	};
-	static_assert(sizeof(VSMSubCullRecord) == 144, "VSMSubCullRecord must match vsm_instance_cull.glsl.");
+	static_assert(sizeof(VSMSubCullRecord) == 160, "VSMSubCullRecord must match vsm_instance_cull.glsl.");
 
 	struct VSMCullPushConstant {
 		uint32_t table_maps = 0;
@@ -1090,13 +1095,137 @@ private:
 		uint32_t group_count = 0;
 		uint32_t pair_capacity = 0;
 		uint32_t box_record_count = 0;
-		uint32_t sub_record_index = 0;
+		uint32_t sub_batch_first = 0;
 		float min_caster_texels = 1.0f;
 		uint32_t flags = 0; // VSM_CULL_FLAG_*.
 		float camera_pos[3] = {}; // Main camera world position for DF far-caster handoff culling (#214).
 		uint32_t grid_width = 0; // Physical pool page grid width for dirty-index lookup (#317).
+		uint32_t sub_batch_count = 0; // GodotNext: vsm_non_nanite_cache (#318). Sub-records sharing one sub_transforms buffer.
+		uint32_t sub_batch_total_instances = 0; // Total sub-instances across this sub-record batch.
+		uint32_t pad0 = 0;
+		uint32_t pad1 = 0;
 	};
-	static_assert(sizeof(VSMCullPushConstant) == 48, "VSMCullPushConstant must match vsm_instance_cull.glsl.");
+	static_assert(sizeof(VSMCullPushConstant) == 64, "VSMCullPushConstant must match vsm_instance_cull.glsl.");
+
+	// GodotNext: vsm_non_nanite_cache (#318, step 2). One COUNT + WRITE dispatch per unique sub_transforms buffer.
+	struct VSMSubBatch {
+		RID sub_buf;
+		uint32_t first_record = 0;
+		uint32_t record_count = 0;
+		uint32_t total_instances = 0;
+		uint32_t max_buf_bytes = 0;
+	};
+
+	struct VSMGroupKey {
+		RID pipeline_rd;
+		RID vertex_array_rd;
+		RID index_array_rd;
+		RID xforms_uniform_set;
+		RID material_uniform_set;
+		uint32_t current_offset = 0;
+		uint32_t drawn_count = 0;
+		uint32_t ubershader = 0;
+		uint32_t cull_mode = 0;
+		uint32_t spec0 = 0;
+		uint32_t spec1 = 0;
+		uint32_t spec2 = 0;
+
+		bool operator==(const VSMGroupKey &p_other) const {
+			return pipeline_rd == p_other.pipeline_rd &&
+					vertex_array_rd == p_other.vertex_array_rd &&
+					index_array_rd == p_other.index_array_rd &&
+					xforms_uniform_set == p_other.xforms_uniform_set &&
+					material_uniform_set == p_other.material_uniform_set &&
+					current_offset == p_other.current_offset &&
+					drawn_count == p_other.drawn_count &&
+					ubershader == p_other.ubershader &&
+					cull_mode == p_other.cull_mode &&
+					spec0 == p_other.spec0 &&
+					spec1 == p_other.spec1 &&
+					spec2 == p_other.spec2;
+		}
+	};
+
+	struct VSMGroupKeyHasher {
+		static _FORCE_INLINE_ uint32_t hash(const VSMGroupKey &p_key) {
+			uint32_t h = hash_murmur3_one_64(p_key.pipeline_rd.get_id());
+			h = hash_murmur3_one_64(p_key.vertex_array_rd.get_id(), h);
+			h = hash_murmur3_one_64(p_key.index_array_rd.get_id(), h);
+			h = hash_murmur3_one_64(p_key.xforms_uniform_set.get_id(), h);
+			h = hash_murmur3_one_64(p_key.material_uniform_set.get_id(), h);
+			h = hash_murmur3_one_32(p_key.current_offset, h);
+			h = hash_murmur3_one_32(p_key.drawn_count, h);
+			h = hash_murmur3_one_32(p_key.ubershader, h);
+			h = hash_murmur3_one_32(p_key.cull_mode, h);
+			h = hash_murmur3_one_32(p_key.spec0, h);
+			h = hash_murmur3_one_32(p_key.spec1, h);
+			h = hash_murmur3_one_32(p_key.spec2, h);
+			return hash_fmix32(h);
+		}
+	};
+
+	// GodotNext: vsm_non_nanite_cache (#318, step 1). Persistent CPU caster/group/record cache keyed on scene stamps.
+	struct VSMNonNaniteCache {
+		struct CachedSurface {
+			GeometryInstanceSurfaceDataCache *surf = nullptr;
+			uint32_t element_index = 0;
+			uint32_t spline_entry_index = UINT32_MAX;
+			bool uses_multimesh = false;
+			bool view_facing = false;
+			uint32_t group_index[2] = { UINT32_MAX, UINT32_MAX };
+			uint32_t box_record_begin = 0;
+			uint32_t box_record_count = 0;
+			AABB local_aabb;
+			LocalVector<uint32_t> sub_record_indices; // Batched sub_records index per light ref (UINT32_MAX if skipped).
+		};
+		struct CachedCaster {
+			GeometryInstanceForwardClustered *inst = nullptr;
+			RendererVirtualShadowMapStorage::NonNaniteCasterStamp stamp;
+			bool uses_time = false;
+			LocalVector<CachedSurface> surfaces;
+		};
+		bool valid = false;
+		bool skip_virtual_for_vsm = false;
+		bool skip_prog_for_vsm = false;
+		RD::FramebufferFormatID empty_fb_format = RD::INVALID_FORMAT_ID;
+		bool has_ubershader_groups = false;
+		bool any_uses_time = false;
+		uint32_t point_size_skipped = 0;
+		LocalVector<CachedCaster> casters;
+		HashMap<uint64_t, uint32_t> caster_slot_by_uid;
+		LocalVector<SceneState::InstanceData> instance_data;
+		LocalVector<SplineDeformEntry> spline_deform_entries;
+		LocalVector<VSMGroupKey> groups;
+		LocalVector<uint32_t> group_draw_meta;
+		HashMap<VSMGroupKey, uint32_t, VSMGroupKeyHasher> group_map;
+		LocalVector<VSMBoxCullRecord> box_records;
+		LocalVector<VSMSubCullRecord> sub_records;
+		LocalVector<RID> sub_record_buffers;
+		LocalVector<uint32_t> sub_record_buffer_bytes;
+		LocalVector<VSMSubBatch> sub_batches;
+		uint64_t cache_rebuilds = 0;
+		uint64_t cache_partial_updates = 0;
+		uint64_t cache_hits = 0;
+
+		void invalidate() {
+			valid = false;
+			casters.clear();
+			caster_slot_by_uid.clear();
+			instance_data.clear();
+			spline_deform_entries.clear();
+			groups.clear();
+			group_draw_meta.clear();
+			group_map.clear();
+			box_records.clear();
+			sub_records.clear();
+			sub_record_buffers.clear();
+			sub_record_buffer_bytes.clear();
+			sub_batches.clear();
+			has_ubershader_groups = false;
+			any_uses_time = false;
+			point_size_skipped = 0;
+		}
+	};
 
 	struct VSMCasterTelemetry {
 		uint64_t object_id = 0;
@@ -1189,6 +1318,10 @@ private:
 	uint32_t vsm_box_records_capacity = 0;
 	RID vsm_sub_records_buffer;
 	uint32_t vsm_sub_records_capacity = 0;
+	MultiUmaBuffer<1u> vsm_instance_data_buffer = MultiUmaBuffer<1u>("VSM_NON_NANITE_INSTANCES");
+	uint32_t vsm_instance_data_capacity = 0;
+	RID vsm_spline_deform_buffer;
+	uint32_t vsm_spline_deform_capacity = 0;
 	RID vsm_group_draw_meta_buffer;
 	RID vsm_group_counts_buffer;
 	RID vsm_group_offsets_buffer;
@@ -1199,6 +1332,8 @@ private:
 	RID vsm_pairs_buffer;
 	uint32_t vsm_pairs_capacity = 0;
 	RID vsm_cull_state_buffer;
+	uint64_t vsm_next_caster_uid = 1;
+	VSMNonNaniteCache vsm_non_nanite_cache;
 	// Word 0: the #277 sink; word 1 + 2p: fragments that pair p wrote, word 2 + 2p: its vertices outside its
 	// cull box (only while a raster check captures).
 	RID vsm_pair_texels_buffer;
@@ -1227,7 +1362,7 @@ private:
 	static void _vsm_cull_state_received(const Vector<uint8_t> &p_data);
 
 	bool _ensure_vsm_cull_shader();
-	void _ensure_vsm_cull_buffers(uint32_t p_box_records, uint32_t p_sub_records, uint32_t p_groups, uint32_t p_pair_capacity, bool p_capture);
+	bool _ensure_vsm_cull_buffers(uint32_t p_box_records, uint32_t p_sub_records, uint32_t p_groups, uint32_t p_instance_elements, uint32_t p_spline_entries, uint32_t p_pair_capacity, bool p_capture);
 	void _free_vsm_raster_check_buffers();
 	void _free_vsm_raster_resources();
 	RID _setup_vsm_render_pass_uniform_set(const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index);

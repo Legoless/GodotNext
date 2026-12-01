@@ -6238,3 +6238,231 @@ TEST_CASE("[VSM] Subsurface transmittance VSM depth lookup matches analytic thic
 		}
 	}
 }
+
+TEST_CASE("[VSM] Non-Nanite caster cache change-stamp invalidation and dirty-range coalescing (#318)") {
+	using VSM = RendererVirtualShadowMapStorage;
+
+	auto make_stamp = []() {
+		VSM::NonNaniteCasterStamp s;
+		s.uid = 42u;
+		s.surface_epoch = 3u;
+		s.base_rid_id = 1001u;
+		s.mesh_instance_id = 0u;
+		s.transforms_uniform_set_id = 2002u;
+		s.transform = Transform3D(Basis(), Vector3(1.0f, 2.0f, 3.0f));
+		s.prev_transform = s.transform;
+		s.transformed_aabb = AABB(Vector3(0.0f, 0.0f, 0.0f), Vector3(2.0f, 2.0f, 2.0f));
+		s.extra_margin = 0.05f;
+		s.flags = 0u;
+		s.instance_count = 1u;
+		s.trail_steps = 1u;
+		s.layer_mask = 1u;
+		s.gi_offset = 0u;
+		s.shader_uniforms_offset = 0;
+		s.dynamic_reasons = 0u;
+		s.store_transform = true;
+		s.mirror = false;
+		s.spline_deform_active = false;
+		s.spline_deform_generation = 0u;
+
+		VSM::NonNaniteLightStamp l0;
+		l0.map_base = 0u;
+		l0.light_flags = VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, 6u);
+		l0.reverse_cull = false;
+		l0.df_handoff_start = 80.0f;
+		s.lights.push_back(l0);
+
+		VSM::NonNaniteSurfaceStamp surf;
+		surf.lod_index = 0u;
+		surf.material_uniform_set_id = 3003u;
+		surf.sub_buffer_id = 0u;
+		surf.sub_count = 0u;
+		surf.stride_vec4 = 0u;
+		surf.current_offset = 0u;
+		surf.vertex_array_id = 0u;
+		surf.uses_multimesh = false;
+		s.surfaces.push_back(surf);
+		return s;
+	};
+
+	const VSM::NonNaniteCasterStamp base = make_stamp();
+	CHECK_EQ(VSM::classify_non_nanite_caster_stamp(base, base), VSM::NON_NANITE_STAMP_UNCHANGED);
+
+	// In-place updates: transform, AABB, extra margin, dynamic classification, light map range / DF handoff, spline pose.
+	{
+		VSM::NonNaniteCasterStamp cur = base;
+		cur.transform.origin.x += 0.5f;
+		CHECK_EQ(VSM::classify_non_nanite_caster_stamp(base, cur), VSM::NON_NANITE_STAMP_IN_PLACE);
+	}
+	{
+		VSM::NonNaniteCasterStamp cur = base;
+		cur.transformed_aabb.position.y += 1.0f;
+		CHECK_EQ(VSM::classify_non_nanite_caster_stamp(base, cur), VSM::NON_NANITE_STAMP_IN_PLACE);
+	}
+	{
+		VSM::NonNaniteCasterStamp cur = base;
+		cur.dynamic_reasons = VSM::CACHE_DYNAMIC_MOVED;
+		CHECK_EQ(VSM::classify_non_nanite_caster_stamp(base, cur), VSM::NON_NANITE_STAMP_IN_PLACE);
+	}
+	{
+		VSM::NonNaniteCasterStamp cur = base;
+		cur.lights[0].map_base = 12u;
+		CHECK_EQ(VSM::classify_non_nanite_caster_stamp(base, cur), VSM::NON_NANITE_STAMP_IN_PLACE);
+	}
+	{
+		VSM::NonNaniteCasterStamp cur = base;
+		cur.lights[0].df_handoff_start = 120.0f;
+		CHECK_EQ(VSM::classify_non_nanite_caster_stamp(base, cur), VSM::NON_NANITE_STAMP_IN_PLACE);
+	}
+	{
+		VSM::NonNaniteCasterStamp cur = base;
+		cur.spline_deform_generation = 7u;
+		CHECK_EQ(VSM::classify_non_nanite_caster_stamp(base, cur), VSM::NON_NANITE_STAMP_IN_PLACE);
+	}
+
+	// Topology / group-affecting changes must trigger a full rebuild.
+	{
+		VSM::NonNaniteCasterStamp cur = base;
+		cur.surface_epoch++;
+		CHECK_EQ(VSM::classify_non_nanite_caster_stamp(base, cur), VSM::NON_NANITE_STAMP_REBUILD);
+	}
+	{
+		VSM::NonNaniteCasterStamp cur = base;
+		cur.surfaces[0].lod_index = 2u;
+		CHECK_EQ(VSM::classify_non_nanite_caster_stamp(base, cur), VSM::NON_NANITE_STAMP_REBUILD);
+	}
+	{
+		VSM::NonNaniteCasterStamp cur = base;
+		cur.surfaces[0].material_uniform_set_id = 9999u;
+		CHECK_EQ(VSM::classify_non_nanite_caster_stamp(base, cur), VSM::NON_NANITE_STAMP_REBUILD);
+	}
+	{
+		VSM::NonNaniteCasterStamp cur = base;
+		cur.surfaces[0].sub_buffer_id = 7777u;
+		CHECK_EQ(VSM::classify_non_nanite_caster_stamp(base, cur), VSM::NON_NANITE_STAMP_REBUILD);
+	}
+	{
+		VSM::NonNaniteCasterStamp cur = base;
+		cur.surfaces[0].current_offset = 64u;
+		CHECK_EQ(VSM::classify_non_nanite_caster_stamp(base, cur), VSM::NON_NANITE_STAMP_REBUILD);
+	}
+	{
+		VSM::NonNaniteCasterStamp cur = base;
+		cur.lights[0].reverse_cull = true;
+		CHECK_EQ(VSM::classify_non_nanite_caster_stamp(base, cur), VSM::NON_NANITE_STAMP_REBUILD);
+	}
+	{
+		VSM::NonNaniteCasterStamp cur = base;
+		VSM::NonNaniteLightStamp l1 = cur.lights[0];
+		l1.map_base = 8u;
+		cur.lights.push_back(l1);
+		CHECK_EQ(VSM::classify_non_nanite_caster_stamp(base, cur), VSM::NON_NANITE_STAMP_REBUILD);
+	}
+	{
+		VSM::NonNaniteCasterStamp cur = base;
+		cur.mirror = true;
+		CHECK_EQ(VSM::classify_non_nanite_caster_stamp(base, cur), VSM::NON_NANITE_STAMP_REBUILD);
+	}
+	{
+		VSM::NonNaniteCasterStamp cur = base;
+		cur.uid = 43u;
+		CHECK_EQ(VSM::classify_non_nanite_caster_stamp(base, cur), VSM::NON_NANITE_STAMP_REBUILD);
+	}
+
+	// Dirty-range coalescing: deduplicates, sorts, merges gaps <= max_gap, splits wider gaps.
+	{
+		LocalVector<uint32_t> empty_idx;
+		LocalVector<VSM::NonNaniteDirtyRange> ranges;
+		VSM::coalesce_dirty_ranges(empty_idx, ranges, 4u);
+		CHECK(ranges.is_empty());
+
+		LocalVector<uint32_t> indices;
+		for (uint32_t v : { 50u, 10u, 12u, 10u, 52u, 11u, 100u, 105u }) {
+			indices.push_back(v);
+		}
+		VSM::coalesce_dirty_ranges(indices, ranges, 4u);
+		REQUIRE_EQ(ranges.size(), 3u);
+		CHECK_EQ(ranges[0].begin, 10u);
+		CHECK_EQ(ranges[0].count, 3u); // [10, 12]
+		CHECK_EQ(ranges[1].begin, 50u);
+		CHECK_EQ(ranges[1].count, 3u); // [50, 52]
+		CHECK_EQ(ranges[2].begin, 100u);
+		CHECK_EQ(ranges[2].count, 6u); // [100, 105] (gap 105 - 101 == 4 <= max_gap 4 -> merged)
+		// Verify exact max_gap boundary behavior: gap == 4 splits when max_gap == 3.
+		VSM::coalesce_dirty_ranges(indices, ranges, 3u);
+		REQUIRE_EQ(ranges.size(), 4u);
+		CHECK_EQ(ranges[2].begin, 100u);
+		CHECK_EQ(ranges[2].count, 1u);
+		CHECK_EQ(ranges[3].begin, 105u);
+		CHECK_EQ(ranges[3].count, 1u);
+	}
+}
+
+TEST_CASE("[VSM] Non-Nanite sub-record batching prefix sums and binary search lookup (#318)") {
+	using VSM = RendererVirtualShadowMapStorage;
+
+	// Interleaved sub-records across 3 distinct MultiMesh/particle buffers (A=101, B=202, C=303).
+	LocalVector<uint64_t> buf_keys;
+	LocalVector<uint32_t> counts;
+	const uint64_t raw_keys[] = { 101u, 202u, 101u, 303u, 202u, 101u, 101u };
+	const uint32_t raw_cnts[] = { 4u, 7u, 1u, 5u, 3u, 16u, 2u };
+	for (uint32_t i = 0; i < 7u; i++) {
+		buf_keys.push_back(raw_keys[i]);
+		counts.push_back(raw_cnts[i]);
+	}
+
+	LocalVector<uint32_t> order;
+	LocalVector<uint32_t> begins;
+	LocalVector<uint32_t> ends;
+	LocalVector<VSM::NonNaniteSubBatch> batches;
+	VSM::build_sub_record_batches(buf_keys, counts, order, begins, ends, batches);
+
+	REQUIRE_EQ(batches.size(), 3u);
+	REQUIRE_EQ(order.size(), 7u);
+
+	// Batch 0: buffer 101 -> records 0(4), 2(1), 5(16), 6(2) => total 23.
+	CHECK_EQ(batches[0].buffer_key, 101u);
+	CHECK_EQ(batches[0].first_record, 0u);
+	CHECK_EQ(batches[0].record_count, 4u);
+	CHECK_EQ(batches[0].total_instances, 23u);
+
+	// Batch 1: buffer 202 -> records 1(7), 4(3) => total 10.
+	CHECK_EQ(batches[1].buffer_key, 202u);
+	CHECK_EQ(batches[1].first_record, 4u);
+	CHECK_EQ(batches[1].record_count, 2u);
+	CHECK_EQ(batches[1].total_instances, 10u);
+
+	// Batch 2: buffer 303 -> single record 3(5) => total 5.
+	CHECK_EQ(batches[2].buffer_key, 303u);
+	CHECK_EQ(batches[2].first_record, 6u);
+	CHECK_EQ(batches[2].record_count, 1u);
+	CHECK_EQ(batches[2].total_instances, 5u);
+
+	// Exhaustively verify every dispatched thread across every batch resolves 1:1 to its (original_record, sub_index).
+	for (const VSM::NonNaniteSubBatch &batch : batches) {
+		uint32_t expected_local = 0u;
+		uint32_t expected_sub = 0u;
+		for (uint32_t tid = 0u; tid < batch.total_instances; tid++) {
+			uint32_t local_rec = UINT32_MAX;
+			uint32_t sub = UINT32_MAX;
+			REQUIRE(VSM::resolve_sub_batch_thread(begins.ptr() + batch.first_record, ends.ptr() + batch.first_record, batch.record_count, batch.total_instances, tid, local_rec, sub));
+			CHECK_EQ(local_rec, expected_local);
+			CHECK_EQ(sub, expected_sub);
+			const uint32_t orig_rec = order[batch.first_record + local_rec];
+			CHECK_EQ(buf_keys[orig_rec], batch.buffer_key);
+			expected_sub++;
+			if (expected_sub == counts[orig_rec]) {
+				expected_local++;
+				expected_sub = 0u;
+			}
+		}
+		CHECK_EQ(expected_local, batch.record_count);
+		CHECK_EQ(expected_sub, 0u);
+
+		// Out-of-range thread IDs must be rejected cleanly.
+		uint32_t local_rec = 0u;
+		uint32_t sub = 0u;
+		CHECK_FALSE(VSM::resolve_sub_batch_thread(begins.ptr() + batch.first_record, ends.ptr() + batch.first_record, batch.record_count, batch.total_instances, batch.total_instances, local_rec, sub));
+		CHECK_FALSE(VSM::resolve_sub_batch_thread(begins.ptr() + batch.first_record, ends.ptr() + batch.first_record, batch.record_count, batch.total_instances, batch.total_instances + 64u, local_rec, sub));
+	}
+}

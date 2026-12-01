@@ -4135,3 +4135,164 @@ float RendererVirtualShadowMapStorage::shadow_coarse_local(const ProjectionInput
 	const float stored = pool_depth(p_in, sample.texel_x, sample.texel_y);
 	return stored < rw - sample_texel * SMRT_DEPTH_BIAS_TEXELS ? 0.0f : 1.0f;
 }
+
+void RendererVirtualShadowMapStorage::coalesce_dirty_ranges(const LocalVector<uint32_t> &p_indices, LocalVector<NonNaniteDirtyRange> &r_ranges, uint32_t p_max_gap) {
+	r_ranges.clear();
+	if (p_indices.is_empty()) {
+		return;
+	}
+	LocalVector<uint32_t> sorted(p_indices);
+	sorted.sort();
+	NonNaniteDirtyRange cur;
+	cur.begin = sorted[0];
+	cur.count = 1u;
+	for (uint32_t i = 1u; i < sorted.size(); i++) {
+		const uint32_t idx = sorted[i];
+		const uint32_t cur_end = cur.begin + cur.count;
+		if (idx < cur_end) {
+			continue; // Duplicate index.
+		}
+		if (idx - cur_end <= p_max_gap) {
+			cur.count = idx - cur.begin + 1u;
+		} else {
+			r_ranges.push_back(cur);
+			cur.begin = idx;
+			cur.count = 1u;
+		}
+	}
+	r_ranges.push_back(cur);
+}
+
+RendererVirtualShadowMapStorage::NonNaniteStampDiff RendererVirtualShadowMapStorage::classify_non_nanite_caster_stamp(const NonNaniteCasterStamp &p_prev, const NonNaniteCasterStamp &p_curr) {
+	// Topology or pipeline-group-affecting changes require a full rebuild.
+	if (p_prev.uid != p_curr.uid ||
+			p_prev.surface_epoch != p_curr.surface_epoch ||
+			p_prev.base_rid_id != p_curr.base_rid_id ||
+			p_prev.mesh_instance_id != p_curr.mesh_instance_id ||
+			p_prev.transforms_uniform_set_id != p_curr.transforms_uniform_set_id ||
+			p_prev.instance_count != p_curr.instance_count ||
+			p_prev.trail_steps != p_curr.trail_steps ||
+			p_prev.mirror != p_curr.mirror ||
+			p_prev.spline_deform_active != p_curr.spline_deform_active ||
+			p_prev.lights.size() != p_curr.lights.size() ||
+			p_prev.surfaces.size() != p_curr.surfaces.size()) {
+		return NON_NANITE_STAMP_REBUILD;
+	}
+	// MultiMesh / particle specialization bits live in flags and affect pipeline groups.
+	constexpr uint32_t GROUP_FLAG_MASK = (1u << 11) | (1u << 12) | (1u << 13) | (1u << 14) | (1u << 15);
+	if ((p_prev.flags & GROUP_FLAG_MASK) != (p_curr.flags & GROUP_FLAG_MASK)) {
+		return NON_NANITE_STAMP_REBUILD;
+	}
+	for (uint32_t i = 0; i < p_curr.surfaces.size(); i++) {
+		const NonNaniteSurfaceStamp &ps = p_prev.surfaces[i];
+		const NonNaniteSurfaceStamp &cs = p_curr.surfaces[i];
+		if (ps.lod_index != cs.lod_index ||
+				ps.material_uniform_set_id != cs.material_uniform_set_id ||
+				ps.sub_buffer_id != cs.sub_buffer_id ||
+				ps.sub_count != cs.sub_count ||
+				ps.stride_vec4 != cs.stride_vec4 ||
+				ps.current_offset != cs.current_offset ||
+				ps.vertex_array_id != cs.vertex_array_id ||
+				ps.uses_multimesh != cs.uses_multimesh) {
+			return NON_NANITE_STAMP_REBUILD;
+		}
+	}
+	bool in_place_dirty = false;
+	for (uint32_t i = 0; i < p_curr.lights.size(); i++) {
+		const NonNaniteLightStamp &pl = p_prev.lights[i];
+		const NonNaniteLightStamp &cl = p_curr.lights[i];
+		if (pl.reverse_cull != cl.reverse_cull) {
+			return NON_NANITE_STAMP_REBUILD;
+		}
+		if (pl.map_base != cl.map_base || pl.light_flags != cl.light_flags || pl.df_handoff_start != cl.df_handoff_start) {
+			in_place_dirty = true;
+		}
+	}
+	if (in_place_dirty ||
+			p_prev.transform != p_curr.transform ||
+			p_prev.prev_transform != p_curr.prev_transform ||
+			p_prev.transformed_aabb != p_curr.transformed_aabb ||
+			p_prev.extra_margin != p_curr.extra_margin ||
+			p_prev.flags != p_curr.flags ||
+			p_prev.layer_mask != p_curr.layer_mask ||
+			p_prev.gi_offset != p_curr.gi_offset ||
+			p_prev.shader_uniforms_offset != p_curr.shader_uniforms_offset ||
+			p_prev.dynamic_reasons != p_curr.dynamic_reasons ||
+			p_prev.store_transform != p_curr.store_transform ||
+			p_prev.spline_deform_generation != p_curr.spline_deform_generation) {
+		return NON_NANITE_STAMP_IN_PLACE;
+	}
+	return NON_NANITE_STAMP_UNCHANGED;
+}
+
+void RendererVirtualShadowMapStorage::build_sub_record_batches(const LocalVector<uint64_t> &p_record_buffer_keys, const LocalVector<uint32_t> &p_record_sub_counts, LocalVector<uint32_t> &r_order, LocalVector<uint32_t> &r_prefix_begins, LocalVector<uint32_t> &r_prefix_ends, LocalVector<NonNaniteSubBatch> &r_batches) {
+	r_order.clear();
+	r_prefix_begins.clear();
+	r_prefix_ends.clear();
+	r_batches.clear();
+	const uint32_t n = MIN(p_record_buffer_keys.size(), p_record_sub_counts.size());
+	if (n == 0u) {
+		return;
+	}
+	// Preserve first-seen buffer order and in-buffer record order.
+	HashMap<uint64_t, uint32_t> batch_by_key;
+	LocalVector<LocalVector<uint32_t>> grouped;
+	for (uint32_t i = 0u; i < n; i++) {
+		const uint64_t key = p_record_buffer_keys[i];
+		uint32_t *existing = batch_by_key.getptr(key);
+		uint32_t bidx = 0u;
+		if (existing != nullptr) {
+			bidx = *existing;
+		} else {
+			bidx = grouped.size();
+			batch_by_key[key] = bidx;
+			grouped.resize(bidx + 1u);
+		}
+		grouped[bidx].push_back(i);
+	}
+	r_order.reserve(n);
+	r_prefix_begins.reserve(n);
+	r_prefix_ends.reserve(n);
+	r_batches.reserve(grouped.size());
+	for (uint32_t b = 0u; b < grouped.size(); b++) {
+		const LocalVector<uint32_t> &members = grouped[b];
+		NonNaniteSubBatch batch;
+		batch.buffer_key = p_record_buffer_keys[members[0]];
+		batch.first_record = r_order.size();
+		batch.record_count = members.size();
+		uint32_t running = 0u;
+		for (uint32_t src_idx : members) {
+			const uint32_t cnt = p_record_sub_counts[src_idx];
+			r_order.push_back(src_idx);
+			r_prefix_begins.push_back(running);
+			running += cnt;
+			r_prefix_ends.push_back(running);
+		}
+		batch.total_instances = running;
+		r_batches.push_back(batch);
+	}
+}
+
+bool RendererVirtualShadowMapStorage::resolve_sub_batch_thread(const uint32_t *p_batch_begins, const uint32_t *p_batch_ends, uint32_t p_record_count, uint32_t p_total_instances, uint32_t p_tid, uint32_t &r_local_record, uint32_t &r_sub_index) {
+	if (p_batch_begins == nullptr || p_batch_ends == nullptr || p_record_count == 0u || p_tid >= p_total_instances) {
+		return false;
+	}
+	uint32_t lo = 0u;
+	uint32_t hi = p_record_count - 1u;
+	while (lo < hi) {
+		const uint32_t mid = lo + ((hi - lo) >> 1u);
+		if (p_tid < p_batch_ends[mid]) {
+			hi = mid;
+		} else {
+			lo = mid + 1u;
+		}
+	}
+	const uint32_t begin = p_batch_begins[lo];
+	const uint32_t end = p_batch_ends[lo];
+	if (p_tid < begin || p_tid >= end) {
+		return false;
+	}
+	r_local_record = lo;
+	r_sub_index = p_tid - begin;
+	return true;
+}

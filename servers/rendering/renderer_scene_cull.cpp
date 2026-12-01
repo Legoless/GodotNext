@@ -1579,8 +1579,12 @@ void RendererSceneCull::instance_geometry_set_cast_shadows_setting(RID p_instanc
 
 		if (instance->cast_shadows != RSE::SHADOW_CASTING_SETTING_OFF) {
 			idata.flags |= InstanceData::FLAG_CAST_SHADOWS;
+			if ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) {
+				_scenario_vsm_caster_add(instance->scenario, instance);
+			}
 		} else {
 			idata.flags &= ~InstanceData::FLAG_CAST_SHADOWS;
+			_scenario_vsm_caster_remove(instance->scenario, instance);
 		}
 
 		if (instance->cast_shadows == RSE::SHADOW_CASTING_SETTING_SHADOWS_ONLY) {
@@ -2414,6 +2418,33 @@ void RendererSceneCull::_vsm_emit_cached_bounds(Scenario *p_scenario, const Inst
 	}
 }
 
+// GodotNext: vsm_non_nanite_cache (#318). Maintain a compact list of indexed shadow-casting geometry
+// instances per scenario so directional VSM collection skips non-geometry and non-shadow-casting instances.
+void RendererSceneCull::_scenario_vsm_caster_add(Scenario *p_scenario, Instance *p_instance) const {
+	if (p_scenario == nullptr || p_instance == nullptr || p_instance->vsm_caster_index != -1) {
+		return;
+	}
+	p_instance->vsm_caster_index = int32_t(p_scenario->vsm_shadow_casters.size());
+	p_scenario->vsm_shadow_casters.push_back(p_instance);
+}
+
+void RendererSceneCull::_scenario_vsm_caster_remove(Scenario *p_scenario, Instance *p_instance) const {
+	if (p_scenario == nullptr || p_instance == nullptr || p_instance->vsm_caster_index == -1) {
+		return;
+	}
+	const uint32_t idx = uint32_t(p_instance->vsm_caster_index);
+	const uint32_t last = p_scenario->vsm_shadow_casters.size() - 1;
+	if (idx < p_scenario->vsm_shadow_casters.size() && p_scenario->vsm_shadow_casters[idx] == p_instance) {
+		if (idx != last) {
+			Instance *swapped = p_scenario->vsm_shadow_casters[last];
+			p_scenario->vsm_shadow_casters[idx] = swapped;
+			swapped->vsm_caster_index = int32_t(idx);
+		}
+		p_scenario->vsm_shadow_casters.resize(last);
+	}
+	p_instance->vsm_caster_index = -1;
+}
+
 // A MultiMesh's buffer can change without an AABB notification (a custom AABB suppresses it), so the instance would
 // stay in the static cache with its old shadow. Each frame, before any view collects casters, a MultiMesh instance in
 // the static cache whose buffer changed in the last 8 frames is synced: it leaves the static layer with an
@@ -2868,6 +2899,9 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
 
 		p_instance->scenario->instance_data.push_back(idata);
 		p_instance->scenario->instance_aabbs.push_back(InstanceBounds(p_instance->transformed_aabb));
+		if (((1 << p_instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) && (idata.flags & InstanceData::FLAG_CAST_SHADOWS)) {
+			_scenario_vsm_caster_add(p_instance->scenario, p_instance);
+		}
 		_update_instance_visibility_dependencies(p_instance);
 	} else {
 		if ((1 << p_instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK) {
@@ -2993,6 +3027,7 @@ void RendererSceneCull::_unpair_instance(Instance *p_instance) {
 	// pop last
 	p_instance->scenario->instance_data.pop_back();
 	p_instance->scenario->instance_aabbs.pop_back();
+	_scenario_vsm_caster_remove(p_instance->scenario, p_instance);
 
 	//uninitialize
 	p_instance->array_index = -1;
@@ -4873,7 +4908,6 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			bool vsm_mesh_instances_checked = false;
 			bool vsm_animated_material = false;
 			const uint64_t vp_mask = scenario->viewport_visibility_masks.has(p_viewport) ? scenario->viewport_visibility_masks[p_viewport] : 0;
-			const uint64_t instance_total = scenario->instance_data.size();
 
 			uint32_t dir_seen = 0;
 			for (Instance *dir_ins : scenario->directional_lights) {
@@ -4933,8 +4967,12 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 				RendererSceneRender::RenderVSMShadowData entry;
 				entry.light = dir_light->instance;
-				for (uint64_t idx = 0; idx < instance_total; idx++) {
-					const InstanceData &idata = scenario->instance_data[idx];
+				// GodotNext: vsm_non_nanite_cache (#318). Visit only the scenario's maintained shadow-casting geometry list.
+				for (Instance *caster_inst : scenario->vsm_shadow_casters) {
+					if (caster_inst == nullptr || caster_inst->array_index < 0) {
+						continue;
+					}
+					const InstanceData &idata = scenario->instance_data[caster_inst->array_index];
 					const uint32_t base_type = idata.flags & InstanceData::FLAG_BASE_TYPE_MASK;
 					if (!((1 << base_type) & RSE::INSTANCE_GEOMETRY_MASK) || !(idata.flags & InstanceData::FLAG_CAST_SHADOWS)) {
 						continue;
@@ -6524,6 +6562,7 @@ bool RendererSceneCull::free(RID p_rid) {
 		scenario->instance_aabbs.reset();
 		scenario->instance_data.reset();
 		scenario->instance_visibility.reset();
+		scenario->vsm_shadow_casters.clear();
 
 		RSG::light_storage->shadow_atlas_free(scenario->reflection_probe_shadow_atlas);
 		RSG::light_storage->reflection_atlas_free(scenario->reflection_atlas);

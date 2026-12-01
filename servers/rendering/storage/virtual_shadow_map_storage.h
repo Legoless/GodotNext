@@ -1100,6 +1100,85 @@ public:
 	static float shadow_coarse_directional(const ProjectionInput &p_in, uint32_t p_map_base, uint32_t p_light_flags, const Vector3 &p_world, const Vector3 &p_normal, float p_view_depth, uint32_t *r_missing_coarse_pages = nullptr);
 	static float shadow_coarse_local(const ProjectionInput &p_in, uint32_t p_map_base, uint32_t p_light_flags, const Vector3 &p_world, const Vector3 &p_normal, const Vector3 &p_light_position, uint32_t *r_missing_coarse_pages = nullptr);
 
+	/* NON-NANITE CASTER CACHE & SUB-RECORD BATCHING HELPERS (#318, plan §21.3 contract S4) */
+
+	// GodotNext: vsm_non_nanite_cache (#318). Coalesced upload range for partial GPU buffer updates.
+	struct NonNaniteDirtyRange {
+		uint32_t begin = 0;
+		uint32_t count = 0;
+		bool operator==(const NonNaniteDirtyRange &p_other) const {
+			return begin == p_other.begin && count == p_other.count;
+		}
+	};
+	// Sorts and deduplicates p_indices and coalesces runs separated by at most p_max_gap elements
+	// into contiguous upload ranges.
+	static void coalesce_dirty_ranges(const LocalVector<uint32_t> &p_indices, LocalVector<NonNaniteDirtyRange> &r_ranges, uint32_t p_max_gap = 1u);
+
+	// GodotNext: vsm_non_nanite_cache (#318). Per-caster light reference and change-stamp classification
+	// driving whether a cached non-Nanite caster can be kept untouched (UNCHANGED), updated in place with
+	// a partial range upload (IN_PLACE), or requires a topology/group rebuild (REBUILD).
+	enum NonNaniteStampDiff : uint32_t {
+		NON_NANITE_STAMP_UNCHANGED = 0,
+		NON_NANITE_STAMP_IN_PLACE = 1,
+		NON_NANITE_STAMP_REBUILD = 2,
+	};
+	struct NonNaniteLightStamp {
+		uint32_t map_base = MAP_NONE;
+		uint32_t light_flags = 0;
+		bool reverse_cull = false;
+		float df_handoff_start = 0.0f;
+	};
+	struct NonNaniteSurfaceStamp {
+		uint32_t lod_index = 0;
+		uint64_t material_uniform_set_id = 0;
+		uint64_t sub_buffer_id = 0;
+		uint32_t sub_count = 0;
+		uint32_t stride_vec4 = 0;
+		uint32_t current_offset = 0;
+		uint64_t vertex_array_id = 0;
+		bool uses_multimesh = false;
+	};
+	struct NonNaniteCasterStamp {
+		uint64_t uid = 0;
+		uint64_t surface_epoch = 0;
+		uint64_t base_rid_id = 0;
+		uint64_t mesh_instance_id = 0;
+		uint64_t transforms_uniform_set_id = 0;
+		Transform3D transform;
+		Transform3D prev_transform;
+		AABB transformed_aabb;
+		float extra_margin = 0.0f;
+		uint32_t flags = 0;
+		uint32_t instance_count = 0;
+		uint32_t trail_steps = 1;
+		uint32_t layer_mask = 0;
+		uint32_t gi_offset = 0;
+		int32_t shader_uniforms_offset = 0;
+		uint32_t dynamic_reasons = 0;
+		bool store_transform = true;
+		bool mirror = false;
+		bool spline_deform_active = false;
+		uint64_t spline_deform_generation = 0;
+		LocalVector<NonNaniteLightStamp> lights;
+		LocalVector<NonNaniteSurfaceStamp> surfaces;
+	};
+	static NonNaniteStampDiff classify_non_nanite_caster_stamp(const NonNaniteCasterStamp &p_prev, const NonNaniteCasterStamp &p_curr);
+
+	// GodotNext: vsm_non_nanite_cache (#318, step 2). CPU model of the batched MultiMesh/particle
+	// sub-record prefix-sum build and binary-search dispatch lookup in vsm_instance_cull.glsl.
+	struct NonNaniteSubBatch {
+		uint64_t buffer_key = 0;
+		uint32_t first_record = 0;
+		uint32_t record_count = 0;
+		uint32_t total_instances = 0;
+	};
+	// Groups p_record_buffer_keys into contiguous batches by unique buffer_key (preserving first-seen
+	// buffer order and in-buffer record order), writing the permutation order into r_order and per-record
+	// [begin, end) prefix sums within each batch into r_prefix_begins / r_prefix_ends.
+	static void build_sub_record_batches(const LocalVector<uint64_t> &p_record_buffer_keys, const LocalVector<uint32_t> &p_record_sub_counts, LocalVector<uint32_t> &r_order, LocalVector<uint32_t> &r_prefix_begins, LocalVector<uint32_t> &r_prefix_ends, LocalVector<NonNaniteSubBatch> &r_batches);
+	// CPU twin of the GLSL binary search in MODE_COUNT_INSTANCES / MODE_WRITE_INSTANCES.
+	static bool resolve_sub_batch_thread(const uint32_t *p_batch_begins, const uint32_t *p_batch_ends, uint32_t p_record_count, uint32_t p_total_instances, uint32_t p_tid, uint32_t &r_local_record, uint32_t &r_sub_index);
+
 private:
 	struct FreeRange {
 		uint32_t first = 0;

@@ -4128,9 +4128,10 @@ bool RenderForwardClustered::_ensure_vsm_cull_shader() {
 	return true;
 }
 
-void RenderForwardClustered::_ensure_vsm_cull_buffers(uint32_t p_box_records, uint32_t p_sub_records, uint32_t p_groups, uint32_t p_pair_capacity, bool p_capture) {
+bool RenderForwardClustered::_ensure_vsm_cull_buffers(uint32_t p_box_records, uint32_t p_sub_records, uint32_t p_groups, uint32_t p_instance_elements, uint32_t p_spline_entries, uint32_t p_pair_capacity, bool p_capture) {
 	RenderingDevice *rd = RD::get_singleton();
-	ERR_FAIL_NULL(rd);
+	ERR_FAIL_NULL_V(rd, false);
+	bool data_buffers_reallocated = false;
 
 	if (vsm_empty_fb.is_null()) {
 		vsm_empty_fb = rd->framebuffer_create_empty(Size2i(int32_t(RendererVirtualShadowMapStorage::PAGE_SIZE), int32_t(RendererVirtualShadowMapStorage::PAGE_SIZE)));
@@ -4149,6 +4150,7 @@ void RenderForwardClustered::_ensure_vsm_cull_buffers(uint32_t p_box_records, ui
 		vsm_box_records_capacity = Math::nearest_power_of_2_templated(MAX(want_boxes, 64u));
 		vsm_box_records_buffer = rd->storage_buffer_create(vsm_box_records_capacity * uint32_t(sizeof(VSMBoxCullRecord)));
 		rd->set_resource_name(vsm_box_records_buffer, "VSM Box Cull Records");
+		data_buffers_reallocated = true;
 	}
 
 	const uint32_t want_subs = MAX(p_sub_records, 1u);
@@ -4159,6 +4161,27 @@ void RenderForwardClustered::_ensure_vsm_cull_buffers(uint32_t p_box_records, ui
 		vsm_sub_records_capacity = Math::nearest_power_of_2_templated(MAX(want_subs, 16u));
 		vsm_sub_records_buffer = rd->storage_buffer_create(vsm_sub_records_capacity * uint32_t(sizeof(VSMSubCullRecord)));
 		rd->set_resource_name(vsm_sub_records_buffer, "VSM Sub Cull Records");
+		data_buffers_reallocated = true;
+	}
+
+	const uint32_t want_instances = MAX(p_instance_elements, 1u);
+	if (vsm_instance_data_buffer.get_size(0u) == 0u || vsm_instance_data_capacity < want_instances) {
+		vsm_instance_data_buffer.uninit();
+		vsm_instance_data_capacity = Math::nearest_power_of_2_templated(MAX(want_instances, uint32_t(INSTANCE_DATA_BUFFER_MIN_SIZE)));
+		vsm_instance_data_buffer.set_storage_size(0u, vsm_instance_data_capacity * uint32_t(sizeof(SceneState::InstanceData)));
+		data_buffers_reallocated = true;
+	}
+
+	const uint32_t want_splines = MAX(p_spline_entries, 1u);
+	if (vsm_spline_deform_buffer.is_null() || vsm_spline_deform_capacity < want_splines) {
+		if (vsm_spline_deform_buffer.is_valid()) {
+			rd->free_rid(vsm_spline_deform_buffer);
+		}
+		vsm_spline_deform_capacity = Math::nearest_power_of_2_templated(MAX(want_splines, 16u));
+		vsm_spline_deform_buffer = rd->storage_buffer_create(vsm_spline_deform_capacity * uint32_t(sizeof(SplineDeformEntry)));
+		rd->set_resource_name(vsm_spline_deform_buffer, "VSM Non-Nanite Spline Deform");
+		rd->buffer_clear(vsm_spline_deform_buffer, 0, vsm_spline_deform_capacity * uint32_t(sizeof(SplineDeformEntry)));
+		data_buffers_reallocated = true;
 	}
 
 	const uint32_t want_groups = MAX(p_groups, 1u);
@@ -4182,6 +4205,7 @@ void RenderForwardClustered::_ensure_vsm_cull_buffers(uint32_t p_box_records, ui
 		rd->set_resource_name(vsm_indirect_commands_buffer, "VSM Indirect Commands");
 		vsm_indirect_counts_buffer = rd->storage_buffer_create(vsm_groups_capacity * uint32_t(sizeof(uint32_t)), Span<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 		rd->set_resource_name(vsm_indirect_counts_buffer, "VSM Indirect Counts");
+		data_buffers_reallocated = true;
 	}
 
 	const uint32_t want_pairs = MAX(p_pair_capacity, RendererVirtualShadowMapStorage::RASTER_PAIR_LIST_MIN);
@@ -4211,6 +4235,7 @@ void RenderForwardClustered::_ensure_vsm_cull_buffers(uint32_t p_box_records, ui
 		vsm_pair_boxes_buffer = rd->storage_buffer_create(vsm_pair_boxes_capacity * 8u * uint32_t(sizeof(float)));
 		rd->set_resource_name(vsm_pair_boxes_buffer, "VSM Pair Cull Boxes");
 	}
+	return data_buffers_reallocated;
 }
 
 void RenderForwardClustered::_free_vsm_raster_check_buffers() {
@@ -4233,9 +4258,11 @@ void RenderForwardClustered::_free_vsm_raster_check_buffers() {
 
 void RenderForwardClustered::_free_vsm_raster_resources() {
 	_free_vsm_raster_check_buffers();
+	vsm_non_nanite_cache.invalidate();
+	vsm_instance_data_buffer.uninit();
 	RenderingDevice *rd = RD::get_singleton();
 	if (rd != nullptr) {
-		for (RID *buf : { &vsm_box_records_buffer, &vsm_sub_records_buffer, &vsm_group_draw_meta_buffer, &vsm_group_counts_buffer, &vsm_group_offsets_buffer, &vsm_group_cursors_buffer, &vsm_indirect_commands_buffer, &vsm_indirect_counts_buffer, &vsm_pairs_buffer, &vsm_cull_state_buffer, &vsm_pair_texels_buffer, &vsm_pair_boxes_buffer, &vsm_empty_fb }) {
+		for (RID *buf : { &vsm_box_records_buffer, &vsm_sub_records_buffer, &vsm_spline_deform_buffer, &vsm_group_draw_meta_buffer, &vsm_group_counts_buffer, &vsm_group_offsets_buffer, &vsm_group_cursors_buffer, &vsm_indirect_commands_buffer, &vsm_indirect_counts_buffer, &vsm_pairs_buffer, &vsm_cull_state_buffer, &vsm_pair_texels_buffer, &vsm_pair_boxes_buffer, &vsm_empty_fb }) {
 			if (buf->is_valid()) {
 				rd->free_rid(*buf);
 				*buf = RID();
@@ -4252,6 +4279,8 @@ void RenderForwardClustered::_free_vsm_raster_resources() {
 	vsm_cull_ready = false;
 	vsm_box_records_capacity = 0;
 	vsm_sub_records_capacity = 0;
+	vsm_instance_data_capacity = 0;
+	vsm_spline_deform_capacity = 0;
 	vsm_groups_capacity = 0;
 	vsm_pairs_capacity = 0;
 	vsm_pair_boxes_capacity = 0;
@@ -4297,54 +4326,6 @@ void RenderForwardClustered::_vsm_cull_state_received(const Vector<uint8_t> &p_d
 }
 
 namespace {
-
-struct VSMGroupKey {
-	RID pipeline_rd;
-	RID vertex_array_rd;
-	RID index_array_rd;
-	RID xforms_uniform_set;
-	RID material_uniform_set;
-	uint32_t current_offset = 0;
-	uint32_t drawn_count = 0;
-	uint32_t ubershader = 0;
-	uint32_t cull_mode = 0;
-	uint32_t spec0 = 0;
-	uint32_t spec1 = 0;
-	uint32_t spec2 = 0;
-
-	bool operator==(const VSMGroupKey &p_other) const {
-		return pipeline_rd == p_other.pipeline_rd &&
-				vertex_array_rd == p_other.vertex_array_rd &&
-				index_array_rd == p_other.index_array_rd &&
-				xforms_uniform_set == p_other.xforms_uniform_set &&
-				material_uniform_set == p_other.material_uniform_set &&
-				current_offset == p_other.current_offset &&
-				drawn_count == p_other.drawn_count &&
-				ubershader == p_other.ubershader &&
-				cull_mode == p_other.cull_mode &&
-				spec0 == p_other.spec0 &&
-				spec1 == p_other.spec1 &&
-				spec2 == p_other.spec2;
-	}
-};
-
-struct VSMGroupKeyHasher {
-	static _FORCE_INLINE_ uint32_t hash(const VSMGroupKey &p_key) {
-		uint32_t h = hash_murmur3_one_64(p_key.pipeline_rd.get_id());
-		h = hash_murmur3_one_64(p_key.vertex_array_rd.get_id(), h);
-		h = hash_murmur3_one_64(p_key.index_array_rd.get_id(), h);
-		h = hash_murmur3_one_64(p_key.xforms_uniform_set.get_id(), h);
-		h = hash_murmur3_one_64(p_key.material_uniform_set.get_id(), h);
-		h = hash_murmur3_one_32(p_key.current_offset, h);
-		h = hash_murmur3_one_32(p_key.drawn_count, h);
-		h = hash_murmur3_one_32(p_key.ubershader, h);
-		h = hash_murmur3_one_32(p_key.cull_mode, h);
-		h = hash_murmur3_one_32(p_key.spec0, h);
-		h = hash_murmur3_one_32(p_key.spec1, h);
-		h = hash_murmur3_one_32(p_key.spec2, h);
-		return hash_fmix32(h);
-	}
-};
 
 struct VSMPairTuple {
 	uint32_t group = 0;
@@ -4470,8 +4451,6 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 		uint64_t vsm_last_moved_frame = RendererVirtualShadowMapStorage::CACHE_NEVER_MOVED;
 		uint32_t vsm_shader_dynamic_flags = 0;
 		uint32_t vsm_dynamic_reasons = 0; // RendererSceneCull's classification at the instance's last sync.
-		uint32_t saved_flags = 0;
-		float saved_depth = 0.0f;
 		LocalVector<CasterLightRef> lights;
 	};
 
@@ -4551,8 +4530,6 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 				uc.vsm_last_moved_frame = c.vsm_last_moved_frame;
 				uc.vsm_shader_dynamic_flags = c.vsm_shader_dynamic_flags;
 				uc.vsm_dynamic_reasons = c.vsm_dynamic_reasons;
-				uc.saved_flags = inst->flags_cache;
-				uc.saved_depth = inst->depth;
 				unique_casters.push_back(uc);
 			}
 			LocalVector<CasterLightRef> &clights = unique_casters[cid].lights;
@@ -4669,22 +4646,10 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 	const float min_caster_texels = vsm->get_min_caster_texels();
 	const bool use_indirect_count = rd->has_feature(RD::SUPPORTS_DRAW_INDIRECT_COUNT);
 
-	// Save per-surface prepass velocity flags before _fill_render_list touches RENDER_LIST_SECONDARY.
-	struct SavedSurfaceVelocity {
-		GeometryInstanceSurfaceDataCache *surf = nullptr;
-		bool uses_prepass_velocity = false;
-	};
-	LocalVector<SavedSurfaceVelocity> saved_surf_vel;
-	vsm_cull_instances.clear();
-	for (const UniqueCaster &uc : unique_casters) {
-		vsm_cull_instances.push_back(uc.inst);
-		for (GeometryInstanceSurfaceDataCache *sc = uc.inst->surface_caches; sc != nullptr; sc = sc->next) {
-			if (sc->uses_prepass_velocity) {
-				saved_surf_vel.push_back({ sc, true });
-			}
-		}
-	}
-
+	// GodotNext: vsm_non_nanite_cache (#318, steps 1-2). Keep unique casters, pipeline groups,
+	// instance data, box records, and batched sub-records across frames keyed on per-caster change
+	// stamps, rebuilding only changed casters and uploading only changed ranges. Raster-check
+	// captures (capture == true) always rebuild everything.
 	RenderSceneDataRD vsm_scene_data;
 	vsm_scene_data.flip_y = false;
 	vsm_scene_data.cam_projection.set_orthogonal(-1.0f, 1.0f, -1.0f, 1.0f, 0.0f, 1.0f);
@@ -4712,50 +4677,13 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 	const Size2i page_screen_size = Size2i(int32_t(RendererVirtualShadowMapStorage::PAGE_SIZE), int32_t(RendererVirtualShadowMapStorage::PAGE_SIZE));
 	const uint32_t uniform_buffer_index = _setup_environment(&vsm_rd, true, page_screen_size, page_screen_size, Color(), false, false, false);
 
-	{
-		NextGeoBoolScope vsm_nextgeo_scope(nextgeo_shadow_pass_active, skip_virtual_for_vsm);
-		_fill_render_list(RENDER_LIST_SECONDARY, &vsm_rd, PASS_MODE_SHADOW, false, false, false, false);
-	}
-	render_list[RENDER_LIST_SECONDARY].sort_by_key();
-	_fill_instance_data(RENDER_LIST_SECONDARY, nullptr, 0, -1, true);
-
-	for (const UniqueCaster &uc : unique_casters) {
-		uc.inst->flags_cache = uc.saved_flags;
-		uc.inst->depth = uc.saved_depth;
-	}
-	for (const SavedSurfaceVelocity &sv : saved_surf_vel) {
-		sv.surf->uses_prepass_velocity = sv.uses_prepass_velocity;
-	}
-
-	const uint32_t element_count = render_list[RENDER_LIST_SECONDARY].elements.size();
-	_ensure_vsm_cull_buffers(1u, 1u, 1u, pair_capacity, capture);
+	bool data_buffers_reallocated = _ensure_vsm_cull_buffers(1u, 1u, 1u, 1u, 1u, pair_capacity, capture);
 	const RD::FramebufferFormatID empty_fb_format = rd->framebuffer_get_format(vsm_empty_fb);
 
-	LocalVector<VSMCasterTelemetry> caster_telemetry;
-	if (capture) {
-		caster_telemetry.resize(unique_casters.size());
-		for (uint32_t c = 0; c < unique_casters.size(); c++) {
-			const GeometryInstanceForwardClustered *inst = unique_casters[c].inst;
-			VSMCasterTelemetry &tel = caster_telemetry[c];
-			tel.object_id = unique_casters[c].object_id;
-			tel.base_type = uint32_t(inst->data->base_type);
-			tel.instance_count = inst->instance_count;
-			tel.is_skinned = mesh_storage->skeleton_is_valid(inst->data->skeleton);
-			tel.has_mesh_instance = inst->mesh_instance.is_valid();
-			tel.is_multimesh = (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH) != 0 && (inst->base_flags & INSTANCE_DATA_FLAG_PARTICLES) == 0;
-			tel.is_particles = (inst->base_flags & INSTANCE_DATA_FLAG_PARTICLES) != 0;
-		}
-	}
-
-	LocalVector<VSMGroupKey> groups;
-	LocalVector<uint32_t> group_draw_meta; // 2 uints per group: x = drawn_count, y = indexed_flag.
-	HashMap<VSMGroupKey, uint32_t, VSMGroupKeyHasher> group_map;
-	LocalVector<VSMBoxCullRecord> box_records;
-	LocalVector<VSMSubCullRecord> sub_records;
-	LocalVector<RID> sub_record_buffers;
-	LocalVector<uint32_t> sub_record_buffer_bytes;
-	bool should_request_redraw = false;
-	uint32_t point_size_skipped = 0;
+	const uint64_t current_frame = RSG::rasterizer->get_frame_number();
+	const Vector3 main_cam_pos = vsm_scene_data.main_cam_transform.origin;
+	const float lod_dist_mult = vsm_scene_data.lod_distance_multiplier;
+	const float lod_threshold = vsm_scene_data.screen_mesh_lod_threshold;
 
 	// The custom AABB of the mesh that a MultiMesh or particle surface belongs to, or AABB().
 	auto surface_custom_aabb = [&](GeometryInstanceForwardClustered *p_inst, const GeometryInstanceSurfaceDataCache *p_surf) -> AABB {
@@ -4773,308 +4701,855 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 		return mm_mesh.is_valid() ? mesh_storage->mesh_get_custom_aabb(mm_mesh) : AABB();
 	};
 
-	auto get_or_create_group = [&](const VSMGroupKey &p_key) -> uint32_t {
-		uint32_t *existing = group_map.getptr(p_key);
-		if (existing != nullptr) {
-			return *existing;
+	auto compute_vsm_instance_flags = [](const GeometryInstanceForwardClustered *p_inst) -> uint32_t {
+		uint32_t flags = p_inst->base_flags;
+		if (p_inst->non_uniform_scale) {
+			flags |= INSTANCE_DATA_FLAGS_NON_UNIFORM_SCALE;
 		}
-		const uint32_t idx = groups.size();
-		group_map[p_key] = idx;
-		groups.push_back(p_key);
-		group_draw_meta.push_back(p_key.drawn_count);
-		group_draw_meta.push_back(p_key.index_array_rd.is_valid() ? 1u : 0u);
-		return idx;
+		float fade_alpha = 1.0f;
+		if (p_inst->fade_near || p_inst->fade_far) {
+			// Matches _fill_render_list() with vsm_scene_data.cam_transform = Transform3D().
+			const float fade_dist = float(p_inst->transformed_aabb.get_center().length());
+			if (p_inst->fade_far && fade_dist > p_inst->fade_far_begin) {
+				fade_alpha = Math::smoothstep(0.0f, 1.0f, 1.0f - (fade_dist - p_inst->fade_far_begin) / (p_inst->fade_far_end - p_inst->fade_far_begin));
+			} else if (p_inst->fade_near && fade_dist < p_inst->fade_near_end) {
+				fade_alpha = Math::smoothstep(0.0f, 1.0f, (fade_dist - p_inst->fade_near_begin) / (p_inst->fade_near_end - p_inst->fade_near_begin));
+			}
+		}
+		fade_alpha *= p_inst->force_alpha * p_inst->parent_fade_alpha;
+		return (flags & ~INSTANCE_DATA_FLAGS_FADE_MASK) | (uint32_t(fade_alpha * 255.0f) << INSTANCE_DATA_FLAGS_FADE_SHIFT);
 	};
 
-	for (uint32_t e = 0; e < element_count; e++) {
-		GeometryInstanceSurfaceDataCache *surf = render_list[RENDER_LIST_SECONDARY].elements[e];
-		const RenderElementInfo &elem_info = render_list[RENDER_LIST_SECONDARY].element_info[e];
-		GeometryInstanceForwardClustered *inst = surf->owner;
-		if (inst == nullptr || inst->instance_count == 0) {
-			continue;
+	auto fill_vsm_instance_data = [&](GeometryInstanceForwardClustered *p_inst, const GeometryInstanceSurfaceDataCache *p_surf, uint32_t p_flags, uint32_t p_spline_idx, SceneState::InstanceData &r_out) {
+		if (likely(p_inst->store_transform_cache)) {
+			RendererRD::MaterialStorage::store_transform_transposed_3x4(p_inst->transform, r_out.transform);
+			RendererRD::MaterialStorage::store_transform_transposed_3x4(p_inst->prev_transform, r_out.prev_transform);
+#ifdef REAL_T_IS_DOUBLE
+			RendererRD::MaterialStorage::split_double(p_inst->transform.origin.x, &r_out.transform[3], &r_out.model_precision[0]);
+			RendererRD::MaterialStorage::split_double(p_inst->transform.origin.y, &r_out.transform[7], &r_out.model_precision[1]);
+			RendererRD::MaterialStorage::split_double(p_inst->transform.origin.z, &r_out.transform[11], &r_out.model_precision[2]);
+			RendererRD::MaterialStorage::split_double(p_inst->prev_transform.origin.x, &r_out.prev_transform[3], &r_out.prev_model_precision[0]);
+			RendererRD::MaterialStorage::split_double(p_inst->prev_transform.origin.y, &r_out.prev_transform[7], &r_out.prev_model_precision[1]);
+			RendererRD::MaterialStorage::split_double(p_inst->prev_transform.origin.z, &r_out.prev_transform[11], &r_out.prev_model_precision[2]);
+#endif
+		} else {
+			RendererRD::MaterialStorage::store_transform_transposed_3x4(Transform3D(), r_out.transform);
+			RendererRD::MaterialStorage::store_transform_transposed_3x4(Transform3D(), r_out.prev_transform);
+#ifdef REAL_T_IS_DOUBLE
+			memset(r_out.model_precision, 0, sizeof(r_out.model_precision));
+			memset(r_out.prev_model_precision, 0, sizeof(r_out.prev_model_precision));
+#endif
 		}
-		const uint32_t *cid_ptr = caster_id_map.getptr(inst);
-		if (cid_ptr == nullptr) {
-			continue;
+		r_out.flags = p_flags;
+		r_out.gi_offset = p_inst->gi_offset_cache;
+		r_out.layer_mask = p_inst->layer_mask;
+		r_out.instance_uniforms_ofs = uint32_t(p_inst->shader_uniforms_offset);
+		r_out.set_lightmap_uv_scale(p_inst->lightmap_uv_scale);
+
+		void *active_surface = p_surf->surface;
+		AABB surface_aabb = AABB(Vector3(0.0, 0.0, 0.0), Vector3(1.0, 1.0, 1.0));
+		const uint64_t format = mesh_storage->mesh_surface_get_format(active_surface);
+		Vector4 uv_scale = Vector4(0.0, 0.0, 0.0, 0.0);
+		if (format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) {
+			surface_aabb = mesh_storage->mesh_surface_get_aabb(active_surface);
+			uv_scale = mesh_storage->mesh_surface_get_uv_scale(active_surface);
 		}
-		const uint32_t cid = *cid_ptr;
-		const UniqueCaster &uc = unique_casters[cid];
-		void *mesh_surface = surf->surface_shadow;
-		SceneShaderForwardClustered::ShaderData *shader = surf->shader_shadow;
-		if (mesh_surface == nullptr || shader == nullptr) {
-			continue;
+		uint32_t material_feedback_index = UINT32_MAX;
+#ifdef MODULE_TEXTURE_STREAMING_ENABLED
+		if (p_surf->material != nullptr && p_surf->material->material_feedback_rid.is_valid()) {
+			material_feedback_index = TextureStreaming::get_singleton()->feedback_buffer_material_index(p_surf->material->material_feedback_rid);
 		}
-		// GodotNext: vsm_nanite (#217). Never double-draw surfaces handled by _vsm_raster_nanite().
-		if (skip_virtual_for_vsm && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_VIRTUAL) != 0 && (surf->nextgeo_raster_bin == 0u || skip_prog_for_vsm)) {
-			continue;
+#endif
+		r_out.set_compressed_aabb(surface_aabb);
+		r_out.set_megalights_layer_group(0);
+		r_out.material_feedback_index = material_feedback_index;
+		r_out.set_uv_scale(uv_scale);
+		if (p_inst->spline_deform_active && p_spline_idx != UINT32_MAX) {
+			r_out.spline_deform_data[0] = p_spline_idx;
+			r_out.spline_deform_data[1] = 1u;
+			r_out.spline_deform_data[2] = 0u;
+			r_out.spline_deform_data[3] = 0u;
+		} else {
+			r_out.spline_deform_data[0] = 0u;
+			r_out.spline_deform_data[1] = 0u;
+			r_out.spline_deform_data[2] = 0u;
+			r_out.spline_deform_data[3] = 0u;
 		}
-		if (shader->uses_time || (surf->shader != nullptr && surf->shader->uses_time)) {
-			should_request_redraw = true;
+	};
+
+	auto compute_box_world_aabb = [&](GeometryInstanceForwardClustered *p_inst, const GeometryInstanceSurfaceDataCache *p_surf, bool p_view_facing, float p_extra_margin) -> AABB {
+		// The scene cull already grew this box by extra_cull_margin (RendererSceneCull::_update_instance_aabb()).
+		AABB world_box = p_inst->transformed_aabb;
+		if (p_view_facing) {
+			// A MeshInstance3D with a billboard material keeps the mesh's flat box (Sprite3D and Label3D
+			// enlarge theirs): add the same bound as for sub-instances, times max(1, the longest axis) for
+			// Keep Scale, plus the margin.
+			AABB local_aabb = mesh_storage->mesh_surface_get_aabb(p_surf->surface_shadow);
+			if (mesh_storage->owns_mesh(p_inst->data->base)) {
+				const AABB custom_aabb = mesh_storage->mesh_get_custom_aabb(p_inst->data->base);
+				if (custom_aabb != AABB()) {
+					local_aabb = custom_aabb;
+				}
+			}
+			const Basis &basis = p_inst->transform.basis;
+			const float scale = MAX(1.0f, float(MAX(basis.get_column(0).length(), MAX(basis.get_column(1).length(), basis.get_column(2).length()))));
+			const float reach = RendererVirtualShadowMapStorage::view_facing_reach(local_aabb) * scale + MAX(p_extra_margin, 0.0f);
+			world_box.merge_with(AABB(p_inst->transform.origin - Vector3(reach, reach, reach), Vector3(reach, reach, reach) * 2.0f));
 		}
+		return world_box;
+	};
+
+	auto build_caster_stamp = [&](UniqueCaster &r_uc, RendererVirtualShadowMapStorage::NonNaniteCasterStamp &r_stamp, LocalVector<AABB> *r_surface_local_aabbs) {
+		GeometryInstanceForwardClustered *inst = r_uc.inst;
+		// Advance previous transform/spline history for shadow-only casters not visited by opaque _fill_render_list().
+		if (unlikely(inst->transform_status != GeometryInstanceForwardClustered::TransformStatus::NONE && current_frame > inst->prev_transform_change_frame && inst->prev_transform_change_frame)) {
+			inst->prev_transform = inst->transform;
+			inst->transform_status = GeometryInstanceForwardClustered::TransformStatus::NONE;
+		}
+		if (unlikely(inst->spline_changed_this_frame && current_frame > inst->prev_spline_change_frame && inst->prev_spline_change_frame)) {
+			inst->prev_spline_deform = inst->spline_deform;
+			inst->spline_changed_this_frame = false;
+		}
+		// Keep per-caster light list canonically ordered by map_base so BVH/light-order jitter never busts the cache.
+		for (uint32_t i = 1u; i < r_uc.lights.size(); i++) {
+			const CasterLightRef key = r_uc.lights[i];
+			uint32_t j = i;
+			while (j > 0u && r_uc.lights[j - 1u].map_base > key.map_base) {
+				r_uc.lights[j] = r_uc.lights[j - 1u];
+				j--;
+			}
+			r_uc.lights[j] = key;
+		}
+
+		r_stamp.uid = inst->vsm_uid;
+		r_stamp.surface_epoch = inst->vsm_surface_epoch;
+		r_stamp.base_rid_id = inst->data->base.get_id();
+		r_stamp.mesh_instance_id = inst->mesh_instance.get_id();
+		r_stamp.transforms_uniform_set_id = inst->transforms_uniform_set.get_id();
+		r_stamp.transform = inst->transform;
+		r_stamp.prev_transform = inst->prev_transform;
+		r_stamp.transformed_aabb = inst->transformed_aabb;
+		r_stamp.extra_margin = r_uc.extra_margin;
+		r_stamp.flags = compute_vsm_instance_flags(inst);
+		r_stamp.instance_count = inst->instance_count;
+		r_stamp.trail_steps = inst->trail_steps;
+		r_stamp.layer_mask = inst->layer_mask;
+		r_stamp.gi_offset = inst->gi_offset_cache;
+		r_stamp.shader_uniforms_offset = inst->shader_uniforms_offset;
+		r_stamp.dynamic_reasons = r_uc.vsm_dynamic_reasons;
+		r_stamp.store_transform = inst->store_transform_cache;
+		r_stamp.mirror = inst->mirror;
+		r_stamp.spline_deform_active = inst->spline_deform_active;
+		r_stamp.spline_deform_generation = inst->vsm_spline_generation;
+
+		r_stamp.lights.resize(r_uc.lights.size());
+		for (uint32_t i = 0u; i < r_uc.lights.size(); i++) {
+			RendererVirtualShadowMapStorage::NonNaniteLightStamp &ls = r_stamp.lights[i];
+			ls.map_base = r_uc.lights[i].map_base;
+			ls.light_flags = r_uc.lights[i].light_flags;
+			ls.reverse_cull = r_uc.lights[i].reverse_cull;
+			ls.df_handoff_start = r_uc.lights[i].df_handoff_start;
+		}
+
+		const Vector3 aabb_min = inst->transformed_aabb.position;
+		const Vector3 aabb_max = inst->transformed_aabb.position + inst->transformed_aabb.size;
+		const Vector3 surface_distance = Vector3(0.0, 0.0, 0.0).max(aabb_min - main_cam_pos).max(main_cam_pos - aabb_max);
+		const float lod_distance = float(surface_distance.length());
 
 		const bool uses_particles = (inst->base_flags & INSTANCE_DATA_FLAG_PARTICLES) != 0;
 		const bool uses_multimesh = (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH) != 0;
-		// GodotNext: vsm_caching (#212, plan §21.3 contract S5). Route static (layer 0) vs dynamic (layer 1)
-		// by the instance's classification from RendererSceneCull (classify_shadow_cache_dynamic() over every
-		// material of the instance, including those uses_shared_shadow_material() swaps out), as stored at the
-		// instance's last sync: the classification its invalidation boxes were emitted for, so every surface
-		// draws into the layer those boxes clear (a surface in the other layer would only reach new pages).
-		const uint32_t dynamic_reasons = uc.vsm_dynamic_reasons;
-		const bool is_dynamic = dynamic_reasons != 0u;
-
-		if (capture) {
-			VSMCasterTelemetry &tel = caster_telemetry[cid];
-			tel.is_dynamic = tel.is_dynamic || is_dynamic;
-			tel.dynamic_reasons |= dynamic_reasons;
-			tel.shadow_cache_invalidation = uint32_t(uc.shadow_cache_invalidation);
-			tel.uses_alpha_scissor = tel.uses_alpha_scissor || shader->uses_discard || shader->uses_alpha_clip;
-			tel.uses_vertex_displacement = tel.uses_vertex_displacement || shader->uses_vertex || (surf->shader != nullptr && surf->shader->uses_vertex);
-		}
-
-		// The VSM variant reads its pair from gl_InstanceIndex, which point-size emulation needs for the
-		// vertex: a surface that sets POINT_SIZE on a device without point sizes (D3D12) is not drawn.
-		if (shader->uses_point_size && scene_shader.emulate_point_size) {
-			point_size_skipped++;
-			continue;
-		}
-		const uint32_t lod_index = elem_info.lod_index;
-		const RID index_array_rd = mesh_storage->mesh_surface_get_index_array(mesh_surface, lod_index);
-		const uint32_t drawn_count = mesh_storage->mesh_surface_get_lod_drawn_count(mesh_surface, lod_index);
-		if (drawn_count == 0) {
-			continue;
-		}
-
-		uint32_t current_offset = 0;
-		uint32_t prev_offset_unused = 0;
+		uint32_t cur_offset = 0u;
+		uint32_t prev_offset_unused = 0u;
+		RID mm_sub_buf;
+		uint32_t mm_stride_vec4 = 0u;
 		if (uses_particles) {
-			particles_storage->particles_get_instance_buffer_motion_vectors_offsets(inst->data->base, current_offset, prev_offset_unused);
+			particles_storage->particles_get_instance_buffer_motion_vectors_offsets(inst->data->base, cur_offset, prev_offset_unused);
+			mm_sub_buf = particles_storage->particles_get_instance_buffer(inst->data->base);
+			mm_stride_vec4 = 5u;
 		} else if (uses_multimesh) {
-			mesh_storage->_multimesh_get_motion_vectors_offsets(inst->data->base, current_offset, prev_offset_unused);
+			mesh_storage->_multimesh_get_motion_vectors_offsets(inst->data->base, cur_offset, prev_offset_unused);
+			mm_sub_buf = mesh_storage->_multimesh_get_buffer_rd_rid(inst->data->base);
+			mm_stride_vec4 = mesh_storage->multimesh_get_stride(inst->data->base) / 4u;
 		}
 
-		SceneShaderForwardClustered::ShaderSpecialization spec = {};
-		spec.multimesh = uses_multimesh;
-		spec.multimesh_format_2d = (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_FORMAT_2D) != 0;
-		spec.multimesh_has_color = (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_HAS_COLOR) != 0;
-		spec.multimesh_has_custom_data = (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA) != 0;
-
-		auto resolve_group_for_rev_cull = [&](bool p_rev_cull, uint32_t &r_group) -> bool {
-			SceneShaderForwardClustered::ShaderData::CullVariant cull_variant = SceneShaderForwardClustered::ShaderData::CULL_VARIANT_DOUBLE_SIDED;
-			if ((surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DOUBLE_SIDED_SHADOWS) == 0 && shader->cull_mode != RSE::CULL_MODE_DISABLED) {
-				const bool flip_cull = !p_rev_cull;
-				const bool mirror = inst->mirror != flip_cull;
-				cull_variant = mirror ? SceneShaderForwardClustered::ShaderData::CULL_VARIANT_REVERSED : SceneShaderForwardClustered::ShaderData::CULL_VARIANT_NORMAL;
-			}
-			const RD::PolygonCullMode cull_mode = shader->get_cull_mode_from_cull_variant(cull_variant);
-
-			SceneShaderForwardClustered::ShaderData::PipelineKey pipeline_key;
-			pipeline_key.framebuffer_format_id = empty_fb_format;
-			pipeline_key.primitive_type = surf->primitive;
-			pipeline_key.version = SceneShaderForwardClustered::PIPELINE_VERSION_VSM_DEPTH;
-			pipeline_key.color_pass_flags = 0;
-			pipeline_key.wireframe = false;
-			pipeline_key.ubershader = 0;
-			pipeline_key.zero_velocity_write = 0;
-
-			RID vertex_array_rd;
-			RID pipeline_rd;
-			while (pipeline_key.ubershader < 2) {
-				RD::VertexFormatID vertex_format = -1;
-				const uint64_t input_mask = shader->get_vertex_input_mask(pipeline_key.version, 0, pipeline_key.ubershader);
-				if (inst->mesh_instance.is_valid()) {
-					mesh_storage->mesh_instance_surface_get_vertex_arrays_and_format(inst->mesh_instance, surf->surface_index, input_mask, false, false, vertex_array_rd, vertex_format);
-				} else {
-					mesh_storage->mesh_surface_get_vertex_arrays_and_format(mesh_surface, input_mask, false, false, vertex_array_rd, vertex_format);
-				}
-				pipeline_key.vertex_format_id = vertex_format;
-				if (pipeline_key.ubershader) {
-					pipeline_key.shader_specialization = {};
-					pipeline_key.cull_mode = RD::POLYGON_CULL_DISABLED;
-				} else {
-					pipeline_key.shader_specialization = spec;
-					pipeline_key.cull_mode = cull_mode;
-				}
-				const uint32_t pipeline_hash = pipeline_key.hash();
-				const RSE::PipelineSource p_source = pipeline_key.ubershader ? RSE::PIPELINE_SOURCE_DRAW : RSE::PIPELINE_SOURCE_SPECIALIZATION;
-				pipeline_rd = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_hash, pipeline_key.ubershader, p_source);
-				if (pipeline_rd.is_valid()) {
-					break;
-				}
-				pipeline_key.ubershader++;
-			}
-			if (pipeline_rd.is_null() || vertex_array_rd.is_null()) {
-				return false;
-			}
-			VSMGroupKey gkey;
-			gkey.pipeline_rd = pipeline_rd;
-			gkey.vertex_array_rd = vertex_array_rd;
-			gkey.index_array_rd = index_array_rd;
-			gkey.xforms_uniform_set = inst->transforms_uniform_set;
-			gkey.material_uniform_set = surf->material_uniform_set_shadow;
-			gkey.current_offset = current_offset;
-			gkey.drawn_count = drawn_count;
-			gkey.ubershader = pipeline_key.ubershader;
-			gkey.cull_mode = pipeline_key.ubershader ? uint32_t(cull_mode) : 0u;
-			gkey.spec0 = pipeline_key.ubershader ? spec.packed_0 : 0u;
-			gkey.spec1 = pipeline_key.ubershader ? spec.packed_1 : 0u;
-			gkey.spec2 = pipeline_key.ubershader ? spec.packed_2 : 0u;
-			r_group = get_or_create_group(gkey);
-			return true;
-		};
-
-		uint32_t cached_group[2] = { UINT32_MAX, UINT32_MAX };
-		bool group_checked[2] = { false, false };
-
-		const uint32_t record_caster_id = capture ? cid : 0xFFFFFFFFu;
-		const uint32_t is_dyn_u = is_dynamic ? 1u : 0u;
-		// A billboard (MODELVIEW_MATRIX written) turns the mesh about its instance's origin, which the mesh's
-		// box through the transform does not hold: the cull box then also covers the largest |x| + |y| + |z|
-		// of a corner around that origin.
-		const bool view_facing = shader->writes_modelview_or_projection;
-
-		if (uses_multimesh) {
-			RID sub_buf;
-			uint32_t stride_vec4 = 0;
-			const bool format_2d = (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_FORMAT_2D) != 0;
-			const bool uses_trails = uses_particles && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_PARTICLE_TRAILS) != 0 && inst->trail_steps > 1;
-			const uint32_t effective_trail_steps = uses_trails ? inst->trail_steps : 1u;
-			const uint32_t sub_count = uses_trails ? (inst->instance_count / inst->trail_steps) : inst->instance_count;
-			if (uses_particles) {
-				sub_buf = particles_storage->particles_get_instance_buffer(inst->data->base);
-				stride_vec4 = 5u;
-			} else {
-				sub_buf = mesh_storage->_multimesh_get_buffer_rd_rid(inst->data->base);
-				stride_vec4 = mesh_storage->multimesh_get_stride(inst->data->base) / 4u;
-			}
-			if (sub_buf.is_null() || sub_count == 0 || stride_vec4 == 0) {
+		r_stamp.surfaces.clear();
+		if (r_surface_local_aabbs != nullptr) {
+			r_surface_local_aabbs->clear();
+		}
+		for (GeometryInstanceSurfaceDataCache *surf = inst->surface_caches; surf != nullptr; surf = surf->next) {
+			if ((surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW) == 0) {
 				continue;
 			}
-			// Mesh.custom_aabb replaces the surface's box, as it replaces the mesh's box in the scene cull.
-			// MultiMesh.custom_aabb bounds the whole MultiMesh, not an instance, so it is not used here.
-			AABB local_aabb = mesh_storage->mesh_surface_get_aabb(mesh_surface);
-			const AABB custom_aabb = surface_custom_aabb(inst, surf);
-			if (custom_aabb != AABB()) {
-				local_aabb = custom_aabb;
+			if (surf->nextgeo_assembly_part) {
+				continue;
 			}
-			const Vector3 lmin = local_aabb.position;
-			const Vector3 lmax = local_aabb.position + local_aabb.size;
-			const float corner_reach = RendererVirtualShadowMapStorage::view_facing_reach(local_aabb);
-			const SceneState::InstanceData &idata = scene_state.curr_gpu_ptr[RENDER_LIST_SECONDARY][e];
-			const uint32_t sub_words = uses_trails ? (sub_count * effective_trail_steps * 5u * 4u) : ((current_offset + sub_count) * stride_vec4 * 4u);
-			const uint32_t sub_bytes = sub_words * uint32_t(sizeof(float));
-
-			for (const CasterLightRef &lref : uc.lights) {
-				const int rc_idx = lref.reverse_cull ? 1 : 0;
-				if (!group_checked[rc_idx]) {
-					group_checked[rc_idx] = true;
-					uint32_t resolved = UINT32_MAX;
-					if (resolve_group_for_rev_cull(lref.reverse_cull, resolved)) {
-						cached_group[rc_idx] = resolved;
-					}
-				}
-				if (cached_group[rc_idx] == UINT32_MAX) {
-					continue;
-				}
-				VSMSubCullRecord rec;
-				rec.meta0[0] = e;
-				rec.meta0[1] = cached_group[rc_idx];
-				rec.meta0[2] = lref.map_base;
-				rec.meta0[3] = lref.light_flags;
-				rec.meta1[0] = is_dyn_u;
-				rec.meta1[1] = record_caster_id;
-				rec.meta1[2] = sub_count;
-				rec.meta1[3] = current_offset;
-				rec.meta2[0] = stride_vec4;
-				rec.meta2[1] = format_2d ? 1u : 0u;
-				rec.meta2[2] = effective_trail_steps;
-				rec.meta2[3] = view_facing ? VSM_SUB_FLAG_VIEW_FACING : 0u;
-				rec.local_min[0] = float(lmin.x);
-				rec.local_min[1] = float(lmin.y);
-				rec.local_min[2] = float(lmin.z);
-				rec.local_min[3] = MAX(uc.extra_margin, 0.0f);
-				rec.local_max[0] = float(lmax.x);
-				rec.local_max[1] = float(lmax.y);
-				rec.local_max[2] = float(lmax.z);
-				rec.local_max[3] = corner_reach;
-				memcpy(rec.model_row0, &idata.transform[0], 4 * sizeof(float));
-				memcpy(rec.model_row1, &idata.transform[4], 4 * sizeof(float));
-				memcpy(rec.model_row2, &idata.transform[8], 4 * sizeof(float));
-				rec.df_params[0] = lref.df_handoff_start;
-				sub_records.push_back(rec);
-				sub_record_buffers.push_back(sub_buf);
-				sub_record_buffer_bytes.push_back(sub_bytes);
+			if (skip_virtual_for_vsm && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_VIRTUAL) != 0 && (surf->nextgeo_raster_bin == 0u || skip_prog_for_vsm)) {
+				continue;
 			}
-		} else {
-			// The scene cull already grew this box by extra_cull_margin (RendererSceneCull::_update_instance_aabb()).
-			AABB world_box = inst->transformed_aabb;
-			if (view_facing) {
-				// A MeshInstance3D with a billboard material keeps the mesh's flat box (Sprite3D and Label3D
-				// enlarge theirs): add the same bound as for sub-instances, times max(1, the longest axis) for
-				// Keep Scale, plus the margin.
-				AABB local_aabb = mesh_storage->mesh_surface_get_aabb(mesh_surface);
-				if (mesh_storage->owns_mesh(inst->data->base)) {
-					const AABB custom_aabb = mesh_storage->mesh_get_custom_aabb(inst->data->base);
+			if (surf->surface_shadow == nullptr || surf->shader_shadow == nullptr) {
+				continue;
+			}
+			uint32_t lod_index = 0u;
+			if (lod_threshold > 0.0f && mesh_storage->mesh_surface_has_lod(surf->surface)) {
+				uint32_t indices_unused = 0u;
+				lod_index = mesh_storage->mesh_surface_get_lod(surf->surface, inst->lod_model_scale * inst->lod_bias, lod_distance * lod_dist_mult, lod_threshold, indices_unused);
+			}
+			RendererVirtualShadowMapStorage::NonNaniteSurfaceStamp ss;
+			ss.lod_index = lod_index;
+			ss.material_uniform_set_id = surf->material_uniform_set_shadow.get_id();
+			ss.uses_multimesh = uses_multimesh;
+			if (uses_multimesh) {
+				const bool uses_trails = uses_particles && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_PARTICLE_TRAILS) != 0 && inst->trail_steps > 1;
+				ss.sub_buffer_id = mm_sub_buf.get_id();
+				ss.sub_count = uses_trails ? (inst->instance_count / inst->trail_steps) : inst->instance_count;
+				ss.stride_vec4 = mm_stride_vec4;
+				ss.current_offset = cur_offset;
+			}
+			if (inst->mesh_instance.is_valid()) {
+				const uint64_t input_mask = surf->shader_shadow->get_vertex_input_mask(SceneShaderForwardClustered::PIPELINE_VERSION_VSM_DEPTH, 0, 0);
+				RID va_rd;
+				RD::VertexFormatID vf_unused = -1;
+				mesh_storage->mesh_instance_surface_get_vertex_arrays_and_format(inst->mesh_instance, surf->surface_index, input_mask, false, false, va_rd, vf_unused);
+				ss.vertex_array_id = va_rd.get_id();
+			}
+			r_stamp.surfaces.push_back(ss);
+			if (r_surface_local_aabbs != nullptr) {
+				if (uses_multimesh) {
+					AABB local_aabb = mesh_storage->mesh_surface_get_aabb(surf->surface_shadow);
+					const AABB custom_aabb = surface_custom_aabb(inst, surf);
 					if (custom_aabb != AABB()) {
 						local_aabb = custom_aabb;
 					}
+					r_surface_local_aabbs->push_back(local_aabb);
+				} else {
+					r_surface_local_aabbs->push_back(AABB());
 				}
-				const Basis &basis = inst->transform.basis;
-				const float scale = MAX(1.0f, float(MAX(basis.get_column(0).length(), MAX(basis.get_column(1).length(), basis.get_column(2).length()))));
-				const float reach = RendererVirtualShadowMapStorage::view_facing_reach(local_aabb) * scale + MAX(uc.extra_margin, 0.0f);
-				world_box.merge_with(AABB(inst->transform.origin - Vector3(reach, reach, reach), Vector3(reach, reach, reach) * 2.0f));
 			}
-			const Vector3 bmin = world_box.position;
-			const Vector3 bmax = world_box.position + world_box.size;
+		}
+	};
 
-			for (const CasterLightRef &lref : uc.lights) {
-				const int rc_idx = lref.reverse_cull ? 1 : 0;
-				if (!group_checked[rc_idx]) {
-					group_checked[rc_idx] = true;
-					uint32_t resolved = UINT32_MAX;
-					if (resolve_group_for_rev_cull(lref.reverse_cull, resolved)) {
-						cached_group[rc_idx] = resolved;
+	LocalVector<RendererVirtualShadowMapStorage::NonNaniteCasterStamp> incoming_stamps;
+	LocalVector<LocalVector<AABB>> incoming_local_aabbs;
+	incoming_stamps.resize(unique_casters.size());
+	incoming_local_aabbs.resize(unique_casters.size());
+	for (uint32_t c = 0u; c < unique_casters.size(); c++) {
+		build_caster_stamp(unique_casters[c], incoming_stamps[c], &incoming_local_aabbs[c]);
+	}
+
+	VSMNonNaniteCache &cache = vsm_non_nanite_cache;
+	bool need_full_rebuild = capture ||
+			!cache.valid ||
+			cache.has_ubershader_groups ||
+			cache.skip_virtual_for_vsm != skip_virtual_for_vsm ||
+			cache.skip_prog_for_vsm != skip_prog_for_vsm ||
+			cache.empty_fb_format != empty_fb_format ||
+			cache.casters.size() != unique_casters.size();
+
+	struct PendingPartialUpdate {
+		uint32_t incoming_idx = 0;
+		uint32_t cache_slot = 0;
+	};
+	LocalVector<PendingPartialUpdate> partial_updates;
+
+	if (!need_full_rebuild) {
+		for (uint32_t c = 0u; c < unique_casters.size(); c++) {
+			const uint32_t *slot_ptr = cache.caster_slot_by_uid.getptr(incoming_stamps[c].uid);
+			if (slot_ptr == nullptr || *slot_ptr >= cache.casters.size()) {
+				need_full_rebuild = true;
+				break;
+			}
+			const uint32_t slot = *slot_ptr;
+			const VSMNonNaniteCache::CachedCaster &prev = cache.casters[slot];
+			if (prev.inst != unique_casters[c].inst) {
+				need_full_rebuild = true;
+				break;
+			}
+			RendererVirtualShadowMapStorage::NonNaniteStampDiff diff = RendererVirtualShadowMapStorage::classify_non_nanite_caster_stamp(prev.stamp, incoming_stamps[c]);
+			if (diff == RendererVirtualShadowMapStorage::NON_NANITE_STAMP_REBUILD) {
+				need_full_rebuild = true;
+				break;
+			}
+			if (diff == RendererVirtualShadowMapStorage::NON_NANITE_STAMP_UNCHANGED) {
+				// Also detect MultiMesh/particle Mesh.custom_aabb changes without a surface rebuild.
+				for (uint32_t si = 0u; si < prev.surfaces.size(); si++) {
+					if (prev.surfaces[si].uses_multimesh && si < incoming_local_aabbs[c].size() && prev.surfaces[si].local_aabb != incoming_local_aabbs[c][si]) {
+						diff = RendererVirtualShadowMapStorage::NON_NANITE_STAMP_IN_PLACE;
+						break;
 					}
 				}
-				if (cached_group[rc_idx] == UINT32_MAX) {
-					continue;
-				}
-				VSMBoxCullRecord rec;
-				rec.meta0[0] = e;
-				rec.meta0[1] = cached_group[rc_idx];
-				rec.meta0[2] = lref.map_base;
-				rec.meta0[3] = lref.light_flags;
-				rec.meta1[0] = is_dyn_u;
-				rec.meta1[1] = record_caster_id;
-				rec.meta1[2] = 0u;
-				rec.meta1[3] = 0u;
-				rec.box_min[0] = float(bmin.x);
-				rec.box_min[1] = float(bmin.y);
-				rec.box_min[2] = float(bmin.z);
-				rec.box_min[3] = lref.df_handoff_start;
-				rec.box_max[0] = float(bmax.x);
-				rec.box_max[1] = float(bmax.y);
-				rec.box_max[2] = float(bmax.z);
-				rec.box_max[3] = 0.0f;
-				box_records.push_back(rec);
+			}
+			if (diff == RendererVirtualShadowMapStorage::NON_NANITE_STAMP_IN_PLACE) {
+				partial_updates.push_back({ c, slot });
 			}
 		}
 	}
 
-	if (should_request_redraw) {
+	LocalVector<VSMCasterTelemetry> caster_telemetry;
+	if (capture) {
+		caster_telemetry.resize(unique_casters.size());
+		for (uint32_t c = 0u; c < unique_casters.size(); c++) {
+			const GeometryInstanceForwardClustered *inst = unique_casters[c].inst;
+			VSMCasterTelemetry &tel = caster_telemetry[c];
+			tel.object_id = unique_casters[c].object_id;
+			tel.base_type = uint32_t(inst->data->base_type);
+			tel.instance_count = inst->instance_count;
+			tel.is_skinned = mesh_storage->skeleton_is_valid(inst->data->skeleton);
+			tel.has_mesh_instance = inst->mesh_instance.is_valid();
+			tel.is_multimesh = (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH) != 0 && (inst->base_flags & INSTANCE_DATA_FLAG_PARTICLES) == 0;
+			tel.is_particles = (inst->base_flags & INSTANCE_DATA_FLAG_PARTICLES) != 0;
+		}
+	}
+
+	if (need_full_rebuild) {
+		cache.invalidate();
+		cache.skip_virtual_for_vsm = skip_virtual_for_vsm;
+		cache.skip_prog_for_vsm = skip_prog_for_vsm;
+		cache.empty_fb_format = empty_fb_format;
+		cache.casters.resize(unique_casters.size());
+		cache.cache_rebuilds++;
+
+		auto get_or_create_group = [&](const VSMGroupKey &p_key) -> uint32_t {
+			uint32_t *existing = cache.group_map.getptr(p_key);
+			if (existing != nullptr) {
+				return *existing;
+			}
+			const uint32_t idx = cache.groups.size();
+			cache.group_map[p_key] = idx;
+			cache.groups.push_back(p_key);
+			cache.group_draw_meta.push_back(p_key.drawn_count);
+			cache.group_draw_meta.push_back(p_key.index_array_rd.is_valid() ? 1u : 0u);
+			return idx;
+		};
+
+		// Temporary unbatched sub-records collected during caster walk, then grouped by sub_buf in Step 2.
+		struct RawSubRecordOwner {
+			uint32_t caster_slot = 0;
+			uint32_t surface_idx = 0;
+			uint32_t light_idx = 0;
+		};
+		LocalVector<VSMSubCullRecord> raw_sub_records;
+		LocalVector<RID> raw_sub_buffers;
+		LocalVector<uint32_t> raw_sub_buffer_bytes;
+		LocalVector<uint64_t> raw_sub_buf_keys;
+		LocalVector<uint32_t> raw_sub_counts;
+		LocalVector<RawSubRecordOwner> raw_sub_owners;
+
+		struct RebuildSurfaceItem {
+			uint32_t cid = 0;
+			uint32_t s_idx = 0;
+			GeometryInstanceSurfaceDataCache *surf = nullptr;
+			uint64_t sort_key1 = 0;
+			uint64_t sort_key2 = 0;
+		};
+		struct RebuildSurfaceSort {
+			_FORCE_INLINE_ bool operator()(const RebuildSurfaceItem &p_a, const RebuildSurfaceItem &p_b) const {
+				return (p_a.sort_key2 == p_b.sort_key2) ? (p_a.sort_key1 < p_b.sort_key1) : (p_a.sort_key2 < p_b.sort_key2);
+			}
+		};
+		LocalVector<RebuildSurfaceItem> rebuild_items;
+
+		for (uint32_t cid = 0u; cid < unique_casters.size(); cid++) {
+			const UniqueCaster &uc = unique_casters[cid];
+			GeometryInstanceForwardClustered *inst = uc.inst;
+			const RendererVirtualShadowMapStorage::NonNaniteCasterStamp &cstamp = incoming_stamps[cid];
+			VSMNonNaniteCache::CachedCaster &cc = cache.casters[cid];
+			cc.inst = inst;
+			cc.stamp = cstamp;
+			cc.uses_time = false;
+			cc.surfaces.resize(cstamp.surfaces.size());
+			cache.caster_slot_by_uid[cstamp.uid] = cid;
+
+			uint32_t surf_stamp_idx = 0u;
+			for (GeometryInstanceSurfaceDataCache *surf = inst->surface_caches; surf != nullptr; surf = surf->next) {
+				if ((surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW) == 0) {
+					continue;
+				}
+				if (surf->nextgeo_assembly_part) {
+					continue;
+				}
+				// GodotNext: vsm_nanite (#217). Never double-draw surfaces handled by _vsm_raster_nanite().
+				if (skip_virtual_for_vsm && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_VIRTUAL) != 0 && (surf->nextgeo_raster_bin == 0u || skip_prog_for_vsm)) {
+					continue;
+				}
+				if (surf->surface_shadow == nullptr || surf->shader_shadow == nullptr) {
+					continue;
+				}
+				const uint32_t s_idx = surf_stamp_idx++;
+				const uint64_t key1 = (surf->sort.sort_key1 & ~uint64_t(0xFFu)) | uint64_t(cstamp.surfaces[s_idx].lod_index & 0xFFu);
+				rebuild_items.push_back({ cid, s_idx, surf, key1, surf->sort.sort_key2 });
+			}
+		}
+
+		// Sort rebuilt surfaces by shader/material/geometry key (matching RenderList::sort_by_key())
+		// so VSM indirect draw groups minimize pipeline/material/mesh state switches.
+		SortArray<RebuildSurfaceItem, RebuildSurfaceSort> sorter;
+		sorter.sort(rebuild_items.ptr(), rebuild_items.size());
+
+		for (const RebuildSurfaceItem &item : rebuild_items) {
+			const uint32_t cid = item.cid;
+			const uint32_t s_idx = item.s_idx;
+			GeometryInstanceSurfaceDataCache *surf = item.surf;
+			const UniqueCaster &uc = unique_casters[cid];
+			GeometryInstanceForwardClustered *inst = uc.inst;
+			const RendererVirtualShadowMapStorage::NonNaniteCasterStamp &cstamp = incoming_stamps[cid];
+			VSMNonNaniteCache::CachedCaster &cc = cache.casters[cid];
+
+			const bool uses_particles = (inst->base_flags & INSTANCE_DATA_FLAG_PARTICLES) != 0;
+			const bool uses_multimesh = (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH) != 0;
+			// GodotNext: vsm_caching (#212, plan §21.3 contract S5). Route static (layer 0) vs dynamic (layer 1)
+			// by the instance's classification from RendererSceneCull at the instance's last sync.
+			const uint32_t dynamic_reasons = uc.vsm_dynamic_reasons;
+			const bool is_dynamic = dynamic_reasons != 0u;
+			const uint32_t is_dyn_u = is_dynamic ? 1u : 0u;
+			const uint32_t record_caster_id = capture ? cid : 0xFFFFFFFFu;
+			void *mesh_surface = surf->surface_shadow;
+			SceneShaderForwardClustered::ShaderData *shader = surf->shader_shadow;
+			const RendererVirtualShadowMapStorage::NonNaniteSurfaceStamp &sstamp = cstamp.surfaces[s_idx];
+
+			if (shader->uses_time || (surf->shader != nullptr && surf->shader->uses_time)) {
+				cc.uses_time = true;
+				cache.any_uses_time = true;
+			}
+
+			if (capture) {
+				VSMCasterTelemetry &tel = caster_telemetry[cid];
+				tel.is_dynamic = tel.is_dynamic || is_dynamic;
+				tel.dynamic_reasons |= dynamic_reasons;
+				tel.shadow_cache_invalidation = uint32_t(uc.shadow_cache_invalidation);
+				tel.uses_alpha_scissor = tel.uses_alpha_scissor || shader->uses_discard || shader->uses_alpha_clip;
+				tel.uses_vertex_displacement = tel.uses_vertex_displacement || shader->uses_vertex || (surf->shader != nullptr && surf->shader->uses_vertex);
+			}
+
+			// Always store the surface slot in cc.surfaces[s_idx] (aligned with cstamp.surfaces) and an InstanceData entry
+			// so surface indices match 1:1 on subsequent frames.
+			const uint32_t elem_index = cache.instance_data.size();
+			uint32_t spline_idx = UINT32_MAX;
+			if (inst->spline_deform_active) {
+				SplineDeformEntry spline_entry;
+				spline_entry.current = inst->spline_deform;
+				spline_entry.previous = inst->prev_spline_deform;
+				spline_idx = cache.spline_deform_entries.size();
+				cache.spline_deform_entries.push_back(spline_entry);
+			}
+			SceneState::InstanceData idata;
+			fill_vsm_instance_data(inst, surf, cstamp.flags, spline_idx, idata);
+			cache.instance_data.push_back(idata);
+
+			VSMNonNaniteCache::CachedSurface cs;
+			cs.surf = surf;
+			cs.element_index = elem_index;
+			cs.spline_entry_index = spline_idx;
+			cs.uses_multimesh = uses_multimesh;
+			cs.view_facing = shader->writes_modelview_or_projection;
+			cs.local_aabb = s_idx < incoming_local_aabbs[cid].size() ? incoming_local_aabbs[cid][s_idx] : AABB();
+
+			// The VSM variant reads its pair from gl_InstanceIndex, which point-size emulation needs for the
+			// vertex: a surface that sets POINT_SIZE on a device without point sizes (D3D12) is not drawn.
+			if (shader->uses_point_size && scene_shader.emulate_point_size) {
+				cache.point_size_skipped++;
+				cc.surfaces[s_idx] = cs;
+				continue;
+			}
+			const uint32_t lod_index = sstamp.lod_index;
+			const RID index_array_rd = mesh_storage->mesh_surface_get_index_array(mesh_surface, lod_index);
+			const uint32_t drawn_count = mesh_storage->mesh_surface_get_lod_drawn_count(mesh_surface, lod_index);
+			if (drawn_count == 0) {
+				cc.surfaces[s_idx] = cs;
+				continue;
+			}
+
+			const uint32_t current_offset = sstamp.current_offset;
+			SceneShaderForwardClustered::ShaderSpecialization spec = {};
+			spec.multimesh = uses_multimesh;
+			spec.multimesh_format_2d = (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_FORMAT_2D) != 0;
+			spec.multimesh_has_color = (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_HAS_COLOR) != 0;
+			spec.multimesh_has_custom_data = (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_HAS_CUSTOM_DATA) != 0;
+
+			auto resolve_group_for_rev_cull = [&](bool p_rev_cull, uint32_t &r_group) -> bool {
+				SceneShaderForwardClustered::ShaderData::CullVariant cull_variant = SceneShaderForwardClustered::ShaderData::CULL_VARIANT_DOUBLE_SIDED;
+				if ((surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_DOUBLE_SIDED_SHADOWS) == 0 && shader->cull_mode != RSE::CULL_MODE_DISABLED) {
+					const bool flip_cull = !p_rev_cull;
+					const bool mirror = inst->mirror != flip_cull;
+					cull_variant = mirror ? SceneShaderForwardClustered::ShaderData::CULL_VARIANT_REVERSED : SceneShaderForwardClustered::ShaderData::CULL_VARIANT_NORMAL;
+				}
+				const RD::PolygonCullMode cull_mode = shader->get_cull_mode_from_cull_variant(cull_variant);
+
+				SceneShaderForwardClustered::ShaderData::PipelineKey pipeline_key;
+				pipeline_key.framebuffer_format_id = empty_fb_format;
+				pipeline_key.primitive_type = surf->primitive;
+				pipeline_key.version = SceneShaderForwardClustered::PIPELINE_VERSION_VSM_DEPTH;
+				pipeline_key.color_pass_flags = 0;
+				pipeline_key.wireframe = false;
+				pipeline_key.ubershader = 0;
+				pipeline_key.zero_velocity_write = 0;
+
+				RID vertex_array_rd;
+				RID pipeline_rd;
+				while (pipeline_key.ubershader < 2) {
+					RD::VertexFormatID vertex_format = -1;
+					const uint64_t input_mask = shader->get_vertex_input_mask(pipeline_key.version, 0, pipeline_key.ubershader);
+					if (inst->mesh_instance.is_valid()) {
+						mesh_storage->mesh_instance_surface_get_vertex_arrays_and_format(inst->mesh_instance, surf->surface_index, input_mask, false, false, vertex_array_rd, vertex_format);
+					} else {
+						mesh_storage->mesh_surface_get_vertex_arrays_and_format(mesh_surface, input_mask, false, false, vertex_array_rd, vertex_format);
+					}
+					pipeline_key.vertex_format_id = vertex_format;
+					if (pipeline_key.ubershader) {
+						pipeline_key.shader_specialization = {};
+						pipeline_key.cull_mode = RD::POLYGON_CULL_DISABLED;
+					} else {
+						pipeline_key.shader_specialization = spec;
+						pipeline_key.cull_mode = cull_mode;
+					}
+					const uint32_t pipeline_hash = pipeline_key.hash();
+					const RSE::PipelineSource p_source = pipeline_key.ubershader ? RSE::PIPELINE_SOURCE_DRAW : RSE::PIPELINE_SOURCE_SPECIALIZATION;
+					pipeline_rd = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_hash, pipeline_key.ubershader, p_source);
+					if (pipeline_rd.is_valid()) {
+						break;
+					}
+					pipeline_key.ubershader++;
+				}
+				if (pipeline_rd.is_null() || vertex_array_rd.is_null()) {
+					return false;
+				}
+				if (pipeline_key.ubershader != 0) {
+					cache.has_ubershader_groups = true;
+				}
+				VSMGroupKey gkey;
+				gkey.pipeline_rd = pipeline_rd;
+				gkey.vertex_array_rd = vertex_array_rd;
+				gkey.index_array_rd = index_array_rd;
+				gkey.xforms_uniform_set = inst->transforms_uniform_set;
+				gkey.material_uniform_set = surf->material_uniform_set_shadow;
+				gkey.current_offset = current_offset;
+				gkey.drawn_count = drawn_count;
+				gkey.ubershader = pipeline_key.ubershader;
+				gkey.cull_mode = pipeline_key.ubershader ? uint32_t(cull_mode) : 0u;
+				gkey.spec0 = pipeline_key.ubershader ? spec.packed_0 : 0u;
+				gkey.spec1 = pipeline_key.ubershader ? spec.packed_1 : 0u;
+				gkey.spec2 = pipeline_key.ubershader ? spec.packed_2 : 0u;
+				r_group = get_or_create_group(gkey);
+				return true;
+			};
+
+			bool group_checked[2] = { false, false };
+
+			if (uses_multimesh) {
+				const RID sub_buf = RID::from_uint64(sstamp.sub_buffer_id);
+				const uint32_t stride_vec4 = sstamp.stride_vec4;
+				const bool format_2d = (inst->base_flags & INSTANCE_DATA_FLAG_MULTIMESH_FORMAT_2D) != 0;
+				const bool uses_trails = uses_particles && (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_USES_PARTICLE_TRAILS) != 0 && inst->trail_steps > 1;
+				const uint32_t effective_trail_steps = uses_trails ? inst->trail_steps : 1u;
+				const uint32_t sub_count = sstamp.sub_count;
+				if (sub_buf.is_null() || sub_count == 0u || stride_vec4 == 0u) {
+					cc.surfaces[s_idx] = cs;
+					continue;
+				}
+				const Vector3 lmin = cs.local_aabb.position;
+				const Vector3 lmax = cs.local_aabb.position + cs.local_aabb.size;
+				const float corner_reach = RendererVirtualShadowMapStorage::view_facing_reach(cs.local_aabb);
+				const uint32_t sub_words = uses_trails ? (sub_count * effective_trail_steps * 5u * 4u) : ((current_offset + sub_count) * stride_vec4 * 4u);
+				const uint32_t sub_bytes = sub_words * uint32_t(sizeof(float));
+
+				cs.sub_record_indices.resize(uc.lights.size());
+				for (uint32_t li = 0u; li < uc.lights.size(); li++) {
+					cs.sub_record_indices[li] = UINT32_MAX;
+					const CasterLightRef &lref = uc.lights[li];
+					const int rc_idx = lref.reverse_cull ? 1 : 0;
+					if (!group_checked[rc_idx]) {
+						group_checked[rc_idx] = true;
+						uint32_t resolved = UINT32_MAX;
+						if (resolve_group_for_rev_cull(lref.reverse_cull, resolved)) {
+							cs.group_index[rc_idx] = resolved;
+						}
+					}
+					if (cs.group_index[rc_idx] == UINT32_MAX) {
+						continue;
+					}
+					VSMSubCullRecord rec;
+					rec.meta0[0] = elem_index;
+					rec.meta0[1] = cs.group_index[rc_idx];
+					rec.meta0[2] = lref.map_base;
+					rec.meta0[3] = lref.light_flags;
+					rec.meta1[0] = is_dyn_u;
+					rec.meta1[1] = record_caster_id;
+					rec.meta1[2] = sub_count;
+					rec.meta1[3] = current_offset;
+					rec.meta2[0] = stride_vec4;
+					rec.meta2[1] = format_2d ? 1u : 0u;
+					rec.meta2[2] = effective_trail_steps;
+					rec.meta2[3] = cs.view_facing ? VSM_SUB_FLAG_VIEW_FACING : 0u;
+					rec.local_min[0] = float(lmin.x);
+					rec.local_min[1] = float(lmin.y);
+					rec.local_min[2] = float(lmin.z);
+					rec.local_min[3] = MAX(uc.extra_margin, 0.0f);
+					rec.local_max[0] = float(lmax.x);
+					rec.local_max[1] = float(lmax.y);
+					rec.local_max[2] = float(lmax.z);
+					rec.local_max[3] = corner_reach;
+					memcpy(rec.model_row0, &idata.transform[0], 4 * sizeof(float));
+					memcpy(rec.model_row1, &idata.transform[4], 4 * sizeof(float));
+					memcpy(rec.model_row2, &idata.transform[8], 4 * sizeof(float));
+					rec.df_params[0] = lref.df_handoff_start;
+					raw_sub_records.push_back(rec);
+					raw_sub_buffers.push_back(sub_buf);
+					raw_sub_buffer_bytes.push_back(sub_bytes);
+					raw_sub_buf_keys.push_back(sub_buf.get_id());
+					raw_sub_counts.push_back(sub_count);
+					raw_sub_owners.push_back({ cid, s_idx, li });
+				}
+				cc.surfaces[s_idx] = cs;
+			} else {
+				const AABB world_box = compute_box_world_aabb(inst, surf, cs.view_facing, uc.extra_margin);
+				const Vector3 bmin = world_box.position;
+				const Vector3 bmax = world_box.position + world_box.size;
+				cs.box_record_begin = cache.box_records.size();
+				for (const CasterLightRef &lref : uc.lights) {
+					const int rc_idx = lref.reverse_cull ? 1 : 0;
+					if (!group_checked[rc_idx]) {
+						group_checked[rc_idx] = true;
+						uint32_t resolved = UINT32_MAX;
+						if (resolve_group_for_rev_cull(lref.reverse_cull, resolved)) {
+							cs.group_index[rc_idx] = resolved;
+						}
+					}
+					if (cs.group_index[rc_idx] == UINT32_MAX) {
+						continue;
+					}
+					VSMBoxCullRecord rec;
+					rec.meta0[0] = elem_index;
+					rec.meta0[1] = cs.group_index[rc_idx];
+					rec.meta0[2] = lref.map_base;
+					rec.meta0[3] = lref.light_flags;
+					rec.meta1[0] = is_dyn_u;
+					rec.meta1[1] = record_caster_id;
+					rec.meta1[2] = 0u;
+					rec.meta1[3] = 0u;
+					rec.box_min[0] = float(bmin.x);
+					rec.box_min[1] = float(bmin.y);
+					rec.box_min[2] = float(bmin.z);
+					rec.box_min[3] = lref.df_handoff_start;
+					rec.box_max[0] = float(bmax.x);
+					rec.box_max[1] = float(bmax.y);
+					rec.box_max[2] = float(bmax.z);
+					rec.box_max[3] = 0.0f;
+					cache.box_records.push_back(rec);
+				}
+				cs.box_record_count = cache.box_records.size() - cs.box_record_begin;
+				cc.surfaces[s_idx] = cs;
+			}
+		}
+
+		// GodotNext: vsm_non_nanite_cache (#318, step 2). Batch MultiMesh and particle sub-records
+		// sharing the same sub_transforms buffer into contiguous prefix-summed batches.
+		if (!raw_sub_records.is_empty()) {
+			LocalVector<uint32_t> order;
+			LocalVector<uint32_t> prefix_begins;
+			LocalVector<uint32_t> prefix_ends;
+			LocalVector<RendererVirtualShadowMapStorage::NonNaniteSubBatch> raw_batches;
+			RendererVirtualShadowMapStorage::build_sub_record_batches(raw_sub_buf_keys, raw_sub_counts, order, prefix_begins, prefix_ends, raw_batches);
+
+			cache.sub_records.resize(order.size());
+			cache.sub_record_buffers.resize(order.size());
+			cache.sub_record_buffer_bytes.resize(order.size());
+			for (uint32_t dst = 0u; dst < order.size(); dst++) {
+				const uint32_t src = order[dst];
+				VSMSubCullRecord rec = raw_sub_records[src];
+				rec.meta3[0] = prefix_begins[dst];
+				rec.meta3[1] = prefix_ends[dst];
+				rec.meta3[2] = 0u;
+				rec.meta3[3] = 0u;
+				cache.sub_records[dst] = rec;
+				cache.sub_record_buffers[dst] = raw_sub_buffers[src];
+				cache.sub_record_buffer_bytes[dst] = raw_sub_buffer_bytes[src];
+				const RawSubRecordOwner &owner = raw_sub_owners[src];
+				cache.casters[owner.caster_slot].surfaces[owner.surface_idx].sub_record_indices[owner.light_idx] = dst;
+			}
+			cache.sub_batches.resize(raw_batches.size());
+			for (uint32_t b = 0u; b < raw_batches.size(); b++) {
+				VSMSubBatch &batch = cache.sub_batches[b];
+				batch.sub_buf = RID::from_uint64(raw_batches[b].buffer_key);
+				batch.first_record = raw_batches[b].first_record;
+				batch.record_count = raw_batches[b].record_count;
+				batch.total_instances = raw_batches[b].total_instances;
+				uint32_t max_bytes = 0u;
+				for (uint32_t r = 0u; r < batch.record_count; r++) {
+					max_bytes = MAX(max_bytes, cache.sub_record_buffer_bytes[batch.first_record + r]);
+				}
+				batch.max_buf_bytes = max_bytes;
+			}
+		}
+
+		_ensure_vsm_cull_buffers(cache.box_records.size(), cache.sub_records.size(), cache.groups.size(), cache.instance_data.size(), cache.spline_deform_entries.size(), pair_capacity, capture);
+
+		if (!cache.instance_data.is_empty()) {
+			vsm_instance_data_buffer.prepare_for_upload();
+			vsm_instance_data_buffer.upload(0u, cache.instance_data.ptr(), cache.instance_data.size() * uint32_t(sizeof(SceneState::InstanceData)));
+		}
+		if (!cache.spline_deform_entries.is_empty()) {
+			rd->buffer_update(vsm_spline_deform_buffer, 0, cache.spline_deform_entries.size() * uint32_t(sizeof(SplineDeformEntry)), cache.spline_deform_entries.ptr());
+		}
+		if (!cache.box_records.is_empty()) {
+			rd->buffer_update(vsm_box_records_buffer, 0, cache.box_records.size() * uint32_t(sizeof(VSMBoxCullRecord)), cache.box_records.ptr());
+		}
+		if (!cache.sub_records.is_empty()) {
+			rd->buffer_update(vsm_sub_records_buffer, 0, cache.sub_records.size() * uint32_t(sizeof(VSMSubCullRecord)), cache.sub_records.ptr());
+		}
+		if (!cache.group_draw_meta.is_empty()) {
+			rd->buffer_update(vsm_group_draw_meta_buffer, 0, cache.group_draw_meta.size() * uint32_t(sizeof(uint32_t)), cache.group_draw_meta.ptr());
+		}
+		cache.valid = !capture;
+	} else {
+		// Cached topology matches: either a zero-upload cache hit or partial in-place range updates.
+		LocalVector<uint32_t> dirty_instance_indices;
+		LocalVector<uint32_t> dirty_spline_indices;
+		LocalVector<uint32_t> dirty_box_indices;
+		LocalVector<uint32_t> dirty_sub_indices;
+
+		if (partial_updates.is_empty()) {
+			cache.cache_hits++;
+		} else {
+			cache.cache_partial_updates++;
+			for (const PendingPartialUpdate &upd : partial_updates) {
+				const UniqueCaster &uc = unique_casters[upd.incoming_idx];
+				const RendererVirtualShadowMapStorage::NonNaniteCasterStamp &cstamp = incoming_stamps[upd.incoming_idx];
+				const LocalVector<AABB> &surf_aabbs = incoming_local_aabbs[upd.incoming_idx];
+				VSMNonNaniteCache::CachedCaster &cc = cache.casters[upd.cache_slot];
+				GeometryInstanceForwardClustered *inst = uc.inst;
+				cc.stamp = cstamp;
+				const uint32_t is_dyn_u = uc.vsm_dynamic_reasons != 0u ? 1u : 0u;
+
+				for (uint32_t si = 0u; si < cc.surfaces.size(); si++) {
+					VSMNonNaniteCache::CachedSurface &cs = cc.surfaces[si];
+					if (inst->spline_deform_active && cs.spline_entry_index != UINT32_MAX) {
+						SplineDeformEntry &se = cache.spline_deform_entries[cs.spline_entry_index];
+						se.current = inst->spline_deform;
+						se.previous = inst->prev_spline_deform;
+						dirty_spline_indices.push_back(cs.spline_entry_index);
+					}
+					SceneState::InstanceData &idata = cache.instance_data[cs.element_index];
+					fill_vsm_instance_data(inst, cs.surf, cstamp.flags, cs.spline_entry_index, idata);
+					dirty_instance_indices.push_back(cs.element_index);
+
+					if (cs.uses_multimesh) {
+						if (si < surf_aabbs.size()) {
+							cs.local_aabb = surf_aabbs[si];
+						}
+						const Vector3 lmin = cs.local_aabb.position;
+						const Vector3 lmax = cs.local_aabb.position + cs.local_aabb.size;
+						const float corner_reach = RendererVirtualShadowMapStorage::view_facing_reach(cs.local_aabb);
+						for (uint32_t li = 0u; li < cs.sub_record_indices.size() && li < uc.lights.size(); li++) {
+							const uint32_t sr_idx = cs.sub_record_indices[li];
+							if (sr_idx == UINT32_MAX) {
+								continue;
+							}
+							const CasterLightRef &lref = uc.lights[li];
+							VSMSubCullRecord &rec = cache.sub_records[sr_idx];
+							rec.meta0[2] = lref.map_base;
+							rec.meta0[3] = lref.light_flags;
+							rec.meta1[0] = is_dyn_u;
+							rec.local_min[0] = float(lmin.x);
+							rec.local_min[1] = float(lmin.y);
+							rec.local_min[2] = float(lmin.z);
+							rec.local_min[3] = MAX(uc.extra_margin, 0.0f);
+							rec.local_max[0] = float(lmax.x);
+							rec.local_max[1] = float(lmax.y);
+							rec.local_max[2] = float(lmax.z);
+							rec.local_max[3] = corner_reach;
+							memcpy(rec.model_row0, &idata.transform[0], 4 * sizeof(float));
+							memcpy(rec.model_row1, &idata.transform[4], 4 * sizeof(float));
+							memcpy(rec.model_row2, &idata.transform[8], 4 * sizeof(float));
+							rec.df_params[0] = lref.df_handoff_start;
+							dirty_sub_indices.push_back(sr_idx);
+						}
+					} else if (cs.box_record_count > 0u) {
+						const AABB world_box = compute_box_world_aabb(inst, cs.surf, cs.view_facing, uc.extra_margin);
+						const Vector3 bmin = world_box.position;
+						const Vector3 bmax = world_box.position + world_box.size;
+						uint32_t written = 0u;
+						for (const CasterLightRef &lref : uc.lights) {
+							const int rc_idx = lref.reverse_cull ? 1 : 0;
+							if (cs.group_index[rc_idx] == UINT32_MAX || written >= cs.box_record_count) {
+								continue;
+							}
+							const uint32_t br_idx = cs.box_record_begin + written++;
+							VSMBoxCullRecord &rec = cache.box_records[br_idx];
+							rec.meta0[2] = lref.map_base;
+							rec.meta0[3] = lref.light_flags;
+							rec.meta1[0] = is_dyn_u;
+							rec.box_min[0] = float(bmin.x);
+							rec.box_min[1] = float(bmin.y);
+							rec.box_min[2] = float(bmin.z);
+							rec.box_min[3] = lref.df_handoff_start;
+							rec.box_max[0] = float(bmax.x);
+							rec.box_max[1] = float(bmax.y);
+							rec.box_max[2] = float(bmax.z);
+							dirty_box_indices.push_back(br_idx);
+						}
+					}
+				}
+			}
+		}
+
+		data_buffers_reallocated = _ensure_vsm_cull_buffers(cache.box_records.size(), cache.sub_records.size(), cache.groups.size(), cache.instance_data.size(), cache.spline_deform_entries.size(), pair_capacity, capture) || data_buffers_reallocated;
+
+		if (data_buffers_reallocated) {
+			if (!cache.instance_data.is_empty()) {
+				vsm_instance_data_buffer.prepare_for_upload();
+				vsm_instance_data_buffer.upload(0u, cache.instance_data.ptr(), cache.instance_data.size() * uint32_t(sizeof(SceneState::InstanceData)));
+			}
+			if (!cache.spline_deform_entries.is_empty()) {
+				rd->buffer_update(vsm_spline_deform_buffer, 0, cache.spline_deform_entries.size() * uint32_t(sizeof(SplineDeformEntry)), cache.spline_deform_entries.ptr());
+			}
+			if (!cache.box_records.is_empty()) {
+				rd->buffer_update(vsm_box_records_buffer, 0, cache.box_records.size() * uint32_t(sizeof(VSMBoxCullRecord)), cache.box_records.ptr());
+			}
+			if (!cache.sub_records.is_empty()) {
+				rd->buffer_update(vsm_sub_records_buffer, 0, cache.sub_records.size() * uint32_t(sizeof(VSMSubCullRecord)), cache.sub_records.ptr());
+			}
+			if (!cache.group_draw_meta.is_empty()) {
+				rd->buffer_update(vsm_group_draw_meta_buffer, 0, cache.group_draw_meta.size() * uint32_t(sizeof(uint32_t)), cache.group_draw_meta.ptr());
+			}
+		} else {
+			LocalVector<RendererVirtualShadowMapStorage::NonNaniteDirtyRange> ranges;
+			auto upload_dirty_ranges = [&](RID p_buffer, const uint8_t *p_base_ptr, uint32_t p_elem_bytes, const LocalVector<uint32_t> &p_dirty_indices) {
+				if (p_dirty_indices.is_empty()) {
+					return;
+				}
+				RendererVirtualShadowMapStorage::coalesce_dirty_ranges(p_dirty_indices, ranges, 4u);
+				for (const RendererVirtualShadowMapStorage::NonNaniteDirtyRange &r : ranges) {
+					rd->buffer_update(p_buffer, r.begin * p_elem_bytes, r.count * p_elem_bytes, p_base_ptr + size_t(r.begin) * p_elem_bytes);
+				}
+			};
+			// MultiUmaBuffer advances to a fresh frame-in-flight slice on upload, so any dirty instance
+			// writes the cached array directly into the new UMA slice (zero upload on cache-hit frames).
+			if (!cache.instance_data.is_empty() && !dirty_instance_indices.is_empty()) {
+				vsm_instance_data_buffer.prepare_for_upload();
+				vsm_instance_data_buffer.upload(0u, cache.instance_data.ptr(), cache.instance_data.size() * uint32_t(sizeof(SceneState::InstanceData)));
+			}
+			if (!cache.spline_deform_entries.is_empty()) {
+				upload_dirty_ranges(vsm_spline_deform_buffer, reinterpret_cast<const uint8_t *>(cache.spline_deform_entries.ptr()), uint32_t(sizeof(SplineDeformEntry)), dirty_spline_indices);
+			}
+			if (!cache.box_records.is_empty()) {
+				upload_dirty_ranges(vsm_box_records_buffer, reinterpret_cast<const uint8_t *>(cache.box_records.ptr()), uint32_t(sizeof(VSMBoxCullRecord)), dirty_box_indices);
+			}
+			if (!cache.sub_records.is_empty()) {
+				upload_dirty_ranges(vsm_sub_records_buffer, reinterpret_cast<const uint8_t *>(cache.sub_records.ptr()), uint32_t(sizeof(VSMSubCullRecord)), dirty_sub_indices);
+			}
+		}
+	}
+
+	if (cache.any_uses_time) {
 		RenderingServerDefault::redraw_request();
 	}
+	const uint32_t element_count = cache.instance_data.size();
+	const uint32_t point_size_skipped = cache.point_size_skipped;
+	const LocalVector<VSMGroupKey> &groups = cache.groups;
+	const LocalVector<uint32_t> &group_draw_meta = cache.group_draw_meta;
+	const LocalVector<VSMBoxCullRecord> &box_records = cache.box_records;
+	const LocalVector<VSMSubCullRecord> &sub_records = cache.sub_records;
+	const LocalVector<VSMSubBatch> &sub_batches = cache.sub_batches;
 
-	_ensure_vsm_cull_buffers(box_records.size(), sub_records.size(), groups.size(), pair_capacity, capture);
-
-	if (!box_records.is_empty()) {
-		rd->buffer_update(vsm_box_records_buffer, 0, box_records.size() * uint32_t(sizeof(VSMBoxCullRecord)), box_records.ptr());
-	}
-	if (!sub_records.is_empty()) {
-		rd->buffer_update(vsm_sub_records_buffer, 0, sub_records.size() * uint32_t(sizeof(VSMSubCullRecord)), sub_records.ptr());
-	}
-	if (!group_draw_meta.is_empty()) {
-		rd->buffer_update(vsm_group_draw_meta_buffer, 0, group_draw_meta.size() * uint32_t(sizeof(uint32_t)), group_draw_meta.ptr());
-	}
 	if (capture) {
 		rd->buffer_clear(vsm_pair_texels_buffer, 0, (pair_capacity + 1u) * uint32_t(sizeof(uint32_t)));
 	}
@@ -5110,7 +5585,7 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 		push.group_count = groups.size();
 		push.pair_capacity = pair_capacity;
 		push.box_record_count = box_records.size();
-		push.sub_record_index = 0;
+		push.sub_batch_first = 0u;
 		push.min_caster_texels = min_caster_texels;
 		push.flags = capture ? VSM_CULL_FLAG_CAPTURE : 0u;
 		const Vector3 cam_origin = p_render_data->scene_data->cam_transform.origin;
@@ -5118,6 +5593,8 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 		push.camera_pos[1] = float(cam_origin.y);
 		push.camera_pos[2] = float(cam_origin.z);
 		push.grid_width = uint32_t(RendererVirtualShadowMapStorage::pool_page_grid(pool_pages).x);
+		push.sub_batch_count = 0u;
+		push.sub_batch_total_instances = 0u;
 
 		auto bind_cull = [&](RD::ComputeListID p_list, VSMCullMode p_mode) -> RID {
 			const RID shader_rid = vsm_cull_shader.version_get_shader(vsm_cull_version, p_mode);
@@ -5137,16 +5614,23 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 			rd->compute_list_set_push_constant(clist, &push, sizeof(VSMCullPushConstant));
 			rd->compute_list_dispatch_threads(clist, box_records.size(), 1, 1);
 		}
-		if (!sub_records.is_empty()) {
+		if (!sub_batches.is_empty()) {
 			const RID shader_rid = bind_cull(clist, VSM_CULL_MODE_COUNT_INSTANCES);
-			for (uint32_t sr = 0; sr < sub_records.size(); sr++) {
-				push.sub_record_index = sr;
-				RD::Uniform u_sub(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, sub_record_buffers[sr]);
+			for (const VSMSubBatch &batch : sub_batches) {
+				if (batch.total_instances == 0u) {
+					continue;
+				}
+				push.sub_batch_first = batch.first_record;
+				push.sub_batch_count = batch.record_count;
+				push.sub_batch_total_instances = batch.total_instances;
+				RD::Uniform u_sub(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, batch.sub_buf);
 				rd->compute_list_bind_uniform_set(clist, UniformSetCacheRD::get_singleton()->get_cache(shader_rid, 1, u_sub), 1);
 				rd->compute_list_set_push_constant(clist, &push, sizeof(VSMCullPushConstant));
-				rd->compute_list_dispatch_threads(clist, sub_records[sr].meta1[2], 1, 1);
+				rd->compute_list_dispatch_threads(clist, batch.total_instances, 1, 1);
 			}
-			push.sub_record_index = 0;
+			push.sub_batch_first = 0u;
+			push.sub_batch_count = 0u;
+			push.sub_batch_total_instances = 0u;
 		}
 		rd->compute_list_add_barrier(clist);
 
@@ -5160,16 +5644,23 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 			rd->compute_list_set_push_constant(clist, &push, sizeof(VSMCullPushConstant));
 			rd->compute_list_dispatch_threads(clist, box_records.size(), 1, 1);
 		}
-		if (!sub_records.is_empty()) {
+		if (!sub_batches.is_empty()) {
 			const RID shader_rid = bind_cull(clist, VSM_CULL_MODE_WRITE_INSTANCES);
-			for (uint32_t sr = 0; sr < sub_records.size(); sr++) {
-				push.sub_record_index = sr;
-				RD::Uniform u_sub(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, sub_record_buffers[sr]);
+			for (const VSMSubBatch &batch : sub_batches) {
+				if (batch.total_instances == 0u) {
+					continue;
+				}
+				push.sub_batch_first = batch.first_record;
+				push.sub_batch_count = batch.record_count;
+				push.sub_batch_total_instances = batch.total_instances;
+				RD::Uniform u_sub(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, batch.sub_buf);
 				rd->compute_list_bind_uniform_set(clist, UniformSetCacheRD::get_singleton()->get_cache(shader_rid, 1, u_sub), 1);
 				rd->compute_list_set_push_constant(clist, &push, sizeof(VSMCullPushConstant));
-				rd->compute_list_dispatch_threads(clist, sub_records[sr].meta1[2], 1, 1);
+				rd->compute_list_dispatch_threads(clist, batch.total_instances, 1, 1);
 			}
-			push.sub_record_index = 0;
+			push.sub_batch_first = 0u;
+			push.sub_batch_count = 0u;
+			push.sub_batch_total_instances = 0u;
 		}
 		rd->compute_list_add_barrier(clist);
 
@@ -5268,6 +5759,11 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 	stats["group_count"] = int64_t(groups.size());
 	stats["box_record_count"] = int64_t(box_records.size());
 	stats["sub_record_count"] = int64_t(sub_records.size());
+	// GodotNext: vsm_non_nanite_cache (#318).
+	stats["sub_batch_count"] = int64_t(sub_batches.size());
+	stats["cache_rebuilds"] = int64_t(cache.cache_rebuilds);
+	stats["cache_partial_updates"] = int64_t(cache.cache_partial_updates);
+	stats["cache_hits"] = int64_t(cache.cache_hits);
 	stats["pair_capacity"] = int64_t(pair_capacity);
 	stats["min_caster_texels"] = double(min_caster_texels);
 	stats["used_indirect_count"] = use_indirect_count;
@@ -5306,18 +5802,13 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 		vsm_raster_check.group_draw_meta = group_draw_meta;
 		vsm_raster_check.casters = caster_telemetry;
 
-		HashMap<RID, uint32_t> snap_by_buf;
 		vsm_raster_check.sub_record_snap_index.resize(sub_records.size());
-		for (uint32_t sr = 0; sr < sub_records.size(); sr++) {
-			uint32_t *existing = snap_by_buf.getptr(sub_record_buffers[sr]);
-			if (existing != nullptr) {
-				vsm_raster_check.sub_record_snap_index[sr] = *existing;
-			} else {
-				const uint32_t snap_idx = vsm_raster_check.sub_transform_snaps.size();
-				snap_by_buf[sub_record_buffers[sr]] = snap_idx;
-				vsm_raster_check.sub_record_snap_index[sr] = snap_idx;
-				const uint32_t buf_bytes = sub_record_buffer_bytes[sr];
-				vsm_raster_check.sub_transform_snaps.push_back(vsm->snapshot_buffer(sub_record_buffers[sr], 0, buf_bytes, "Raster Sub Transforms"));
+		for (uint32_t b = 0u; b < sub_batches.size(); b++) {
+			const VSMSubBatch &batch = sub_batches[b];
+			const uint32_t snap_idx = vsm_raster_check.sub_transform_snaps.size();
+			vsm_raster_check.sub_transform_snaps.push_back(vsm->snapshot_buffer(batch.sub_buf, 0, batch.max_buf_bytes, "Raster Sub Transforms"));
+			for (uint32_t r = 0u; r < batch.record_count; r++) {
+				vsm_raster_check.sub_record_snap_index[batch.first_record + r] = snap_idx;
 			}
 		}
 
@@ -10643,14 +11134,18 @@ RID RenderForwardClustered::_setup_vsm_render_pass_uniform_set(const RendererRD:
 		uniforms.push_back(u);
 	}
 	{
+		// GodotNext: vsm_non_nanite_cache (#318). Bind VSM's dedicated persistent dynamic instance buffer so
+		// shadow-atlas and other RENDER_LIST_SECONDARY passes never overwrite cached VSM instance data.
 		RD::Uniform u;
 		u.binding = 2;
 		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER_DYNAMIC;
-		if (scene_state.instance_buffer[RENDER_LIST_SECONDARY].get_size(0u) == 0u) {
-			scene_state.instance_buffer[RENDER_LIST_SECONDARY].set_storage_size(0u, INSTANCE_DATA_BUFFER_MIN_SIZE * sizeof(SceneState::InstanceData));
-			scene_state.instance_buffer[RENDER_LIST_SECONDARY].prepare_for_upload();
+		if (vsm_instance_data_buffer.get_curr_idx() == UINT32_MAX) {
+			if (vsm_instance_data_buffer.get_size(0u) == 0u) {
+				vsm_instance_data_buffer.set_storage_size(0u, INSTANCE_DATA_BUFFER_MIN_SIZE * sizeof(SceneState::InstanceData));
+			}
+			vsm_instance_data_buffer.prepare_for_upload();
 		}
-		u.append_id(scene_state.instance_buffer[RENDER_LIST_SECONDARY]._get(0u));
+		u.append_id(vsm_instance_data_buffer._get(0u));
 		uniforms.push_back(u);
 	}
 	{
@@ -10825,8 +11320,9 @@ RID RenderForwardClustered::_setup_vsm_render_pass_uniform_set(const RendererRD:
 		avboit_occlusion.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 		avboit_occlusion.append_id(texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK));
 		uniforms.push_back(avboit_occlusion);
-		// GodotNext: spline_meshes (#161). Non-Nanite VSM depth raster deforms spline instances in-place.
-		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 68, scene_state.get_spline_deform_buffer(RENDER_LIST_SECONDARY)));
+		// GodotNext: spline_meshes (#161) / vsm_non_nanite_cache (#318). Non-Nanite VSM depth raster
+		// deforms spline instances from its dedicated persistent spline buffer.
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 68, vsm_spline_deform_buffer));
 	}
 
 	if (scene_shader.default_shader_vsm_rd.is_null()) {
@@ -11356,6 +11852,8 @@ void RenderForwardClustered::_geometry_instance_update(RenderGeometryInstance *p
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	RendererRD::ParticlesStorage *particles_storage = RendererRD::ParticlesStorage::get_singleton();
 	GeometryInstanceForwardClustered *ginstance = static_cast<GeometryInstanceForwardClustered *>(p_geometry_instance);
+	// GodotNext: vsm_non_nanite_cache (#318). Bump per-instance surface epoch whenever surfaces/materials rebuild.
+	ginstance->vsm_surface_epoch++;
 
 	if (ginstance->data->dirty_dependencies) {
 		ginstance->data->dependency_tracker.update_begin();
@@ -11999,6 +12497,8 @@ RenderGeometryInstance *RenderForwardClustered::geometry_instance_create(RID p_b
 
 	GeometryInstanceForwardClustered *ginstance = geometry_instance_alloc.alloc();
 	ginstance->data = memnew(GeometryInstanceForwardClustered::Data);
+	// GodotNext: vsm_non_nanite_cache (#318). Unique monotonic caster identity.
+	ginstance->vsm_uid = vsm_next_caster_uid++;
 
 	ginstance->data->base = p_base;
 	ginstance->data->base_type = type;
@@ -12049,6 +12549,7 @@ void RenderForwardClustered::GeometryInstanceForwardClustered::set_spline_deform
 		spline_changed_this_frame = false;
 	}
 	RenderGeometryInstanceBase::set_spline_deform(p_active, p_pose, p_generation);
+	vsm_spline_generation = p_generation;
 	if (was_active != p_active) {
 		_mark_dirty();
 	}
@@ -12086,6 +12587,10 @@ bool RenderForwardClustered::_nextgeo_view_runs_hybrid_raster() {
 void RenderForwardClustered::geometry_instance_free(RenderGeometryInstance *p_geometry_instance) {
 	GeometryInstanceForwardClustered *ginstance = static_cast<GeometryInstanceForwardClustered *>(p_geometry_instance);
 	ERR_FAIL_NULL(ginstance);
+	// GodotNext: vsm_non_nanite_cache (#318). Never retain a pointer to a freed caster.
+	if (vsm_non_nanite_cache.caster_slot_by_uid.has(ginstance->vsm_uid)) {
+		vsm_non_nanite_cache.invalidate();
+	}
 	if (ginstance->lightmap_sh != nullptr) {
 		geometry_instance_lightmap_sh.free(ginstance->lightmap_sh);
 	}

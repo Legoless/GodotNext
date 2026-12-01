@@ -80,6 +80,7 @@ struct VSMSubCullRecord {
 	uvec4 meta0; // x: element_index, y: group_index, z: map_base, w: light_flags.
 	uvec4 meta1; // x: is_dynamic (0/1), y: caster_id, z: sub_count, w: current_offset.
 	uvec4 meta2; // x: stride_vec4, y: format_2d (0/1), z: trail_steps, w: VSM_SUB_FLAG_*.
+	uvec4 meta3; // GodotNext: vsm_non_nanite_cache (#318). x: batch_sub_begin, y: batch_sub_end, z: 0, w: 0.
 	vec4 local_min; // xyz: local mesh AABB min (Mesh.custom_aabb when set), w: extra_cull_margin.
 	vec4 local_max; // xyz: local mesh AABB max, w: the largest distance of a local AABB corner from the origin.
 	vec4 model_row0;
@@ -94,13 +95,17 @@ layout(push_constant, std430) uniform Params {
 	uint group_count;
 	uint pair_capacity;
 	uint box_record_count;
-	uint sub_record_index;
+	uint sub_batch_first;
 	float min_caster_texels;
 	uint flags; // VSM_CULL_FLAG_*.
 	float camera_pos_x; // GodotNext: df_shadows (#214). Camera world position for directional DF handoff cull.
 	float camera_pos_y;
 	float camera_pos_z;
 	uint grid_width; // GodotNext: vsm_footprint_culling (#317). Physical pool page grid width.
+	uint sub_batch_count; // GodotNext: vsm_non_nanite_cache (#318). Sub-records sharing this sub_transforms buffer.
+	uint sub_batch_total_instances; // Total sub-instances across [sub_batch_first, sub_batch_first + sub_batch_count).
+	uint pad0;
+	uint pad1;
 }
 params;
 
@@ -784,6 +789,37 @@ bool vsm_sub_instance_box(VSMSubCullRecord rec, uint sub_index, out vec3 r_min, 
 	r_max += vec3(margin);
 	return true;
 }
+
+// GodotNext: vsm_non_nanite_cache (#318, step 2). Maps a batched thread ID to its (VSMSubCullRecord, sub_index)
+// using binary search over the per-batch prefix sums in meta3.xy.
+bool vsm_resolve_sub_batch(uint p_tid, out VSMSubCullRecord r_rec, out uint r_sub) {
+	if (params.sub_batch_count == 0u || p_tid >= params.sub_batch_total_instances) {
+		return false;
+	}
+	uint lo = 0u;
+	uint hi = params.sub_batch_count - 1u;
+	while (lo < hi) {
+		uint mid = lo + ((hi - lo) >> 1u);
+		if (p_tid < sub_records.data[params.sub_batch_first + mid].meta3.y) {
+			hi = mid;
+		} else {
+			lo = mid + 1u;
+		}
+	}
+	VSMSubCullRecord rec = sub_records.data[params.sub_batch_first + lo];
+	uint begin = rec.meta3.x;
+	uint end = rec.meta3.y;
+	if (p_tid < begin || p_tid >= end) {
+		return false;
+	}
+	uint sub = p_tid - begin;
+	if (sub >= rec.meta1.z) {
+		return false;
+	}
+	r_rec = rec;
+	r_sub = sub;
+	return true;
+}
 #endif
 
 #ifdef MODE_CLEAR
@@ -818,9 +854,9 @@ void main() {
 
 #ifdef MODE_COUNT_INSTANCES
 void main() {
-	VSMSubCullRecord rec = sub_records.data[params.sub_record_index];
-	uint sub = gl_GlobalInvocationID.x;
-	if (sub >= rec.meta1.z) {
+	VSMSubCullRecord rec;
+	uint sub;
+	if (!vsm_resolve_sub_batch(gl_GlobalInvocationID.x, rec, sub)) {
 		return;
 	}
 	vec3 bmin;
@@ -907,9 +943,9 @@ void main() {
 
 #ifdef MODE_WRITE_INSTANCES
 void main() {
-	VSMSubCullRecord rec = sub_records.data[params.sub_record_index];
-	uint sub = gl_GlobalInvocationID.x;
-	if (sub >= rec.meta1.z) {
+	VSMSubCullRecord rec;
+	uint sub;
+	if (!vsm_resolve_sub_batch(gl_GlobalInvocationID.x, rec, sub)) {
 		return;
 	}
 	vec3 bmin;

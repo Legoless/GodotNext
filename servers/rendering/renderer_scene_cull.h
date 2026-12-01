@@ -422,6 +422,9 @@ public:
 		LocalVector<RendererSceneRender::RenderVSMInvalidation> vsm_invalidations_writing;
 		LocalVector<RendererSceneRender::RenderVSMInvalidation> vsm_invalidations_published;
 		bool vsm_invalidations_applied = false; // A page-marking view applied vsm_invalidation_epoch.
+		// GodotNext: vsm_non_nanite_cache (#318). Compact list of indexed shadow-casting geometry instances
+		// in this scenario so directional VSM collection skips non-geometry and non-shadow-casting instances.
+		LocalVector<Instance *> vsm_shadow_casters;
 
 		PagedArray<InstanceBounds> instance_aabbs;
 		PagedArray<InstanceData> instance_data;
@@ -462,6 +465,9 @@ public:
 	void _vsm_sync_instance(Instance *p_instance, Scenario *p_scenario, bool p_removing, bool p_force_static_dirty = false, const Transform3D *p_transform = nullptr, const AABB *p_world_aabb = nullptr) const;
 	void _vsm_emit_cached_bounds(Scenario *p_scenario, const InstanceGeometryData *p_geom) const;
 	void _vsm_sync_changed_multimeshes() const;
+	// GodotNext: vsm_non_nanite_cache (#318). Maintain Scenario::vsm_shadow_casters in O(1).
+	void _scenario_vsm_caster_add(Scenario *p_scenario, Instance *p_instance) const;
+	void _scenario_vsm_caster_remove(Scenario *p_scenario, Instance *p_instance) const;
 	// MultiMesh instances in the static cache: a buffer change does not always reach _vsm_sync_instance (a custom
 	// AABB suppresses the AABB notification), so update() polls them.
 	mutable HashSet<Instance *> vsm_static_multimeshes;
@@ -588,6 +594,7 @@ public:
 		//scenario stuff
 		DynamicBVH::ID indexer_id;
 		int32_t array_index = -1;
+		int32_t vsm_caster_index = -1;
 		int32_t visibility_index = -1;
 		float visibility_range_begin = 0.0f;
 		float visibility_range_end = 0.0f;
