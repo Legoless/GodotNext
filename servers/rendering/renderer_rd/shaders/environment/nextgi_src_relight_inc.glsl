@@ -367,8 +367,6 @@ void main() {
 		}
 		imageStore(mask_image, mask_coord, uvec4(mask, 0u, 0u, 0u));
 	}
-	NEXTGI_SUBGROUP_ATOMIC_ADD(counters.traced, local_traced);
-	NEXTGI_SUBGROUP_ATOMIC_ADD(counters.skipped, local_skipped);
 #ifndef NEXTGI_TRACE_SDF
 	// Half-resolution shadow masks share one bit across 2x2 radiance texels. On coarse cards
 	// (e.g. large single-mesh halls), a 2x2 block can straddle a thin interior partition wall and
@@ -387,11 +385,18 @@ void main() {
 			vec3 delta_own = owner_world - world;
 			float dist_own = length(delta_own);
 			if (dist_own > 0.04) {
-				float vis_off = max(rec.origin_offset, 0.02);
+				// GodotNext: nextgi_overhead (#316 item 8). Reserve budget for separation rays; keep
+				// the inherited owner mask bit when the budget is spent.
+				if (atomicAdd(counters.reserved, 1u) < params.ray_budget) {
+					local_traced += 1u;
+					float vis_off = max(rec.origin_offset, 0.02);
 #ifdef NEXTGI_DETAIL_COUNTERS
-				atomicAdd(counters.sep_rays, 1u);
+					atomicAdd(counters.sep_rays, 1u);
 #endif
-				mask_separated = nextgi_trace_occluded(world + normal * vis_off, 0.01, delta_own / dist_own, dist_own - 0.01);
+					mask_separated = nextgi_trace_occluded(world + normal * vis_off, 0.01, delta_own / dist_own, dist_own - 0.01);
+				} else {
+					local_skipped += 1u;
+				}
 			}
 		}
 		if (mask_separated) {
@@ -409,20 +414,28 @@ void main() {
 				if (reused >= 0) {
 					lit = reused == 1;
 				} else {
-					vec3 to_light;
-					float tmax;
-					uint light_type = uint(light.direction_type.w + 0.5);
-					if (light_type == 0u) {
-						to_light = -light.direction_type.xyz;
-						tmax = params.rt_radius;
-					} else {
-						to_light = light.position_inv_range.xyz - origin;
-						tmax = length(to_light);
-						if (tmax > 0.0) {
-							to_light /= tmax;
+					// GodotNext: nextgi_overhead (#316 item 8). Reserve budget for re-traced shadow rays;
+					// keep the inherited mask bit when the budget is spent.
+					if (atomicAdd(counters.reserved, 1u) < params.ray_budget) {
+						local_traced += 1u;
+						vec3 to_light;
+						float tmax;
+						uint light_type = uint(light.direction_type.w + 0.5);
+						if (light_type == 0u) {
+							to_light = -light.direction_type.xyz;
+							tmax = params.rt_radius;
+						} else {
+							to_light = light.position_inv_range.xyz - origin;
+							tmax = length(to_light);
+							if (tmax > 0.0) {
+								to_light /= tmax;
+							}
 						}
+						lit = !nextgi_shadow_ray(origin, to_light, tmax, light_index);
+					} else {
+						local_skipped += 1u;
+						lit = (mask & (1u << s)) != 0u;
 					}
-					lit = !nextgi_shadow_ray(origin, to_light, tmax, light_index);
 				}
 				if (lit) {
 					local_mask |= 1u << s;
@@ -550,16 +563,26 @@ void main() {
 		vec3 delta_blk = block_world - world;
 		float dist_blk = length(delta_blk);
 		if (dist_blk > 0.04) {
-			float vis_off = max(rec.origin_offset, 0.02);
+			// GodotNext: nextgi_overhead (#316 item 8). Reserve budget for feedback indirect wall rays;
+			// drop unverified feedback indirect when the budget is spent so thin walls never leak.
+			if (atomicAdd(counters.reserved, 1u) < params.ray_budget) {
+				local_traced += 1u;
+				float vis_off = max(rec.origin_offset, 0.02);
 #ifdef NEXTGI_DETAIL_COUNTERS
-			atomicAdd(counters.wall_rays, 1u);
+				atomicAdd(counters.wall_rays, 1u);
 #endif
-			if (nextgi_trace_occluded(world + normal * vis_off, 0.01, delta_blk / dist_blk, dist_blk - 0.01)) {
+				if (nextgi_trace_occluded(world + normal * vis_off, 0.01, delta_blk / dist_blk, dist_blk - 0.01)) {
+					indirect = vec3(0.0);
+				}
+			} else {
+				local_skipped += 1u;
 				indirect = vec3(0.0);
 			}
 		}
 	}
 #endif
+	NEXTGI_SUBGROUP_ATOMIC_ADD(counters.traced, local_traced);
+	NEXTGI_SUBGROUP_ATOMIC_ADD(counters.skipped, local_skipped);
 	vec3 radiance = emission + (albedo / PI) * (direct + indirect);
 	if (any(isnan(radiance)) || any(isinf(radiance))) {
 		radiance = vec3(0.0);

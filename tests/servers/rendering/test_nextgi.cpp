@@ -6081,4 +6081,38 @@ TEST_CASE("[NextGI][Denoise] Specular denoise 3-texture ring rotates history wit
 	ring.reset();
 	CHECK_EQ(ring.current_history(tex_a, tex_b), tex_a);
 }
+
+TEST_CASE("[NextGI][Relight] Separation, re-traced shadow, and indirect wall rays reserve relight ray budget (#316 item 8)") {
+	const String sources[2] = {
+		RendererRD::NextGIRelight::build_hardware_shader_source(false),
+		RendererRD::NextGIRelight::build_detail_shader_source(false),
+	};
+	for (const String &src : sources) {
+		REQUIRE_FALSE(src.is_empty());
+		// Separation ray, re-traced shadow ray, and indirect wall ray must each reserve against
+		// counters.reserved < params.ray_budget before tracing.
+		const int sep_pos = src.find("mask_separated = nextgi_trace_occluded(");
+		REQUIRE_GT(sep_pos, 0);
+		const int sep_guard = src.rfind("atomicAdd(counters.reserved, 1u) < params.ray_budget", sep_pos);
+		CHECK_GT(sep_guard, 0);
+		CHECK_LT(sep_pos - sep_guard, 400);
+
+		const int retrace_pos = src.find("if (mask_separated)");
+		REQUIRE_GT(retrace_pos, sep_pos);
+		const int retrace_ray = src.find("nextgi_shadow_ray(origin, to_light, tmax, light_index);", retrace_pos);
+		REQUIRE_GT(retrace_ray, retrace_pos);
+		const int retrace_guard = src.rfind("atomicAdd(counters.reserved, 1u) < params.ray_budget", retrace_ray);
+		CHECK_GT(retrace_guard, retrace_pos);
+
+		const int wall_pos = src.find("if (nextgi_trace_occluded(world + normal * vis_off, 0.01, delta_blk / dist_blk");
+		REQUIRE_GT(wall_pos, retrace_ray);
+		const int wall_guard = src.rfind("atomicAdd(counters.reserved, 1u) < params.ray_budget", wall_pos);
+		CHECK_GT(wall_guard, retrace_ray);
+		CHECK_LT(wall_pos - wall_guard, 400);
+
+		// Subgroup counter flushes happen after all ray sites so src_shadow_rays tracks every traced ray.
+		const int flush_pos = src.find("NEXTGI_SUBGROUP_ATOMIC_ADD(counters.traced, local_traced);");
+		CHECK_GT(flush_pos, wall_pos);
+	}
+}
 #endif // RD_ENABLED
