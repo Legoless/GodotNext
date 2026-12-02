@@ -6170,4 +6170,24 @@ TEST_CASE("[NextGI][WRC] HWRT WRC lookups test the highest-weight probe first an
 		CHECK(src.contains("nextgi_trace_occluded(p, 0.0, -to_p / dist_to_p, dist_to_p - 0.01)"));
 	}
 }
+
+TEST_CASE("[NextGI][Denoise] Specular tile classification and indirect temporal/spatial variants compile cleanly (#314 Part B)") {
+	const String temporal = RendererRD::NextGIDenoise::build_specular_shader_source(0);
+	const String spatial = RendererRD::NextGIDenoise::build_specular_shader_source(1);
+	const String upsample = RendererRD::NextGIDenoise::build_specular_shader_source(2);
+	const String classify = RendererRD::NextGIDenoise::build_specular_shader_source(3);
+	REQUIRE_FALSE(temporal.is_empty());
+	REQUIRE_FALSE(spatial.is_empty());
+	REQUIRE_FALSE(upsample.is_empty());
+	REQUIRE_FALSE(classify.is_empty());
+
+	CHECK(classify.contains("if (roughness <= push.max_trace_roughness)"));
+	CHECK(classify.contains("atomicAdd(indirect.tile_count, 1u)"));
+	CHECK(classify.contains("atomicMax(indirect.groups_x, min(idx + 1u, 32768u))"));
+	CHECK(classify.contains("imageStore(final_out_image, pixel, raw_val)"));
+	CHECK(temporal.contains("if (push.use_tile_list != 0u)"));
+	CHECK(temporal.contains("active_tiles.data[tile_idx]"));
+	CHECK(spatial.contains("if (push.use_tile_list != 0u)"));
+	CHECK(spatial.contains("active_tiles.data[tile_idx]"));
+}
 #endif // RD_ENABLED

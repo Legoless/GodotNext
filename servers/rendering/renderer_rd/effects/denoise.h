@@ -260,6 +260,19 @@ public:
 		Size2i trace_size;
 		Size2i screen_size;
 	};
+	struct SpecularClassifyParams {
+		RID raw;
+		RID depth;
+		RID normal_roughness;
+		RID temporal_output;
+		RID scratch;
+		RID history;
+		RID final_output;
+		RID history_length;
+		Size2i trace_size;
+		float max_trace_roughness = 0.4f;
+		bool write_final = false;
+	};
 	struct SpecularTemporalParams {
 		RID raw;
 		RID history;
@@ -277,6 +290,7 @@ public:
 		Vector3 prev_camera_pos;
 		bool velocity_enabled = false;
 		uint32_t history_cap_min = 8;
+		bool use_tile_list = false;
 		// #54 debug views: write the variance and rejected-history images.
 		bool debug_views = false;
 		RID debug_variance;
@@ -291,7 +305,9 @@ public:
 		Size2i screen_size;
 		int32_t step = 1;
 		float normal_power = 8.0f;
+		bool use_tile_list = false;
 	};
+	void process_specular_classify(const SpecularClassifyParams &p_params);
 	void process_specular_temporal(const SpecularTemporalParams &p_params);
 	void process_specular_spatial(const SpecularSpatialParams &p_params);
 	void process_specular_upsample(const SpecularUpsampleParams &p_params);
@@ -318,6 +334,7 @@ public:
 
 	// Expanded source of one mode's compute stage. Used by the doctests; no GPU compile.
 	static String build_shader_source(int p_variant = MODE_PROBE_SPATIAL);
+	static String build_specular_shader_source(int p_variant = 0);
 
 private:
 	struct DiffusePushConstant {
@@ -365,7 +382,12 @@ private:
 	RID specular_temporal;
 	RID specular_spatial;
 	RID specular_upsample;
+	RID specular_classify;
 	RID specular_params_buffer;
+	RID specular_tile_list_buffer;
+	RID specular_indirect_buffer;
+	uint32_t specular_tile_capacity = 0;
+	void _ensure_specular_tile_buffers(uint32_t p_tile_count);
 	RID temporal_params_buffer;
 	bool gi_shaders_initialized = false;
 

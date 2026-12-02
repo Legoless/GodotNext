@@ -1815,29 +1815,56 @@ void NextGIGather::_denoise_specular() {
 	const Size2i trace_size = last_trace_size; // GodotNext: nextgi_reflect_divisor (#274)
 	const Size2i screen_size(last_screen_w, last_screen_h);
 	RenderingDevice *rd = RenderingDevice::get_singleton();
+	const RD::TextureFormat out_format = rd->texture_get_format(last_reflection_output);
+	const bool skip_upsample = int32_t(out_format.width) == trace_size.width && int32_t(out_format.height) == trace_size.height;
 
 	if (!rr_specular_filter_enabled || current_frame_rr_bypass) {
-		// DLSS-RR bypass hook (#206): raw specular goes straight to the upsample and the active
+		// DLSS-RR bypass hook (#206): raw specular goes straight to the output and the active
 		// history slot is cleared so re-enabling starts fresh (#314).
 		const RID active_history = specular_ring.current_history(specular_history, specular_denoised);
 		if (active_history.is_valid()) {
 			rd->texture_clear(active_history, Color(0, 0, 0, 0), 0, 1, 0, 1);
 			rd->texture_clear(specular_history_length, Color(0, 0, 0, 0), 0, 1, 0, 1);
 		}
-		NextGIDenoise::SpecularUpsampleParams upsample;
-		upsample.raw = specular_raw;
-		upsample.depth = last_depth;
-		upsample.normal_roughness = last_normal_roughness;
-		upsample.output = last_reflection_output;
-		upsample.trace_size = trace_size;
-		upsample.screen_size = screen_size;
-		denoise->process_specular_upsample(upsample);
+		if (skip_upsample) {
+			rd->texture_copy(specular_raw, last_reflection_output, Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(trace_size.width, trace_size.height, 1), 0, 0, 0, 0);
+		} else {
+			NextGIDenoise::SpecularUpsampleParams upsample;
+			upsample.raw = specular_raw;
+			upsample.depth = last_depth;
+			upsample.normal_roughness = last_normal_roughness;
+			upsample.output = last_reflection_output;
+			upsample.trace_size = trace_size;
+			upsample.screen_size = screen_size;
+			denoise->process_specular_upsample(upsample);
+		}
 		specular_final = specular_raw;
 		return;
 	}
 
 	// GodotNext: specular_history_rotation (#314). Rotate history/temporal/scratch instead of copying.
 	const NextGISpecularDenoiseRing::PassTargets targets = specular_ring.plan(specular_history, specular_denoised, specular_scratch);
+	const NextGI::DebugViewId active_view = NextGI::get_singleton() != nullptr ? NextGI::get_singleton()->get_active_debug_view() : NextGI::DEBUG_VIEW_MAX;
+	const bool specular_debug_views = active_view == NextGI::DEBUG_VIEW_SPECULAR_VARIANCE || active_view == NextGI::DEBUG_VIEW_SPECULAR_REJECTED;
+	// GodotNext: specular_tile_classify (#314 Part B). Classify 8x8 tiles and dispatch temporal + a-trous
+	// indirectly over traced/mixed tiles only (bypassed when specular variance/rejected debug views inspect
+	// all pixels including rough dynamic boxes).
+	const bool use_tile_list = !specular_debug_views;
+	if (use_tile_list) {
+		NextGIDenoise::SpecularClassifyParams classify;
+		classify.raw = specular_raw;
+		classify.depth = last_depth;
+		classify.normal_roughness = last_normal_roughness;
+		classify.temporal_output = targets.temporal_output;
+		classify.scratch = specular_scratch;
+		classify.history = targets.temporal_history;
+		classify.final_output = last_reflection_output;
+		classify.history_length = specular_history_length;
+		classify.trace_size = trace_size;
+		classify.max_trace_roughness = last_max_trace_roughness;
+		classify.write_final = skip_upsample;
+		denoise->process_specular_classify(classify);
+	}
 
 	NextGIDenoise::SpecularTemporalParams temporal;
 	temporal.raw = specular_raw;
@@ -1855,8 +1882,8 @@ void NextGIGather::_denoise_specular() {
 	temporal.camera_pos = last_camera_pos;
 	temporal.prev_camera_pos = last_prev_camera_pos;
 	temporal.velocity_enabled = last_velocity.is_valid();
-	const NextGI::DebugViewId active_view = NextGI::get_singleton() != nullptr ? NextGI::get_singleton()->get_active_debug_view() : NextGI::DEBUG_VIEW_MAX;
-	temporal.debug_views = active_view == NextGI::DEBUG_VIEW_SPECULAR_VARIANCE || active_view == NextGI::DEBUG_VIEW_SPECULAR_REJECTED;
+	temporal.use_tile_list = use_tile_list;
+	temporal.debug_views = specular_debug_views;
 	temporal.debug_variance = specular_debug_variance;
 	temporal.debug_rejected = specular_debug_rejected;
 	denoise->process_specular_temporal(temporal);
@@ -1867,22 +1894,29 @@ void NextGIGather::_denoise_specular() {
 		spatial.source = targets.spatial_source[i];
 		spatial.depth = last_depth;
 		spatial.normal_roughness = last_normal_roughness;
-		spatial.output = targets.spatial_output[i];
+		// When trace_size matches RB_TEX_REFLECTION, write the final a-trous pass straight to
+		// last_reflection_output and skip the redundant 3x3 upsample (#314 Part B).
+		spatial.output = (i == 2 && skip_upsample) ? last_reflection_output : targets.spatial_output[i];
 		spatial.trace_size = trace_size;
 		spatial.screen_size = screen_size;
 		spatial.step = steps[i];
+		spatial.use_tile_list = use_tile_list;
 		denoise->process_specular_spatial(spatial);
 	}
 
-	NextGIDenoise::SpecularUpsampleParams upsample;
-	upsample.raw = targets.upsample_source;
-	upsample.depth = last_depth;
-	upsample.normal_roughness = last_normal_roughness;
-	upsample.output = last_reflection_output;
-	upsample.trace_size = trace_size;
-	upsample.screen_size = screen_size;
-	denoise->process_specular_upsample(upsample);
-	specular_final = targets.upsample_source;
+	if (!skip_upsample) {
+		NextGIDenoise::SpecularUpsampleParams upsample;
+		upsample.raw = targets.upsample_source;
+		upsample.depth = last_depth;
+		upsample.normal_roughness = last_normal_roughness;
+		upsample.output = last_reflection_output;
+		upsample.trace_size = trace_size;
+		upsample.screen_size = screen_size;
+		denoise->process_specular_upsample(upsample);
+		specular_final = targets.upsample_source;
+	} else {
+		specular_final = last_reflection_output;
+	}
 	specular_ring.advance();
 }
 

@@ -34,6 +34,18 @@ layout(set = 0, binding = 8, std430) readonly buffer NextGISpecularParams {
 	vec4 prev_camera_pos;
 }
 params;
+// GodotNext: specular_tile_classify (#314 Part B). Active traced/mixed 8x8 tile list and indirect args.
+layout(set = 0, binding = 11, std430) restrict readonly buffer SpecularTileList {
+	uint data[];
+}
+active_tiles;
+layout(set = 0, binding = 12, std430) restrict readonly buffer SpecularIndirect {
+	uint groups_x;
+	uint groups_y;
+	uint groups_z;
+	uint tile_count;
+}
+indirect;
 
 layout(push_constant, std430) uniform Push {
 	ivec2 trace_size;
@@ -43,12 +55,22 @@ layout(push_constant, std430) uniform Push {
 	uint velocity_enabled;
 	uint history_cap_min;
 	uint debug_views;
-	uint pad;
+	uint use_tile_list;
 }
 push;
 
 void main() {
-	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 pixel;
+	if (push.use_tile_list != 0u) {
+		uint tile_idx = gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x;
+		if (tile_idx >= indirect.tile_count) {
+			return;
+		}
+		uint packed = active_tiles.data[tile_idx];
+		pixel = ivec2(packed & 0xFFFFu, packed >> 16u) * 8 + ivec2(gl_LocalInvocationID.xy);
+	} else {
+		pixel = ivec2(gl_GlobalInvocationID.xy);
+	}
 	if (pixel.x >= push.trace_size.x || pixel.y >= push.trace_size.y) {
 		return;
 	}
@@ -134,12 +156,26 @@ layout(set = 0, binding = 0) uniform sampler2D source_texture;
 layout(set = 0, binding = 1) uniform sampler2D depth_tex;
 layout(set = 0, binding = 2) uniform sampler2D normal_roughness_tex;
 layout(rgba16f, set = 0, binding = 3) uniform image2D output_image;
+// GodotNext: specular_tile_classify (#314 Part B). Active traced/mixed 8x8 tile list and indirect args.
+layout(set = 0, binding = 4, std430) restrict readonly buffer SpecularTileList {
+	uint data[];
+}
+active_tiles;
+layout(set = 0, binding = 5, std430) restrict readonly buffer SpecularIndirect {
+	uint groups_x;
+	uint groups_y;
+	uint groups_z;
+	uint tile_count;
+}
+indirect;
 
 layout(push_constant, std430) uniform Push {
 	ivec2 trace_size;
 	ivec2 screen_size;
 	int step;
 	float normal_power;
+	uint use_tile_list;
+	uint pad;
 }
 push;
 
@@ -148,7 +184,17 @@ float nextgi_luma(vec3 p_color) {
 }
 
 void main() {
-	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 pixel;
+	if (push.use_tile_list != 0u) {
+		uint tile_idx = gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x;
+		if (tile_idx >= indirect.tile_count) {
+			return;
+		}
+		uint packed = active_tiles.data[tile_idx];
+		pixel = ivec2(packed & 0xFFFFu, packed >> 16u) * 8 + ivec2(gl_LocalInvocationID.xy);
+	} else {
+		pixel = ivec2(gl_GlobalInvocationID.xy);
+	}
 	if (pixel.x >= push.trace_size.x || pixel.y >= push.trace_size.y) {
 		return;
 	}
@@ -179,6 +225,90 @@ void main() {
 		}
 	}
 	imageStore(output_image, pixel, vec4(accum / weight_sum, center.a));
+}
+
+#elif defined(MODE_CLASSIFY)
+
+// GodotNext: specular_tile_classify (#314 Part B). Classify 8x8 trace tiles into untraced (all sky
+// or roughness > max_trace_roughness) vs traced/mixed. Append traced/mixed tiles to active_tiles for
+// indirect temporal and a-trous dispatches, and copy untraced tiles' raw values straight through so
+// neighbor edge weights and the final reflection target stay valid without filtering untraced tiles.
+
+layout(set = 0, binding = 0) uniform sampler2D raw_texture;
+layout(set = 0, binding = 1) uniform sampler2D depth_tex;
+layout(set = 0, binding = 2) uniform sampler2D normal_roughness_tex;
+layout(rgba16f, set = 0, binding = 3) uniform writeonly image2D temporal_out_image;
+layout(rgba16f, set = 0, binding = 4) uniform writeonly image2D scratch_image;
+layout(rgba16f, set = 0, binding = 5) uniform writeonly image2D history_image;
+layout(rgba16f, set = 0, binding = 6) uniform writeonly image2D final_out_image;
+layout(rgba16f, set = 0, binding = 7) uniform writeonly image2D history_length_image;
+layout(set = 0, binding = 8, std430) restrict writeonly buffer SpecularTileList {
+	uint data[];
+}
+active_tiles;
+layout(set = 0, binding = 9, std430) restrict buffer SpecularIndirect {
+	uint groups_x;
+	uint groups_y;
+	uint groups_z;
+	uint tile_count;
+}
+indirect;
+
+layout(push_constant, std430) uniform Push {
+	ivec2 trace_size;
+	float max_trace_roughness;
+	uint write_final;
+}
+push;
+
+shared uint tile_traced;
+
+void main() {
+	if (gl_LocalInvocationIndex == 0u) {
+		tile_traced = 0u;
+	}
+	barrier();
+
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	bool in_bounds = pixel.x < push.trace_size.x && pixel.y < push.trace_size.y;
+	float depth = 0.0;
+	if (in_bounds) {
+		vec2 uv = (vec2(pixel) + 0.5) / vec2(push.trace_size);
+		depth = textureLod(depth_tex, uv, 0.0).r;
+		if (depth > 0.0) {
+			vec4 guide = textureLod(normal_roughness_tex, uv, 0.0);
+			float roughness = guide.a;
+			if (roughness > 0.5) {
+				roughness = 1.0 - roughness;
+			}
+			roughness /= (127.0 / 255.0);
+			if (roughness <= push.max_trace_roughness) {
+				atomicOr(tile_traced, 1u);
+			}
+		}
+	}
+	barrier();
+
+	if (tile_traced != 0u) {
+		if (gl_LocalInvocationIndex == 0u) {
+			uint idx = atomicAdd(indirect.tile_count, 1u);
+			active_tiles.data[idx] = (gl_WorkGroupID.x & 0xFFFFu) | (gl_WorkGroupID.y << 16u);
+			atomicMax(indirect.groups_x, min(idx + 1u, 32768u));
+			atomicMax(indirect.groups_y, (idx / 32768u) + 1u);
+		}
+		return;
+	}
+
+	if (in_bounds) {
+		vec4 raw_val = depth > 0.0 ? texelFetch(raw_texture, pixel, 0) : vec4(0.0);
+		imageStore(temporal_out_image, pixel, raw_val);
+		imageStore(scratch_image, pixel, raw_val);
+		imageStore(history_image, pixel, raw_val);
+		if (push.write_final != 0u) {
+			imageStore(final_out_image, pixel, raw_val);
+		}
+		imageStore(history_length_image, pixel, vec4(0.0));
+	}
 }
 
 #else

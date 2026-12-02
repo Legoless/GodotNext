@@ -53,12 +53,15 @@ NextGIDenoise::NextGIDenoise(bool p_init_gi_shaders) {
 	specular_modes.push_back("\n#define MODE_TEMPORAL\n");
 	specular_modes.push_back("\n#define MODE_SPATIAL\n");
 	specular_modes.push_back("\n");
+	specular_modes.push_back("\n#define MODE_CLASSIFY\n");
 	specular_shader.initialize(specular_modes);
 	specular_version = specular_shader.version_create();
 	specular_temporal = RD::get_singleton()->compute_pipeline_create(specular_shader.version_get_shader(specular_version, 0));
 	specular_spatial = RD::get_singleton()->compute_pipeline_create(specular_shader.version_get_shader(specular_version, 1));
 	specular_upsample = RD::get_singleton()->compute_pipeline_create(specular_shader.version_get_shader(specular_version, 2));
+	specular_classify = RD::get_singleton()->compute_pipeline_create(specular_shader.version_get_shader(specular_version, 3));
 	specular_params_buffer = RD::get_singleton()->storage_buffer_create(sizeof(float) * 40);
+	specular_indirect_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * 4, Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 	for (int i = 0; i < MODE_MAX; i++) {
 		pipelines[i] = RD::get_singleton()->compute_pipeline_create(shader.version_get_shader(shader_version, i));
 	}
@@ -90,8 +93,17 @@ NextGIDenoise::~NextGIDenoise() {
 			if (specular_upsample.is_valid()) {
 				rd->free_rid(specular_upsample);
 			}
+			if (specular_classify.is_valid()) {
+				rd->free_rid(specular_classify);
+			}
 			if (specular_params_buffer.is_valid()) {
 				rd->free_rid(specular_params_buffer);
+			}
+			if (specular_tile_list_buffer.is_valid()) {
+				rd->free_rid(specular_tile_list_buffer);
+			}
+			if (specular_indirect_buffer.is_valid()) {
+				rd->free_rid(specular_indirect_buffer);
 			}
 		}
 		if (specular_version.is_valid()) {
@@ -634,6 +646,74 @@ NextGIDenoise::MegaLightsDenoiseOutput NextGIDenoise::megalights_denoise(const M
 	return out;
 }
 
+void NextGIDenoise::_ensure_specular_tile_buffers(uint32_t p_tile_count) {
+	const uint32_t needed = MAX(p_tile_count, 64u);
+	if (specular_tile_list_buffer.is_valid() && specular_tile_capacity >= needed) {
+		return;
+	}
+	RenderingDevice *rd = RD::get_singleton();
+	if (specular_tile_list_buffer.is_valid()) {
+		rd->free_rid(specular_tile_list_buffer);
+		specular_tile_list_buffer = RID();
+	}
+	uint32_t cap = MAX(specular_tile_capacity, 256u);
+	while (cap < needed) {
+		cap *= 2u;
+	}
+	specular_tile_list_buffer = rd->storage_buffer_create(cap * uint32_t(sizeof(uint32_t)));
+	specular_tile_capacity = specular_tile_list_buffer.is_valid() ? cap : 0u;
+}
+
+void NextGIDenoise::process_specular_classify(const SpecularClassifyParams &p_params) {
+	ERR_FAIL_COND_MSG(!p_params.raw.is_valid() || !p_params.depth.is_valid() || !p_params.normal_roughness.is_valid(), "NextGIDenoise: specular classify inputs are invalid.");
+	ERR_FAIL_COND_MSG(!p_params.temporal_output.is_valid() || !p_params.scratch.is_valid() || !p_params.history.is_valid() || !p_params.history_length.is_valid(), "NextGIDenoise: specular classify outputs are invalid.");
+
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+	ERR_FAIL_NULL(uniform_set_cache);
+	MaterialStorage *material_storage = MaterialStorage::get_singleton();
+	ERR_FAIL_NULL(material_storage);
+
+	const uint32_t tiles_x = uint32_t((p_params.trace_size.width + 7) / 8);
+	const uint32_t tiles_y = uint32_t((p_params.trace_size.height + 7) / 8);
+	_ensure_specular_tile_buffers(tiles_x * tiles_y);
+	ERR_FAIL_COND(!specular_tile_list_buffer.is_valid() || !specular_indirect_buffer.is_valid());
+
+	const uint32_t init_indirect[4] = { 0u, 1u, 1u, 0u };
+	RD::get_singleton()->buffer_update(specular_indirect_buffer, 0, sizeof(init_indirect), init_indirect);
+
+	struct PushConstant {
+		int32_t trace_size[2];
+		float max_trace_roughness;
+		uint32_t write_final;
+	} push_constant;
+	push_constant.trace_size[0] = p_params.trace_size.width;
+	push_constant.trace_size[1] = p_params.trace_size.height;
+	push_constant.max_trace_roughness = p_params.max_trace_roughness;
+	push_constant.write_final = (p_params.write_final && p_params.final_output.is_valid()) ? 1u : 0u;
+
+	RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	RID shader_rid = specular_shader.version_get_shader(specular_version, 3);
+	RD::Uniform u_raw(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_sampler, p_params.raw }));
+	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_sampler, p_params.depth }));
+	RD::Uniform u_normal_roughness(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest_sampler, p_params.normal_roughness }));
+	RD::Uniform u_temporal_out(RD::UNIFORM_TYPE_IMAGE, 3, Vector<RID>({ p_params.temporal_output }));
+	RD::Uniform u_scratch(RD::UNIFORM_TYPE_IMAGE, 4, Vector<RID>({ p_params.scratch }));
+	RD::Uniform u_history(RD::UNIFORM_TYPE_IMAGE, 5, Vector<RID>({ p_params.history }));
+	RD::Uniform u_final_out(RD::UNIFORM_TYPE_IMAGE, 6, Vector<RID>({ (p_params.write_final && p_params.final_output.is_valid()) ? p_params.final_output : p_params.scratch }));
+	RD::Uniform u_history_len(RD::UNIFORM_TYPE_IMAGE, 7, Vector<RID>({ p_params.history_length }));
+	RD::Uniform u_tiles(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, specular_tile_list_buffer);
+	RD::Uniform u_indirect(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, specular_indirect_buffer);
+	RID uniform_set = uniform_set_cache->get_cache(shader_rid, 0, u_raw, u_depth, u_normal_roughness, u_temporal_out, u_scratch, u_history, u_final_out, u_history_len, u_tiles, u_indirect);
+	ERR_FAIL_COND_MSG(uniform_set.is_null(), "NextGIDenoise: could not build the specular classify uniform set.");
+
+	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
+	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, specular_classify);
+	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
+	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
+	RD::get_singleton()->compute_list_dispatch(compute_list, MAX(tiles_x, 1u), MAX(tiles_y, 1u), 1);
+	RD::get_singleton()->compute_list_end();
+}
+
 void NextGIDenoise::process_specular_temporal(const SpecularTemporalParams &p_params) {
 	ERR_FAIL_COND_MSG(!p_params.raw.is_valid(), "NextGIDenoise: specular raw is invalid.");
 	ERR_FAIL_COND_MSG(!p_params.history.is_valid(), "NextGIDenoise: specular history is invalid.");
@@ -643,6 +723,7 @@ void NextGIDenoise::process_specular_temporal(const SpecularTemporalParams &p_pa
 	ERR_FAIL_NULL(uniform_set_cache);
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
 	ERR_FAIL_NULL(material_storage);
+	_ensure_specular_tile_buffers(64u);
 
 	struct PushConstant {
 		int32_t trace_size[2];
@@ -652,7 +733,7 @@ void NextGIDenoise::process_specular_temporal(const SpecularTemporalParams &p_pa
 		uint32_t velocity_enabled;
 		uint32_t history_cap_min;
 		uint32_t debug_views;
-		uint32_t pad;
+		uint32_t use_tile_list;
 	} push_constant;
 	push_constant.trace_size[0] = p_params.trace_size.width;
 	push_constant.trace_size[1] = p_params.trace_size.height;
@@ -663,7 +744,7 @@ void NextGIDenoise::process_specular_temporal(const SpecularTemporalParams &p_pa
 	push_constant.velocity_enabled = p_params.velocity_enabled ? 1u : 0u;
 	push_constant.history_cap_min = p_params.history_cap_min;
 	push_constant.debug_views = p_params.debug_views ? 1u : 0u;
-	push_constant.pad = 0u;
+	push_constant.use_tile_list = p_params.use_tile_list ? 1u : 0u;
 	ERR_FAIL_COND_MSG(p_params.debug_views && (!p_params.debug_variance.is_valid() || !p_params.debug_rejected.is_valid()), "NextGIDenoise: the specular debug views need two images.");
 
 	float gpu_params[40];
@@ -694,14 +775,20 @@ void NextGIDenoise::process_specular_temporal(const SpecularTemporalParams &p_pa
 	RD::Uniform u_params(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, specular_params_buffer);
 	RD::Uniform u_debug_variance(RD::UNIFORM_TYPE_IMAGE, 9, Vector<RID>({ p_params.debug_variance.is_valid() ? p_params.debug_variance : p_params.output }));
 	RD::Uniform u_debug_rejected(RD::UNIFORM_TYPE_IMAGE, 10, Vector<RID>({ p_params.debug_rejected.is_valid() ? p_params.debug_rejected : p_params.output }));
-	RID uniform_set = uniform_set_cache->get_cache(shader_rid, 0, u_raw, u_history, u_depth, u_normal_roughness, u_velocity, u_hit_distance, u_output, u_history_length, u_params, u_debug_variance, u_debug_rejected);
+	RD::Uniform u_tiles(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, specular_tile_list_buffer);
+	RD::Uniform u_indirect(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, specular_indirect_buffer);
+	RID uniform_set = uniform_set_cache->get_cache(shader_rid, 0, u_raw, u_history, u_depth, u_normal_roughness, u_velocity, u_hit_distance, u_output, u_history_length, u_params, u_debug_variance, u_debug_rejected, u_tiles, u_indirect);
 	ERR_FAIL_COND_MSG(uniform_set.is_null(), "NextGIDenoise: could not build the specular temporal uniform set.");
 
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
 	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, specular_temporal);
 	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
 	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
-	RD::get_singleton()->compute_list_dispatch_threads(compute_list, p_params.trace_size.width, p_params.trace_size.height, 1);
+	if (p_params.use_tile_list) {
+		RD::get_singleton()->compute_list_dispatch_indirect(compute_list, specular_indirect_buffer, 0);
+	} else {
+		RD::get_singleton()->compute_list_dispatch_threads(compute_list, p_params.trace_size.width, p_params.trace_size.height, 1);
+	}
 	RD::get_singleton()->compute_list_end();
 }
 
@@ -713,12 +800,15 @@ void NextGIDenoise::process_specular_spatial(const SpecularSpatialParams &p_para
 	ERR_FAIL_NULL(uniform_set_cache);
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
 	ERR_FAIL_NULL(material_storage);
+	_ensure_specular_tile_buffers(64u);
 
 	struct PushConstant {
 		int32_t trace_size[2];
 		int32_t screen_size[2];
 		int32_t step;
 		float normal_power;
+		uint32_t use_tile_list;
+		uint32_t pad;
 	} push_constant;
 	push_constant.trace_size[0] = p_params.trace_size.width;
 	push_constant.trace_size[1] = p_params.trace_size.height;
@@ -726,6 +816,8 @@ void NextGIDenoise::process_specular_spatial(const SpecularSpatialParams &p_para
 	push_constant.screen_size[1] = p_params.screen_size.height;
 	push_constant.step = p_params.step;
 	push_constant.normal_power = p_params.normal_power;
+	push_constant.use_tile_list = p_params.use_tile_list ? 1u : 0u;
+	push_constant.pad = 0u;
 
 	RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RID shader_rid = specular_shader.version_get_shader(specular_version, 1);
@@ -733,14 +825,20 @@ void NextGIDenoise::process_specular_spatial(const SpecularSpatialParams &p_para
 	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_sampler, p_params.depth }));
 	RD::Uniform u_normal_roughness(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest_sampler, p_params.normal_roughness }));
 	RD::Uniform u_output(RD::UNIFORM_TYPE_IMAGE, 3, Vector<RID>({ p_params.output }));
-	RID uniform_set = uniform_set_cache->get_cache(shader_rid, 0, u_source, u_depth, u_normal_roughness, u_output);
+	RD::Uniform u_tiles(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, specular_tile_list_buffer);
+	RD::Uniform u_indirect(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, specular_indirect_buffer);
+	RID uniform_set = uniform_set_cache->get_cache(shader_rid, 0, u_source, u_depth, u_normal_roughness, u_output, u_tiles, u_indirect);
 	ERR_FAIL_COND_MSG(uniform_set.is_null(), "NextGIDenoise: could not build the specular spatial uniform set.");
 
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
 	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, specular_spatial);
 	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
 	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
-	RD::get_singleton()->compute_list_dispatch_threads(compute_list, p_params.trace_size.width, p_params.trace_size.height, 1);
+	if (p_params.use_tile_list) {
+		RD::get_singleton()->compute_list_dispatch_indirect(compute_list, specular_indirect_buffer, 0);
+	} else {
+		RD::get_singleton()->compute_list_dispatch_threads(compute_list, p_params.trace_size.width, p_params.trace_size.height, 1);
+	}
 	RD::get_singleton()->compute_list_end();
 }
 
@@ -947,6 +1045,24 @@ String NextGIDenoise::build_shader_source(int p_variant) {
 	const RID version = shader_rd.version_create(false);
 	ERR_FAIL_COND_V(!version.is_valid(), String());
 	const Vector<String> sources = shader_rd.version_build_variant_stage_sources(version, CLAMP(p_variant, 0, int(MODE_MAX) - 1));
+	shader_rd.version_free(version);
+	if (sources.size() <= RenderingDevice::SHADER_STAGE_COMPUTE) {
+		return String();
+	}
+	return sources[RenderingDevice::SHADER_STAGE_COMPUTE];
+}
+
+String NextGIDenoise::build_specular_shader_source(int p_variant) {
+	NextgiDenoiseSpecularShaderRD shader_rd;
+	Vector<String> defines;
+	defines.push_back("\n#define MODE_TEMPORAL\n");
+	defines.push_back("\n#define MODE_SPATIAL\n");
+	defines.push_back("\n");
+	defines.push_back("\n#define MODE_CLASSIFY\n");
+	shader_rd.initialize(defines);
+	const RID version = shader_rd.version_create(false);
+	ERR_FAIL_COND_V(!version.is_valid(), String());
+	const Vector<String> sources = shader_rd.version_build_variant_stage_sources(version, CLAMP(p_variant, 0, 3));
 	shader_rd.version_free(version);
 	if (sources.size() <= RenderingDevice::SHADER_STAGE_COMPUTE) {
 		return String();
