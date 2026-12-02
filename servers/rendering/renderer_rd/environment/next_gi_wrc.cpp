@@ -294,7 +294,7 @@ void nextgi_wrc_build_worklist(const Vector3 &p_previous_origin, const Vector3 &
 	for (uint32_t level = 0; level < NEXTGI_WRC_LEVELS; level++) {
 		const uint32_t level_base = level * 4096u;
 		const uint32_t budget = NEXTGI_WRC_LEVEL_BUDGET[level];
-		const uint32_t flag = (p_settle_levels_mask & (1u << level)) != 0u ? NEXTGI_WRC_WORK_SETTLE : 0u;
+		const uint32_t flag = (p_settle_levels_mask & (1u << level)) != 0u ? uint32_t(NEXTGI_WRC_WORK_SETTLE) : 0u;
 		uint32_t level_cursor = r_level_cursors[level] & 4095u;
 		for (uint32_t i = 0; i < budget; i++) {
 			const uint32_t slot = nextgi_wrc_rolling_slot(level_cursor);
