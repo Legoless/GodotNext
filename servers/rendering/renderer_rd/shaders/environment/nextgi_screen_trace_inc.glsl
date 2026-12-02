@@ -46,7 +46,6 @@ bool nextgi_screen_trace_hiz(mat4 view_proj, mat4 inv_view_proj, vec3 camera, ve
 	// cannot falsely self-intersect on the first march sample.
 	float t_start = min(1.5 / px_len, 0.9);
 	bool stopped = false;
-	bool seen_clear = false;
 	vec3 last_clear = origin;
 	for (int step = 0; step < 24; step++) {
 		float t = mix(t_start, 1.0, (float(step) + 0.5) / 24.0);
@@ -64,7 +63,6 @@ bool nextgi_screen_trace_hiz(mat4 view_proj, mat4 inv_view_proj, vec3 camera, ve
 			float hiz_z = textureLod(NEXTGI_SCREEN_HIZ_TEX, uv, mip).r;
 			float ray_z = mix(screen0.z, screen1.z, t);
 			if (!(hiz_z > 0.0) || ray_z > hiz_z) {
-				seen_clear = true;
 				last_clear = sample_pos;
 				continue;
 			}
@@ -74,7 +72,6 @@ bool nextgi_screen_trace_hiz(mat4 view_proj, mat4 inv_view_proj, vec3 camera, ve
 		ivec2 pixel = ivec2(clamp(floor(uv * screen), vec2(0.0), screen - 1.0));
 		float scene_z = texelFetch(NEXTGI_SCREEN_HIZ_TEX, pixel, 0).r;
 		if (!(scene_z > 0.0)) {
-			seen_clear = true;
 			last_clear = sample_pos;
 			continue;
 		}
@@ -83,7 +80,10 @@ bool nextgi_screen_trace_hiz(mat4 view_proj, mat4 inv_view_proj, vec3 camera, ve
 		float ray_dist = length(sample_pos - camera);
 		float z_bias = max(0.015, 0.004 * scene_dist);
 		if (ray_dist > scene_dist + z_bias && ray_dist < scene_dist + 0.1 * scene_dist) {
-			if (seen_clear || step >= 1) {
+			// On step 0, only reject hits still within 4 pixels of the origin pixel (the receiver's
+			// own depth slab); on long rays step 0 already jumps well past the receiver onto real
+			// neighboring geometry.
+			if (step >= 1 || t * px_len >= 4.0) {
 				color = textureLod(NEXTGI_SCREEN_LAST_FRAME_TEX, uv, 0.0).rgb;
 				march_end = sample_pos;
 				return true;
@@ -98,7 +98,6 @@ bool nextgi_screen_trace_hiz(mat4 view_proj, mat4 inv_view_proj, vec3 camera, ve
 			stopped = true;
 			break;
 		}
-		seen_clear = true;
 		last_clear = sample_pos;
 	}
 	if (stopped) {
