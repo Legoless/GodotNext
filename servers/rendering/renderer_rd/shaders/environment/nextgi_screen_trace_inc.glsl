@@ -47,6 +47,7 @@ bool nextgi_screen_trace_hiz(mat4 view_proj, mat4 inv_view_proj, vec3 camera, ve
 	float t_start = min(1.5 / px_len, 0.9);
 	bool stopped = false;
 	vec3 last_clear = origin;
+	float t_prev = t_start;
 	for (int step = 0; step < 24; step++) {
 		float t = mix(t_start, 1.0, (float(step) + 0.5) / 24.0);
 		vec2 uv = mix(uv0, uv1, t);
@@ -64,6 +65,7 @@ bool nextgi_screen_trace_hiz(mat4 view_proj, mat4 inv_view_proj, vec3 camera, ve
 			float ray_z = mix(screen0.z, screen1.z, t);
 			if (!(hiz_z > 0.0) || ray_z > hiz_z) {
 				last_clear = sample_pos;
+				t_prev = t;
 				continue;
 			}
 		}
@@ -73,6 +75,7 @@ bool nextgi_screen_trace_hiz(mat4 view_proj, mat4 inv_view_proj, vec3 camera, ve
 		float scene_z = texelFetch(NEXTGI_SCREEN_HIZ_TEX, pixel, 0).r;
 		if (!(scene_z > 0.0)) {
 			last_clear = sample_pos;
+			t_prev = t;
 			continue;
 		}
 		vec3 scene_pos = nextgi_view_reconstruct(inv_view_proj, (vec2(pixel) + 0.5) / screen, scene_z);
@@ -84,8 +87,37 @@ bool nextgi_screen_trace_hiz(mat4 view_proj, mat4 inv_view_proj, vec3 camera, ve
 			// own depth slab); on long rays step 0 already jumps well past the receiver onto real
 			// neighboring geometry.
 			if (step >= 1 || t * px_len >= 4.0) {
-				color = textureLod(NEXTGI_SCREEN_LAST_FRAME_TEX, uv, 0.0).rgb;
-				march_end = sample_pos;
+				// Refine the confirmed surface crossing between the last clear sample and this hit
+				// via 5 mip-0 bisection steps so reflection hit-distance guides (RR) and screen-hit
+				// shading do not inherit the +z_bias / coarse-step overshoot behind the surface.
+				float t_lo = t_prev;
+				float t_hi = t;
+				vec2 hit_uv = uv;
+				for (int refine = 0; refine < 5; refine++) {
+					float t_mid = 0.5 * (t_lo + t_hi);
+					vec2 uv_mid = mix(uv0, uv1, t_mid);
+					vec3 mid_pos = mix(origin, far_pos, t_mid * clip0.w / mix(far_w, clip0.w, t_mid));
+					ivec2 mid_px = ivec2(clamp(floor(uv_mid * screen), vec2(0.0), screen - 1.0));
+					float mid_z = texelFetch(NEXTGI_SCREEN_HIZ_TEX, mid_px, 0).r;
+					bool mid_behind = false;
+					if (mid_z > 0.0) {
+						vec3 mid_scene = nextgi_view_reconstruct(inv_view_proj, (vec2(mid_px) + 0.5) / screen, mid_z);
+						float mid_scene_dist = max(length(mid_scene - camera), 0.001);
+						float mid_ray_dist = length(mid_pos - camera);
+						if (mid_ray_dist > mid_scene_dist && mid_ray_dist < mid_scene_dist + 0.1 * mid_scene_dist) {
+							mid_behind = true;
+						}
+					}
+					if (mid_behind) {
+						t_hi = t_mid;
+						hit_uv = uv_mid;
+					} else {
+						t_lo = t_mid;
+					}
+				}
+				float t_refined = 0.5 * (t_lo + t_hi);
+				color = textureLod(NEXTGI_SCREEN_LAST_FRAME_TEX, hit_uv, 0.0).rgb;
+				march_end = mix(origin, far_pos, t_refined * clip0.w / mix(far_w, clip0.w, t_refined));
 				return true;
 			}
 			// First sample is still inside the origin surface's own depth slab: hand off cleanly to
@@ -99,6 +131,7 @@ bool nextgi_screen_trace_hiz(mat4 view_proj, mat4 inv_view_proj, vec3 camera, ve
 			break;
 		}
 		last_clear = sample_pos;
+		t_prev = t;
 	}
 	if (stopped) {
 		march_end = last_clear;
