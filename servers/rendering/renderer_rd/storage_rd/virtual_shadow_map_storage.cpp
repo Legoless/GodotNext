@@ -1991,7 +1991,12 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 	view.counts[3] = p_input.area_count;
 	const uint32_t box_count = MIN(p_input.boxes.size(), MAX_TRANSPARENT_BOXES);
 	// GodotNext: vsm_caching (#212). Live deferred static invalidation budget (0 = unlimited).
-	const uint32_t defer_budget = deferred_invalidation_budget;
+	// When NextGeo VSM adaptive slicing is active, cap kept DIRTY_STATIC pages before MODE_CLEAR
+	// so deferred pages retain cached layer-0 shadow depth instead of being cleared to unshadowed 0u.
+	uint32_t defer_budget = deferred_invalidation_budget;
+	if (p_input.nanite_static_defer_budget > 0u) {
+		defer_budget = defer_budget > 0u ? MIN(defer_budget, p_input.nanite_static_defer_budget) : p_input.nanite_static_defer_budget;
+	}
 	view.misc[0] = table_maps;
 	view.misc[1] = box_count;
 	view.misc[2] = view_frame;

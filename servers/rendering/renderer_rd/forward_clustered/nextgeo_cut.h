@@ -278,6 +278,7 @@ public:
 	void mark_vsm_dynamic_test(RID p_page_table, uint32_t p_table_maps, uint32_t p_pool_pages);
 	RID get_vsm_clusters_buffer(uint32_t p_chain) const { return p_chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT ? vsm_clusters[p_chain] : RID(); }
 	RID get_vsm_counters_buffer(uint32_t p_chain) const { return p_chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT ? vsm_counters[p_chain] : RID(); }
+	uint32_t get_vsm_static_invalidation_budget() const { return RendererRD::nextgeo_vsm_static_invalidation_budget(vsm_learned_dir_slice, vsm_last_dir_redraw_marks); }
 	void begin_shadow_raster_timestamps();
 	void end_shadow_raster_timestamps();
 	void free_resources();
@@ -582,6 +583,8 @@ private:
 	// Last asynchronous GPU counters read back from vsm_counters_ring.
 	RendererRD::NextGeoVSMCounters vsm_last_gpu_counters[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
 	bool vsm_have_gpu_counters = false;
+	uint32_t vsm_learned_dir_slice = 0;
+	uint32_t vsm_last_dir_redraw_marks = 0;
 	uint64_t vsm_dispatched_views = 0;
 
 	// GodotNext: nextgeo_tessellation (#163). Lazily allocated ONLY when experimental/tessellation == true.

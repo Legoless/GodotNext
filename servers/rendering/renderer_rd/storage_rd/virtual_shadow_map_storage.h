@@ -649,6 +649,8 @@ public:
 		uint64_t invalidation_epoch = 0;
 		uint64_t static_mode_invalidations = 0;
 		bool has_dynamic_casters = false;
+		// Optional per-view kept DIRTY_STATIC cap from NextGeo VSM adaptive slicing (0 = unlimited).
+		uint32_t nanite_static_defer_budget = 0;
 	};
 	// GodotNext: vsm_caching (#212).
 	uint32_t get_deferred_invalidation_budget() const { return deferred_invalidation_budget; }

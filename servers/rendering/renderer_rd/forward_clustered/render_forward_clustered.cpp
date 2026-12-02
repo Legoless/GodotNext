@@ -4334,6 +4334,10 @@ void RenderForwardClustered::_vsm_mark_pages(RenderDataRD *p_render_data) {
 		}
 	}
 
+	if (nextgeo_virtual_active && nextgeo_cut.is_vsm_available()) {
+		input.nanite_static_defer_budget = nextgeo_cut.get_vsm_static_invalidation_budget();
+	}
+
 	vsm->mark_and_allocate(input);
 }
 

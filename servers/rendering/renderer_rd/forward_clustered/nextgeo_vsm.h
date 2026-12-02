@@ -203,6 +203,50 @@ inline uint32_t nextgeo_vsm_next_dirty_page_slice(uint32_t p_prev_slice, uint32_
 	return MIN(prev_slice << 1u, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
 }
 
+// Tracks the learned safe directional dirty-page slice for dense Nanite scenes so kept
+// DIRTY_STATIC invalidations are budgeted before MODE_CLEAR (preserving cached layer-0 depth)
+// instead of clearing thousands of pages to unshadowed 0u and deferring them post-clear.
+// Returns 0 (unlimited) when the scene has never overflowed VSM Nanite queues.
+inline uint32_t nextgeo_vsm_update_learned_static_slice(uint32_t p_learned_slice, const NextGeoVSMCounters &p_counters, uint32_t p_node_cap, uint32_t p_group_cap, uint32_t p_cluster_cap, uint32_t p_voxel_cap = 0u) {
+	const uint32_t slice = p_counters.dirty_page_slice;
+	if (slice == 0u) {
+		return p_learned_slice;
+	}
+	if (p_counters.overflow > 0u) {
+		const uint32_t next_safe = nextgeo_vsm_next_dirty_page_slice(slice, p_counters.dirty_pages, p_counters.overflow, false);
+		return p_learned_slice == 0u ? next_safe : MIN(p_learned_slice, next_safe);
+	}
+	if (slice < NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX && (p_learned_slice == 0u || (p_counters.redraw_marks > 0u && slice < p_learned_slice))) {
+		return slice;
+	}
+	if (p_learned_slice == 0u) {
+		return 0u;
+	}
+	uint32_t max_nodes = p_counters.seeded_pairs;
+	for (uint32_t lvl = 0u; lvl < 8u; lvl++) {
+		max_nodes = MAX(max_nodes, p_counters.bvh_level_counts[lvl]);
+	}
+	const bool light_load = (max_nodes <= (p_node_cap >> 2u)) &&
+			(p_counters.group_count <= (p_group_cap >> 2u)) &&
+			(p_counters.cluster_count <= (p_cluster_cap >> 2u)) &&
+			(p_voxel_cap == 0u || p_counters.voxel_bricks <= (p_voxel_cap >> 2u));
+	if (light_load && p_counters.redraw_marks == 0u && slice >= p_learned_slice && p_counters.dirty_pages >= MAX(p_learned_slice >> 1u, 1u)) {
+		const uint32_t grown = MIN(p_learned_slice << 1u, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
+		return grown >= NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX ? 0u : grown;
+	}
+	return p_learned_slice;
+}
+
+inline uint32_t nextgeo_vsm_static_invalidation_budget(uint32_t p_learned_slice, uint32_t p_redraw_marks) {
+	if (p_learned_slice == 0u || p_learned_slice >= NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX) {
+		return 0u;
+	}
+	if (p_redraw_marks > 0u) {
+		return 1u;
+	}
+	return MAX((p_learned_slice * 3u) >> 2u, 1u);
+}
+
 // Clamps the provisional SW/HW edge threshold to the software setup's full-precision extent.
 inline float nextgeo_vsm_sw_switch_texels(float p_setting_texels) {
 	if (!std::isfinite(p_setting_texels) || p_setting_texels <= 0.0f) {

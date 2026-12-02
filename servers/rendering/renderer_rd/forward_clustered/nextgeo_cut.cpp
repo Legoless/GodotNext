@@ -4567,6 +4567,15 @@ void NextGeoCut::_publish_vsm_stats(const PackedByteArray &p_data, uint32_t p_ri
 	}
 	memcpy(vsm_last_gpu_counters, p_data.ptr(), expected);
 	vsm_have_gpu_counters = true;
+	const RendererRD::NextGeoVSMCounters &dc = vsm_last_gpu_counters[RendererRD::NEXTGEO_VSM_CHAIN_DIRECTIONAL];
+	vsm_learned_dir_slice = RendererRD::nextgeo_vsm_update_learned_static_slice(
+			vsm_learned_dir_slice,
+			dc,
+			RendererRD::NEXTGEO_VSM_NODE_CAPACITY,
+			RendererRD::NEXTGEO_VSM_GROUP_CAPACITY,
+			RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY,
+			vsm_voxels_ready ? RendererRD::NEXTGEO_VSM_VOXEL_BRICK_CAPACITY : 0u);
+	vsm_last_dir_redraw_marks = dc.redraw_marks;
 }
 
 void NextGeoCut::_request_vsm_stats(uint32_t p_ring_slot) {
@@ -5233,6 +5242,8 @@ void NextGeoCut::_free_vsm_resources() {
 		vsm_counters_ring_pending[ring] = false;
 	}
 	vsm_have_gpu_counters = false;
+	vsm_learned_dir_slice = 0;
+	vsm_last_dir_redraw_marks = 0;
 	vsm_ready = false;
 	if (rd == nullptr) {
 		return;

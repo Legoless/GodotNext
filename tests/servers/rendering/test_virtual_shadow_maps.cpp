@@ -4204,6 +4204,44 @@ TEST_CASE("[VSM][NextGeo] Adaptive dirty-page slice backs off on overflow and ho
 		prev_overflow = 0u;
 	}
 	CHECK_EQ(slice, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
+
+	// Learned static-invalidation pre-clear budget tracks overflow-safe directional slice,
+	// stays unlimited (0) on non-overflowing scenes, throttles to 1 while a redraw_marks backlog
+	// drains, leaves 25% headroom for new/scrolled pages in steady state, and relaxes back to 0
+	// once sustained light-load frames clear the queue headroom check.
+	{
+		NextGeoVSMCounters c = {};
+		c.dirty_page_slice = NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX;
+		uint32_t learned = nextgeo_vsm_update_learned_static_slice(0u, c, NEXTGEO_VSM_NODE_CAPACITY, NEXTGEO_VSM_GROUP_CAPACITY, NEXTGEO_VSM_CLUSTER_CAPACITY);
+		CHECK_EQ(learned, 0u);
+		CHECK_EQ(nextgeo_vsm_static_invalidation_budget(learned, 0u), 0u);
+
+		// Overflow shrinks GPU slice to 128: learned cap locks to 128 -> budget=1 while draining redraw_marks, 96 once drained.
+		c.dirty_page_slice = 128u;
+		c.dirty_pages = 4000u;
+		c.redraw_marks = 3872u;
+		c.cluster_count = NEXTGEO_VSM_CLUSTER_CAPACITY / 2u;
+		learned = nextgeo_vsm_update_learned_static_slice(learned, c, NEXTGEO_VSM_NODE_CAPACITY, NEXTGEO_VSM_GROUP_CAPACITY, NEXTGEO_VSM_CLUSTER_CAPACITY);
+		CHECK_EQ(learned, 128u);
+		CHECK_EQ(nextgeo_vsm_static_invalidation_budget(learned, c.redraw_marks), 1u);
+		CHECK_EQ(nextgeo_vsm_static_invalidation_budget(learned, 0u), 96u);
+
+		// Steady busy frame (50% cluster load, redraw_marks=0) holds learned slice at 128 (no sawtooth).
+		c.dirty_pages = 96u;
+		c.redraw_marks = 0u;
+		learned = nextgeo_vsm_update_learned_static_slice(learned, c, NEXTGEO_VSM_NODE_CAPACITY, NEXTGEO_VSM_GROUP_CAPACITY, NEXTGEO_VSM_CLUSTER_CAPACITY);
+		CHECK_EQ(learned, 128u);
+
+		// Sustained light load (<= 25% of every queue with >= learned/2 dirty pages) doubles learned slice back to unlimited (0).
+		c.cluster_count = 1000u;
+		for (int i = 0; i < 6; i++) {
+			c.dirty_pages = MAX(learned >> 1u, 1u);
+			learned = nextgeo_vsm_update_learned_static_slice(learned, c, NEXTGEO_VSM_NODE_CAPACITY, NEXTGEO_VSM_GROUP_CAPACITY, NEXTGEO_VSM_CLUSTER_CAPACITY);
+			c.dirty_page_slice = nextgeo_vsm_next_dirty_page_slice(c.dirty_page_slice, c.dirty_pages, 0u, true);
+		}
+		CHECK_EQ(learned, 0u);
+		CHECK_EQ(nextgeo_vsm_static_invalidation_budget(learned, 0u), 0u);
+	}
 }
 
 TEST_CASE("[VSM][NextGeo] Compact dirty-map slice cap and dedicated deferral pass mark only deferred pages (#317)") {
