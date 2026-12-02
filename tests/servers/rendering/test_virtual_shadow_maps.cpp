@@ -6968,4 +6968,82 @@ TEST_CASE("[VSM] Adaptive SMRT rays and N.L facing skip (#319)") {
 		CHECK(VSM::shadow_local(in, 0, flags, Vector3(2.0f, 0.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f), spot.origin, 0.08f) == doctest::Approx(1.0f));
 		CHECK(traced == 2u);
 	}
+
+	// Finite-size lights on grazing receivers (-A < N.L <= 0): skip_backface = true must preserve
+	// unoccluded illumination when the light's angular/spherical horizon offset A exceeds -N.L, and
+	// still cull strictly back-facing receivers (N.L <= -A) and hard lights (size == 0, N.L <= 0).
+	{
+		const float size_15 = 1.0f - Math::cos(Math::deg_to_rad(15.0f));
+		const float tan_15 = VSM::directional_tan_half_angle(size_15);
+		CHECK(VSM::directional_horizon_offset(0.0f) == doctest::Approx(0.0f));
+		CHECK(VSM::directional_horizon_offset(tan_15) == doctest::Approx(size_15).epsilon(1e-5f));
+		CHECK(VSM::local_horizon_offset(0.0f, 2.0f) == doctest::Approx(0.0f));
+		const float expected_local_a = 1.0f - 1.0f / std::sqrt(1.0f + (0.6f / 2.0f) * (0.6f / 2.0f));
+		CHECK(VSM::local_horizon_offset(0.6f, 2.0f) == doctest::Approx(expected_local_a).epsilon(1e-5f));
+
+		// Directional: light shines along (0, -1, 0), so toward = (0, 1, 0). A normal tilted 1 deg
+		// below the horizon gives N.L = -sin(1 deg) = -0.01745 > -size_15 (-0.03407).
+		const uint32_t count = 3;
+		ProjectionScene dir_scene;
+		dir_scene.set_maps(TestVirtualShadowMapProjection::sun_levels(count));
+		dir_scene.allocate(0, 2);
+		dir_scene.fill();
+		const uint32_t dir_flags = VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count);
+		VSM::ProjectionInput din = dir_scene.input();
+		din.footprint = std::ldexp(1.0f, -8);
+		din.rays = 8u;
+		din.steps = 6u;
+		din.noise = Vector2(0.37f, 0.61f);
+		din.adaptive_rays = true;
+		din.penumbra_tile = false;
+		din.skip_backface = true;
+		uint32_t traced = 99u;
+		din.out_rays_traced = &traced;
+
+		const Vector3 grazing_in = Vector3(std::cos(Math::deg_to_rad(1.0f)), -std::sin(Math::deg_to_rad(1.0f)), 0.0f).normalized();
+		const Vector3 grazing_out = Vector3(std::cos(Math::deg_to_rad(3.0f)), -std::sin(Math::deg_to_rad(3.0f)), 0.0f).normalized();
+		CHECK(VSM::shadow_directional(din, 0, dir_flags, Vector3(1.5f, 0.0f, 0.0f), grazing_in, tan_15) == doctest::Approx(1.0f));
+		CHECK(traced == 2u);
+		CHECK(VSM::shadow_directional(din, 0, dir_flags, Vector3(0.0f, 0.0f, 0.0f), grazing_in, tan_15) == doctest::Approx(0.0f));
+		CHECK(traced == 2u);
+		// Beyond -A (-sin(3 deg) = -0.0523 < -0.0341) or hard sun (tan=0): culled with 0 rays.
+		CHECK(VSM::shadow_directional(din, 0, dir_flags, Vector3(1.5f, 0.0f, 0.0f), grazing_out, tan_15) == doctest::Approx(0.0f));
+		CHECK(traced == 0u);
+		CHECK(VSM::shadow_directional(din, 0, dir_flags, Vector3(1.5f, 0.0f, 0.0f), grazing_in, 0.0f) == doctest::Approx(0.0f));
+		CHECK(traced == 0u);
+
+		// Local spot/omni: light at (0, 3, 0), unoccluded receiver at (2, 0, 0) (distance sqrt(13)).
+		ProjectionScene loc_scene;
+		const Transform3D spot(Basis::looking_at(Vector3(0.0f, -1.0f, 0.0f), Vector3(0.0f, 0.0f, -1.0f)), Vector3(0.0f, 3.0f, 0.0f));
+		loc_scene.light_position = spot.origin;
+		LocalVector<VSM::MapData> maps;
+		maps.push_back(VSM::map_data_face(VSM::MAP_KIND_SPOT, 0, spot, 10.0f, 60.0f));
+		loc_scene.set_maps(maps);
+		loc_scene.allocate(0, 0);
+		loc_scene.fill();
+		const uint32_t loc_flags = VSM::LIGHT_FLAGS_SAMPLE | (1u << VSM::LIGHT_FLAGS_COUNT_SHIFT);
+		VSM::ProjectionInput lin = loc_scene.input();
+		lin.footprint = 0.01f;
+		lin.rays = 8u;
+		lin.steps = 6u;
+		lin.noise = Vector2(0.23f, 0.79f);
+		lin.adaptive_rays = true;
+		lin.penumbra_tile = false;
+		lin.skip_backface = true;
+		lin.out_rays_traced = &traced;
+
+		const Vector3 recv(2.0f, 0.0f, 0.0f);
+		const Vector3 ldir = (spot.origin - recv).normalized();
+		const Vector3 tang = ldir.cross(Vector3(0.0f, 0.0f, 1.0f)).normalized();
+		// Radius 1.2m at distance sqrt(13)=3.6056m -> A = 1 - 1/sqrt(1 + 0.1108) = 0.0511.
+		// Tilted 1.5 deg past horizon -> N.L = -0.0262 > -0.0511 (lit); 5 deg -> -0.0872 < -0.0511 (culled).
+		const Vector3 loc_grazing_in = (tang * std::cos(Math::deg_to_rad(1.5f)) - ldir * std::sin(Math::deg_to_rad(1.5f))).normalized();
+		const Vector3 loc_grazing_out = (tang * std::cos(Math::deg_to_rad(5.0f)) - ldir * std::sin(Math::deg_to_rad(5.0f))).normalized();
+		CHECK(VSM::shadow_local(lin, 0, loc_flags, recv, loc_grazing_in, spot.origin, 1.2f) == doctest::Approx(1.0f));
+		CHECK(traced == 2u);
+		CHECK(VSM::shadow_local(lin, 0, loc_flags, recv, loc_grazing_out, spot.origin, 1.2f) == doctest::Approx(0.0f));
+		CHECK(traced == 0u);
+		CHECK(VSM::shadow_local(lin, 0, loc_flags, recv, loc_grazing_in, spot.origin, 0.0f) == doctest::Approx(0.0f));
+		CHECK(traced == 0u);
+	}
 }

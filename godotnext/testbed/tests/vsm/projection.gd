@@ -220,6 +220,7 @@ func _run() -> void:
 	if not _prefiltered:
 		_check_widths(widths, geometric)
 	await _check_backlit_materials()
+	await _check_grazing_finite_lights()
 	_finish()
 
 
@@ -258,6 +259,88 @@ func _check_backlit_materials() -> void:
 			if not is_finite(reference) or not is_finite(shadowed) or reference < 0.01 or absf(shadowed - reference) > 0.01 * reference:
 				_failures.append("%s: unoccluded back-lit response changed with shadows (%.5f vs %.5f)" % [name, shadowed, reference])
 	_result["backlit_materials"] = responses
+
+
+# Controlled check (#319): finite-size directional, omni, spot and area lights on grazing standard PBR
+# receivers (-A < N.L <= 0, plus exact-horizon +X/-Z azimuths stressing 8-bit normal quantization) must
+# retain their unoccluded illumination when VSM is enabled while still receiving shadows when occluded.
+func _check_grazing_finite_lights() -> void:
+	_floor.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var white := StandardMaterial3D.new()
+	white.albedo_color = Color(1.0, 1.0, 1.0)
+	white.roughness = 1.0
+	white.metallic = 0.0
+	white.metallic_specular = 0.0
+	_floor.material_override = white
+
+	var saved_slab_vis := _slab.visible
+	var saved_slab_cast := _slab.cast_shadow
+	_slab.visible = false
+	_slab.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	# Subdivided blocker avoids vertex warp on legacy dual-paraboloid AreaLight3D shadow maps.
+	var blocker := MeshInstance3D.new()
+	var blocker_mesh := BoxMesh.new()
+	blocker_mesh.size = Vector3(0.2, 4.0, 4.0)
+	blocker_mesh.subdivide_width = 2
+	blocker_mesh.subdivide_height = 8
+	blocker_mesh.subdivide_depth = 8
+	blocker.mesh = blocker_mesh
+	blocker.material_override = white
+	add_child(blocker)
+
+	var grazing_cases: Array[Dictionary] = [
+		{"name": "sun_15deg_below", "light": "sun", "size": 15.0, "pos": Vector3(-2.0, -0.035, 0.0), "occluder": Vector3(-1.0, 1.5, 0.0), "rot_y": 0.0},
+		{"name": "sun_4deg_posX_horizon", "light": "sun", "size": 4.0, "pos": Vector3(2.0, 0.004, 0.0), "occluder": Vector3(1.0, 1.5, 0.0), "rot_y": 0.0},
+		{"name": "omni_0_6_below", "light": "omni", "size": 0.6, "pos": Vector3(-2.0, -0.04, 0.0), "occluder": Vector3(-1.0, 1.5, 0.0), "rot_y": 0.0},
+		{"name": "omni_0_2_negZ_horizon", "light": "omni", "size": 0.2, "pos": Vector3(0.0, 0.0, -2.0), "occluder": Vector3(0.0, 1.5, -1.0), "rot_y": PI * 0.5},
+		{"name": "spot_0_6_below", "light": "spot", "size": 0.6, "pos": Vector3(-2.0, -0.04, 0.0), "occluder": Vector3(-1.0, 1.5, 0.0), "rot_y": 0.0},
+		{"name": "area_0_6_below", "light": "area", "size": 0.6, "pos": Vector3(-2.0, -0.04, 0.0), "occluder": Vector3(-1.0, 1.5, 0.0), "rot_y": 0.0},
+	]
+	var responses := {}
+	for c: Dictionary in grazing_cases:
+		blocker.visible = false
+		blocker.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		_set_light({"light": c.light, "size": c.size})
+		_light.light_energy = 10.0
+		_light.look_at_from_position(c.pos, Vector3.ZERO, Vector3.UP)
+		_light.shadow_opacity = 0.0
+		await _frames(SETTLE_FRAMES)
+		var ref := _viewport.get_texture().get_image().get_pixel(SIZE >> 1, SIZE >> 1).r
+
+		_set_light({"light": c.light, "size": c.size})
+		_light.light_energy = 10.0
+		_light.look_at_from_position(c.pos, Vector3.ZERO, Vector3.UP)
+		_light.shadow_opacity = 1.0
+		await _frames(SETTLE_FRAMES)
+		var unocc := _viewport.get_texture().get_image().get_pixel(SIZE >> 1, SIZE >> 1).r
+
+		# Place subdivided occluder across the light-to-center ray so shadow occlusion is also verified.
+		blocker.visible = true
+		blocker.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+		blocker.position = c.occluder
+		blocker.rotation = Vector3(0.0, float(c.rot_y), 0.0)
+		_set_light({"light": c.light, "size": c.size})
+		_light.light_energy = 10.0
+		_light.look_at_from_position(c.pos, Vector3.ZERO, Vector3.UP)
+		_light.shadow_opacity = 1.0
+		await _frames(SETTLE_FRAMES)
+		var occ := _viewport.get_texture().get_image().get_pixel(SIZE >> 1, SIZE >> 1).r
+
+		responses[c.name] = {"reference": ref, "unoccluded": unocc, "occluded": occ}
+		if _mode == "vsm":
+			var projection: Dictionary = RenderingServer.virtual_shadow_maps_get_debug_info().get("projection", {})
+			if int(projection.get("lights_sampled", 0)) < 1:
+				_failures.append("grazing_%s: receiver sampled no VSM light" % c.name)
+		if not is_finite(ref) or not is_finite(unocc) or ref < 0.01 or absf(unocc - ref) > 0.02 * ref:
+			_failures.append("grazing_%s: unoccluded finite-size light lost illumination with shadows (%.5f vs %.5f)" % [c.name, unocc, ref])
+		if not is_finite(occ) or occ > 0.05 * ref:
+			_failures.append("grazing_%s: occluded grazing receiver leaked shadow (%.5f vs %.5f)" % [c.name, occ, ref])
+
+	remove_child(blocker)
+	blocker.queue_free()
+	_slab.visible = saved_slab_vis
+	_slab.cast_shadow = saved_slab_cast
+	_result["grazing_finite_lights"] = responses
 
 
 # The floor point each pixel shows (x, z on y = 0).

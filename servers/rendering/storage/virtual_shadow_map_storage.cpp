@@ -3445,6 +3445,21 @@ float RendererVirtualShadowMapStorage::directional_tan_half_angle(float p_size) 
 	return std::sqrt(size / (2.0f - size));
 }
 
+float RendererVirtualShadowMapStorage::directional_horizon_offset(float p_tan_half_angle) {
+	const float t = MAX(p_tan_half_angle, 0.0f);
+	const float t2 = t * t;
+	return (2.0f * t2) / (1.0f + t2);
+}
+
+float RendererVirtualShadowMapStorage::local_horizon_offset(float p_radius, float p_distance) {
+	const float r = MAX(p_radius, 0.0f);
+	if (r <= 0.0f) {
+		return 0.0f;
+	}
+	const float t = r / MAX(p_distance, 0.001f);
+	return MAX(1.0f - 1.0f / std::sqrt(1.0f + t * t), 0.0f);
+}
+
 bool RendererVirtualShadowMapStorage::clipmap_projection_select(const MapData *p_maps, uint32_t p_table_maps, const uint32_t *p_map_bias, uint32_t p_first, uint32_t p_count, const Vector2i &p_texel0, float p_footprint, int32_t p_lod_bias, uint32_t &r_level, uint32_t &r_mip, uint32_t p_light_flags) {
 	// The same choice as mark_directional_point()'s fine request, with the light's moving bias (#221) held by
 	// level 0 and per-light resolution bias (#216).
@@ -3558,8 +3573,9 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 	if (!clipmap_projection_select(p_in.maps, p_in.table_maps, p_in.map_bias, first, count, initial_texel0, p_in.footprint, p_in.lod_bias, level, mip, p_light_flags)) {
 		return 1.0f;
 	}
-	// GodotNext: #319 Step 4. Skip SMRT where N.L <= 0 (exempting backlight/transmittance/SSS via skip_backface = false).
-	if (p_in.skip_backface && n_dot_l <= 0.0f) {
+	// GodotNext: #319 Step 4. Skip SMRT where N.L + A <= 0 (exempting backlight/transmittance/SSS via
+	// skip_backface = false and preserving grazing receivers lit by finite-size directional lights).
+	if (p_in.skip_backface && n_dot_l + directional_horizon_offset(p_tan_half_angle) <= 0.0f) {
 		return 0.0f;
 	}
 	// GodotNext: vsm_fog_translucency (#215). Resolve the resident page first so normal bias, PCF spacing
@@ -3803,9 +3819,10 @@ float RendererVirtualShadowMapStorage::shadow_local(const ProjectionInput &p_in,
 		return 1.0f;
 	}
 	// GodotNext: #319 Step 4. Skip SMRT where the receiver faces away from the light (for area lights,
-	// test the farthest corner of the rectangle along p_normal so horizon-straddling panels stay lit).
+	// test the farthest corner of the rectangle along p_normal; for finite-size omni/spot lights, add
+	// the spherical horizon offset A matching light_compute() so grazing receivers stay lit).
 	if (p_in.skip_backface) {
-		const float facing = area ? (float(p_normal.dot(to_light)) + 0.5f * (std::fabs(float(p_normal.dot(p_area_a))) + std::fabs(float(p_normal.dot(p_area_b))))) : n_dot_l;
+		const float facing = area ? (float(p_normal.dot(to_light)) + 0.5f * (std::fabs(float(p_normal.dot(p_area_a))) + std::fabs(float(p_normal.dot(p_area_b))))) : (n_dot_l + local_horizon_offset(p_radius, distance));
 		if (facing <= 0.0f) {
 			return 0.0f;
 		}

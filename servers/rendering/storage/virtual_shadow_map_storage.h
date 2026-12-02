@@ -1037,6 +1037,10 @@ public:
 	// tan of half a directional light's angular diameter from DirectionalLightData::size, which is
 	// 1 - cos(angular diameter).
 	static float directional_tan_half_angle(float p_size);
+	// Horizon extension A added to N.L by light_compute() for finite-size directional and spherical
+	// omni/spot lights, matching vsm_dir_horizon_offset() / vsm_local_horizon_offset() (#319).
+	static float directional_horizon_offset(float p_tan_half_angle);
+	static float local_horizon_offset(float p_radius, float p_distance);
 	// The level and mip the projection reads for a receiver: the marking pass's fine request
 	// (mark_directional_point()), so the sample finds the page the view asked for.
 	static bool clipmap_projection_select(const MapData *p_maps, uint32_t p_table_maps, const uint32_t *p_map_bias, uint32_t p_first, uint32_t p_count, const Vector2i &p_texel0, float p_footprint, int32_t p_lod_bias, uint32_t &r_level, uint32_t &r_mip, uint32_t p_light_flags = 0);

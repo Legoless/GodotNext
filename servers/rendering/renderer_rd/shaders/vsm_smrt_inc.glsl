@@ -251,6 +251,24 @@ struct VSMDirSMRTState {
 	vec2 sub_noise;
 };
 
+// Horizon extension A added to dot(N, L) by light_compute() for finite-size directional
+// (angular diameter -> tan(d/2)) and spherical omni/spot lights so grazing receivers with
+// -A < dot(N, L) <= 0 keep their direct lighting and SMRT shadow visibility (#319).
+float vsm_dir_horizon_offset(float p_tan_half_angle) {
+	float t = max(p_tan_half_angle, 0.0);
+	float t2 = t * t;
+	return (2.0 * t2) / (1.0 + t2);
+}
+
+float vsm_local_horizon_offset(float p_radius, float p_distance) {
+	float r = max(p_radius, 0.0);
+	if (r <= 0.0) {
+		return 0.0;
+	}
+	float t = r / max(p_distance, 0.001);
+	return max(1.0 - inversesqrt(1.0 + t * t), 0.0);
+}
+
 // Prepares directional SMRT state. Returns true if SMRT ray marching is required (r_state valid);
 // returns false when resolved immediately into r_immediate (unmapped, facing away, prefiltered distant, or 2x2 tap).
 bool vsm_smrt_dir_prepare(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, float p_tan_half_angle, float p_view_depth, vec2 p_noise, bool p_skip_backface, out VSMDirSMRTState r_state, out float r_immediate) {
@@ -272,7 +290,7 @@ bool vsm_smrt_dir_prepare(uint p_map_base, uint p_light_flags, vec3 p_world, vec
 	if (!vsm_clipmap_projection_select(first, count, p_light_flags, initial_texel0, footprint, level, mip)) {
 		return false;
 	}
-	if (p_skip_backface && n_dot_l <= 0.0) {
+	if (p_skip_backface && n_dot_l + vsm_dir_horizon_offset(p_tan_half_angle) <= 0.0) {
 		r_immediate = 0.0;
 		return false;
 	}
@@ -499,7 +517,7 @@ bool vsm_smrt_local_prepare(uint p_map_base, uint p_light_flags, vec3 p_world, v
 		return false;
 	}
 	if (p_skip_backface) {
-		float facing = area ? (dot(p_normal, to_light) + 0.5 * (abs(dot(p_normal, p_area_a)) + abs(dot(p_normal, p_area_b)))) : n_dot_l;
+		float facing = area ? (dot(p_normal, to_light) + 0.5 * (abs(dot(p_normal, p_area_a)) + abs(dot(p_normal, p_area_b)))) : (n_dot_l + vsm_local_horizon_offset(p_radius, light_distance));
 		if (facing <= 0.0) {
 			r_immediate = 0.0;
 			return false;

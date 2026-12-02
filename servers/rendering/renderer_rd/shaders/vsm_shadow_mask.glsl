@@ -65,6 +65,8 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 #define VSM_MASK_CLASS_FULLY_LIT 3u
 #define VSM_MASK_CLASS_FULLY_SHADOWED 4u
 #define VSM_MASK_CLASS_PENUMBRA 5u
+// Guard against 8-bit encode24 normal quantization skew (<= sqrt(3)/255 ≈ 0.0068) on grazing receivers.
+#define VSM_MASK_NORMAL_QUANT_EPS 0.01
 
 struct VSMProjectionParams {
 	vec4 footprint; // x, y: pixel footprint = view_depth * x + y.
@@ -274,13 +276,17 @@ void main() {
 			if (in_range) {
 				world_normal = mask_world_normal(px, world_pos);
 				if (is_dir) {
-					facing = dot(world_normal, light.dir_size.xyz) > 0.0;
+					facing = dot(world_normal, light.dir_size.xyz) + vsm_dir_horizon_offset(light.dir_size.w) + VSM_MASK_NORMAL_QUANT_EPS > 0.0;
 				} else if (light_type == VSM_MASK_TYPE_AREA) {
 					vec3 to_light = light.pos_range.xyz - world_pos;
-					float f = dot(world_normal, to_light) + 0.5 * (abs(dot(world_normal, light.area_a.xyz)) + abs(dot(world_normal, light.area_b.xyz)));
+					float dist = length(to_light);
+					float f = dot(world_normal, to_light) + 0.5 * (abs(dot(world_normal, light.area_a.xyz)) + abs(dot(world_normal, light.area_b.xyz))) + dist * VSM_MASK_NORMAL_QUANT_EPS;
 					facing = f > 0.0;
 				} else {
-					facing = dot(world_normal, light.pos_range.xyz - world_pos) > 0.0;
+					vec3 to_light = light.pos_range.xyz - world_pos;
+					float dist = length(to_light);
+					float ndl = dist > 1.0e-6 ? dot(world_normal, to_light / dist) : 1.0;
+					facing = ndl + vsm_local_horizon_offset(light.dir_size.w, dist) + VSM_MASK_NORMAL_QUANT_EPS > 0.0;
 				}
 			}
 		}
@@ -337,7 +343,7 @@ void main() {
 	if (active_px) {
 		float immediate = 1.0;
 		if (is_dir) {
-			if (!vsm_smrt_dir_prepare(light.meta.y, light.meta.z, world_pos, world_normal, light.dir_size.w, view_depth, noise, true, dir_state, immediate)) {
+			if (!vsm_smrt_dir_prepare(light.meta.y, light.meta.z, world_pos, world_normal, light.dir_size.w, view_depth, noise, false, dir_state, immediate)) {
 				pixel_shadow = immediate;
 			} else if (dir_state.rays <= 2u) {
 				for (uint r = 0u; r < dir_state.rays; r++) {
@@ -357,7 +363,7 @@ void main() {
 			vec3 area_a = (light_type == VSM_MASK_TYPE_AREA) ? light.area_a.xyz : vec3(0.0);
 			vec3 area_b = (light_type == VSM_MASK_TYPE_AREA) ? light.area_b.xyz : vec3(0.0);
 			float radius = (light_type == VSM_MASK_TYPE_AREA) ? 0.0 : light.dir_size.w;
-			if (!vsm_smrt_local_prepare(light.meta.y, light.meta.z, world_pos, world_normal, light.pos_range.xyz, radius, area_a, area_b, view_depth, true, local_state, immediate)) {
+			if (!vsm_smrt_local_prepare(light.meta.y, light.meta.z, world_pos, world_normal, light.pos_range.xyz, radius, area_a, area_b, view_depth, false, local_state, immediate)) {
 				pixel_shadow = immediate;
 			} else if (local_state.rays <= 2u) {
 				for (uint r = 0u; r < local_state.rays; r++) {
