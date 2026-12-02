@@ -33,15 +33,15 @@ const SENTINEL := -1 # 0xFFFFFFFF read as int32.
 const CAPTURE_FRAME := 24
 const STATS_FRAME := 28
 # Bounds against the tile quads, from the exact or near-exact match measured on the L4 with headroom:
-# the compute form runs the same code, but its compiler may contract or reorder float math. Every
-# covered pixel's colour and specular must be within COLOR_TOLERANCE (the largest error measured on the
-# L4, Vulkan and D3D12, was 0.12 of it), so a pixel a compute bin leaves unshaded fails.
+# the compute form runs the same code, but its compiler may contract or reorder float math (which can
+# shift a single PCF shadow-penumbra tap on the shadowed floor by ~0.0025). Every covered pixel's colour
+# and specular must be within COLOR_TOLERANCE, so a pixel a compute bin leaves unshaded fails.
 const MAX_NORMAL_ROUGHNESS_LSB := 1
 const MAX_NORMAL_ERROR := 0.01 # Decoded unit-normal component error (~0.57 deg); raw RGB uses discontinuous best-fit scaling.
 const MAX_NORMAL_ROUGHNESS_OVER_0_FRACTION := 0.01
 const MAX_MEGALIGHTS_LSB := 1
 const MAX_MEGALIGHTS_OVER_0_FRACTION := 0.01
-const COLOR_TOLERANCE := 2e-3 # Relative, per channel, with an absolute floor of the same value.
+const COLOR_TOLERANCE := 5e-3 # Relative, per channel, with an absolute floor of the same value.
 const VELOCITY_TOLERANCE := 1e-5
 
 var _phases: Array[Dictionary] = [
@@ -168,8 +168,8 @@ func _build_scene() -> void:
 	_add_instance("Box", _virtualize(box, "user://nextgeo_shading_bins_box.ngm"), Transform3D(Basis(Vector3.UP, deg_to_rad(30.0)), Vector3(0.6, -0.1, -0.6)))
 	_add_instance("SphereB", _virtualize(sphere_b, "user://nextgeo_shading_bins_sphere_b.ngm"), Transform3D(Basis.from_scale(Vector3.ONE * 0.6), Vector3(0.2, 0.9, 0.6)))
 
-	# Masked: the compute form rejects it, so it keeps the tile quads in the same frame. Its material is
-	# assigned to the instance, after the mesh is virtualized.
+	# Masked: routes through a programmable raster bin (#155) and shades in Compute Bins (#321 Part 2).
+	# Its material is assigned to the instance, after the mesh is virtualized.
 	var plane := PlaneMesh.new()
 	plane.size = Vector2(4.0, 4.0)
 	plane.subdivide_width = 48
@@ -482,12 +482,12 @@ func _check_stats() -> void:
 		var reason_b := str(_stat(phase_name, "shading_stage_b_reason"))
 		var variant_a := int(_stat(phase_name, "shading_stage_a_variant"))
 		var variant_b := int(_stat(phase_name, "shading_stage_b_variant"))
-		# Three materials with a compute form, plus the masked floor where it routes virtual.
+		# Three opaque materials plus the masked floor (now admitted into Compute Bins via #321 Part 2).
 		var expected_buckets := 4 if _expect_masked else 3
 		if buckets != expected_buckets:
 			_failures.append("%s: %d buckets, expected %d" % [phase_name, buckets, expected_buckets])
-		if rejected != (1 if _expect_masked else 0):
-			_failures.append("%s: %d buckets without a compute form, expected %d" % [phase_name, rejected, 1 if _expect_masked else 0])
+		if rejected != 0:
+			_failures.append("%s: %d buckets without a compute form, expected 0" % [phase_name, rejected])
 		if not compute:
 			if stage_a != 0 or stage_b != 0 or quads_a != buckets or quads_b != buckets or reason_a != "SETTING" or reason_b != "SETTING":
 				_failures.append("%s: tile quads expected (compute %d/%d, quads %d/%d, reasons %s/%s)" % [phase_name, stage_a, stage_b, quads_a, quads_b, reason_a, reason_b])

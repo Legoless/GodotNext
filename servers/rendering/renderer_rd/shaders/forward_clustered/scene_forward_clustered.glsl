@@ -2100,6 +2100,8 @@ void fragment_shader(in SceneData scene_data) {
 	} else {
 		alpha = 1.0;
 	}
+#elif defined(NEXTGEO_RESOLVE_COMPUTE)
+	// GodotNext: nextgeo_shading_bins (#321 Part 2). Programmable raster bins already decided coverage.
 #elif defined(MODE_VISIBILITY_RESOLVE)
 	if (!_ng_skip_masked_discard && alpha < alpha_scissor_threshold) {
 		discard;
@@ -2168,7 +2170,7 @@ void fragment_shader(in SceneData scene_data) {
 #endif // UV_USED || STREAMING_LOD_USED
 
 // alpha hash can be used in unison with alpha antialiasing
-#ifdef ALPHA_HASH_USED
+#if defined(ALPHA_HASH_USED) && !defined(NEXTGEO_RESOLVE_COMPUTE)
 	mat4 _ng_inv_model = inverse(read_model_matrix);
 	vec3 object_pos = (_ng_inv_model * inv_view_matrix * vec4(vertex, 1.0)).xyz;
 #ifdef MODE_RENDER_MATERIAL
@@ -2191,7 +2193,7 @@ void fragment_shader(in SceneData scene_data) {
 		discard;
 	}
 #endif // MODE_RENDER_MATERIAL
-#endif // ALPHA_HASH_USED
+#endif // ALPHA_HASH_USED && !NEXTGEO_RESOLVE_COMPUTE
 
 // If we are not edge antialiasing, we need to remove the output alpha channel from scissor and hash
 #if (defined(ALPHA_SCISSOR_USED) || defined(ALPHA_HASH_USED)) && !defined(ALPHA_ANTIALIASING_EDGE_USED) && !defined(MODE_RENDER_MATERIAL)
@@ -4066,7 +4068,7 @@ void fragment_shader(in SceneData scene_data) {
 #ifndef MODE_RENDER_DEPTH
 	alpha = min(alpha, clamp(length(ambient_light), 0.0, 1.0));
 
-#if defined(ALPHA_SCISSOR_USED)
+#if defined(ALPHA_SCISSOR_USED) && !defined(NEXTGEO_RESOLVE_COMPUTE)
 #ifdef MODE_RENDER_MATERIAL
 	if (alpha < alpha_scissor_threshold) {
 		alpha = 0.0;
@@ -4078,7 +4080,7 @@ void fragment_shader(in SceneData scene_data) {
 		discard;
 	}
 #endif // MODE_RENDER_MATERIAL
-#endif // ALPHA_SCISSOR_USED
+#endif // ALPHA_SCISSOR_USED && !NEXTGEO_RESOLVE_COMPUTE
 
 #endif // !MODE_RENDER_DEPTH
 #endif // USE_SHADOW_TO_OPACITY

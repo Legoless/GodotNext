@@ -3222,9 +3222,11 @@ void ShaderCompiler::_compile_visibility_resolve(GeneratedCode &r_gen_code, Iden
 						if (raster_discard) {
 							res.val = "_NG_RASTER_DISCARD;";
 						} else if (is_entry_fragment) {
-							// GodotNext: nextgeo_masked_two_sided (#153). Instances past programmable_raster_distance
-							// rasterized in the FIXED bin skip fragment discard during visibility resolve.
-							res.val = "if (!_ng_skip_masked_discard) { discard; }";
+							// GodotNext: nextgeo_masked_two_sided (#153), nextgeo_shading_bins (#321 Part 2).
+							// Instances past programmable_raster_distance rasterized in the FIXED bin skip
+							// fragment discard during visibility resolve; compute shading bins have no discard
+							// stage and rely on programmable raster bin coverage.
+							res.val = "{ \n#ifndef NEXTGEO_RESOLVE_COMPUTE\nif (!_ng_skip_masked_discard) { discard; }\n#endif\n }";
 						} else {
 							res.val = "discard;";
 						}

@@ -439,10 +439,13 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	_free_resolve_compute();
 	RendererRD::NextGeoShadingFacts shading_facts;
 	shading_facts.discard = uses_discard;
+	shading_facts.light_discard = (raster_uses & uint32_t(ShaderCompiler::RASTER_USES_LIGHT_DISCARD)) != 0u;
+	shading_facts.function_discard = (raster_uses & uint32_t(ShaderCompiler::RASTER_USES_FUNCTION_DISCARD)) != 0u;
 	shading_facts.alpha_test = uses_alpha_clip;
 	shading_facts.alpha_antialiasing = uses_alpha_antialiasing;
 	shading_facts.depth_prepass_alpha = uses_depth_prepass_alpha;
 	shading_facts.writes_depth = writes_depth;
+	shading_facts.programmable_raster = raster_target_valid;
 	resolve_compute_valid = (nextgeo_fallback == RendererRD::NEXTGEO_FALLBACK_NONE || nextgeo_programmable_fallback == RendererRD::NEXTGEO_FALLBACK_NONE) && !RendererRD::nextgeo_shading_compute_rejects(shading_facts);
 }
 

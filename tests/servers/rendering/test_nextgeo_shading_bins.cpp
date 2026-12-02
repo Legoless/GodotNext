@@ -570,6 +570,38 @@ TEST_CASE("[NextGeo][ShadingBins] The compute form rejects materials that can di
 	facts = NextGeoShadingFacts();
 	facts.writes_depth = true;
 	CHECK(nextgeo_shading_compute_rejects(facts));
+
+	// GodotNext: #321 Part 2 — masked materials routing through programmable raster bins are
+	// accepted into compute bins (alpha_test and fragment()-only discard), while light() discard,
+	// helper-function discard, alpha_antialiasing, depth_prepass_alpha, and DEPTH writes stay rejected.
+	facts = NextGeoShadingFacts();
+	facts.programmable_raster = true;
+	facts.alpha_test = true;
+	CHECK_FALSE(nextgeo_shading_compute_rejects(facts));
+	facts = NextGeoShadingFacts();
+	facts.programmable_raster = true;
+	facts.discard = true;
+	CHECK_FALSE(nextgeo_shading_compute_rejects(facts));
+	facts.light_discard = true;
+	CHECK(nextgeo_shading_compute_rejects(facts));
+	facts.light_discard = false;
+	facts.function_discard = true;
+	CHECK(nextgeo_shading_compute_rejects(facts));
+	facts = NextGeoShadingFacts();
+	facts.programmable_raster = true;
+	facts.alpha_test = true;
+	facts.alpha_antialiasing = true;
+	CHECK(nextgeo_shading_compute_rejects(facts));
+	facts = NextGeoShadingFacts();
+	facts.programmable_raster = true;
+	facts.alpha_test = true;
+	facts.depth_prepass_alpha = true;
+	CHECK(nextgeo_shading_compute_rejects(facts));
+	facts = NextGeoShadingFacts();
+	facts.programmable_raster = true;
+	facts.alpha_test = true;
+	facts.writes_depth = true;
+	CHECK(nextgeo_shading_compute_rejects(facts));
 }
 
 TEST_CASE("[NextGeo][ShadingBins] shading_path: auto keeps the tile quads during the build") {

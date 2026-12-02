@@ -90,18 +90,30 @@ inline const char *nextgeo_shading_reason_name(NextGeoShadingReason p_reason) {
 // What decides whether a material has a compute form: ShaderData's usage flags.
 struct NextGeoShadingFacts {
 	bool discard = false; // discard in fragment(), light() or a function they call
+	bool light_discard = false; // discard in light() or a function light() calls (#321 Part 2)
+	bool function_discard = false; // discard in a helper function called from fragment() (#321 Part 2)
 	bool alpha_test = false; // ALPHA_SCISSOR_THRESHOLD or ALPHA_HASH_SCALE
 	bool alpha_antialiasing = false; // ALPHA_ANTIALIASING_EDGE or ALPHA_TEXTURE_COORDINATE
 	bool depth_prepass_alpha = false; // render_mode depth_prepass_alpha
 	bool writes_depth = false; // DEPTH (gl_FragDepth); such materials already keep the legacy path
+	bool programmable_raster = false; // Material routes through a programmable raster bin (#155, #321 Part 2)
 };
 
-// A compute shader has no discard and no depth output, so the compute form rejects every material whose
-// Stage A/B code can discard a pixel or writes DEPTH; those keep the tile quads in the same frame. The
-// visibility buffer has already decided a masked material's coverage (#155's programmable raster), so the
-// tile quads only repeat the same test.
+// A compute shader has no discard and no depth output, so the compute form rejects materials with
+// alpha antialiasing, depth_prepass_alpha, DEPTH writes, light() discard, helper-function discard,
+// or non-programmable discard/alpha_test. Masked materials whose coverage was already decided in
+// a programmable raster bin (#155) shade in compute without repeating the alpha test (#321 Part 2).
 inline bool nextgeo_shading_compute_rejects(const NextGeoShadingFacts &p_facts) {
-	return p_facts.discard || p_facts.alpha_test || p_facts.alpha_antialiasing || p_facts.depth_prepass_alpha || p_facts.writes_depth;
+	if (p_facts.alpha_antialiasing || p_facts.depth_prepass_alpha || p_facts.writes_depth) {
+		return true;
+	}
+	if (p_facts.light_discard || p_facts.function_discard) {
+		return true;
+	}
+	if (!p_facts.programmable_raster && (p_facts.discard || p_facts.alpha_test)) {
+		return true;
+	}
+	return false;
 }
 
 // One shading-bin word per bucket, made by NextGeoResolve::bin() each frame: the bucket's own index when
