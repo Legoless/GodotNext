@@ -134,22 +134,52 @@ public:
 	// 10 to 15 of resolve_compute_inc.glsl, in its order for each stage (binding 15: Stage A velocity for #164).
 	static constexpr uint32_t COMPUTE_IMAGE_BINDING_BASE = 10u;
 	static constexpr uint32_t COMPUTE_IMAGE_COUNT = 6u;
+	// GodotNext: nextgeo_gbuffer_resolve (#322). Stage A compact G-buffer storage images (bindings 26..27).
+	static constexpr uint32_t COMPUTE_GBUFFER_BINDING_BASE = 26u;
+	static constexpr uint32_t COMPUTE_GBUFFER_COUNT = 2u;
 	// The formats resolve_compute_inc.glsl declares for those images, per stage (DATA_FORMAT_MAX: no image at
 	// that binding). A target of another format keeps the tile quads (NO_STORAGE).
 	static constexpr RD::DataFormat COMPUTE_STAGE_A_FORMATS[COMPUTE_IMAGE_COUNT] = { RD::DATA_FORMAT_R8G8B8A8_UNORM, RD::DATA_FORMAT_R8G8B8A8_UNORM, RD::DATA_FORMAT_R8G8B8A8_UNORM, RD::DATA_FORMAT_R8G8_UINT, RD::DATA_FORMAT_R32_UINT, RD::DATA_FORMAT_R16G16_SFLOAT };
 	static constexpr RD::DataFormat COMPUTE_STAGE_B_FORMATS[COMPUTE_IMAGE_COUNT] = { RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::DATA_FORMAT_R16G16_SFLOAT, RD::DATA_FORMAT_MAX, RD::DATA_FORMAT_MAX, RD::DATA_FORMAT_MAX };
+	static constexpr RD::DataFormat COMPUTE_GBUFFER_FORMATS[COMPUTE_GBUFFER_COUNT] = { RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::DATA_FORMAT_R32G32B32A32_UINT };
 	static constexpr uint32_t COMPUTE_SHADING_BIN_STATE_BINDING = 9u;
 	// ResolvePush.tile_list_base of the compute form (resolve_compute_inc.glsl).
 	static constexpr uint32_t COMPUTE_FLAG_SKIP_VELOCITY = 1u << 0u;
+
+	// GodotNext: nextgeo_gbuffer_resolve (#322, plan v3.9.27 §5 D7, §7.4). Push constants and input targets
+	// for the single material-free Stage B lighting pass over all G-buffer-eligible buckets.
+	struct GBufferLightingPush {
+		uint32_t region_x = 0;
+		uint32_t region_y = 0;
+		uint32_t region_w = 0;
+		uint32_t region_h = 0;
+		uint32_t bucket_count = 0;
+		uint32_t flags = 0;
+		uint32_t pad0 = 0;
+		uint32_t pad1 = 0;
+	};
+
+	struct GBufferTargets {
+		RID depth_tex;
+		RID instance_id_tex;
+		RID material_bucket_tex;
+		RID gbuffer_0_tex;
+		RID gbuffer_1_tex;
+		Size2i viewport_size;
+		const Vector<RD::Uniform> *scene_uniforms = nullptr;
+		const LocalVector<RD::Uniform> *pass_uniforms = nullptr;
+	};
 
 	// What one stage's compute bins bind besides what its tile quads bind: the compute form's variant, the
 	// tile quads' set 0 and set 1 uniforms (a set is made per shader, so the compute form gets its own),
 	// and the stage's output targets as storage images.
 	struct ComputeStage {
 		SceneShaderForwardClustered::ResolveComputeVariant variant = SceneShaderForwardClustered::RESOLVE_COMPUTE_GUIDES;
+		SceneShaderForwardClustered::ResolveComputeVariant gbuffer_variant = SceneShaderForwardClustered::RESOLVE_COMPUTE_GUIDES_GBUFFER;
 		LocalVector<RD::Uniform> scene_uniforms;
 		LocalVector<RD::Uniform> pass_uniforms;
 		RID images[COMPUTE_IMAGE_COUNT];
+		RID gbuffer_images[COMPUTE_GBUFFER_COUNT];
 		uint32_t flags = 0;
 	};
 
@@ -166,6 +196,11 @@ public:
 	// failed to compile).
 	uint32_t get_compute_bucket_count() const;
 	bool is_bucket_compute(uint32_t p_bucket) const { return p_bucket < buckets.size() && buckets[p_bucket].shader != nullptr && buckets[p_bucket].shader->has_resolve_compute(); }
+	// GodotNext: nextgeo_gbuffer_resolve (#322, plan v3.9.27 §5 D7). Per-bucket G-buffer eligibility queries.
+	bool is_bucket_gbuffer_eligible(uint32_t p_bucket) const { return p_bucket < buckets.size() && buckets[p_bucket].shader != nullptr && buckets[p_bucket].shader->is_nextgeo_gbuffer_eligible(); }
+	RendererRD::NextGeoGBufferReason get_bucket_gbuffer_reason(uint32_t p_bucket, bool p_gbuffer_enabled) const;
+	uint32_t get_gbuffer_bucket_count() const;
+	static uint32_t get_last_published_stage_b_gbuffer_dispatches();
 	static uint32_t get_last_published_bucket_count();
 	static uint32_t get_last_published_stage_a_draws();
 	static uint32_t get_last_published_stage_b_draws();
@@ -205,30 +240,36 @@ public:
 	// GodotNext: nextgeo_shading_bins (#158). With p_compute (after bin()), every bucket whose material has a
 	// compute form shades through its bin's indirect dispatch, and the rest draw their tile quads in the
 	// same frame; the returned and r_draws counts include both.
-	uint32_t draw_stage_a(RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf, RID p_framebuffer, RID p_render_base_uniform_set, RID p_rp_uniform_set, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization, bool p_using_voxelgi, bool p_reverse_cull, const Rect2 &p_region, bool p_megalights_inputs, bool &r_request_redraw, const ComputeStage *p_compute = nullptr, bool p_with_velocity = false, bool p_reset_velocity = false, float p_vertex_offset_default = 0.5f, bool p_use_material_depth = false, bool p_material_depth_d16 = false);
+	// GodotNext: nextgeo_gbuffer_resolve (#322). When p_gbuffer_active is true, eligible buckets write the
+	// compact 2-MRT G-buffer in Stage A and shade in a single material-free Stage B pass while ineligible
+	// buckets remain on per-bucket forward Stage B.
+	uint32_t draw_stage_a(RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf, RID p_framebuffer, RID p_render_base_uniform_set, RID p_rp_uniform_set, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization, bool p_using_voxelgi, bool p_reverse_cull, const Rect2 &p_region, bool p_megalights_inputs, bool &r_request_redraw, const ComputeStage *p_compute = nullptr, bool p_with_velocity = false, bool p_reset_velocity = false, float p_vertex_offset_default = 0.5f, bool p_use_material_depth = false, bool p_material_depth_d16 = false, bool p_gbuffer_active = false, RID p_gbuffer_framebuffer = RID());
 
-	bool draw_stage_b(RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf, RID p_framebuffer, BitField<RD::DrawFlags> p_draw_flags, const Vector<Color> &p_clear_colors, RID p_render_base_uniform_set, RID p_rp_uniform_set, uint32_t p_pipeline_color_pass_flags, bool p_zero_velocity_write, bool p_use_directional_soft_shadow, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization, bool p_reverse_cull, const Rect2 &p_region, bool &r_request_redraw, uint32_t &r_draws, const ComputeStage *p_compute = nullptr, bool p_reset_velocity = false, float p_vertex_offset_default = 0.5f, bool p_use_material_depth = false, bool p_material_depth_d16 = false);
+	bool draw_stage_b(RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf, RID p_framebuffer, BitField<RD::DrawFlags> p_draw_flags, const Vector<Color> &p_clear_colors, RID p_render_base_uniform_set, RID p_rp_uniform_set, uint32_t p_pipeline_color_pass_flags, bool p_zero_velocity_write, bool p_use_directional_soft_shadow, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization, bool p_reverse_cull, const Rect2 &p_region, bool &r_request_redraw, uint32_t &r_draws, const ComputeStage *p_compute = nullptr, bool p_reset_velocity = false, float p_vertex_offset_default = 0.5f, bool p_use_material_depth = false, bool p_material_depth_d16 = false, const GBufferTargets *p_gbuffer = nullptr);
 
 	void free_resources();
 
 private:
 	bool _ensure();
 	void _ensure_classify_buffers(uint32_t p_bucket_count, uint32_t p_max_tiles);
+	void _ensure_gbuffer_eligible_buffer(uint32_t p_bucket_count);
 	RID _build_resolve_uniform_set(RID p_shader_rid, RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf);
+	RID _build_gbuffer_lighting_uniform_set(RID p_shader_rid, RendererVirtualMeshStorage *p_storage, const GBufferTargets &p_gbuffer, const ComputeStage *p_compute);
 	// GodotNext: nextgeo_shading_bins (#158). The buckets of a stage that shade in compute (pipeline and
 	// sets ready), and their dispatches.
 	struct ComputeBucket {
 		uint32_t bucket = 0;
 		RID pipeline;
 		RID sets[4];
+		bool writes_gbuffer = false;
 	};
 	bool _ensure_binning();
 	bool _ensure_material_depth_shader();
 	void _ensure_bin_buffers(uint32_t p_bin_count, uint32_t p_pixel_capacity);
 	static void _readback_classify_stats_static(const PackedByteArray &p_data, uint64_t p_token, uint32_t p_ring_slot);
 	void _publish_classify_stats(const PackedByteArray &p_data, uint32_t p_ring_slot);
-	void _prepare_compute_buckets(const ComputeStage &p_compute, RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf, SceneShaderForwardClustered::ShaderSpecialization p_stage_a_spec, const SceneShaderForwardClustered::ShaderSpecialization *p_stage_b_spec, bool p_use_directional_soft_shadow, LocalVector<ComputeBucket> &r_compute);
-	uint32_t _dispatch_compute_buckets(const LocalVector<ComputeBucket> &p_compute, bool p_stage_b, uint32_t p_flags, bool p_reverse_cull, bool p_stage_a_motion, bool p_reset_velocity, float p_vertex_offset_default);
+	void _prepare_compute_buckets(const ComputeStage &p_compute, RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf, SceneShaderForwardClustered::ShaderSpecialization p_stage_a_spec, const SceneShaderForwardClustered::ShaderSpecialization *p_stage_b_spec, bool p_use_directional_soft_shadow, bool p_gbuffer_active, LocalVector<ComputeBucket> &r_compute);
+	uint32_t _dispatch_compute_buckets(RD::ComputeListID p_cl, const LocalVector<ComputeBucket> &p_compute, bool p_stage_b, uint32_t p_flags, bool p_reverse_cull, bool p_stage_a_motion, bool p_reset_velocity, float p_vertex_offset_default);
 
 	ResolveClassifyShaderRD classify_shader;
 	RID classify_version;
@@ -261,6 +302,12 @@ private:
 
 	RID instance_data_buffer;
 	uint32_t instance_data_byte_capacity = 0;
+
+	// GodotNext: nextgeo_gbuffer_resolve (#322). Per-bucket G-buffer eligibility mask (uint32 per bucket)
+	// read by the single material-free Stage B lighting pass.
+	RID gbuffer_bucket_eligible_buffer;
+	uint32_t gbuffer_bucket_eligible_capacity = 0;
+	LocalVector<uint32_t> gbuffer_bucket_eligible_words;
 
 	RID dummy_buffer;
 	RID dummy_vis_tex;

@@ -7,6 +7,7 @@
 // are the targets' formats (RenderBufferDataForwardClustered, RenderSceneBuffersRD): a target of another
 // format keeps the tile quads (NextGeoResolve::compute_target_storable()).
 
+#ifndef MODE_NEXTGEO_GBUFFER_LIGHTING
 #include "shading_bins_inc.glsl"
 
 // Per bin: count, offset into the pixel list (set 2, binding 7), scatter cursor, unused.
@@ -14,8 +15,9 @@ layout(set = 2, binding = 9, std430) restrict readonly buffer NextGeoShadingBins
 	uint data[];
 }
 nextgeo_shading_bins;
+#endif
 
-// ResolvePush.tile_list_base carries these flags in the compute form.
+// ResolvePush.tile_list_base (or gbuffer_lighting_push.flags) carries these flags in the compute form.
 const uint NEXTGEO_RESOLVE_COMPUTE_SKIP_VELOCITY = 1u << 0u; // The zero-velocity write mask of the tile quads.
 
 #ifdef MODE_RENDER_DEPTH
@@ -39,6 +41,13 @@ layout(r32ui, set = 2, binding = 14) uniform restrict writeonly uimage2D nextgeo
 // GodotNext: nextgeo_vertex_offset (#164). Stage A velocity output for WPO buckets.
 vec2 motion_vector;
 layout(rg16f, set = 2, binding = 15) uniform restrict writeonly image2D nextgeo_out_velocity;
+#endif
+#ifdef MODE_NEXTGEO_GBUFFER_WRITE
+// GodotNext: nextgeo_gbuffer_resolve (#322). Compact 2-target G-buffer storage images (bindings 26..27).
+vec4 nextgeo_gbuffer_0_out;
+uvec4 nextgeo_gbuffer_1_out;
+layout(rgba16f, set = 2, binding = 26) uniform restrict writeonly image2D nextgeo_out_gbuffer_0;
+layout(rgba32ui, set = 2, binding = 27) uniform restrict writeonly uimage2D nextgeo_out_gbuffer_1;
 #endif
 
 #else
@@ -76,6 +85,10 @@ void nextgeo_resolve_compute_store(ivec2 p_px) {
 		imageStore(nextgeo_out_velocity, p_px, vec4(motion_vector, 0.0, 0.0));
 	}
 #endif
+#ifdef MODE_NEXTGEO_GBUFFER_WRITE
+	imageStore(nextgeo_out_gbuffer_0, p_px, nextgeo_gbuffer_0_out);
+	imageStore(nextgeo_out_gbuffer_1, p_px, nextgeo_gbuffer_1_out);
+#endif
 #else
 #ifdef MODE_SEPARATE_SPECULAR
 	imageStore(nextgeo_out_color, p_px, diffuse_buffer);
@@ -84,9 +97,15 @@ void nextgeo_resolve_compute_store(ivec2 p_px) {
 	imageStore(nextgeo_out_color, p_px, frag_color);
 #endif
 #ifdef MOTION_VECTORS
+#ifdef MODE_NEXTGEO_GBUFFER_LIGHTING
+	if ((gbuffer_lighting_push.flags & NEXTGEO_RESOLVE_COMPUTE_SKIP_VELOCITY) == 0u) {
+		imageStore(nextgeo_out_velocity, p_px, vec4(motion_vector, 0.0, 0.0));
+	}
+#else
 	if ((resolve_push.tile_list_base & NEXTGEO_RESOLVE_COMPUTE_SKIP_VELOCITY) == 0u) {
 		imageStore(nextgeo_out_velocity, p_px, vec4(motion_vector, 0.0, 0.0));
 	}
+#endif
 #endif
 #endif // MODE_RENDER_DEPTH
 }

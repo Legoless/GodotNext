@@ -30,6 +30,9 @@
 
 #pragma once
 
+#include "core/math/math_funcs.h"
+#include "core/math/vector2.h"
+#include "core/math/vector3.h"
 #include "core/templates/local_vector.h"
 #include "core/typedefs.h"
 
@@ -235,6 +238,278 @@ inline void nextgeo_shading_bins_build(const uint32_t *p_pixel_bins, uint32_t p_
 			}
 		}
 	}
+}
+
+// GodotNext: nextgeo_gbuffer_resolve (#322, plan v3.9.27 §5 D7, §7.4).
+// Per-material eligibility and compact 2-target G-buffer reference packing/unpacking.
+// Buckets that return NEXTGEO_GBUFFER_REASON_NONE write the Stage A G-buffer (24 B/px under
+// RB_SCOPE_NEXTGEO) and shade once in Stage B's material-free Forward+ lighting pass. Buckets
+// with any non-NONE reason stay on per-bucket forward Stage B unchanged in the same frame.
+enum NextGeoGBufferReason : uint32_t {
+	NEXTGEO_GBUFFER_REASON_NONE, // Eligible: Stage A writes compact G-buffer, Stage B runs material-free lighting.
+	NEXTGEO_GBUFFER_REASON_SETTING, // rendering/nextgeo/gbuffer_resolve is false.
+	NEXTGEO_GBUFFER_REASON_CUSTOM_LIGHT, // Custom light() shader function.
+	NEXTGEO_GBUFFER_REASON_SSS, // Subsurface scattering (SSS_STRENGTH / sss_mode_skin).
+	NEXTGEO_GBUFFER_REASON_TRANSMITTANCE, // Subsurface transmittance (SSS_TRANSMITTANCE_*).
+	NEXTGEO_GBUFFER_REASON_CLEARCOAT, // Clearcoat layer (CLEARCOAT / CLEARCOAT_ROUGHNESS).
+	NEXTGEO_GBUFFER_REASON_ANISOTROPY, // Anisotropic specular (ANISOTROPY / ANISOTROPY_FLOW).
+	NEXTGEO_GBUFFER_REASON_RIM, // Rim lighting (RIM / RIM_TINT).
+	NEXTGEO_GBUFFER_REASON_BACKLIGHT, // Backlight / two-sided indirect transmission (BACKLIGHT).
+	NEXTGEO_GBUFFER_REASON_BENT_NORMAL, // Bent normal map (BENT_NORMAL_MAP).
+	NEXTGEO_GBUFFER_REASON_DIFFUSE_MODE, // Non-standard diffuse mode (diffuse_toon / diffuse_lambert_wrap).
+	NEXTGEO_GBUFFER_REASON_SPECULAR_MODE, // Non-standard specular mode (specular_toon / specular_disabled).
+	NEXTGEO_GBUFFER_REASON_CUSTOM_FOG, // Custom FOG output in fragment().
+	NEXTGEO_GBUFFER_REASON_CUSTOM_RADIANCE, // Custom RADIANCE output in fragment().
+	NEXTGEO_GBUFFER_REASON_CUSTOM_IRRADIANCE, // Custom IRRADIANCE output in fragment().
+	NEXTGEO_GBUFFER_REASON_LIGHT_VERTEX, // Custom LIGHT_VERTEX override in fragment().
+	NEXTGEO_GBUFFER_REASON_SHADOW_TO_OPACITY, // render_mode shadow_to_opacity.
+	NEXTGEO_GBUFFER_REASON_LIGHTING_FLAGS, // shadows_disabled / ambient_light_disabled / specular_occlusion_disabled / debug_pssm_splits.
+	NEXTGEO_GBUFFER_REASON_VERTEX_LIGHTING, // Per-vertex lighting mode.
+	NEXTGEO_GBUFFER_REASON_PREMUL_ALPHA, // Premultiplied alpha output.
+	NEXTGEO_GBUFFER_REASON_MAX,
+};
+
+inline const char *nextgeo_gbuffer_reason_name(NextGeoGBufferReason p_reason) {
+	switch (p_reason) {
+		case NEXTGEO_GBUFFER_REASON_NONE:
+			return "NONE";
+		case NEXTGEO_GBUFFER_REASON_SETTING:
+			return "SETTING";
+		case NEXTGEO_GBUFFER_REASON_CUSTOM_LIGHT:
+			return "CUSTOM_LIGHT";
+		case NEXTGEO_GBUFFER_REASON_SSS:
+			return "SSS";
+		case NEXTGEO_GBUFFER_REASON_TRANSMITTANCE:
+			return "TRANSMITTANCE";
+		case NEXTGEO_GBUFFER_REASON_CLEARCOAT:
+			return "CLEARCOAT";
+		case NEXTGEO_GBUFFER_REASON_ANISOTROPY:
+			return "ANISOTROPY";
+		case NEXTGEO_GBUFFER_REASON_RIM:
+			return "RIM";
+		case NEXTGEO_GBUFFER_REASON_BACKLIGHT:
+			return "BACKLIGHT";
+		case NEXTGEO_GBUFFER_REASON_BENT_NORMAL:
+			return "BENT_NORMAL";
+		case NEXTGEO_GBUFFER_REASON_DIFFUSE_MODE:
+			return "DIFFUSE_MODE";
+		case NEXTGEO_GBUFFER_REASON_SPECULAR_MODE:
+			return "SPECULAR_MODE";
+		case NEXTGEO_GBUFFER_REASON_CUSTOM_FOG:
+			return "CUSTOM_FOG";
+		case NEXTGEO_GBUFFER_REASON_CUSTOM_RADIANCE:
+			return "CUSTOM_RADIANCE";
+		case NEXTGEO_GBUFFER_REASON_CUSTOM_IRRADIANCE:
+			return "CUSTOM_IRRADIANCE";
+		case NEXTGEO_GBUFFER_REASON_LIGHT_VERTEX:
+			return "LIGHT_VERTEX";
+		case NEXTGEO_GBUFFER_REASON_SHADOW_TO_OPACITY:
+			return "SHADOW_TO_OPACITY";
+		case NEXTGEO_GBUFFER_REASON_LIGHTING_FLAGS:
+			return "LIGHTING_FLAGS";
+		case NEXTGEO_GBUFFER_REASON_VERTEX_LIGHTING:
+			return "VERTEX_LIGHTING";
+		case NEXTGEO_GBUFFER_REASON_PREMUL_ALPHA:
+			return "PREMUL_ALPHA";
+		default:
+			return "UNKNOWN";
+	}
+}
+
+struct NextGeoGBufferFacts {
+	bool custom_light = false;
+	bool sss = false;
+	bool sss_skin = false;
+	bool transmittance = false;
+	bool clearcoat = false;
+	bool anisotropy = false;
+	bool rim = false;
+	bool backlight = false;
+	bool bent_normal_map = false;
+	bool diffuse_toon = false;
+	bool diffuse_lambert_wrap = false;
+	bool specular_toon = false;
+	bool specular_disabled = false;
+	bool custom_fog = false;
+	bool custom_radiance = false;
+	bool custom_irradiance = false;
+	bool light_vertex = false;
+	bool shadow_to_opacity = false;
+	bool shadows_disabled = false;
+	bool ambient_light_disabled = false;
+	bool specular_occlusion_disabled = false;
+	bool debug_pssm_splits = false;
+	bool vertex_lighting = false;
+	bool premul_alpha = false;
+};
+
+inline NextGeoGBufferReason nextgeo_gbuffer_reject_reason(const NextGeoGBufferFacts &p_facts) {
+	if (p_facts.custom_light) {
+		return NEXTGEO_GBUFFER_REASON_CUSTOM_LIGHT;
+	}
+	if (p_facts.sss || p_facts.sss_skin) {
+		return NEXTGEO_GBUFFER_REASON_SSS;
+	}
+	if (p_facts.transmittance) {
+		return NEXTGEO_GBUFFER_REASON_TRANSMITTANCE;
+	}
+	if (p_facts.clearcoat) {
+		return NEXTGEO_GBUFFER_REASON_CLEARCOAT;
+	}
+	if (p_facts.anisotropy) {
+		return NEXTGEO_GBUFFER_REASON_ANISOTROPY;
+	}
+	if (p_facts.rim) {
+		return NEXTGEO_GBUFFER_REASON_RIM;
+	}
+	if (p_facts.backlight) {
+		return NEXTGEO_GBUFFER_REASON_BACKLIGHT;
+	}
+	if (p_facts.bent_normal_map) {
+		return NEXTGEO_GBUFFER_REASON_BENT_NORMAL;
+	}
+	if (p_facts.diffuse_toon || p_facts.diffuse_lambert_wrap) {
+		return NEXTGEO_GBUFFER_REASON_DIFFUSE_MODE;
+	}
+	if (p_facts.specular_toon || p_facts.specular_disabled) {
+		return NEXTGEO_GBUFFER_REASON_SPECULAR_MODE;
+	}
+	if (p_facts.custom_fog) {
+		return NEXTGEO_GBUFFER_REASON_CUSTOM_FOG;
+	}
+	if (p_facts.custom_radiance) {
+		return NEXTGEO_GBUFFER_REASON_CUSTOM_RADIANCE;
+	}
+	if (p_facts.custom_irradiance) {
+		return NEXTGEO_GBUFFER_REASON_CUSTOM_IRRADIANCE;
+	}
+	if (p_facts.light_vertex) {
+		return NEXTGEO_GBUFFER_REASON_LIGHT_VERTEX;
+	}
+	if (p_facts.shadow_to_opacity) {
+		return NEXTGEO_GBUFFER_REASON_SHADOW_TO_OPACITY;
+	}
+	if (p_facts.shadows_disabled || p_facts.ambient_light_disabled || p_facts.specular_occlusion_disabled || p_facts.debug_pssm_splits) {
+		return NEXTGEO_GBUFFER_REASON_LIGHTING_FLAGS;
+	}
+	if (p_facts.vertex_lighting) {
+		return NEXTGEO_GBUFFER_REASON_VERTEX_LIGHTING;
+	}
+	if (p_facts.premul_alpha) {
+		return NEXTGEO_GBUFFER_REASON_PREMUL_ALPHA;
+	}
+	return NEXTGEO_GBUFFER_REASON_NONE;
+}
+
+// Compact G-buffer constants & bit-exact CPU reference matching shaders/nextgeo/nextgeo_gbuffer_inc.glsl.
+static constexpr uint32_t NEXTGEO_GBUFFER_FLAG_DIFFUSE_BURLEY = 1u << 0u;
+static constexpr uint32_t NEXTGEO_GBUFFER_FLAG_UNSHADED = 1u << 1u;
+static constexpr uint32_t NEXTGEO_GBUFFER_FLAG_FOG_DISABLED = 1u << 2u;
+static constexpr uint32_t NEXTGEO_GBUFFER_FLAG_VALID = 1u << 7u;
+static constexpr uint32_t NEXTGEO_GBUFFER_BYTES_PER_PIXEL = 24u; // RGBA16F (8 B) + RGBA32UI (16 B).
+
+inline Vector2 nextgeo_gbuffer_oct_encode(const Vector3 &p_n) {
+	const float inv_l1 = 1.0f / MAX(Math::abs(p_n.x) + Math::abs(p_n.y) + Math::abs(p_n.z), 1e-6f);
+	float px = p_n.x * inv_l1;
+	float py = p_n.y * inv_l1;
+	if (p_n.z < 0.0f) {
+		const float ox = (1.0f - Math::abs(py)) * (px >= 0.0f ? 1.0f : -1.0f);
+		const float oy = (1.0f - Math::abs(px)) * (py >= 0.0f ? 1.0f : -1.0f);
+		px = ox;
+		py = oy;
+	}
+	return Vector2(CLAMP(px, -1.0f, 1.0f), CLAMP(py, -1.0f, 1.0f));
+}
+
+inline Vector3 nextgeo_gbuffer_oct_decode(const Vector2 &p_p) {
+	float nx = p_p.x;
+	float ny = p_p.y;
+	float nz = 1.0f - Math::abs(nx) - Math::abs(ny);
+	if (nz < 0.0f) {
+		const float ox = (1.0f - Math::abs(ny)) * (nx >= 0.0f ? 1.0f : -1.0f);
+		const float oy = (1.0f - Math::abs(nx)) * (ny >= 0.0f ? 1.0f : -1.0f);
+		nx = ox;
+		ny = oy;
+	}
+	return Vector3(nx, ny, nz).normalized();
+}
+
+inline uint32_t nextgeo_gbuffer_pack_oct16(const Vector3 &p_n) {
+	const Vector2 oct = nextgeo_gbuffer_oct_encode(p_n);
+	const int16_t ix = int16_t(CLAMP(Math::round(oct.x * 32767.0f), -32767.0f, 32767.0f));
+	const int16_t iy = int16_t(CLAMP(Math::round(oct.y * 32767.0f), -32767.0f, 32767.0f));
+	return uint32_t(uint16_t(ix)) | (uint32_t(uint16_t(iy)) << 16u);
+}
+
+inline Vector3 nextgeo_gbuffer_unpack_oct16(uint32_t p_packed) {
+	const int16_t ix = int16_t(p_packed & 0xFFFFu);
+	const int16_t iy = int16_t((p_packed >> 16u) & 0xFFFFu);
+	return nextgeo_gbuffer_oct_decode(Vector2(CLAMP(float(ix) / 32767.0f, -1.0f, 1.0f), CLAMP(float(iy) / 32767.0f, -1.0f, 1.0f)));
+}
+
+inline uint32_t nextgeo_gbuffer_pack_oct12_ao_la(const Vector3 &p_geo_normal, float p_ao_light_affect) {
+	const Vector2 oct = nextgeo_gbuffer_oct_encode(p_geo_normal);
+	const uint32_t ux = uint32_t(CLAMP(Math::round((oct.x * 0.5f + 0.5f) * 4095.0f), 0.0f, 4095.0f));
+	const uint32_t uy = uint32_t(CLAMP(Math::round((oct.y * 0.5f + 0.5f) * 4095.0f), 0.0f, 4095.0f));
+	const uint32_t ua = uint32_t(CLAMP(Math::round(CLAMP(p_ao_light_affect, 0.0f, 1.0f) * 255.0f), 0.0f, 255.0f));
+	return ux | (uy << 12u) | (ua << 24u);
+}
+
+inline void nextgeo_gbuffer_unpack_oct12_ao_la(uint32_t p_packed, Vector3 &r_geo_normal, float &r_ao_light_affect) {
+	const Vector2 oct(
+			float(p_packed & 0xFFFu) * (2.0f / 4095.0f) - 1.0f,
+			float((p_packed >> 12u) & 0xFFFu) * (2.0f / 4095.0f) - 1.0f);
+	r_geo_normal = nextgeo_gbuffer_oct_decode(oct);
+	r_ao_light_affect = float((p_packed >> 24u) & 0xFFu) * (1.0f / 255.0f);
+}
+
+inline uint32_t nextgeo_gbuffer_pack_rgb9e5(const Vector3 &p_rgb) {
+	const float cr = CLAMP(p_rgb.x, 0.0f, 65408.0f);
+	const float cg = CLAMP(p_rgb.y, 0.0f, 65408.0f);
+	const float cb = CLAMP(p_rgb.z, 0.0f, 65408.0f);
+	const float max_c = MAX(cr, MAX(cg, cb));
+	if (!(max_c > 0.0f)) {
+		return 0u;
+	}
+	int exp_shared = MAX(-16, int(Math::floor(Math::log2(max_c)))) + 16;
+	float denom = Math::pow(2.0f, float(exp_shared - 24));
+	const int max_m = int(Math::floor(max_c / denom + 0.5f));
+	if (max_m == 512) {
+		exp_shared += 1;
+		denom *= 2.0f;
+	}
+	const uint32_t rm = uint32_t(CLAMP(int(Math::floor(cr / denom + 0.5f)), 0, 511));
+	const uint32_t gm = uint32_t(CLAMP(int(Math::floor(cg / denom + 0.5f)), 0, 511));
+	const uint32_t bm = uint32_t(CLAMP(int(Math::floor(cb / denom + 0.5f)), 0, 511));
+	const uint32_t eu = uint32_t(CLAMP(exp_shared, 0, 31));
+	return rm | (gm << 9u) | (bm << 18u) | (eu << 27u);
+}
+
+inline Vector3 nextgeo_gbuffer_unpack_rgb9e5(uint32_t p_packed) {
+	if (p_packed == 0u) {
+		return Vector3();
+	}
+	const int exp_shared = int(p_packed >> 27u);
+	const float scale = Math::pow(2.0f, float(exp_shared - 24));
+	return Vector3(
+				   float(p_packed & 0x1FFu),
+				   float((p_packed >> 9u) & 0x1FFu),
+				   float((p_packed >> 18u) & 0x1FFu)) *
+			scale;
+}
+
+inline uint32_t nextgeo_gbuffer_pack_w(float p_metallic, float p_specular, float p_ao, uint32_t p_flags) {
+	const uint32_t um = uint32_t(CLAMP(Math::round(CLAMP(p_metallic, 0.0f, 1.0f) * 255.0f), 0.0f, 255.0f));
+	const uint32_t us = uint32_t(CLAMP(Math::round(CLAMP(p_specular, 0.0f, 1.0f) * 255.0f), 0.0f, 255.0f));
+	const uint32_t ua = uint32_t(CLAMP(Math::round(CLAMP(p_ao, 0.0f, 1.0f) * 255.0f), 0.0f, 255.0f));
+	return um | (us << 8u) | (ua << 16u) | ((p_flags & 0xFFu) << 24u);
+}
+
+inline void nextgeo_gbuffer_unpack_w(uint32_t p_packed, float &r_metallic, float &r_specular, float &r_ao, uint32_t &r_flags) {
+	r_metallic = float(p_packed & 0xFFu) * (1.0f / 255.0f);
+	r_specular = float((p_packed >> 8u) & 0xFFu) * (1.0f / 255.0f);
+	r_ao = float((p_packed >> 16u) & 0xFFu) * (1.0f / 255.0f);
+	r_flags = (p_packed >> 24u) & 0xFFu;
 }
 
 } // namespace RendererRD

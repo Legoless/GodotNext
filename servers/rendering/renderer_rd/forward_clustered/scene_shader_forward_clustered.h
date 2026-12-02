@@ -31,6 +31,8 @@
 #pragma once
 
 #include "servers/rendering/renderer_rd/forward_clustered/nextgeo_route.h"
+// GodotNext: nextgeo_gbuffer_resolve (#322)
+#include "servers/rendering/renderer_rd/forward_clustered/nextgeo_shading_bins.h"
 #include "servers/rendering/renderer_rd/pipeline_hash_map_rd.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/nextgeo/raster_material_hw.glsl.gen.h"
@@ -39,6 +41,9 @@
 #include "servers/rendering/renderer_rd/shaders/nextgeo/raster_material_sw.glsl.gen.h"
 // GodotNext: nextgeo_shading_bins (#158)
 #include "servers/rendering/renderer_rd/shaders/nextgeo/resolve_compute.glsl.gen.h"
+// GodotNext: nextgeo_gbuffer_resolve (#322)
+#include "servers/rendering/renderer_rd/shaders/nextgeo/resolve_gbuffer_lighting.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/nextgeo/resolve_gbuffer_lighting_compute.glsl.gen.h"
 // GodotNext: nextgeo_vertex_offset (#164)
 #include "servers/rendering/renderer_rd/shaders/nextgeo/rt_vertex_offset.glsl.gen.h"
 // GodotNext: nextgeo_tessellation (#163)
@@ -62,6 +67,7 @@ private:
 public:
 	// GodotNext: nextgi_hit_groups (#130). The material the rasterizer draws a surface without one with.
 	static RID get_default_material_for_nextgi() { return singleton != nullptr ? singleton->default_material : RID(); }
+	static SceneShaderForwardClustered *get_singleton() { return singleton; }
 
 	enum ShaderGroup {
 		SHADER_GROUP_BASE, // Always compiled at the beginning.
@@ -86,6 +92,11 @@ public:
 		// GodotNext: nextgeo_vertex_offset (#164). Stage A motion-vector variants, off until a view has WPO buckets.
 		SHADER_GROUP_NEXTGEO_MOTION,
 		SHADER_GROUP_NEXTGEO_MEGALIGHTS_MOTION,
+		// GodotNext: nextgeo_gbuffer_resolve (#322). Stage A compact G-buffer variants, off until NextGeo G-buffer runs.
+		SHADER_GROUP_NEXTGEO_GBUFFER,
+		SHADER_GROUP_NEXTGEO_GBUFFER_MEGALIGHTS,
+		SHADER_GROUP_NEXTGEO_GBUFFER_MOTION,
+		SHADER_GROUP_NEXTGEO_GBUFFER_MEGALIGHTS_MOTION,
 	};
 
 	// Not an enum because these values are constants that are processed as numbers
@@ -157,6 +168,17 @@ public:
 		constexpr static uint16_t SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_MOTION = SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_MOTION_BASE + 2;
 		constexpr static uint16_t SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_MOTION = SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_MOTION_BASE + 3;
 		constexpr static uint16_t SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_MOTION_COUNT = 4;
+		// GodotNext: nextgeo_gbuffer_resolve (#322). Stage A guide variants with compact G-buffer output.
+		constexpr static uint16_t SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_GBUFFER_BASE = SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_MOTION_BASE + SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_MOTION_COUNT;
+		constexpr static uint16_t SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_GBUFFER = SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_GBUFFER_BASE + 0;
+		constexpr static uint16_t SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_GBUFFER = SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_GBUFFER_BASE + 1;
+		constexpr static uint16_t SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_GBUFFER = SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_GBUFFER_BASE + 2;
+		constexpr static uint16_t SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_GBUFFER = SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_GBUFFER_BASE + 3;
+		constexpr static uint16_t SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_MOTION_GBUFFER = SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_GBUFFER_BASE + 4;
+		constexpr static uint16_t SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_MOTION_GBUFFER = SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_GBUFFER_BASE + 5;
+		constexpr static uint16_t SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_MOTION_GBUFFER = SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_GBUFFER_BASE + 6;
+		constexpr static uint16_t SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_MOTION_GBUFFER = SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_GBUFFER_BASE + 7;
+		constexpr static uint16_t SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_GBUFFER_COUNT = 8;
 		// GodotNext: megalights_inputs (#136). init() pushes these groups, default off.
 		static constexpr bool MEGALIGHTS_VARIANTS_DEFAULT_ENABLED = false;
 		static constexpr ShaderGroup megalights_variant_group(uint16_t p_relative) {
@@ -240,6 +262,15 @@ public:
 		PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_MOTION,
 		PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_MOTION,
 		PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_MOTION,
+		// GodotNext: nextgeo_gbuffer_resolve (#322)
+		PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_GBUFFER,
+		PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_GBUFFER,
+		PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_GBUFFER,
+		PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_GBUFFER,
+		PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_MOTION_GBUFFER,
+		PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_MOTION_GBUFFER,
+		PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_MOTION_GBUFFER,
+		PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_MOTION_GBUFFER,
 		PIPELINE_VERSION_MAX
 	};
 
@@ -247,7 +278,7 @@ public:
 	// form (resolve_compute_shader), one group each: Stage A's guides (+ voxel GI, + MegaLights inputs,
 	// + motion vectors for #164 WPO) and Stage B's colour (+ separate specular, + motion vectors). The RR
 	// guide targets have no storage usage, so Stage B with the guides keeps the tile quads and has no
-	// compute variant.
+	// compute variant. G-buffer Stage A variants (#322) are appended after index 11 so indices 0..11 stay put.
 	enum ResolveComputeVariant {
 		RESOLVE_COMPUTE_GUIDES,
 		RESOLVE_COMPUTE_GUIDES_VOXEL_GI,
@@ -262,10 +293,23 @@ public:
 		RESOLVE_COMPUTE_GUIDES_VOXEL_GI_MOTION,
 		RESOLVE_COMPUTE_GUIDES_ML_MOTION,
 		RESOLVE_COMPUTE_GUIDES_VOXEL_GI_ML_MOTION,
+		// GodotNext: nextgeo_gbuffer_resolve (#322). Stage A guides + compact G-buffer outputs.
+		RESOLVE_COMPUTE_GUIDES_GBUFFER,
+		RESOLVE_COMPUTE_GUIDES_VOXEL_GI_GBUFFER,
+		RESOLVE_COMPUTE_GUIDES_ML_GBUFFER,
+		RESOLVE_COMPUTE_GUIDES_VOXEL_GI_ML_GBUFFER,
+		RESOLVE_COMPUTE_GUIDES_MOTION_GBUFFER,
+		RESOLVE_COMPUTE_GUIDES_VOXEL_GI_MOTION_GBUFFER,
+		RESOLVE_COMPUTE_GUIDES_ML_MOTION_GBUFFER,
+		RESOLVE_COMPUTE_GUIDES_VOXEL_GI_ML_MOTION_GBUFFER,
 		RESOLVE_COMPUTE_VARIANT_MAX
 	};
 	static constexpr ResolveComputeVariant resolve_compute_stage_a_variant(bool p_voxel_gi, bool p_megalights_inputs, bool p_motion_vectors = false) {
 		const int base = p_motion_vectors ? int(RESOLVE_COMPUTE_GUIDES_MOTION) : int(RESOLVE_COMPUTE_GUIDES);
+		return ResolveComputeVariant(base + (p_voxel_gi ? 1 : 0) + (p_megalights_inputs ? 2 : 0));
+	}
+	static constexpr ResolveComputeVariant resolve_compute_stage_a_gbuffer_variant(bool p_voxel_gi, bool p_megalights_inputs, bool p_motion_vectors = false) {
+		const int base = p_motion_vectors ? int(RESOLVE_COMPUTE_GUIDES_MOTION_GBUFFER) : int(RESOLVE_COMPUTE_GUIDES_GBUFFER);
 		return ResolveComputeVariant(base + (p_voxel_gi ? 1 : 0) + (p_megalights_inputs ? 2 : 0));
 	}
 	static constexpr ResolveComputeVariant resolve_compute_stage_b_variant(bool p_separate_specular, bool p_motion_vectors) {
@@ -440,7 +484,8 @@ public:
 		// GodotNext: vsm_non_nanite (#218). Plus the VSM depth variants.
 		// GodotNext: avboit (#295). And the AVBOIT pre-pass variants.
 		// GodotNext: nextgeo_vertex_offset (#164). And the Stage A motion variants for WPO.
-		static const uint32_t VERTEX_INPUT_MASKS_SIZE = ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + SHADER_COLOR_PASS_FLAG_COUNT + ShaderVersion::SHADER_VERSION_VISIBILITY_RESOLVE_COUNT + ShaderVersion::SHADER_VERSION_MEGALIGHTS_INPUTS_COUNT + ShaderVersion::SHADER_VERSION_MEGALIGHTS_INPUTS_UBER_COUNT + ShaderVersion::SHADER_VERSION_VISIBILITY_RESOLVE_RR_GUIDES_COUNT + ShaderVersion::SHADER_VERSION_VSM_COUNT + ShaderVersion::SHADER_VERSION_AVBOIT_COUNT + ShaderVersion::SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_MOTION_COUNT;
+		// GodotNext: nextgeo_gbuffer_resolve (#322). And the Stage A compact G-buffer variants.
+		static const uint32_t VERTEX_INPUT_MASKS_SIZE = ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + SHADER_COLOR_PASS_FLAG_COUNT + ShaderVersion::SHADER_VERSION_VISIBILITY_RESOLVE_COUNT + ShaderVersion::SHADER_VERSION_MEGALIGHTS_INPUTS_COUNT + ShaderVersion::SHADER_VERSION_MEGALIGHTS_INPUTS_UBER_COUNT + ShaderVersion::SHADER_VERSION_VISIBILITY_RESOLVE_RR_GUIDES_COUNT + ShaderVersion::SHADER_VERSION_VSM_COUNT + ShaderVersion::SHADER_VERSION_AVBOIT_COUNT + ShaderVersion::SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_MOTION_COUNT + ShaderVersion::SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_GBUFFER_COUNT;
 		std::atomic<uint64_t> vertex_input_masks[VERTEX_INPUT_MASKS_SIZE] = {};
 
 		Vector<ShaderCompiler::GeneratedCode::Texture> texture_uniforms;
@@ -543,6 +588,8 @@ public:
 		bool resolve_compute_valid = false;
 		bool resolve_compute_failed = false;
 		RID resolve_compute_version;
+		// GodotNext: nextgeo_gbuffer_resolve (#322, plan v3.9.27 §5 D7). Per-material G-buffer eligibility reason.
+		RendererRD::NextGeoGBufferReason nextgeo_gbuffer_reason = RendererRD::NEXTGEO_GBUFFER_REASON_NONE;
 		struct ResolveComputePipelineKey {
 			uint32_t variant = 0;
 			uint32_t spec_packed_0 = 0;
@@ -632,6 +679,9 @@ public:
 		// specialization; invalid when the material has no compute form or it did not compile, which also
 		// marks the compute form failed.
 		bool has_resolve_compute() const { return resolve_compute_valid && !resolve_compute_failed; }
+		// GodotNext: nextgeo_gbuffer_resolve (#322).
+		RendererRD::NextGeoGBufferReason get_nextgeo_gbuffer_reason() const { return nextgeo_gbuffer_reason; }
+		bool is_nextgeo_gbuffer_eligible() const { return nextgeo_gbuffer_reason == RendererRD::NEXTGEO_GBUFFER_REASON_NONE; }
 		RID get_resolve_compute_shader(ResolveComputeVariant p_variant);
 		RID get_resolve_compute_pipeline(ResolveComputeVariant p_variant, ShaderSpecialization p_specialization);
 		void _free_resolve_compute();
@@ -710,6 +760,37 @@ public:
 	ResolveComputeShaderRD resolve_compute_shader;
 	// GodotNext: nextgeo_vertex_offset (#164). Opt-in RT proxy vertex-offset compute shader.
 	RtVertexOffsetShaderRD rt_vertex_offset_shader;
+	// GodotNext: nextgeo_gbuffer_resolve (#322, plan v3.9.27 §5 D7, §7.4). Standalone single-compile
+	// material-free Stage B lighting shaders (graphics fullscreen triangle + 8x8 compute) reusing
+	// scene_forward_clustered.glsl's lighting, GI, reflections, MegaLights composite, fog and RR guides.
+	ResolveGbufferLightingShaderRD resolve_gbuffer_lighting_shader;
+	ResolveGbufferLightingComputeShaderRD resolve_gbuffer_lighting_compute_shader;
+	RID resolve_gbuffer_lighting_version;
+	RID resolve_gbuffer_lighting_compute_version;
+	struct GBufferLightingPipelineKey {
+		uint32_t variant = 0;
+		RD::FramebufferFormatID fb_format = RD::INVALID_ID;
+		bool zero_velocity_write = false;
+		uint32_t spec_packed_0 = 0;
+		uint32_t spec_packed_1 = 0;
+		bool operator==(const GBufferLightingPipelineKey &p_other) const {
+			return variant == p_other.variant && fb_format == p_other.fb_format && zero_velocity_write == p_other.zero_velocity_write && spec_packed_0 == p_other.spec_packed_0 && spec_packed_1 == p_other.spec_packed_1;
+		}
+		uint32_t hash() const {
+			uint32_t h = hash_murmur3_one_32(variant);
+			h = hash_murmur3_one_64(uint64_t(fb_format), h);
+			h = hash_murmur3_one_32(zero_velocity_write ? 1u : 0u, h);
+			h = hash_murmur3_one_32(spec_packed_0, h);
+			h = hash_murmur3_one_32(spec_packed_1, h);
+			return hash_fmix32(h);
+		}
+	};
+	HashMap<GBufferLightingPipelineKey, RID> gbuffer_lighting_pipelines;
+	HashMap<ShaderData::ResolveComputePipelineKey, RID> gbuffer_lighting_compute_pipelines;
+	RID get_gbuffer_lighting_shader(uint32_t p_color_pass_flags);
+	RID get_gbuffer_lighting_pipeline(RD::FramebufferFormatID p_fb_format, uint32_t p_color_pass_flags, bool p_zero_velocity_write, const ShaderSpecialization &p_specialization);
+	RID get_gbuffer_lighting_compute_shader(uint32_t p_color_pass_flags);
+	RID get_gbuffer_lighting_compute_pipeline(uint32_t p_color_pass_flags, const ShaderSpecialization &p_specialization);
 	bool raster_target_ready = false;
 	bool raster_image_int64_supported = false;
 	bool raster_buffer_int64_supported = false;
@@ -771,6 +852,8 @@ public:
 	void enable_avboit_shader_group();
 	// GodotNext: nextgeo_vertex_offset (#164)
 	void enable_nextgeo_motion_shader_group(bool p_megalights_inputs = false);
+	// GodotNext: nextgeo_gbuffer_resolve (#322)
+	void enable_nextgeo_gbuffer_shader_group(bool p_megalights_inputs = false, bool p_motion_vectors = false);
 	bool is_multiview_shader_group_enabled() const;
 	bool is_advanced_shader_group_enabled(bool p_multiview) const;
 	bool is_nextgeo_shader_group_enabled() const;

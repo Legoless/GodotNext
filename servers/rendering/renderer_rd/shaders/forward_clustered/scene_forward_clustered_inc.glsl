@@ -43,17 +43,19 @@
 #include "../oct_inc.glsl"
 #include "../scene_data_inc.glsl"
 
-#ifdef MODE_VISIBILITY_RESOLVE
+#if defined(MODE_VISIBILITY_RESOLVE) || defined(MODE_NEXTGEO_GBUFFER_LIGHTING)
 #include "../nextgeo/nextgeo_records_inc.glsl"
+#endif
+#ifdef MODE_VISIBILITY_RESOLVE
 #include "../nextgeo/tessellation_inc.glsl"
 #include "../nextgeo/voxel_inc.glsl"
 #endif
 
-// GodotNext: vsm_non_nanite (#218) / vsm_projection (#222). In every variant (the VSM_* defines reach them
-// all): the VSM raster variant draws pages and the light loop samples them. The include builder inlines a
-// file once per stage, so these stay outside any variant branch.
+// GodotNext: vsm_non_nanite (#218) / vsm_projection (#222) / nextgeo_gbuffer_resolve (#322).
+// The include builder inlines a file once per stage, so these stay outside any variant branch.
 #include "../vsm_mark_inc.glsl"
 #include "../vsm_raster_inc.glsl"
+#include "../nextgeo/nextgeo_gbuffer_inc.glsl"
 
 #if !defined(MODE_RENDER_DEPTH) || defined(MODE_RENDER_MATERIAL) || defined(MODE_RENDER_SDF) || defined(MODE_RENDER_NORMAL_ROUGHNESS) || defined(MODE_RENDER_VOXEL_GI) || defined(TANGENT_USED) || defined(NORMAL_MAP_USED) || defined(BENT_NORMAL_MAP_USED) || defined(LIGHT_ANISOTROPY_USED)
 #ifndef NORMAL_USED
@@ -83,6 +85,19 @@ layout(push_constant, std430) uniform ResolvePush {
 	uint pad1;
 }
 resolve_push;
+#elif defined(MODE_NEXTGEO_GBUFFER_LIGHTING)
+// GodotNext: nextgeo_gbuffer_resolve (#322). Push constants for the single material-free Stage B lighting pass.
+layout(push_constant, std430) uniform GBufferLightingPush {
+	uint region_x;
+	uint region_y;
+	uint region_w;
+	uint region_h;
+	uint bucket_count;
+	uint flags;
+	uint pad0;
+	uint pad1;
+}
+gbuffer_lighting_push;
 #else
 layout(push_constant, std430) uniform DrawCall {
 	uint instance_index;
@@ -518,7 +533,7 @@ struct InstanceData {
 	uvec4 spline_deform_data;
 };
 
-#ifdef MODE_VISIBILITY_RESOLVE
+#if defined(MODE_VISIBILITY_RESOLVE) || defined(MODE_NEXTGEO_GBUFFER_LIGHTING)
 layout(set = 1, binding = 2, std430) buffer restrict readonly LegacyInstanceDataBuffer {
 	InstanceData data[];
 }
@@ -970,7 +985,7 @@ vec3 nextgi_translucency_volume(vec2 p_screen_uv, float p_linear_depth, vec3 p_w
 	const float far = nextgi_wrc_fwd.volume.w;
 	float slice = clamp(log(max(p_linear_depth, near) / near) / log(far / near), 0.0, 1.0);
 	vec3 coord = vec3(p_screen_uv, slice);
-#ifdef MODE_VISIBILITY_RESOLVE
+#if defined(MODE_VISIBILITY_RESOLVE) || defined(MODE_NEXTGEO_GBUFFER_LIGHTING)
 	vec4 red = textureLod(sampler3D(nextgi_translucency_r, SAMPLER_LINEAR_CLAMP), coord, 0.0);
 	vec4 green = textureLod(sampler3D(nextgi_translucency_g, SAMPLER_LINEAR_CLAMP), coord, 0.0);
 	vec4 blue = textureLod(sampler3D(nextgi_translucency_b, SAMPLER_LINEAR_CLAMP), coord, 0.0);
@@ -995,7 +1010,7 @@ void megalights_translucency_volume(vec2 p_screen_uv, float p_linear_depth, vec3
 	const float far = 64.0;
 	float slice = clamp(log(max(p_linear_depth, near) / near) / log(far / near), 0.0, 1.0);
 	vec3 coord = vec3(p_screen_uv, slice);
-#ifdef MODE_VISIBILITY_RESOLVE
+#if defined(MODE_VISIBILITY_RESOLVE) || defined(MODE_NEXTGEO_GBUFFER_LIGHTING)
 	vec4 red = textureLod(sampler3D(megalights_translucency_r, SAMPLER_LINEAR_CLAMP), coord, 0.0);
 	vec4 green = textureLod(sampler3D(megalights_translucency_g, SAMPLER_LINEAR_CLAMP), coord, 0.0);
 	vec4 blue = textureLod(sampler3D(megalights_translucency_b, SAMPLER_LINEAR_CLAMP), coord, 0.0);
@@ -1143,6 +1158,32 @@ layout(set = 2, binding = 23, std430) restrict readonly buffer NextGeoPagesVec4 
 	uvec4 data[];
 }
 nextgeo_pages_vec4;
+
+#elif defined(MODE_NEXTGEO_GBUFFER_LIGHTING)
+
+// GodotNext: nextgeo_gbuffer_resolve (#322). Compact Set 2 for the material-free Stage B lighting pass:
+// reads RB_TEX_DEPTH (never depth_back_texture), instance_id, material_bucket, G-buffer 0/1, per-bucket
+// eligibility, NextGeo records and InstanceData. Zero visibility buffer / cluster / page access.
+layout(set = 2, binding = 0) uniform texture2D nextgeo_gbuffer_depth;
+layout(set = 2, binding = 1) uniform utexture2D nextgeo_gbuffer_instance_id_tex;
+layout(set = 2, binding = 2) uniform utexture2D nextgeo_gbuffer_bucket_tex;
+layout(set = 2, binding = 3) uniform texture2D nextgeo_gbuffer_0_tex;
+layout(set = 2, binding = 4) uniform utexture2D nextgeo_gbuffer_1_tex;
+
+layout(set = 2, binding = 5, std430) restrict readonly buffer NextGeoGBufferBucketEligible {
+	uint data[];
+}
+nextgeo_gbuffer_bucket_eligible;
+
+layout(set = 2, binding = 6, std430) restrict readonly buffer NextGeoRecords {
+	NextGeoInstanceRecord data[];
+}
+nextgeo_records;
+
+layout(set = 2, binding = 7, std430) restrict readonly buffer InstanceDataBuffer {
+	InstanceData data[];
+}
+instances;
 
 #else
 

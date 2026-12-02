@@ -447,6 +447,36 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	shading_facts.writes_depth = writes_depth;
 	shading_facts.programmable_raster = raster_target_valid;
 	resolve_compute_valid = (nextgeo_fallback == RendererRD::NEXTGEO_FALLBACK_NONE || nextgeo_programmable_fallback == RendererRD::NEXTGEO_FALLBACK_NONE) && !RendererRD::nextgeo_shading_compute_rejects(shading_facts);
+
+	// GodotNext: nextgeo_gbuffer_resolve (#322, plan v3.9.27 §5 D7, §7.4). Classify G-buffer eligibility
+	// from the shader's code & defines so eligible buckets write the Stage A G-buffer and shade once in
+	// Stage B, while custom light() / unstored-channel materials stay on per-bucket forward Stage B.
+	RendererRD::NextGeoGBufferFacts gbuffer_facts;
+	gbuffer_facts.custom_light = gen_code.code.has("light");
+	gbuffer_facts.sss = uses_sss || gen_code.defines.has("#define ENABLE_SSS\n");
+	gbuffer_facts.sss_skin = gen_code.defines.has("#define SSS_MODE_SKIN\n");
+	gbuffer_facts.transmittance = uses_transmittance || gen_code.defines.has("#define ENABLE_TRANSMITTANCE\n");
+	gbuffer_facts.clearcoat = gen_code.defines.has("#define LIGHT_CLEARCOAT_USED\n");
+	gbuffer_facts.anisotropy = gen_code.defines.has("#define LIGHT_ANISOTROPY_USED\n");
+	gbuffer_facts.rim = gen_code.defines.has("#define LIGHT_RIM_USED\n");
+	gbuffer_facts.backlight = gen_code.defines.has("#define LIGHT_BACKLIGHT_USED\n");
+	gbuffer_facts.bent_normal_map = uses_bent_normal_map || gen_code.defines.has("#define BENT_NORMAL_MAP_USED\n");
+	gbuffer_facts.diffuse_toon = gen_code.defines.has("#define DIFFUSE_TOON\n");
+	gbuffer_facts.diffuse_lambert_wrap = gen_code.defines.has("#define DIFFUSE_LAMBERT_WRAP\n");
+	gbuffer_facts.specular_toon = gen_code.defines.has("#define SPECULAR_TOON\n");
+	gbuffer_facts.specular_disabled = gen_code.defines.has("#define SPECULAR_DISABLED\n");
+	gbuffer_facts.custom_fog = gen_code.defines.has("#define CUSTOM_FOG_USED\n");
+	gbuffer_facts.custom_radiance = gen_code.defines.has("#define CUSTOM_RADIANCE_USED\n");
+	gbuffer_facts.custom_irradiance = gen_code.defines.has("#define CUSTOM_IRRADIANCE_USED\n");
+	gbuffer_facts.light_vertex = gen_code.defines.has("#define LIGHT_VERTEX_USED\n");
+	gbuffer_facts.shadow_to_opacity = uses_shadow_to_opacity || gen_code.defines.has("#define USE_SHADOW_TO_OPACITY\n");
+	gbuffer_facts.shadows_disabled = gen_code.defines.has("#define SHADOWS_DISABLED\n");
+	gbuffer_facts.ambient_light_disabled = gen_code.defines.has("#define AMBIENT_LIGHT_DISABLED\n");
+	gbuffer_facts.specular_occlusion_disabled = gen_code.defines.has("#define SPECULAR_OCCLUSION_DISABLED\n");
+	gbuffer_facts.debug_pssm_splits = gen_code.defines.has("#define DEBUG_DRAW_PSSM_SPLITS\n");
+	gbuffer_facts.vertex_lighting = uses_vertex_lighting || force_vertex_shading;
+	gbuffer_facts.premul_alpha = gen_code.defines.has("#define PREMUL_ALPHA_USED\n");
+	nextgeo_gbuffer_reason = RendererRD::nextgeo_gbuffer_reject_reason(gbuffer_facts);
 }
 
 // GodotNext: nextgeo_shading_bins (#158)
@@ -1010,6 +1040,23 @@ uint16_t SceneShaderForwardClustered::ShaderData::_get_shader_version(PipelineVe
 			return ShaderVersion::SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_MOTION;
 		case PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_MOTION:
 			return ShaderVersion::SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_MOTION;
+		// GodotNext: nextgeo_gbuffer_resolve (#322). Stage A guides + compact G-buffer.
+		case PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_GBUFFER:
+			return ShaderVersion::SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_GBUFFER;
+		case PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_GBUFFER:
+			return ShaderVersion::SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_GBUFFER;
+		case PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_GBUFFER:
+			return ShaderVersion::SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_GBUFFER;
+		case PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_GBUFFER:
+			return ShaderVersion::SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_GBUFFER;
+		case PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_MOTION_GBUFFER:
+			return ShaderVersion::SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_MOTION_GBUFFER;
+		case PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_MOTION_GBUFFER:
+			return ShaderVersion::SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_MOTION_GBUFFER;
+		case PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_MOTION_GBUFFER:
+			return ShaderVersion::SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_MOTION_GBUFFER;
+		case PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_MOTION_GBUFFER:
+			return ShaderVersion::SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_MOTION_GBUFFER;
 		default: {
 			DEV_ASSERT(false && "Unknown pipeline version.");
 			return 0;
@@ -1064,7 +1111,16 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 			p_pipeline_key.version == PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_MOTION ||
 			p_pipeline_key.version == PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_MOTION ||
 			p_pipeline_key.version == PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_MOTION ||
-			p_pipeline_key.version == PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_MOTION;
+			p_pipeline_key.version == PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_MOTION ||
+			// GodotNext: nextgeo_gbuffer_resolve (#322)
+			p_pipeline_key.version == PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_GBUFFER ||
+			p_pipeline_key.version == PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_GBUFFER ||
+			p_pipeline_key.version == PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_GBUFFER ||
+			p_pipeline_key.version == PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_GBUFFER ||
+			p_pipeline_key.version == PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_MOTION_GBUFFER ||
+			p_pipeline_key.version == PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_MOTION_GBUFFER ||
+			p_pipeline_key.version == PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_MOTION_GBUFFER ||
+			p_pipeline_key.version == PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_MOTION_GBUFFER;
 
 	// GodotNext: vsm_non_nanite (#218). The VSM depth variant has no depth attachment.
 	// GodotNext: avboit (#295). The AVBOIT pre-passes draw into depth-less low-resolution grids.
@@ -1243,6 +1299,25 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 			case PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_MOTION: // GodotNext: nextgeo_vertex_offset (#164)
 				blend_state = RD::PipelineColorBlendState::create_disabled(6);
 				break;
+			// GodotNext: nextgeo_gbuffer_resolve (#322). Compact 2-MRT G-buffer appended after Stage A guides.
+			case PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_GBUFFER:
+				blend_state = RD::PipelineColorBlendState::create_disabled(4);
+				break;
+			case PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_GBUFFER:
+			case PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_MOTION_GBUFFER:
+				blend_state = RD::PipelineColorBlendState::create_disabled(5);
+				break;
+			case PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_GBUFFER:
+			case PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_MOTION_GBUFFER:
+				blend_state = RD::PipelineColorBlendState::create_disabled(6);
+				break;
+			case PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_GBUFFER:
+			case PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_MOTION_GBUFFER:
+				blend_state = RD::PipelineColorBlendState::create_disabled(7);
+				break;
+			case PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_MOTION_GBUFFER:
+				blend_state = RD::PipelineColorBlendState::create_disabled(8);
+				break;
 			case PIPELINE_VERSION_VISIBILITY_RESOLVE_COLOR:
 				blend_state = blend_state_color_opaque;
 				break;
@@ -1264,9 +1339,15 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 	}
 
 	if (p_pipeline_key.zero_velocity_write && !blend_state.attachments.is_empty()) {
-		// GodotNext: rr_guides (#205). Velocity is the last attachment, except in a color pass
-		// that writes the RR guides after it.
-		const int velocity_index = (p_pipeline_key.color_pass_flags & PIPELINE_COLOR_PASS_FLAG_RR_GUIDES) ? int(COLOR_PASS_ATTACHMENT_VELOCITY) : blend_state.attachments.size() - 1;
+		// GodotNext: rr_guides (#205), nextgeo_gbuffer_resolve (#322). Velocity is the last attachment,
+		// except in a color pass with RR guides after it (index 2) or Stage A with G-buffer after it (size - 3).
+		const bool is_stage_a_gbuffer_motion = p_pipeline_key.version == PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_MOTION_GBUFFER ||
+				p_pipeline_key.version == PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_MOTION_GBUFFER ||
+				p_pipeline_key.version == PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_MOTION_GBUFFER ||
+				p_pipeline_key.version == PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_MOTION_GBUFFER;
+		const int velocity_index = (p_pipeline_key.color_pass_flags & PIPELINE_COLOR_PASS_FLAG_RR_GUIDES)
+				? int(COLOR_PASS_ATTACHMENT_VELOCITY)
+				: (is_stage_a_gbuffer_motion ? (blend_state.attachments.size() - 3) : (blend_state.attachments.size() - 1));
 		RD::PipelineColorBlendState::Attachment &velocity_attachment = blend_state.attachments.write[velocity_index];
 		velocity_attachment.write_r = false;
 		velocity_attachment.write_g = false;
@@ -1455,6 +1536,29 @@ SceneShaderForwardClustered::SceneShaderForwardClustered() {
 SceneShaderForwardClustered::~SceneShaderForwardClustered() {
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
 
+	// GodotNext: nextgeo_gbuffer_resolve (#322). Free standalone Stage B G-buffer lighting shaders & pipelines.
+	RenderingDevice *rd = RD::get_singleton();
+	for (const KeyValue<GBufferLightingPipelineKey, RID> &E : gbuffer_lighting_pipelines) {
+		if (rd != nullptr && E.value.is_valid() && rd->render_pipeline_is_valid(E.value)) {
+			rd->free_rid(E.value);
+		}
+	}
+	gbuffer_lighting_pipelines.clear();
+	for (const KeyValue<ShaderData::ResolveComputePipelineKey, RID> &E : gbuffer_lighting_compute_pipelines) {
+		if (rd != nullptr && E.value.is_valid() && rd->compute_pipeline_is_valid(E.value)) {
+			rd->free_rid(E.value);
+		}
+	}
+	gbuffer_lighting_compute_pipelines.clear();
+	if (resolve_gbuffer_lighting_version.is_valid()) {
+		resolve_gbuffer_lighting_shader.version_free(resolve_gbuffer_lighting_version);
+		resolve_gbuffer_lighting_version = RID();
+	}
+	if (resolve_gbuffer_lighting_compute_version.is_valid()) {
+		resolve_gbuffer_lighting_compute_shader.version_free(resolve_gbuffer_lighting_compute_version);
+		resolve_gbuffer_lighting_compute_version = RID();
+	}
+
 	RD::get_singleton()->free_rid(default_vec4_xform_buffer);
 	RD::get_singleton()->free_rid(shadow_sampler);
 	RD::get_singleton()->free_rid(default_material_feedback_buffer);
@@ -1574,12 +1678,22 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_NEXTGEO_MOTION, "\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_RENDER_VOXEL_GI\n#define MOTION_VECTORS\n", false)); // SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_MOTION
 		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_NEXTGEO_MEGALIGHTS_MOTION, "\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_MEGALIGHTS_INPUTS\n#define MOTION_VECTORS\n", false)); // SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_MOTION
 		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_NEXTGEO_MEGALIGHTS_MOTION, "\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_RENDER_VOXEL_GI\n#define MODE_MEGALIGHTS_INPUTS\n#define MOTION_VECTORS\n", false)); // SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_MOTION
+		// GodotNext: nextgeo_gbuffer_resolve (#322). Stage A guide variants with compact G-buffer output.
+		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_NEXTGEO_GBUFFER, "\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_NEXTGEO_GBUFFER_WRITE\n", false)); // SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_GBUFFER
+		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_NEXTGEO_GBUFFER, "\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_RENDER_VOXEL_GI\n#define MODE_NEXTGEO_GBUFFER_WRITE\n", false)); // SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_GBUFFER
+		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_NEXTGEO_GBUFFER_MEGALIGHTS, "\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_MEGALIGHTS_INPUTS\n#define MODE_NEXTGEO_GBUFFER_WRITE\n", false)); // SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_GBUFFER
+		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_NEXTGEO_GBUFFER_MEGALIGHTS, "\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_RENDER_VOXEL_GI\n#define MODE_MEGALIGHTS_INPUTS\n#define MODE_NEXTGEO_GBUFFER_WRITE\n", false)); // SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_GBUFFER
+		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_NEXTGEO_GBUFFER_MOTION, "\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MOTION_VECTORS\n#define MODE_NEXTGEO_GBUFFER_WRITE\n", false)); // SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_MOTION_GBUFFER
+		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_NEXTGEO_GBUFFER_MOTION, "\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_RENDER_VOXEL_GI\n#define MOTION_VECTORS\n#define MODE_NEXTGEO_GBUFFER_WRITE\n", false)); // SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_MOTION_GBUFFER
+		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_NEXTGEO_GBUFFER_MEGALIGHTS_MOTION, "\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_MEGALIGHTS_INPUTS\n#define MOTION_VECTORS\n#define MODE_NEXTGEO_GBUFFER_WRITE\n", false)); // SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_MOTION_GBUFFER
+		shader_versions.push_back(ShaderRD::VariantDefine(SHADER_GROUP_NEXTGEO_GBUFFER_MEGALIGHTS_MOTION, "\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_RENDER_VOXEL_GI\n#define MODE_MEGALIGHTS_INPUTS\n#define MOTION_VECTORS\n#define MODE_NEXTGEO_GBUFFER_WRITE\n", false)); // SHADER_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_MOTION_GBUFFER
 
 		Vector<uint64_t> dynamic_buffers;
 		dynamic_buffers.push_back(ShaderRD::DynamicBuffer::encode(RenderForwardClustered::RENDER_PASS_UNIFORM_SET, 2));
 		// GodotNext: megalights_inputs (#136). The F0 pack constants and ML_QUANTIZE_CHROMA reach every
 		// variant through the general defines; the MegaLights input variants use them.
-		shader.initialize(shader_versions, p_defines + String("\n") + RendererRD::MegaLightsInputs::glsl_pack_prelude(), Vector<RD::PipelineImmutableSampler>(), dynamic_buffers);
+		const String general_defines = p_defines + String("\n") + RendererRD::MegaLightsInputs::glsl_pack_prelude();
+		shader.initialize(shader_versions, general_defines, Vector<RD::PipelineImmutableSampler>(), dynamic_buffers);
 
 		// GodotNext: nextgeo_shading_bins (#158, plan §21.4 N7). The compute form of the resolve variants above,
 		// with the same general defines and dynamic buffers, so its sets 0, 1 and 3 take the tile quads' uniforms.
@@ -1597,7 +1711,47 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 		compute_versions.push_back(ShaderRD::VariantDefine(RESOLVE_COMPUTE_GUIDES_VOXEL_GI_MOTION, "\n#define NEXTGEO_RESOLVE_COMPUTE\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_RENDER_VOXEL_GI\n#define MOTION_VECTORS\n", false));
 		compute_versions.push_back(ShaderRD::VariantDefine(RESOLVE_COMPUTE_GUIDES_ML_MOTION, "\n#define NEXTGEO_RESOLVE_COMPUTE\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_MEGALIGHTS_INPUTS\n#define MOTION_VECTORS\n", false));
 		compute_versions.push_back(ShaderRD::VariantDefine(RESOLVE_COMPUTE_GUIDES_VOXEL_GI_ML_MOTION, "\n#define NEXTGEO_RESOLVE_COMPUTE\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_RENDER_VOXEL_GI\n#define MODE_MEGALIGHTS_INPUTS\n#define MOTION_VECTORS\n", false));
-		resolve_compute_shader.initialize(compute_versions, p_defines + String("\n") + RendererRD::MegaLightsInputs::glsl_pack_prelude(), Vector<RD::PipelineImmutableSampler>(), dynamic_buffers);
+		// GodotNext: nextgeo_gbuffer_resolve (#322). Stage A guides + compact G-buffer outputs (appended after index 11).
+		compute_versions.push_back(ShaderRD::VariantDefine(RESOLVE_COMPUTE_GUIDES_GBUFFER, "\n#define NEXTGEO_RESOLVE_COMPUTE\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_NEXTGEO_GBUFFER_WRITE\n", false));
+		compute_versions.push_back(ShaderRD::VariantDefine(RESOLVE_COMPUTE_GUIDES_VOXEL_GI_GBUFFER, "\n#define NEXTGEO_RESOLVE_COMPUTE\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_RENDER_VOXEL_GI\n#define MODE_NEXTGEO_GBUFFER_WRITE\n", false));
+		compute_versions.push_back(ShaderRD::VariantDefine(RESOLVE_COMPUTE_GUIDES_ML_GBUFFER, "\n#define NEXTGEO_RESOLVE_COMPUTE\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_MEGALIGHTS_INPUTS\n#define MODE_NEXTGEO_GBUFFER_WRITE\n", false));
+		compute_versions.push_back(ShaderRD::VariantDefine(RESOLVE_COMPUTE_GUIDES_VOXEL_GI_ML_GBUFFER, "\n#define NEXTGEO_RESOLVE_COMPUTE\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_RENDER_VOXEL_GI\n#define MODE_MEGALIGHTS_INPUTS\n#define MODE_NEXTGEO_GBUFFER_WRITE\n", false));
+		compute_versions.push_back(ShaderRD::VariantDefine(RESOLVE_COMPUTE_GUIDES_MOTION_GBUFFER, "\n#define NEXTGEO_RESOLVE_COMPUTE\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MOTION_VECTORS\n#define MODE_NEXTGEO_GBUFFER_WRITE\n", false));
+		compute_versions.push_back(ShaderRD::VariantDefine(RESOLVE_COMPUTE_GUIDES_VOXEL_GI_MOTION_GBUFFER, "\n#define NEXTGEO_RESOLVE_COMPUTE\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_RENDER_VOXEL_GI\n#define MOTION_VECTORS\n#define MODE_NEXTGEO_GBUFFER_WRITE\n", false));
+		compute_versions.push_back(ShaderRD::VariantDefine(RESOLVE_COMPUTE_GUIDES_ML_MOTION_GBUFFER, "\n#define NEXTGEO_RESOLVE_COMPUTE\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_MEGALIGHTS_INPUTS\n#define MOTION_VECTORS\n#define MODE_NEXTGEO_GBUFFER_WRITE\n", false));
+		compute_versions.push_back(ShaderRD::VariantDefine(RESOLVE_COMPUTE_GUIDES_VOXEL_GI_ML_MOTION_GBUFFER, "\n#define NEXTGEO_RESOLVE_COMPUTE\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_RENDER_VOXEL_GI\n#define MODE_MEGALIGHTS_INPUTS\n#define MOTION_VECTORS\n#define MODE_NEXTGEO_GBUFFER_WRITE\n", false));
+		resolve_compute_shader.initialize(compute_versions, general_defines, Vector<RD::PipelineImmutableSampler>(), dynamic_buffers);
+
+		// GodotNext: nextgeo_gbuffer_resolve (#322). Standalone single-compile material-free Stage B
+		// lighting shaders (8 graphics variants: sep_spec x motion x rr_guides; 4 compute variants).
+		Vector<ShaderRD::VariantDefine> gb_lighting_versions;
+		for (int i = 0; i < 8; i++) {
+			String defs = "\n#define MODE_NEXTGEO_GBUFFER_LIGHTING\n";
+			if (i & 1) {
+				defs += "#define MODE_SEPARATE_SPECULAR\n";
+			}
+			if (i & 2) {
+				defs += "#define MOTION_VECTORS\n";
+			}
+			if (i & 4) {
+				defs += "#define MODE_RR_GUIDES\n";
+			}
+			gb_lighting_versions.push_back(ShaderRD::VariantDefine(i, defs, false));
+		}
+		resolve_gbuffer_lighting_shader.initialize(gb_lighting_versions, general_defines, Vector<RD::PipelineImmutableSampler>(), dynamic_buffers);
+
+		Vector<ShaderRD::VariantDefine> gb_lighting_compute_versions;
+		for (int i = 0; i < 4; i++) {
+			String defs = "\n#define NEXTGEO_RESOLVE_COMPUTE\n#define MODE_NEXTGEO_GBUFFER_LIGHTING\n";
+			if (i & 1) {
+				defs += "#define MODE_SEPARATE_SPECULAR\n";
+			}
+			if (i & 2) {
+				defs += "#define MOTION_VECTORS\n";
+			}
+			gb_lighting_compute_versions.push_back(ShaderRD::VariantDefine(i, defs, false));
+		}
+		resolve_gbuffer_lighting_compute_shader.initialize(gb_lighting_compute_versions, general_defines, Vector<RD::PipelineImmutableSampler>(), dynamic_buffers);
 
 		if (RendererCompositorRD::get_singleton()->is_xr_enabled()) {
 			shader.enable_group(SHADER_GROUP_MULTIVIEW);
@@ -2114,6 +2268,145 @@ void SceneShaderForwardClustered::enable_avboit_shader_group() {
 // GodotNext: nextgeo_vertex_offset (#164)
 void SceneShaderForwardClustered::enable_nextgeo_motion_shader_group(bool p_megalights_inputs) {
 	shader.enable_group(p_megalights_inputs ? SHADER_GROUP_NEXTGEO_MEGALIGHTS_MOTION : SHADER_GROUP_NEXTGEO_MOTION);
+}
+
+// GodotNext: nextgeo_gbuffer_resolve (#322)
+void SceneShaderForwardClustered::enable_nextgeo_gbuffer_shader_group(bool p_megalights_inputs, bool p_motion_vectors) {
+	if (p_motion_vectors) {
+		shader.enable_group(p_megalights_inputs ? SHADER_GROUP_NEXTGEO_GBUFFER_MEGALIGHTS_MOTION : SHADER_GROUP_NEXTGEO_GBUFFER_MOTION);
+	} else {
+		shader.enable_group(p_megalights_inputs ? SHADER_GROUP_NEXTGEO_GBUFFER_MEGALIGHTS : SHADER_GROUP_NEXTGEO_GBUFFER);
+	}
+}
+
+RID SceneShaderForwardClustered::get_gbuffer_lighting_shader(uint32_t p_color_pass_flags) {
+	const uint32_t variant = ((p_color_pass_flags & PIPELINE_COLOR_PASS_FLAG_SEPARATE_SPECULAR) ? 1u : 0u) |
+			((p_color_pass_flags & PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS) ? 2u : 0u) |
+			((p_color_pass_flags & PIPELINE_COLOR_PASS_FLAG_RR_GUIDES) ? 4u : 0u);
+	if (resolve_gbuffer_lighting_version.is_null()) {
+		MutexLock lock(singleton_mutex);
+		if (resolve_gbuffer_lighting_version.is_null()) {
+			resolve_gbuffer_lighting_version = resolve_gbuffer_lighting_shader.version_create(false);
+			HashMap<String, String> empty_code;
+			resolve_gbuffer_lighting_shader.version_set_code(resolve_gbuffer_lighting_version, empty_code, String(), String(), String(), Vector<String>());
+		}
+	}
+	if (!resolve_gbuffer_lighting_shader.is_group_enabled(variant)) {
+		resolve_gbuffer_lighting_shader.enable_group(variant);
+	}
+	return resolve_gbuffer_lighting_shader.version_get_shader(resolve_gbuffer_lighting_version, variant);
+}
+
+RID SceneShaderForwardClustered::get_gbuffer_lighting_pipeline(RD::FramebufferFormatID p_fb_format, uint32_t p_color_pass_flags, bool p_zero_velocity_write, const ShaderSpecialization &p_specialization) {
+	const uint32_t variant = ((p_color_pass_flags & PIPELINE_COLOR_PASS_FLAG_SEPARATE_SPECULAR) ? 1u : 0u) |
+			((p_color_pass_flags & PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS) ? 2u : 0u) |
+			((p_color_pass_flags & PIPELINE_COLOR_PASS_FLAG_RR_GUIDES) ? 4u : 0u);
+	GBufferLightingPipelineKey key;
+	key.variant = variant;
+	key.fb_format = p_fb_format;
+	key.zero_velocity_write = p_zero_velocity_write;
+	key.spec_packed_0 = p_specialization.packed_0;
+	key.spec_packed_1 = p_specialization.packed_1;
+	const RID *existing = gbuffer_lighting_pipelines.getptr(key);
+	if (existing != nullptr) {
+		return *existing;
+	}
+	const RID shader_rid = get_gbuffer_lighting_shader(p_color_pass_flags);
+	if (shader_rid.is_null()) {
+		return RID();
+	}
+	const int color_pass_attachments = (p_color_pass_flags & PIPELINE_COLOR_PASS_FLAG_RR_GUIDES) ? COLOR_PASS_ATTACHMENTS_RR_GUIDES : COLOR_PASS_ATTACHMENTS;
+	RD::PipelineColorBlendState blend_state = RD::PipelineColorBlendState::create_disabled(color_pass_attachments);
+	if (p_zero_velocity_write && !blend_state.attachments.is_empty()) {
+		const int velocity_index = (p_color_pass_flags & PIPELINE_COLOR_PASS_FLAG_RR_GUIDES) ? int(COLOR_PASS_ATTACHMENT_VELOCITY) : (blend_state.attachments.size() - 1);
+		RD::PipelineColorBlendState::Attachment &vel_att = blend_state.attachments.write[velocity_index];
+		vel_att.write_r = false;
+		vel_att.write_g = false;
+		vel_att.write_b = false;
+		vel_att.write_a = false;
+	}
+	RD::PipelineRasterizationState raster_state;
+	raster_state.cull_mode = RD::POLYGON_CULL_DISABLED;
+	RD::PipelineMultisampleState multisample_state;
+	multisample_state.sample_count = RD::get_singleton()->framebuffer_format_get_texture_samples(p_fb_format, 0);
+	RD::PipelineDepthStencilState depth_stencil_state; // Depth test/write disabled over material_depth.
+
+	Vector<RD::PipelineSpecializationConstant> specialization_constants;
+	RD::PipelineSpecializationConstant sc;
+	sc.constant_id = 0;
+	sc.int_value = p_specialization.packed_0;
+	sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+	specialization_constants.push_back(sc);
+	sc.constant_id = 1;
+	sc.int_value = p_specialization.packed_1;
+	sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+	specialization_constants.push_back(sc);
+	sc = {};
+	sc.constant_id = 2;
+	sc.bool_value = false;
+	sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
+	specialization_constants.push_back(sc);
+
+	const RID pipeline = RD::get_singleton()->render_pipeline_create(shader_rid, p_fb_format, RD::INVALID_ID, RD::RENDER_PRIMITIVE_TRIANGLES, raster_state, multisample_state, depth_stencil_state, blend_state, 0, 0, specialization_constants);
+	if (pipeline.is_valid()) {
+		gbuffer_lighting_pipelines[key] = pipeline;
+	}
+	return pipeline;
+}
+
+RID SceneShaderForwardClustered::get_gbuffer_lighting_compute_shader(uint32_t p_color_pass_flags) {
+	const uint32_t variant = ((p_color_pass_flags & PIPELINE_COLOR_PASS_FLAG_SEPARATE_SPECULAR) ? 1u : 0u) |
+			((p_color_pass_flags & PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS) ? 2u : 0u);
+	if (resolve_gbuffer_lighting_compute_version.is_null()) {
+		MutexLock lock(singleton_mutex);
+		if (resolve_gbuffer_lighting_compute_version.is_null()) {
+			resolve_gbuffer_lighting_compute_version = resolve_gbuffer_lighting_compute_shader.version_create(false);
+			HashMap<String, String> empty_code;
+			resolve_gbuffer_lighting_compute_shader.version_set_compute_code(resolve_gbuffer_lighting_compute_version, empty_code, String(), String(), Vector<String>());
+		}
+	}
+	if (!resolve_gbuffer_lighting_compute_shader.is_group_enabled(variant)) {
+		resolve_gbuffer_lighting_compute_shader.enable_group(variant);
+	}
+	return resolve_gbuffer_lighting_compute_shader.version_get_shader(resolve_gbuffer_lighting_compute_version, variant);
+}
+
+RID SceneShaderForwardClustered::get_gbuffer_lighting_compute_pipeline(uint32_t p_color_pass_flags, const ShaderSpecialization &p_specialization) {
+	const uint32_t variant = ((p_color_pass_flags & PIPELINE_COLOR_PASS_FLAG_SEPARATE_SPECULAR) ? 1u : 0u) |
+			((p_color_pass_flags & PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS) ? 2u : 0u);
+	ShaderData::ResolveComputePipelineKey key;
+	key.variant = variant;
+	key.spec_packed_0 = p_specialization.packed_0;
+	key.spec_packed_1 = p_specialization.packed_1;
+	const RID *existing = gbuffer_lighting_compute_pipelines.getptr(key);
+	if (existing != nullptr) {
+		return *existing;
+	}
+	const RID shader_rid = get_gbuffer_lighting_compute_shader(p_color_pass_flags);
+	if (shader_rid.is_null()) {
+		return RID();
+	}
+	Vector<RD::PipelineSpecializationConstant> specialization_constants;
+	RD::PipelineSpecializationConstant sc;
+	sc.constant_id = 0;
+	sc.int_value = p_specialization.packed_0;
+	sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+	specialization_constants.push_back(sc);
+	sc.constant_id = 1;
+	sc.int_value = p_specialization.packed_1;
+	sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+	specialization_constants.push_back(sc);
+	sc = {};
+	sc.constant_id = 2;
+	sc.bool_value = false;
+	sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_BOOL;
+	specialization_constants.push_back(sc);
+
+	const RID pipeline = RD::get_singleton()->compute_pipeline_create(shader_rid, specialization_constants);
+	if (pipeline.is_valid()) {
+		gbuffer_lighting_compute_pipelines[key] = pipeline;
+	}
+	return pipeline;
 }
 
 const char *SceneShaderForwardClustered::ShaderVersion::megalights_variant_defines(uint16_t p_relative) {

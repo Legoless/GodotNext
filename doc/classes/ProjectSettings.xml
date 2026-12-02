@@ -3721,6 +3721,9 @@
 		<member name="rendering/nextgeo/experimental/voxels" type="bool" setter="" getter="" default="false" experimental="Nanite Voxels are experimental and off by default.">
 			Enable experimental sparse-brick voxel LODs for distant virtual geometry built with [member ResourceImporterScene.virtual_geometry/voxels] or [member ResourceImporterOBJ.virtual_geometry/voxels]. When enabled, eligible distant cluster groups whose sparse 4x4x4 voxel bricks project below the provisional screen-size threshold swap to voxel bricks, software-splat into the 64-bit visibility buffer and dirty virtual shadow map pages, and resolve through shading bins. When disabled, zero voxel raster buffers are allocated and zero voxel dispatches run.
 		</member>
+		<member name="rendering/nextgeo/gbuffer_resolve" type="bool" setter="" getter="" default="true">
+			When enabled, G-buffer-eligible NextGeo materials write a compact material G-buffer under [code]RB_SCOPE_NEXTGEO[/code] during Stage A (with decals, the roughness limiter, and texture-streaming feedback applied once) and shade in one material-free Forward+ lighting pass in Stage B without rerunning visibility decode or material code. Materials that use custom [code]light()[/code], subsurface scattering, transmittance, clearcoat, anisotropy, rim, backlight, bent normal maps, toon or wrap diffuse, toon specular, custom fog/radiance/irradiance, [code]LIGHT_VERTEX[/code], [code]shadow_to_opacity[/code], or disabled shadow/ambient/specular modes keep per-bucket forward Stage B in the same frame. Set to [code]false[/code] to force per-bucket forward Stage B for A/B parity testing.
+		</member>
 		<member name="rendering/nextgeo/hiz_debug" type="bool" setter="" getter="" default="false">
 			Read the previous and current Hi-Z chains back with the cut debug stats and report their center depth. It is a debug-only readback and stalls the GPU.
 		</member>

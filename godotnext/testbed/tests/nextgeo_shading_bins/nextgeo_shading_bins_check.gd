@@ -482,25 +482,38 @@ func _check_stats() -> void:
 		var reason_b := str(_stat(phase_name, "shading_stage_b_reason"))
 		var variant_a := int(_stat(phase_name, "shading_stage_a_variant"))
 		var variant_b := int(_stat(phase_name, "shading_stage_b_variant"))
+		var gbuffer_active := bool(_stat(phase_name, "shading_gbuffer_active"))
+		var gbuffer_buckets := int(_stat(phase_name, "shading_gbuffer_buckets"))
+		var forward_b_buckets := int(_stat(phase_name, "shading_forward_stage_b_buckets"))
+		var stage_b_gb_dispatches := int(_stat(phase_name, "shading_stage_b_gbuffer_dispatches"))
 		# Three opaque materials plus the masked floor (now admitted into Compute Bins via #321 Part 2).
+		# With G-buffer resolve (#322), SphereB (RIM) stays on forward Stage B while the remaining buckets
+		# share 1 material-free Stage B pass, so total Stage B dispatches = 1 + forward_b_buckets = 2.
 		var expected_buckets := 4 if _expect_masked else 3
 		if buckets != expected_buckets:
 			_failures.append("%s: %d buckets, expected %d" % [phase_name, buckets, expected_buckets])
 		if rejected != 0:
 			_failures.append("%s: %d buckets without a compute form, expected 0" % [phase_name, rejected])
+		var expected_b_total := buckets
+		if gbuffer_active:
+			expected_b_total = (1 if gbuffer_buckets > 0 else 0) + forward_b_buckets
+			if gbuffer_buckets != buckets - 1 or forward_b_buckets != 1 or stage_b_gb_dispatches != 1:
+				_failures.append("%s: unexpected G-buffer split (gbuffer=%d, forward_b=%d, dispatches=%d, buckets=%d)" % [phase_name, gbuffer_buckets, forward_b_buckets, stage_b_gb_dispatches, buckets])
 		if not compute:
-			if stage_a != 0 or stage_b != 0 or quads_a != buckets or quads_b != buckets or reason_a != "SETTING" or reason_b != "SETTING":
+			if stage_a != 0 or stage_b != 0 or quads_a != buckets or quads_b != expected_b_total or reason_a != "SETTING" or reason_b != "SETTING":
 				_failures.append("%s: tile quads expected (compute %d/%d, quads %d/%d, reasons %s/%s)" % [phase_name, stage_a, stage_b, quads_a, quads_b, reason_a, reason_b])
 		elif bool(phase["no_storage"]):
-			if stage_a != 0 or stage_b != 0 or quads_a != buckets or quads_b != buckets or reason_a != "NO_STORAGE" or reason_b != "NO_STORAGE":
+			if stage_a != 0 or stage_b != 0 or quads_a != buckets or quads_b != expected_b_total or reason_a != "NO_STORAGE" or reason_b != "NO_STORAGE":
 				_failures.append("%s: storage denied, tile quads expected (compute %d/%d, quads %d/%d, reasons %s/%s)" % [phase_name, stage_a, stage_b, quads_a, quads_b, reason_a, reason_b])
 		else:
 			# Every material with a compute form in its bin, the rest in tile quads, in the same frame.
-			if not bool(_stat(phase_name, "shading_binned")) or stage_a != buckets - rejected or stage_b != buckets - rejected or quads_a != rejected or quads_b != rejected or reason_a != "NONE" or reason_b != "NONE":
+			var expected_compute_b := expected_b_total - rejected
+			if not bool(_stat(phase_name, "shading_binned")) or stage_a != buckets - rejected or stage_b != expected_compute_b or quads_a != rejected or quads_b != rejected or reason_a != "NONE" or reason_b != "NONE":
 				_failures.append("%s: compute bins expected (binned %s, compute %d/%d, quads %d/%d, reasons %s/%s)" % [phase_name, str(_stat(phase_name, "shading_binned")), stage_a, stage_b, quads_a, quads_b, reason_a, reason_b])
 			# The compute form's variants (SceneShaderForwardClustered::ResolveComputeVariant): Stage A's guides
 			# (+1 voxel GI, +2 MegaLights inputs), Stage B's colour at 4 (+1 separate specular, +2 motion vectors).
-			var expected_b := 4 + (1 if bool(phase["spec"]) else 0) + (2 if bool(phase["mv"]) else 0)
+			# MegaLights temporal denoising (#135) also requests prepass motion vectors whenever ML inputs are active.
+			var expected_b := 4 + (1 if bool(phase["spec"]) else 0) + (2 if (bool(phase["mv"]) or _megalights_inputs) else 0)
 			var expected_a := (1 if bool(phase["vgi"]) else 0) + (2 if _megalights_inputs else 0)
 			if variant_a != expected_a or variant_b != expected_b:
 				_failures.append("%s: compute variants %d/%d, expected %d/%d" % [phase_name, variant_a, variant_b, expected_a, expected_b])
@@ -530,7 +543,7 @@ func _finish() -> void:
 	for phase_name in _stats:
 		var s: Dictionary = _stats[phase_name]
 		var entry := {}
-		for key in ["raster_mode", "resolve_active_buckets", "resolve_stage_a_draws", "resolve_stage_b_draws", "shading_path", "shading_binned", "shading_rejected_buckets", "shading_stage_a_compute", "shading_stage_b_compute", "shading_stage_a_tile_quads", "shading_stage_b_tile_quads", "shading_stage_a_reason", "shading_stage_b_reason", "shading_stage_a_variant", "shading_stage_b_variant"]:
+		for key in ["raster_mode", "resolve_active_buckets", "resolve_stage_a_draws", "resolve_stage_b_draws", "shading_path", "shading_binned", "shading_rejected_buckets", "shading_stage_a_compute", "shading_stage_b_compute", "shading_stage_a_tile_quads", "shading_stage_b_tile_quads", "shading_stage_a_reason", "shading_stage_b_reason", "shading_stage_a_variant", "shading_stage_b_variant", "shading_gbuffer_active", "shading_gbuffer_buckets", "shading_forward_stage_b_buckets", "shading_stage_b_gbuffer_dispatches", "shading_gbuffer_memory_bytes"]:
 			entry[key] = s.get(key)
 		stats_report[phase_name] = entry
 	_report["stats"] = stats_report

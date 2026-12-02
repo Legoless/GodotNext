@@ -488,47 +488,47 @@ RID RenderForwardClustered::RenderBufferDataForwardClustered::get_depth_fb(Depth
 	}
 }
 
-// GodotNext: megalights_inputs (#136), nextgeo_vertex_offset (#164), nextgeo_resolve (#321)
-RID RenderForwardClustered::RenderBufferDataForwardClustered::get_nextgeo_stage_a_fb(bool p_voxel_gi, bool p_megalights_inputs, bool p_with_velocity, RID p_material_depth) {
+// GodotNext: megalights_inputs (#136), nextgeo_vertex_offset (#164), nextgeo_resolve (#321), nextgeo_gbuffer_resolve (#322)
+RID RenderForwardClustered::RenderBufferDataForwardClustered::get_nextgeo_stage_a_fb(bool p_voxel_gi, bool p_megalights_inputs, bool p_with_velocity, RID p_material_depth, bool p_gbuffer) {
 	ERR_FAIL_NULL_V(render_buffers, RID());
 	ensure_normal_roughness_texture();
 	render_buffers->ensure_nextgeo_targets();
 
-	RID normal_roughness_buffer = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_NORMAL_ROUGHNESS);
-	RID instance_id_buffer = render_buffers->get_nextgeo_instance_id();
-	RID velocity_buffer = p_with_velocity ? render_buffers->get_velocity_buffer(false) : RID();
-	const bool with_vel = p_with_velocity && velocity_buffer.is_valid();
+	Vector<RID> attachments;
+	attachments.push_back(render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_NORMAL_ROUGHNESS));
 	// GodotNext: megalights_inputs (#136). Stage A writes the same targets as the depth prepass.
 	if (p_megalights_inputs) {
 		ERR_FAIL_COND_V_MSG(render_buffers->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED, RID(), "MegaLights input targets are not allocated when MSAA is enabled.");
 		render_buffers->ensure_megalights_inputs();
-		RID ml_albedo = render_buffers->get_ml_albedo();
-		RID ml_material = render_buffers->get_ml_material();
-		if (p_voxel_gi) {
-			ensure_voxelgi();
-			RID voxelgi_buffer = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_VOXEL_GI);
-			if (with_vel) {
-				return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, ml_albedo, ml_material, voxelgi_buffer, instance_id_buffer, velocity_buffer, p_material_depth);
-			}
-			return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, ml_albedo, ml_material, voxelgi_buffer, instance_id_buffer, p_material_depth);
-		}
-		if (with_vel) {
-			return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, ml_albedo, ml_material, instance_id_buffer, velocity_buffer, p_material_depth);
-		}
-		return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, ml_albedo, ml_material, instance_id_buffer, p_material_depth);
+		attachments.push_back(render_buffers->get_ml_albedo());
+		attachments.push_back(render_buffers->get_ml_material());
 	}
 	if (p_voxel_gi) {
 		ensure_voxelgi();
-		RID voxelgi_buffer = render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_VOXEL_GI);
-		if (with_vel) {
-			return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, voxelgi_buffer, instance_id_buffer, velocity_buffer, p_material_depth);
+		attachments.push_back(render_buffers->get_texture(RB_SCOPE_FORWARD_CLUSTERED, RB_TEX_VOXEL_GI));
+	}
+	attachments.push_back(render_buffers->get_nextgeo_instance_id());
+	RID velocity_buffer = p_with_velocity ? render_buffers->get_velocity_buffer(false) : RID();
+	if (p_with_velocity && velocity_buffer.is_valid()) {
+		attachments.push_back(velocity_buffer);
+	}
+	// GodotNext: nextgeo_gbuffer_resolve (#322). Compact 2-MRT G-buffer appended after Stage A guides.
+	if (p_gbuffer) {
+		if (!render_buffers->ensure_nextgeo_gbuffer()) {
+			return RID();
 		}
-		return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, voxelgi_buffer, instance_id_buffer, p_material_depth);
+		RID gbuffer_0 = render_buffers->get_nextgeo_gbuffer_0();
+		RID gbuffer_1 = render_buffers->get_nextgeo_gbuffer_1();
+		if (!gbuffer_0.is_valid() || !gbuffer_1.is_valid()) {
+			return RID();
+		}
+		attachments.push_back(gbuffer_0);
+		attachments.push_back(gbuffer_1);
 	}
-	if (with_vel) {
-		return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, instance_id_buffer, velocity_buffer, p_material_depth);
+	if (p_material_depth.is_valid()) {
+		attachments.push_back(p_material_depth);
 	}
-	return FramebufferCacheRD::get_singleton()->get_cache_multiview(1, normal_roughness_buffer, instance_id_buffer, p_material_depth);
+	return FramebufferCacheRD::get_singleton()->get_cache_multipass(attachments, Vector<RD::FramebufferPass>(), 1);
 }
 
 // GodotNext: nextgeo_resolve (#321). Stage B colour framebuffer with the material-depth attachment
@@ -8081,7 +8081,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		} else if (scale_type == SCALE_TSR) {
 			velocity_mode = NEXTGI_VELOCITY_DENSE;
 			velocity_scale = NEXTGI_VELOCITY_SCALE_TSR;
-		} else if (using_taa || ce_needs_motion_vectors) {
+		} else if (using_taa || ce_needs_motion_vectors || using_debug_mvs) {
 			velocity_mode = NEXTGI_VELOCITY_TAA;
 		}
 		// GodotNext: rt_shadows (#141, plan §21.3 contract M9) / megalights_denoiser (#135, M5).
@@ -8621,18 +8621,34 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	base_specialization.use_rt_shadows = rt_shadows_view; // GodotNext: rt_shadows (#141)
 	base_specialization.use_megalights = false; // GodotNext: megalights_frame (#143); enabled after _pre_opaque_render.
 
+	// GodotNext: nextgeo_gbuffer_resolve (#322, plan v3.9.27 §5 D7, §7.4). Allocate compact 2-MRT G-buffer
+	// strictly under RB_SCOPE_NEXTGEO when enabled and at least one NextGeo bucket is eligible; free it
+	// immediately when the project setting is off so disabled overhead is 0 bytes.
+	const bool nextgeo_gbuffer_setting = bool(GLOBAL_GET("rendering/nextgeo/gbuffer_resolve"));
+	bool nextgeo_gbuffer_active = false;
+	if (using_nextgeo && !visibility_only && nextgeo_gbuffer_setting && current_cluster_builder != nullptr && nextgeo_resolve.get_gbuffer_bucket_count() > 0 && rb.is_valid()) {
+		if (rb->ensure_nextgeo_gbuffer()) {
+			nextgeo_gbuffer_active = true;
+		}
+	} else if (rb.is_valid() && rb->has_nextgeo_gbuffer() && !nextgeo_gbuffer_setting) {
+		rb->free_nextgeo_gbuffer();
+	}
+
 	if (depth_pre_pass) { //depth pre pass
-		// GodotNext: megalights_decals (#136). The MegaLights input prepass runs the decal loop, but
-		// the light cluster is baked in _pre_opaque_render, after this pass. Bake a decal-only
-		// cluster now and bind it to the prepass; _pre_opaque_render rebuilds the full cluster.
+		// GodotNext: megalights_decals (#136), nextgeo_gbuffer_resolve (#322). The MegaLights input prepass
+		// and Stage A G-buffer write run the decal loop before _pre_opaque_render bakes the full cluster.
+		// Bake a decal-only cluster now and bind it to the prepass; _pre_opaque_render rebuilds the full cluster.
 		const bool ml_prepass = megalights_inputs_active && (depth_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS || depth_pass_mode == PASS_MODE_DEPTH_NORMAL_ROUGHNESS_VOXEL_GI);
-		RID ml_prepass_cluster_buffer;
-		if (ml_prepass && current_cluster_builder != nullptr) {
-			RENDER_TIMESTAMP("MegaLights Decal Cluster");
+		const bool prepass_decal_cluster = ml_prepass || nextgeo_gbuffer_active;
+		RID prepass_cluster_buffer;
+		if (prepass_decal_cluster && current_cluster_builder != nullptr) {
+			RENDER_TIMESTAMP(ml_prepass ? "MegaLights Decal Cluster" : "NextGeo G-Buffer Decal Cluster");
 			current_cluster_builder->begin(p_render_data->scene_data->cam_transform, p_render_data->scene_data->cam_projection, !p_render_data->reflection_probe.is_valid());
-			RendererRD::TextureStorage::get_singleton()->update_decal_buffer(*p_render_data->decals, p_render_data->scene_data->cam_transform);
+			if (p_render_data->decals != nullptr) {
+				RendererRD::TextureStorage::get_singleton()->update_decal_buffer(*p_render_data->decals, p_render_data->scene_data->cam_transform);
+			}
 			current_cluster_builder->bake_cluster();
-			ml_prepass_cluster_buffer = p_render_data->cluster_buffer;
+			prepass_cluster_buffer = p_render_data->cluster_buffer;
 		}
 
 		bool needs_pre_resolve = _needs_post_prepass_render(p_render_data, using_sdfgi || using_voxelgi);
@@ -8651,9 +8667,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 		RD::get_singleton()->draw_command_begin_label("Render Depth Pre-Pass");
 
-		// GodotNext: megalights_decals (#136). Only the MegaLights prepass binds the cluster.
+		// GodotNext: megalights_decals (#136), nextgeo_gbuffer_resolve (#322). Bind the decal-only cluster.
 		// GodotNext: nextgeo_shading_bins (#158). The set's uniforms also make Stage A's compute bins' set 1.
-		RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, nullptr, is_multiview, RID(), samplers, depth_prepass_uniform_buffer_index, false, false, ml_prepass_cluster_buffer, nextgeo_shading_compute_active ? &nextgeo_stage_a_pass_uniforms : nullptr);
+		RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, nullptr, is_multiview, RID(), samplers, depth_prepass_uniform_buffer_index, false, false, prepass_cluster_buffer, nextgeo_shading_compute_active ? &nextgeo_stage_a_pass_uniforms : nullptr);
 
 		bool finish_depth = using_ssao || using_ssil || using_sdfgi || using_voxelgi || ce_pre_opaque_resolved_depth || ce_post_opaque_resolved_depth;
 		// GodotNext: nextgi_frame_block / nextgeo_visibility_raster (#83)
@@ -8856,9 +8872,23 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 					if (stage_a_velocity) {
 						scene_shader.enable_nextgeo_motion_shader_group(megalights_inputs_active);
 					}
+					// GodotNext: nextgeo_gbuffer_resolve (#322). Require material_bucket + Stage B material_depth
+					// so Stage B reads RB_TEX_DEPTH safely with zero attachment-hazard risk across all APIs.
+					nextgeo_gbuffer_active = nextgeo_gbuffer_active &&
+							nextgeo_resolve.is_material_bucket_written() &&
+							nextgeo_material_bucket.is_valid() &&
+							nextgeo_stage_b_material_depth.is_valid();
+					RID stage_a_gbuffer_fb;
+					if (nextgeo_gbuffer_active) {
+						scene_shader.enable_nextgeo_gbuffer_shader_group(megalights_inputs_active, stage_a_velocity);
+						stage_a_gbuffer_fb = rb_data->get_nextgeo_stage_a_fb(using_voxelgi, megalights_inputs_active, stage_a_velocity, nextgeo_stage_a_material_depth, true);
+						if (!stage_a_gbuffer_fb.is_valid()) {
+							nextgeo_gbuffer_active = false;
+						}
+					}
 					// GodotNext: nextgeo_shading_bins (#158). Stage A's compute bins, when its targets are storable.
 					NextGeoResolve::ComputeStage stage_a_compute;
-					nextgeo_shading_stage_a_reason = _nextgeo_shading_stage(false, rb, rb_data, using_voxelgi, megalights_inputs_active, 0u, false, nextgeo_stage_a_pass_uniforms, stage_a_compute, stage_a_velocity);
+					nextgeo_shading_stage_a_reason = _nextgeo_shading_stage(false, rb, rb_data, using_voxelgi, megalights_inputs_active, 0u, false, nextgeo_stage_a_pass_uniforms, stage_a_compute, stage_a_velocity, nextgeo_gbuffer_active);
 					nextgeo_shading_stage_a_variant = nextgeo_shading_stage_a_reason == RendererRD::NEXTGEO_SHADING_REASON_NONE ? int32_t(stage_a_compute.variant) : -1;
 					const bool stage_a_use_mat_depth = nextgeo_stage_a_material_depth.is_valid();
 					nextgeo_resolve.draw_stage_a(
@@ -8866,7 +8896,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 							rb->get_nextgeo_visibility(),
 							nextgeo_cut.get_clusters_buffer(),
 							// GodotNext: megalights_inputs (#136), nextgeo_vertex_offset (#164), nextgeo_resolve (#321)
-							rb_data->get_nextgeo_stage_a_fb(using_voxelgi, megalights_inputs_active, stage_a_velocity, nextgeo_stage_a_material_depth),
+							rb_data->get_nextgeo_stage_a_fb(using_voxelgi, megalights_inputs_active, stage_a_velocity, nextgeo_stage_a_material_depth, false),
 							render_base_uniform_set,
 							rp_uniform_set,
 							base_specialization,
@@ -8882,7 +8912,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 							reset_temporal_history,
 							vertex_offset_max_default,
 							stage_a_use_mat_depth,
-							nextgeo_material_depth_d16);
+							nextgeo_material_depth_d16,
+							// GodotNext: nextgeo_gbuffer_resolve (#322)
+							nextgeo_gbuffer_active,
+							stage_a_gbuffer_fb);
 					if (stage_a_redraw) {
 						RenderingServerDefault::redraw_request();
 					}
@@ -8977,8 +9010,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	uint32_t opaque_pass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, true, using_motion_pass);
 
-	// GodotNext: nextgeo_shading_bins (#158). The set's uniforms also make Stage B's compute bins' set 1.
-	RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, p_render_data, is_multiview, radiance_texture, samplers, opaque_pass_uniform_buffer_index, true, false, RID(), nextgeo_shading_compute_active ? &nextgeo_stage_b_pass_uniforms : nullptr);
+	// GodotNext: nextgeo_shading_bins (#158), nextgeo_gbuffer_resolve (#322). The set's uniforms also make
+	// Stage B's compute bins' and material-free G-buffer lighting shader's set 1.
+	RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_OPAQUE, p_render_data, is_multiview, radiance_texture, samplers, opaque_pass_uniform_buffer_index, true, false, RID(), (nextgeo_shading_compute_active || nextgeo_gbuffer_active) ? &nextgeo_stage_b_pass_uniforms : nullptr);
 
 	{
 		bool render_motion_pass = !render_list[RENDER_LIST_MOTION].elements.is_empty();
@@ -9046,6 +9080,21 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				nextgeo_shading_stage_b_reason = _nextgeo_shading_stage(true, rb, rb_data, using_voxelgi, megalights_inputs_active, opaque_color_pass_flags, zero_vel, nextgeo_stage_b_pass_uniforms, stage_b_compute);
 				nextgeo_shading_stage_b_variant = nextgeo_shading_stage_b_reason == RendererRD::NEXTGEO_SHADING_REASON_NONE ? int32_t(stage_b_compute.variant) : -1;
 				const float vertex_offset_max_default = float(GLOBAL_GET("rendering/nextgeo/vertex_offset_max_default"));
+				// GodotNext: nextgeo_gbuffer_resolve (#322). Single material-free Stage B lighting pass over
+				// G-buffer-eligible NextGeo pixels; ineligible buckets stay on per-bucket forward Stage B.
+				NextGeoResolve::GBufferTargets stage_b_gbuffer;
+				const NextGeoResolve::GBufferTargets *stage_b_gbuffer_ptr = nullptr;
+				if (nextgeo_gbuffer_active && (stage_b_use_mat_depth || nextgeo_shading_stage_b_reason == RendererRD::NEXTGEO_SHADING_REASON_NONE)) {
+					stage_b_gbuffer.depth_tex = rb->get_depth_texture();
+					stage_b_gbuffer.instance_id_tex = rb->get_nextgeo_instance_id();
+					stage_b_gbuffer.material_bucket_tex = rb->get_nextgeo_material_bucket();
+					stage_b_gbuffer.gbuffer_0_tex = rb->get_nextgeo_gbuffer_0();
+					stage_b_gbuffer.gbuffer_1_tex = rb->get_nextgeo_gbuffer_1();
+					stage_b_gbuffer.viewport_size = rb->get_internal_size();
+					stage_b_gbuffer.scene_uniforms = &render_base_uniforms;
+					stage_b_gbuffer.pass_uniforms = &nextgeo_stage_b_pass_uniforms;
+					stage_b_gbuffer_ptr = &stage_b_gbuffer;
+				}
 				const bool stage_b_opened = nextgeo_resolve.draw_stage_b(
 						RSG::virtual_mesh_storage,
 						rb->get_nextgeo_visibility(),
@@ -9068,7 +9117,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 						reset_temporal_history,
 						vertex_offset_max_default,
 						stage_b_use_mat_depth,
-						nextgeo_material_depth_d16);
+						nextgeo_material_depth_d16,
+						// GodotNext: nextgeo_gbuffer_resolve (#322)
+						stage_b_gbuffer_ptr);
 				if (stage_b_redraw) {
 					RenderingServerDefault::redraw_request();
 				}
@@ -9132,6 +9183,29 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				shading["shading_material_depth_format"] = (resolved && nextgeo_material_depth_format == RD::DATA_FORMAT_D16_UNORM)
 						? "D16_UNORM"
 						: ((resolved && nextgeo_material_depth_format == RD::DATA_FORMAT_D32_SFLOAT) ? "D32_SFLOAT" : "NONE");
+				// GodotNext: nextgeo_gbuffer_resolve (#322, plan v3.9.27 §5 D7). Per-bucket path, eligibility reasons,
+				// Stage B material-free pass count, and compact G-buffer VRAM footprint under RB_SCOPE_NEXTGEO.
+				const uint32_t gbuffer_buckets = (resolved && nextgeo_gbuffer_active) ? nextgeo_resolve.get_gbuffer_bucket_count() : 0u;
+				const uint32_t forward_stage_b_buckets = resolved ? (nextgeo_resolve.get_bucket_count() - gbuffer_buckets) : 0u;
+				const uint32_t stage_b_gbuffer_dispatches = resolved ? NextGeoResolve::get_last_published_stage_b_gbuffer_dispatches() : 0u;
+				shading["shading_gbuffer_active"] = resolved && nextgeo_gbuffer_active && stage_b_gbuffer_dispatches > 0u;
+				shading["shading_gbuffer_buckets"] = int64_t(gbuffer_buckets);
+				shading["shading_forward_stage_b_buckets"] = int64_t(forward_stage_b_buckets);
+				shading["shading_stage_b_gbuffer_dispatches"] = int64_t(stage_b_gbuffer_dispatches);
+				shading["shading_gbuffer_memory_bytes"] = int64_t(rb.is_valid() ? rb->get_nextgeo_gbuffer_memory_bytes() : 0u);
+				Array bucket_paths;
+				if (resolved) {
+					const uint32_t bucket_count = nextgeo_resolve.get_bucket_count();
+					for (uint32_t bi = 0; bi < bucket_count; bi++) {
+						const RendererRD::NextGeoGBufferReason reason = nextgeo_resolve.get_bucket_gbuffer_reason(bi, nextgeo_gbuffer_setting);
+						Dictionary entry;
+						entry["bucket"] = int64_t(bi);
+						entry["path"] = (nextgeo_gbuffer_active && reason == RendererRD::NEXTGEO_GBUFFER_REASON_NONE) ? "gbuffer" : "forward_stage_b";
+						entry["reason"] = RendererRD::nextgeo_gbuffer_reason_name(reason);
+						bucket_paths.push_back(entry);
+					}
+				}
+				shading["shading_bucket_paths"] = bucket_paths;
 				NextGeoCut::set_shading_stats(shading);
 			}
 		}
@@ -10730,8 +10804,8 @@ void RenderForwardClustered::base_uniforms_changed() {
 	render_base_uniform_set = RID();
 }
 
-// GodotNext: nextgeo_shading_bins (#158, plan §21.4 N7), nextgeo_vertex_offset (#164).
-RendererRD::NextGeoShadingReason RenderForwardClustered::_nextgeo_shading_stage(bool p_stage_b, const Ref<RenderSceneBuffersRD> &p_rb, const Ref<RenderBufferDataForwardClustered> &p_rb_data, bool p_voxel_gi, bool p_megalights_inputs, uint32_t p_color_pass_flags, bool p_zero_velocity_write, const LocalVector<RD::Uniform> &p_pass_uniforms, NextGeoResolve::ComputeStage &r_stage, bool p_stage_a_velocity) {
+// GodotNext: nextgeo_shading_bins (#158, plan §21.4 N7), nextgeo_vertex_offset (#164), nextgeo_gbuffer_resolve (#322).
+RendererRD::NextGeoShadingReason RenderForwardClustered::_nextgeo_shading_stage(bool p_stage_b, const Ref<RenderSceneBuffersRD> &p_rb, const Ref<RenderBufferDataForwardClustered> &p_rb_data, bool p_voxel_gi, bool p_megalights_inputs, uint32_t p_color_pass_flags, bool p_zero_velocity_write, const LocalVector<RD::Uniform> &p_pass_uniforms, NextGeoResolve::ComputeStage &r_stage, bool p_stage_a_velocity, bool p_gbuffer_active) {
 	if (!nextgeo_shading_compute_active || p_rb.is_null() || p_rb_data.is_null()) {
 		return RendererRD::NEXTGEO_SHADING_REASON_SETTING;
 	}
@@ -10748,8 +10822,11 @@ RendererRD::NextGeoShadingReason RenderForwardClustered::_nextgeo_shading_stage(
 	bool needed[NextGeoResolve::COMPUTE_IMAGE_COUNT] = {};
 	const RD::DataFormat *formats = p_stage_b ? NextGeoResolve::COMPUTE_STAGE_B_FORMATS : NextGeoResolve::COMPUTE_STAGE_A_FORMATS;
 	r_stage.flags = 0u;
+	r_stage.gbuffer_images[0] = RID();
+	r_stage.gbuffer_images[1] = RID();
 	if (!p_stage_b) {
 		r_stage.variant = SceneShaderForwardClustered::resolve_compute_stage_a_variant(p_voxel_gi, p_megalights_inputs, p_stage_a_velocity);
+		r_stage.gbuffer_variant = SceneShaderForwardClustered::resolve_compute_stage_a_gbuffer_variant(p_voxel_gi, p_megalights_inputs, p_stage_a_velocity);
 		targets[0] = p_rb_data->get_normal_roughness();
 		needed[0] = true;
 		if (p_megalights_inputs) {
@@ -10801,6 +10878,18 @@ RendererRD::NextGeoShadingReason RenderForwardClustered::_nextgeo_shading_stage(
 			return RendererRD::NEXTGEO_SHADING_REASON_NO_STORAGE;
 		}
 		r_stage.images[i] = targets[i];
+	}
+	if (!p_stage_b && p_gbuffer_active) {
+		const RID gbuffer_targets[NextGeoResolve::COMPUTE_GBUFFER_COUNT] = {
+			p_rb->get_nextgeo_gbuffer_0(),
+			p_rb->get_nextgeo_gbuffer_1(),
+		};
+		for (uint32_t i = 0; i < NextGeoResolve::COMPUTE_GBUFFER_COUNT; i++) {
+			if (deny_storage || !NextGeoResolve::compute_target_storable(gbuffer_targets[i], NextGeoResolve::COMPUTE_GBUFFER_FORMATS[i])) {
+				return RendererRD::NEXTGEO_SHADING_REASON_NO_STORAGE;
+			}
+			r_stage.gbuffer_images[i] = gbuffer_targets[i];
+		}
 	}
 
 	r_stage.scene_uniforms.clear();

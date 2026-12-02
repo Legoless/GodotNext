@@ -1121,7 +1121,11 @@ void main() {
 // is the shaded pixel's coordinate, gl_FragCoord here and the bin pixel's center in the compute form, and
 // NEXTGEO_RESOLVE_DISCARD drops a pixel; both expand to the pixel stage's own tokens.
 #ifdef NEXTGEO_RESOLVE_COMPUTE
+#ifdef MODE_NEXTGEO_GBUFFER_LIGHTING
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+#else
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#endif
 #define NEXTGEO_FRAG_COORD _ng_fragcoord
 #define NEXTGEO_RESOLVE_DISCARD return
 #else
@@ -1185,7 +1189,7 @@ layout(depth_less) out float gl_FragDepth;
 float streaming_lod = 32.0; // Defaults to value past the coursest quality.
 #endif
 
-#ifndef MODE_VISIBILITY_RESOLVE
+#if !defined(MODE_VISIBILITY_RESOLVE) && !defined(MODE_NEXTGEO_GBUFFER_LIGHTING)
 
 layout(location = 0) in vec3 vertex_interp;
 
@@ -1222,6 +1226,37 @@ layout(location = 9) in float dp_clip;
 #endif
 
 layout(location = 10) in flat uint instance_index_interp;
+
+#elif defined(MODE_NEXTGEO_GBUFFER_LIGHTING) // !MODE_VISIBILITY_RESOLVE && !MODE_NEXTGEO_GBUFFER_LIGHTING
+
+vec3 vertex_interp = vec3(0.0);
+vec3 vertex_interp_ddx = vec3(0.0);
+vec3 vertex_interp_ddy = vec3(0.0);
+
+vec3 view_ddx = vec3(0.0);
+vec3 view_ddy = vec3(0.0);
+vec3 geo_normal_ddx = vec3(0.0);
+vec3 geo_normal_ddy = vec3(0.0);
+
+vec4 _ng_fragcoord = vec4(0.0, 0.0, 0.0, 1.0);
+uint instance_index_interp = 0u;
+
+vec3 _ng_gbuffer_albedo = vec3(1.0);
+float _ng_gbuffer_roughness = 1.0;
+vec3 _ng_gbuffer_normal = vec3(0.0, 0.0, 1.0);
+vec3 _ng_gbuffer_geo_normal = vec3(0.0, 0.0, 1.0);
+vec3 _ng_gbuffer_emission = vec3(0.0);
+float _ng_gbuffer_metallic = 0.0;
+float _ng_gbuffer_specular = 0.5;
+float _ng_gbuffer_ao = 1.0;
+float _ng_gbuffer_ao_light_affect = 0.0;
+uint _ng_gbuffer_flags = 0u;
+bool _ng_gbuffer_diffuse_burley = false;
+
+#ifdef MOTION_VECTORS
+vec4 screen_position = vec4(0.0, 0.0, 0.0, 1.0);
+vec4 prev_screen_position = vec4(0.0, 0.0, 0.0, 1.0);
+#endif
 
 #else // MODE_VISIBILITY_RESOLVE
 
@@ -1414,11 +1449,29 @@ layout(location = 3) out uvec2 voxel_gi_buffer;
 layout(location = 4) out uint nextgeo_instance_id;
 #ifdef MOTION_VECTORS
 layout(location = 5) out vec2 motion_vector;
+#ifdef MODE_NEXTGEO_GBUFFER_WRITE
+layout(location = 6) out vec4 nextgeo_gbuffer_0_out;
+layout(location = 7) out uvec4 nextgeo_gbuffer_1_out;
+#endif
+#else
+#ifdef MODE_NEXTGEO_GBUFFER_WRITE
+layout(location = 5) out vec4 nextgeo_gbuffer_0_out;
+layout(location = 6) out uvec4 nextgeo_gbuffer_1_out;
+#endif
 #endif
 #else
 layout(location = 3) out uint nextgeo_instance_id;
 #ifdef MOTION_VECTORS
 layout(location = 4) out vec2 motion_vector;
+#ifdef MODE_NEXTGEO_GBUFFER_WRITE
+layout(location = 5) out vec4 nextgeo_gbuffer_0_out;
+layout(location = 6) out uvec4 nextgeo_gbuffer_1_out;
+#endif
+#else
+#ifdef MODE_NEXTGEO_GBUFFER_WRITE
+layout(location = 4) out vec4 nextgeo_gbuffer_0_out;
+layout(location = 5) out uvec4 nextgeo_gbuffer_1_out;
+#endif
 #endif
 #endif
 #elif defined(MOTION_VECTORS)
@@ -1440,11 +1493,29 @@ layout(location = 1) out uvec2 voxel_gi_buffer;
 layout(location = 2) out uint nextgeo_instance_id;
 #ifdef MOTION_VECTORS
 layout(location = 3) out vec2 motion_vector;
+#ifdef MODE_NEXTGEO_GBUFFER_WRITE
+layout(location = 4) out vec4 nextgeo_gbuffer_0_out;
+layout(location = 5) out uvec4 nextgeo_gbuffer_1_out;
+#endif
+#else
+#ifdef MODE_NEXTGEO_GBUFFER_WRITE
+layout(location = 3) out vec4 nextgeo_gbuffer_0_out;
+layout(location = 4) out uvec4 nextgeo_gbuffer_1_out;
+#endif
 #endif
 #else
 layout(location = 1) out uint nextgeo_instance_id;
 #ifdef MOTION_VECTORS
 layout(location = 2) out vec2 motion_vector;
+#ifdef MODE_NEXTGEO_GBUFFER_WRITE
+layout(location = 3) out vec4 nextgeo_gbuffer_0_out;
+layout(location = 4) out uvec4 nextgeo_gbuffer_1_out;
+#endif
+#else
+#ifdef MODE_NEXTGEO_GBUFFER_WRITE
+layout(location = 2) out vec4 nextgeo_gbuffer_0_out;
+layout(location = 3) out uvec4 nextgeo_gbuffer_1_out;
+#endif
 #endif
 #endif
 #elif defined(MOTION_VECTORS)
@@ -1509,7 +1580,7 @@ vec4 volumetric_fog_process(vec2 screen_uv, float z) {
 		fog_pos.z = pow(fog_pos.z, implementation_data.volumetric_fog_detail_spread);
 	}
 
-#ifdef MODE_VISIBILITY_RESOLVE
+#if defined(MODE_VISIBILITY_RESOLVE) || defined(MODE_NEXTGEO_GBUFFER_LIGHTING)
 	return textureLod(sampler3D(volumetric_fog_texture, SAMPLER_LINEAR_CLAMP), fog_pos, 0.0);
 #else
 	return texture(sampler3D(volumetric_fog_texture, SAMPLER_LINEAR_CLAMP), fog_pos);
@@ -1527,7 +1598,7 @@ vec4 fog_process(vec3 vertex) {
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 		float roughness_lod, blend;
 		blend = modf(mip_level * MAX_ROUGHNESS_LOD, roughness_lod);
-#ifdef MODE_VISIBILITY_RESOLVE
+#if defined(MODE_VISIBILITY_RESOLVE) || defined(MODE_NEXTGEO_GBUFFER_LIGHTING)
 		float cube_lod = vec3_to_oct_lod(scene_data_block.data.radiance_inverse_xform * vertex_interp_ddx, scene_data_block.data.radiance_inverse_xform * vertex_interp_ddy, scene_data_block.data.radiance_pixel_size);
 #else
 		float cube_lod = vec3_to_oct_lod(dFdx(cube_view), dFdy(cube_view), scene_data_block.data.radiance_pixel_size);
@@ -1585,10 +1656,10 @@ vec4 fog_process(vec3 vertex) {
 	return vec4(fog_color, fog_amount);
 }
 
-// GodotNext: megalights_decals (#136). The MegaLights input prepass runs the decal loop,
-// so the two cluster helpers below are compiled for it as well.
+// GodotNext: megalights_decals (#136), nextgeo_gbuffer_resolve (#322). The MegaLights input
+// prepass and Stage A G-buffer write run the decal loop, so the cluster helpers compile for them.
 #endif //!MODE_RENDER DEPTH
-#if !defined(MODE_RENDER_DEPTH) || defined(MODE_MEGALIGHTS_INPUTS)
+#if !defined(MODE_RENDER_DEPTH) || defined(MODE_MEGALIGHTS_INPUTS) || defined(MODE_NEXTGEO_GBUFFER_WRITE)
 
 void cluster_get_item_range(uint p_offset, out uint item_min, out uint item_max, out uint item_from, out uint item_to) {
 	uint item_min_max = cluster_buffer.data[p_offset];
@@ -1633,7 +1704,7 @@ vec3 encode24(vec3 v) {
 }
 #endif // MODE_RENDER_NORMAL_ROUGHNESS
 
-#ifdef MODE_VISIBILITY_RESOLVE
+#if defined(MODE_VISIBILITY_RESOLVE) || defined(MODE_NEXTGEO_GBUFFER_LIGHTING)
 
 vec3 _ng_safe_normalize(vec3 v, vec3 fallback) {
 	float l = length(v);
@@ -1647,6 +1718,10 @@ vec3 _ng_d_normalize(vec3 u, vec3 n, vec3 du) {
 vec3 _ng_d_reflect(vec3 i, vec3 di, vec3 n, vec3 dn) {
 	return di - 2.0 * ((dot(dn, i) + dot(n, di)) * n + dot(n, i) * dn);
 }
+
+#endif // MODE_VISIBILITY_RESOLVE || MODE_NEXTGEO_GBUFFER_LIGHTING
+
+#ifdef MODE_VISIBILITY_RESOLVE
 
 #ifdef USE_DOUBLE_PRECISION
 vec3 _ng_quick_two_sum(vec3 a, vec3 b, out vec3 out_p) {
@@ -1957,6 +2032,32 @@ void fragment_shader(in SceneData scene_data) {
 
 	float alpha_highp = float(instances.data[instance_index].flags >> INSTANCE_FLAGS_FADE_SHIFT) / float(255.0);
 
+#ifdef MODE_NEXTGEO_GBUFFER_LIGHTING
+	vec3 binormal = vec3(0.0);
+	vec3 tangent = vec3(0.0);
+	vec2 screen_uv = NEXTGEO_FRAG_COORD.xy * scene_data.screen_pixel_size;
+	float sss_strength = 0.0;
+	mat4 inv_view_matrix = transpose(mat4(scene_data.inv_view_matrix[0],
+			scene_data.inv_view_matrix[1],
+			scene_data.inv_view_matrix[2],
+			vec4(0.0, 0.0, 0.0, 1.0)));
+	mat4 read_view_matrix = transpose(mat4(scene_data.view_matrix[0],
+			scene_data.view_matrix[1],
+			scene_data.view_matrix[2],
+			vec4(0.0, 0.0, 0.0, 1.0)));
+	vec2 read_viewport_size = scene_data.viewport_size;
+	vec3 albedo = _ng_gbuffer_albedo;
+	float roughness = _ng_gbuffer_roughness;
+	vec3 normal = _ng_gbuffer_normal;
+	vec3 geo_normal = _ng_gbuffer_geo_normal;
+	emission = _ng_gbuffer_emission;
+	float metallic = _ng_gbuffer_metallic;
+	specular = _ng_gbuffer_specular;
+	ao = _ng_gbuffer_ao;
+	ao_light_affect = _ng_gbuffer_ao_light_affect;
+	float alpha = 1.0;
+	vec3 view = view_highp;
+#else // !MODE_NEXTGEO_GBUFFER_LIGHTING
 #ifdef TANGENT_USED
 	vec3 binormal = binormal_interp;
 	vec3 tangent = tangent_interp;
@@ -2165,7 +2266,7 @@ void fragment_shader(in SceneData scene_data) {
 
 #if defined(UV_USED) || defined(STREAMING_LOD_USED)
 #if defined(TEXTURE_STREAMING)
-#if !defined(MODE_RENDER_DEPTH)
+#if !defined(MODE_RENDER_DEPTH) || defined(MODE_NEXTGEO_GBUFFER_WRITE)
 	if (sc_material_feedback()) {
 		// Instance has materials which require feedback.
 #if !defined(STREAMING_LOD_USED)
@@ -2323,12 +2424,16 @@ void fragment_shader(in SceneData scene_data) {
 		discard;
 	}
 #endif // MODE_RENDER_MATERIAL
-#endif
+#endif // ENABLE_CLIP_ALPHA
+#endif // !MODE_NEXTGEO_GBUFFER_LIGHTING
 
 	/////////////////////// FOG //////////////////////
 #ifndef MODE_RENDER_DEPTH
 
 #ifndef FOG_DISABLED
+#ifdef MODE_NEXTGEO_GBUFFER_LIGHTING
+	if ((_ng_gbuffer_flags & NEXTGEO_GBUFFER_FLAG_FOG_DISABLED) == 0u) {
+#endif
 #ifndef CUSTOM_FOG_USED
 	// fog must be processed as early as possible and then packed.
 	// to maximize VGPR usage
@@ -2370,6 +2475,9 @@ void fragment_shader(in SceneData scene_data) {
 	fog.rgb *= fog.a;
 	fog.a = 1.0 - fog.a;
 #endif //!CUSTOM_FOG_USED
+#ifdef MODE_NEXTGEO_GBUFFER_LIGHTING
+	}
+#endif
 
 	uint fog_rg = packHalf2x16(fog.rg);
 	uint fog_ba = packHalf2x16(fog.ba);
@@ -2379,11 +2487,12 @@ void fragment_shader(in SceneData scene_data) {
 
 	/////////////////////// DECALS ////////////////////////////////
 
-// GodotNext: megalights_decals (#136). The MegaLights input prepass applies decal albedo and
-// ORM, so ml_albedo and ml_material hold what the clustered loop shades. Normal-roughness
-// keeps its upstream prepass value: the decal normal and roughness are restored below.
-#if !defined(MODE_RENDER_DEPTH) || defined(MODE_MEGALIGHTS_INPUTS)
-#ifdef MODE_MEGALIGHTS_INPUTS
+// GodotNext: megalights_decals (#136), nextgeo_gbuffer_resolve (#322). The MegaLights input
+// prepass and Stage A G-buffer write apply decal albedo, normal, ORM and emission so ml_albedo,
+// ml_material and the compact G-buffer hold post-decal values while normal-roughness keeps its
+// pre-decal §6.3 encoding.
+#if !defined(MODE_RENDER_DEPTH) || defined(MODE_MEGALIGHTS_INPUTS) || defined(MODE_NEXTGEO_GBUFFER_WRITE)
+#if defined(MODE_MEGALIGHTS_INPUTS) || defined(MODE_NEXTGEO_GBUFFER_WRITE)
 	vec3 ml_pre_decal_normal = normal;
 	float ml_pre_decal_roughness = roughness;
 #endif
@@ -2398,7 +2507,7 @@ void fragment_shader(in SceneData scene_data) {
 	uint cluster_z = uint(clamp((-vertex.z / scene_data.z_far) * 32.0, 0.0, 31.0));
 
 	//used for interpolating anything cluster related
-#ifdef MODE_VISIBILITY_RESOLVE
+#if defined(MODE_VISIBILITY_RESOLVE) || defined(MODE_NEXTGEO_GBUFFER_LIGHTING)
 	vec3 vertex_ddx = vertex_interp_ddx;
 	vec3 vertex_ddy = vertex_interp_ddy;
 #else
@@ -2406,6 +2515,7 @@ void fragment_shader(in SceneData scene_data) {
 	vec3 vertex_ddy = dFdy(vertex);
 #endif
 
+#ifndef MODE_NEXTGEO_GBUFFER_LIGHTING
 	{ // process decals
 
 		uint cluster_decal_offset = cluster_offset + implementation_data.cluster_type_size * 3;
@@ -2505,18 +2615,23 @@ void fragment_shader(in SceneData scene_data) {
 			}
 		}
 	}
+#endif // !MODE_NEXTGEO_GBUFFER_LIGHTING
 
 	//pack albedo until needed again, saves 2 VGPRs in the meantime
 
-	// GodotNext: megalights_decals (#136)
-#ifdef MODE_MEGALIGHTS_INPUTS
+	// GodotNext: megalights_decals (#136), nextgeo_gbuffer_resolve (#322).
+#ifdef MODE_NEXTGEO_GBUFFER_WRITE
+	vec3 _ng_gb_normal = normal;
+	float _ng_gb_roughness = roughness;
+#endif
+#if defined(MODE_MEGALIGHTS_INPUTS) || defined(MODE_NEXTGEO_GBUFFER_WRITE)
 	normal = ml_pre_decal_normal;
 	roughness = ml_pre_decal_roughness;
 #endif
 #endif //not render depth
 	/////////////////////// LIGHTING //////////////////////////////
 
-#ifdef NORMAL_USED
+#if defined(NORMAL_USED) && !defined(MODE_NEXTGEO_GBUFFER_LIGHTING)
 	if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER)) {
 		//https://www.jp.square-enix.com/tech/library/pdf/ImprovedGeometricSpecularAA.pdf
 		float roughness2 = roughness * roughness;
@@ -2535,6 +2650,16 @@ void fragment_shader(in SceneData scene_data) {
 		if (roughness < 0.00000001) {
 			roughness = 0.0;
 		}
+#ifdef MODE_NEXTGEO_GBUFFER_WRITE
+		{
+			float gb_r2 = _ng_gb_roughness * _ng_gb_roughness;
+			float gb_fr2 = min(1.0, gb_r2 + kernelRoughness2);
+			_ng_gb_roughness = sqrt(gb_fr2);
+			if (_ng_gb_roughness < 0.00000001) {
+				_ng_gb_roughness = 0.0;
+			}
+		}
+#endif
 	}
 #endif
 	//apply energy conservation
@@ -2543,12 +2668,15 @@ void fragment_shader(in SceneData scene_data) {
 	vec3 indirect_specular_light = vec3(0.0, 0.0, 0.0);
 	vec3 diffuse_light = vec3(0.0, 0.0, 0.0);
 	vec3 ambient_light = vec3(0.0, 0.0, 0.0);
-#ifndef MODE_UNSHADED
+#if !defined(MODE_UNSHADED) && !defined(MODE_NEXTGEO_GBUFFER_LIGHTING)
 	// Used in regular draw pass and when drawing SDFs for SDFGI and materials for VoxelGI.
 	emission *= scene_data.emissive_exposure_normalization;
 #endif
 
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
+#ifdef MODE_NEXTGEO_GBUFFER_LIGHTING
+	if ((_ng_gbuffer_flags & NEXTGEO_GBUFFER_FLAG_UNSHADED) == 0u) {
+#endif
 
 #ifndef AMBIENT_LIGHT_DISABLED
 // Use bent normal for indirect lighting where possible
@@ -2581,7 +2709,7 @@ void fragment_shader(in SceneData scene_data) {
 
 		blend = modf(sqrt(roughness) * MAX_ROUGHNESS_LOD, roughness_lod);
 
-#ifdef MODE_VISIBILITY_RESOLVE
+#if defined(MODE_VISIBILITY_RESOLVE) || defined(MODE_NEXTGEO_GBUFFER_LIGHTING)
 		vec3 ref_vec_ddx = scene_data.radiance_inverse_xform * mix(_ng_d_reflect(-view, -view_ddx, normal, geo_normal_ddx), geo_normal_ddx, roughness * roughness);
 		vec3 ref_vec_ddy = scene_data.radiance_inverse_xform * mix(_ng_d_reflect(-view, -view_ddy, normal, geo_normal_ddy), geo_normal_ddy, roughness * roughness);
 		float ref_lod = vec3_to_oct_lod(ref_vec_ddx, ref_vec_ddy, scene_data_block.data.radiance_pixel_size);
@@ -2612,7 +2740,7 @@ void fragment_shader(in SceneData scene_data) {
 
 #ifndef USE_LIGHTMAP
 	//lightmap overrides everything
-#ifdef MODE_VISIBILITY_RESOLVE
+#if defined(MODE_VISIBILITY_RESOLVE) || defined(MODE_NEXTGEO_GBUFFER_LIGHTING)
 	if (!bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP_CAPTURE) && bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
 #else
 	if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_LIGHT)) {
@@ -2622,7 +2750,7 @@ void fragment_shader(in SceneData scene_data) {
 		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_CUBEMAP)) {
 			vec3 ambient_dir = scene_data.radiance_inverse_xform * indirect_normal;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
-#ifdef MODE_VISIBILITY_RESOLVE
+#if defined(MODE_VISIBILITY_RESOLVE) || defined(MODE_NEXTGEO_GBUFFER_LIGHTING)
 			float ambient_lod = vec3_to_oct_lod(scene_data.radiance_inverse_xform * geo_normal_ddx, scene_data.radiance_inverse_xform * geo_normal_ddy, scene_data_block.data.radiance_pixel_size);
 #else
 			float ambient_lod = vec3_to_oct_lod(dFdx(ambient_dir), dFdy(ambient_dir), scene_data_block.data.radiance_pixel_size);
@@ -2689,7 +2817,7 @@ void fragment_shader(in SceneData scene_data) {
 /// GI ///
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 #ifndef AMBIENT_LIGHT_DISABLED
-#if defined(USE_LIGHTMAP) || defined(MODE_VISIBILITY_RESOLVE)
+#if defined(USE_LIGHTMAP) || defined(MODE_VISIBILITY_RESOLVE) || defined(MODE_NEXTGEO_GBUFFER_LIGHTING)
 
 	//lightmap
 	if (bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP_CAPTURE)) { //has lightmap capture
@@ -3012,7 +3140,7 @@ void fragment_shader(in SceneData scene_data) {
 	if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_SSAO)) {
 		ml_mat_direct_ao = mix(1.0, ao, ao_light_affect);
 		ml_ssao_applied = true;
-#ifdef MODE_VISIBILITY_RESOLVE
+#if defined(MODE_VISIBILITY_RESOLVE) || defined(MODE_NEXTGEO_GBUFFER_LIGHTING)
 #ifdef USE_MULTIVIEW
 		float ssao = textureLod(sampler2DArray(ao_buffer, SAMPLER_LINEAR_CLAMP), vec3(screen_uv, ViewIndex), 0.0).r;
 #else
@@ -4435,6 +4563,28 @@ void fragment_shader(in SceneData scene_data) {
 
 #ifdef MODE_VISIBILITY_RESOLVE
 	nextgeo_instance_id = _ng_record_index;
+#ifdef MODE_NEXTGEO_GBUFFER_WRITE
+	// GodotNext: nextgeo_gbuffer_resolve (#322). Pack post-decal, roughness-limited PBR attributes
+	// for Stage B's single material-free lighting pass while normal_roughness keeps pre-decal §6.3 encoding.
+	{
+		uint _ng_gb_flags = NEXTGEO_GBUFFER_FLAG_VALID;
+#ifdef DIFFUSE_BURLEY
+		_ng_gb_flags |= NEXTGEO_GBUFFER_FLAG_DIFFUSE_BURLEY;
+#endif
+#ifdef MODE_UNSHADED
+		_ng_gb_flags |= NEXTGEO_GBUFFER_FLAG_UNSHADED;
+#endif
+#ifdef FOG_DISABLED
+		_ng_gb_flags |= NEXTGEO_GBUFFER_FLAG_FOG_DISABLED;
+#endif
+		nextgeo_gbuffer_0_out = vec4(albedo, _ng_gb_roughness);
+		nextgeo_gbuffer_1_out = uvec4(
+				nextgeo_gbuffer_pack_oct16(_ng_gb_normal),
+				nextgeo_gbuffer_pack_oct12_ao_la(geo_normal, ao_light_affect),
+				nextgeo_gbuffer_pack_rgb9e5(emission),
+				nextgeo_gbuffer_pack_w(metallic, specular, ao, _ng_gb_flags));
+	}
+#endif
 #endif
 
 #endif //MODE_RENDER_NORMAL_ROUGHNESS
@@ -4508,6 +4658,10 @@ void fragment_shader(in SceneData scene_data) {
 	}
 #endif
 
+#ifdef MODE_NEXTGEO_GBUFFER_LIGHTING
+	} // (_ng_gbuffer_flags & NEXTGEO_GBUFFER_FLAG_UNSHADED) == 0u
+#endif
+
 #ifndef FOG_DISABLED
 	//restore fog
 	fog = vec4(unpackHalf2x16(fog_rg), unpackHalf2x16(fog_ba));
@@ -4519,6 +4673,14 @@ void fragment_shader(in SceneData scene_data) {
 	diffuse_buffer = vec4(albedo.rgb, 0.0);
 	specular_buffer = vec4(0.0);
 
+#elif defined(MODE_NEXTGEO_GBUFFER_LIGHTING)
+	if ((_ng_gbuffer_flags & NEXTGEO_GBUFFER_FLAG_UNSHADED) != 0u) {
+		diffuse_buffer = vec4(albedo.rgb, 0.0);
+		specular_buffer = vec4(0.0);
+	} else {
+		diffuse_buffer = vec4(emission + diffuse_light + ambient_light, sss_strength);
+		specular_buffer = vec4(direct_specular_light + indirect_specular_light, metallic);
+	}
 #else
 
 #ifdef SSS_MODE_SKIN
@@ -4539,6 +4701,12 @@ void fragment_shader(in SceneData scene_data) {
 
 #ifdef MODE_UNSHADED
 	frag_color = vec4(albedo, alpha);
+#elif defined(MODE_NEXTGEO_GBUFFER_LIGHTING)
+	if ((_ng_gbuffer_flags & NEXTGEO_GBUFFER_FLAG_UNSHADED) != 0u) {
+		frag_color = vec4(albedo, alpha);
+	} else {
+		frag_color = vec4(emission + ambient_light + diffuse_light + direct_specular_light + indirect_specular_light, alpha);
+	}
 #else
 	frag_color = vec4(emission + ambient_light + diffuse_light + direct_specular_light + indirect_specular_light, alpha);
 //frag_color = vec4(1.0);
@@ -4591,7 +4759,9 @@ void fragment_shader(in SceneData scene_data) {
 
 #endif //MODE_RENDER_DEPTH
 #ifdef MOTION_VECTORS
-#ifdef MODE_VISIBILITY_RESOLVE
+#ifdef MODE_NEXTGEO_GBUFFER_LIGHTING
+	motion_vector = vec2(0.0);
+#elif defined(MODE_VISIBILITY_RESOLVE)
 	if ((resolve_push.flags & NEXTGEO_RESOLVE_FLAG_WRITE_VELOCITY) != 0u) {
 		if ((resolve_push.flags & NEXTGEO_RESOLVE_FLAG_RESET_VELOCITY) != 0u) {
 			motion_vector = vec2(0.0);
@@ -5341,7 +5511,83 @@ void main() {
 	{
 #CODE : RESOLVE_INTERPOLATE
 	}
-#endif // MODE_VISIBILITY_RESOLVE
+#elif defined(MODE_NEXTGEO_GBUFFER_LIGHTING)
+	// GodotNext: nextgeo_gbuffer_resolve (#322, plan v3.9.27 §5 D7, §7.4).
+	// Single material-free Stage B lighting pass over all G-buffer-eligible NextGeo pixels:
+	// zero visibility decode, zero vertex()/fragment() rerun.
+#ifdef NEXTGEO_RESOLVE_COMPUTE
+	if (gl_GlobalInvocationID.x >= gbuffer_lighting_push.region_w || gl_GlobalInvocationID.y >= gbuffer_lighting_push.region_h) {
+		return;
+	}
+	ivec2 _ng_px = ivec2(gbuffer_lighting_push.region_x + gl_GlobalInvocationID.x, gbuffer_lighting_push.region_y + gl_GlobalInvocationID.y);
+	_ng_fragcoord.xy = vec2(_ng_px) + 0.5;
+#else
+	ivec2 _ng_px = ivec2(gl_FragCoord.xy);
+#endif
+	uint _ng_bkt = texelFetch(nextgeo_gbuffer_bucket_tex, _ng_px, 0).r;
+	if (_ng_bkt >= gbuffer_lighting_push.bucket_count || nextgeo_gbuffer_bucket_eligible.data[_ng_bkt] == 0u) {
+		NEXTGEO_RESOLVE_DISCARD;
+	}
+	uvec4 _ng_gb1 = texelFetch(nextgeo_gbuffer_1_tex, _ng_px, 0);
+	nextgeo_gbuffer_unpack_w(_ng_gb1.w, _ng_gbuffer_metallic, _ng_gbuffer_specular, _ng_gbuffer_ao, _ng_gbuffer_flags);
+	if ((_ng_gbuffer_flags & NEXTGEO_GBUFFER_FLAG_VALID) == 0u) {
+		NEXTGEO_RESOLVE_DISCARD;
+	}
+	vec4 _ng_gb0 = texelFetch(nextgeo_gbuffer_0_tex, _ng_px, 0);
+	_ng_gbuffer_albedo = _ng_gb0.rgb;
+	_ng_gbuffer_roughness = _ng_gb0.a;
+	_ng_gbuffer_normal = nextgeo_gbuffer_unpack_oct16(_ng_gb1.x);
+	nextgeo_gbuffer_unpack_oct12_ao_la(_ng_gb1.y, _ng_gbuffer_geo_normal, _ng_gbuffer_ao_light_affect);
+	_ng_gbuffer_emission = nextgeo_gbuffer_unpack_rgb9e5(_ng_gb1.z);
+	_ng_gbuffer_diffuse_burley = (_ng_gbuffer_flags & NEXTGEO_GBUFFER_FLAG_DIFFUSE_BURLEY) != 0u;
+
+	uint _ng_rec_idx = texelFetch(nextgeo_gbuffer_instance_id_tex, _ng_px, 0).r;
+	instance_index_interp = nextgeo_records.data[_ng_rec_idx].bucket_base >> 5u;
+
+	SceneData scene_data = scene_data_block.data;
+	float _ng_depth = texelFetch(nextgeo_gbuffer_depth, _ng_px, 0).r;
+	vec2 _ng_ndc = (vec2(_ng_px) + 0.5) * scene_data.screen_pixel_size * 2.0 - 1.0;
+	mat4 _ng_inv_proj = inv_projection_matrix;
+	vec4 _ng_vp = _ng_inv_proj * vec4(_ng_ndc, _ng_depth, 1.0);
+	vertex_interp = _ng_vp.xyz / _ng_vp.w;
+
+	// Analytic tangent-plane ray derivatives (exact for flat faces, works identically in compute & fragment,
+	// avoids screen-space finite-difference spikes across depth discontinuities and infinite-far w == 0).
+	vec2 _ng_ndc_step = scene_data.screen_pixel_size * 2.0;
+	{
+		vec2 _ng_ndc_x = _ng_ndc + vec2(_ng_ndc_step.x, 0.0);
+		vec4 _ng_ox = _ng_inv_proj * vec4(_ng_ndc_x, 1.0, 1.0);
+		vec4 _ng_fx = _ng_inv_proj * vec4(_ng_ndc_x, 0.5, 1.0);
+		vec3 _ng_p0x = _ng_ox.xyz / _ng_ox.w;
+		vec3 _ng_rx = (_ng_fx.xyz / _ng_fx.w) - _ng_p0x;
+		float _ng_dx_denom = dot(_ng_rx, _ng_gbuffer_geo_normal);
+		if (abs(_ng_dx_denom) > 1e-4) {
+			vertex_interp_ddx = (_ng_p0x + _ng_rx * (dot(vertex_interp - _ng_p0x, _ng_gbuffer_geo_normal) / _ng_dx_denom)) - vertex_interp;
+		} else {
+			vec4 _ng_cx = _ng_inv_proj * vec4(_ng_ndc_x, _ng_depth, 1.0);
+			vertex_interp_ddx = (_ng_cx.xyz / _ng_cx.w) - vertex_interp;
+		}
+	}
+	{
+		vec2 _ng_ndc_y = _ng_ndc + vec2(0.0, _ng_ndc_step.y);
+		vec4 _ng_oy = _ng_inv_proj * vec4(_ng_ndc_y, 1.0, 1.0);
+		vec4 _ng_fy = _ng_inv_proj * vec4(_ng_ndc_y, 0.5, 1.0);
+		vec3 _ng_p0y = _ng_oy.xyz / _ng_oy.w;
+		vec3 _ng_ry = (_ng_fy.xyz / _ng_fy.w) - _ng_p0y;
+		float _ng_dy_denom = dot(_ng_ry, _ng_gbuffer_geo_normal);
+		if (abs(_ng_dy_denom) > 1e-4) {
+			vertex_interp_ddy = (_ng_p0y + _ng_ry * (dot(vertex_interp - _ng_p0y, _ng_gbuffer_geo_normal) / _ng_dy_denom)) - vertex_interp;
+		} else {
+			vec4 _ng_cy = _ng_inv_proj * vec4(_ng_ndc_y, _ng_depth, 1.0);
+			vertex_interp_ddy = (_ng_cy.xyz / _ng_cy.w) - vertex_interp;
+		}
+	}
+	vec3 _ng_view_init = -_ng_safe_normalize(vertex_interp, vec3(0.0, 0.0, -1.0));
+	view_ddx = _ng_d_normalize(-vertex_interp, _ng_view_init, -vertex_interp_ddx);
+	view_ddy = _ng_d_normalize(-vertex_interp, _ng_view_init, -vertex_interp_ddy);
+	geo_normal_ddx = vec3(0.0);
+	geo_normal_ddy = vec3(0.0);
+#endif // MODE_VISIBILITY_RESOLVE / MODE_NEXTGEO_GBUFFER_LIGHTING
 
 #ifdef UBERSHADER
 	bool front_facing = gl_FrontFacing;

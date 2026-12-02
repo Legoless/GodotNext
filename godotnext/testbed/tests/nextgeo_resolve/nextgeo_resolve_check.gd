@@ -452,8 +452,19 @@ func _verify_p2_step(p_tag: String, p_lightmapped: bool) -> void:
 		_failures.append("p2_%s: resolve_active_buckets=%s (< %d)" % [p_tag, str(vp_stats.get("resolve_active_buckets")), min_buckets])
 	if int(vp_stats.get("resolve_stage_a_draws", 0)) < min_buckets:
 		_failures.append("p2_%s: resolve_stage_a_draws=%s (< %d)" % [p_tag, str(vp_stats.get("resolve_stage_a_draws")), min_buckets])
-	if int(vp_stats.get("resolve_stage_b_draws", 0)) < min_buckets or not bool(vp_stats.get("resolve_stage_b_wrote", false)):
+	var active_buckets := int(vp_stats.get("resolve_active_buckets", 0))
+	var gbuffer_active := bool(vp_stats.get("shading_gbuffer_active", false))
+	var gbuffer_buckets := int(vp_stats.get("shading_gbuffer_buckets", 0))
+	var forward_stage_b_buckets := int(vp_stats.get("shading_forward_stage_b_buckets", 0))
+	var stage_b_gbuffer_dispatches := int(vp_stats.get("shading_stage_b_gbuffer_dispatches", 0))
+	var min_stage_b := ((1 if gbuffer_buckets > 0 else 0) + forward_stage_b_buckets) if gbuffer_active else min_buckets
+	if int(vp_stats.get("resolve_stage_b_draws", 0)) < min_stage_b or not bool(vp_stats.get("resolve_stage_b_wrote", false)):
 		_failures.append("p2_%s: Stage B did not draw (%s)" % [p_tag, JSON.stringify(vp_stats)])
+	if gbuffer_active:
+		if gbuffer_buckets + forward_stage_b_buckets != active_buckets or stage_b_gbuffer_dispatches != (1 if gbuffer_buckets > 0 else 0):
+			_failures.append("p2_%s: inconsistent G-buffer Stage B stats (%s)" % [p_tag, JSON.stringify(vp_stats)])
+		if int(vp_stats.get("shading_gbuffer_memory_bytes", 0)) <= 0:
+			_failures.append("p2_%s: G-buffer active with 0 memory_bytes" % p_tag)
 
 	_assert_instance_surface(_p2_room.get_node_or_null("SHReceiver") as VisualInstance3D, 0, "virtual", "NONE", "p2_%s/SHReceiver" % p_tag)
 
@@ -742,9 +753,15 @@ func _check_shading_bins(p_label: String, p_stats: Dictionary, p_require_compute
 		if p_require_compute:
 			_failures.append("%s: no bucket has a compute form (%s)" % [p_label, detail])
 		return
-	var expected := compute_buckets if p_all else 1
-	if not binned or reason_a != "NONE" or reason_b != "NONE" or stage_a < expected or stage_b < expected or (p_all and (quads_a != rejected or quads_b != rejected)):
-		_failures.append("%s: the buckets with a compute form did not shade in their bins (%s)" % [p_label, detail])
+	var gbuffer_active := bool(p_stats.get("shading_gbuffer_active", false))
+	var gbuffer_buckets := int(p_stats.get("shading_gbuffer_buckets", 0))
+	var forward_stage_b_buckets := int(p_stats.get("shading_forward_stage_b_buckets", 0))
+	var stage_b_gbuffer_dispatches := int(p_stats.get("shading_stage_b_gbuffer_dispatches", 0))
+	var expected_a := compute_buckets if p_all else 1
+	var expected_b := ((1 if gbuffer_buckets > 0 else 0) + maxi(forward_stage_b_buckets - rejected, 0)) if (gbuffer_active and p_all) else (1 if gbuffer_active else expected_a)
+	var expected_quads_b := rejected if not gbuffer_active else 0
+	if not binned or reason_a != "NONE" or reason_b != "NONE" or stage_a < expected_a or stage_b < expected_b or (p_all and (quads_a != rejected or (not gbuffer_active and quads_b != expected_quads_b))):
+		_failures.append("%s: the buckets with a compute form did not shade in their bins (%s, gbuffer=%s/%d/%d/%d)" % [p_label, detail, str(gbuffer_active), gbuffer_buckets, forward_stage_b_buckets, stage_b_gbuffer_dispatches])
 
 
 # ---------------------------------------------------------------------------

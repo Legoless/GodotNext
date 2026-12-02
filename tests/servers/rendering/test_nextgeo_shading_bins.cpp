@@ -42,6 +42,7 @@ TEST_FORCE_LINK(test_nextgeo_shading_bins)
 #include "core/templates/hash_set.h"
 #include "servers/rendering/renderer_rd/forward_clustered/nextgeo_resolve.h"
 #include "servers/rendering/renderer_rd/forward_clustered/nextgeo_shading_bins.h"
+#include "servers/rendering/renderer_rd/shaders/nextgeo/nextgeo_gbuffer_inc.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/nextgeo/resolve_compute_inc.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/nextgeo/shading_bins_inc.glsl.gen.h"
 
@@ -89,6 +90,10 @@ String glsl_image_declaration(RD::DataFormat p_format, uint32_t p_binding, const
 			break;
 		case RD::DATA_FORMAT_R16G16_SFLOAT:
 			qualifier = "rg16f";
+			break;
+		case RD::DATA_FORMAT_R32G32B32A32_UINT:
+			qualifier = "rgba32ui";
+			unsigned_int = true;
 			break;
 		default:
 			return String();
@@ -649,6 +654,22 @@ TEST_CASE("[NextGeo][ShadingBins] The GLSL copies of the layouts match nextgeo_s
 			CHECK_EQ(Resolve::COMPUTE_STAGE_B_FORMATS[i], RD::DATA_FORMAT_MAX);
 		}
 	}
+
+	// GodotNext: nextgeo_gbuffer_resolve (#322). Stage A G-buffer storage images (bindings 26..27) and flags.
+	const char *gbuffer_images[Resolve::COMPUTE_GBUFFER_COUNT] = { "nextgeo_out_gbuffer_0", "nextgeo_out_gbuffer_1" };
+	for (uint32_t i = 0; i < Resolve::COMPUTE_GBUFFER_COUNT; i++) {
+		CHECK(compute.contains(glsl_image_declaration(Resolve::COMPUTE_GBUFFER_FORMATS[i], Resolve::COMPUTE_GBUFFER_BINDING_BASE + i, gbuffer_images[i])));
+	}
+	const String gbuffer_inc = String::utf8(nextgeo_gbuffer_inc_shader_glsl);
+	CHECK(gbuffer_inc.contains("const uint NEXTGEO_GBUFFER_FLAG_DIFFUSE_BURLEY = 1u << 0u;"));
+	CHECK(gbuffer_inc.contains("const uint NEXTGEO_GBUFFER_FLAG_UNSHADED = 1u << 1u;"));
+	CHECK(gbuffer_inc.contains("const uint NEXTGEO_GBUFFER_FLAG_FOG_DISABLED = 1u << 2u;"));
+	CHECK(gbuffer_inc.contains("const uint NEXTGEO_GBUFFER_FLAG_VALID = 1u << 7u;"));
+	CHECK_EQ(NEXTGEO_GBUFFER_FLAG_DIFFUSE_BURLEY, 1u << 0u);
+	CHECK_EQ(NEXTGEO_GBUFFER_FLAG_UNSHADED, 1u << 1u);
+	CHECK_EQ(NEXTGEO_GBUFFER_FLAG_FOG_DISABLED, 1u << 2u);
+	CHECK_EQ(NEXTGEO_GBUFFER_FLAG_VALID, 1u << 7u);
+	CHECK_EQ(NEXTGEO_GBUFFER_BYTES_PER_PIXEL, 24u);
 }
 
 // GodotNext: nextgeo_resolve (#323). Subgroup-ballot classify/binning deduplication across subgroup
@@ -1055,4 +1076,104 @@ TEST_CASE("[NextGeo] Material-depth encoding, format choice, and mixed-tile clas
 			CHECK_EQ(pairs, tc.expect_pairs);
 		}
 	}
+}
+
+TEST_CASE("[NextGeo][GBufferResolve] Per-material eligibility accepts standard PBR and names every fallback reason (#322)") {
+	// Default standard PBR (Burley or Lambert, SchlickGGX, optional unshaded/fog_disabled) is eligible.
+	NextGeoGBufferFacts facts;
+	CHECK_EQ(nextgeo_gbuffer_reject_reason(facts), NEXTGEO_GBUFFER_REASON_NONE);
+	CHECK_EQ(String(nextgeo_gbuffer_reason_name(NEXTGEO_GBUFFER_REASON_NONE)), "NONE");
+	CHECK_EQ(String(nextgeo_gbuffer_reason_name(NEXTGEO_GBUFFER_REASON_SETTING)), "SETTING");
+
+	auto check_reject = [](auto p_setter, NextGeoGBufferReason p_expected, const char *p_name) {
+		NextGeoGBufferFacts f;
+		p_setter(f);
+		CHECK_EQ(nextgeo_gbuffer_reject_reason(f), p_expected);
+		CHECK_EQ(String(nextgeo_gbuffer_reason_name(p_expected)), p_name);
+	};
+
+	check_reject([](NextGeoGBufferFacts &f) { f.custom_light = true; }, NEXTGEO_GBUFFER_REASON_CUSTOM_LIGHT, "CUSTOM_LIGHT");
+	check_reject([](NextGeoGBufferFacts &f) { f.sss = true; }, NEXTGEO_GBUFFER_REASON_SSS, "SSS");
+	check_reject([](NextGeoGBufferFacts &f) { f.sss_skin = true; }, NEXTGEO_GBUFFER_REASON_SSS, "SSS");
+	check_reject([](NextGeoGBufferFacts &f) { f.transmittance = true; }, NEXTGEO_GBUFFER_REASON_TRANSMITTANCE, "TRANSMITTANCE");
+	check_reject([](NextGeoGBufferFacts &f) { f.clearcoat = true; }, NEXTGEO_GBUFFER_REASON_CLEARCOAT, "CLEARCOAT");
+	check_reject([](NextGeoGBufferFacts &f) { f.anisotropy = true; }, NEXTGEO_GBUFFER_REASON_ANISOTROPY, "ANISOTROPY");
+	check_reject([](NextGeoGBufferFacts &f) { f.rim = true; }, NEXTGEO_GBUFFER_REASON_RIM, "RIM");
+	check_reject([](NextGeoGBufferFacts &f) { f.backlight = true; }, NEXTGEO_GBUFFER_REASON_BACKLIGHT, "BACKLIGHT");
+	check_reject([](NextGeoGBufferFacts &f) { f.bent_normal_map = true; }, NEXTGEO_GBUFFER_REASON_BENT_NORMAL, "BENT_NORMAL");
+	check_reject([](NextGeoGBufferFacts &f) { f.diffuse_toon = true; }, NEXTGEO_GBUFFER_REASON_DIFFUSE_MODE, "DIFFUSE_MODE");
+	check_reject([](NextGeoGBufferFacts &f) { f.diffuse_lambert_wrap = true; }, NEXTGEO_GBUFFER_REASON_DIFFUSE_MODE, "DIFFUSE_MODE");
+	check_reject([](NextGeoGBufferFacts &f) { f.specular_toon = true; }, NEXTGEO_GBUFFER_REASON_SPECULAR_MODE, "SPECULAR_MODE");
+	check_reject([](NextGeoGBufferFacts &f) { f.specular_disabled = true; }, NEXTGEO_GBUFFER_REASON_SPECULAR_MODE, "SPECULAR_MODE");
+	check_reject([](NextGeoGBufferFacts &f) { f.custom_fog = true; }, NEXTGEO_GBUFFER_REASON_CUSTOM_FOG, "CUSTOM_FOG");
+	check_reject([](NextGeoGBufferFacts &f) { f.custom_radiance = true; }, NEXTGEO_GBUFFER_REASON_CUSTOM_RADIANCE, "CUSTOM_RADIANCE");
+	check_reject([](NextGeoGBufferFacts &f) { f.custom_irradiance = true; }, NEXTGEO_GBUFFER_REASON_CUSTOM_IRRADIANCE, "CUSTOM_IRRADIANCE");
+	check_reject([](NextGeoGBufferFacts &f) { f.light_vertex = true; }, NEXTGEO_GBUFFER_REASON_LIGHT_VERTEX, "LIGHT_VERTEX");
+	check_reject([](NextGeoGBufferFacts &f) { f.shadow_to_opacity = true; }, NEXTGEO_GBUFFER_REASON_SHADOW_TO_OPACITY, "SHADOW_TO_OPACITY");
+	check_reject([](NextGeoGBufferFacts &f) { f.shadows_disabled = true; }, NEXTGEO_GBUFFER_REASON_LIGHTING_FLAGS, "LIGHTING_FLAGS");
+	check_reject([](NextGeoGBufferFacts &f) { f.ambient_light_disabled = true; }, NEXTGEO_GBUFFER_REASON_LIGHTING_FLAGS, "LIGHTING_FLAGS");
+	check_reject([](NextGeoGBufferFacts &f) { f.specular_occlusion_disabled = true; }, NEXTGEO_GBUFFER_REASON_LIGHTING_FLAGS, "LIGHTING_FLAGS");
+	check_reject([](NextGeoGBufferFacts &f) { f.debug_pssm_splits = true; }, NEXTGEO_GBUFFER_REASON_LIGHTING_FLAGS, "LIGHTING_FLAGS");
+	check_reject([](NextGeoGBufferFacts &f) { f.vertex_lighting = true; }, NEXTGEO_GBUFFER_REASON_VERTEX_LIGHTING, "VERTEX_LIGHTING");
+	check_reject([](NextGeoGBufferFacts &f) { f.premul_alpha = true; }, NEXTGEO_GBUFFER_REASON_PREMUL_ALPHA, "PREMUL_ALPHA");
+}
+
+TEST_CASE("[NextGeo][GBufferResolve] Compact G-buffer pack/unpack round-trips normals, HDR emission, and flags (#322)") {
+	// Octahedral normal round-trip across cardinal axes, diagonals, and negative-Z hemisphere.
+	const Vector3 normals[] = {
+		Vector3(0.0f, 0.0f, 1.0f),
+		Vector3(0.0f, 0.0f, -1.0f),
+		Vector3(1.0f, 0.0f, 0.0f),
+		Vector3(-1.0f, 0.0f, 0.0f),
+		Vector3(0.0f, 1.0f, 0.0f),
+		Vector3(0.0f, -1.0f, 0.0f),
+		Vector3(1.0f, 1.0f, 1.0f).normalized(),
+		Vector3(-0.37f, 0.62f, -0.69f).normalized(),
+		Vector3(0.81f, -0.44f, 0.39f).normalized(),
+		Vector3(-0.15f, -0.92f, -0.36f).normalized(),
+	};
+	for (const Vector3 &n : normals) {
+		const Vector3 n16 = nextgeo_gbuffer_unpack_oct16(nextgeo_gbuffer_pack_oct16(n));
+		CHECK(n16.dot(n) > 0.99999f);
+		CHECK(Math::abs(n16.length() - 1.0f) < 1e-4f);
+
+		Vector3 n12;
+		float ao_la = 0.0f;
+		nextgeo_gbuffer_unpack_oct12_ao_la(nextgeo_gbuffer_pack_oct12_ao_la(n, 0.6f), n12, ao_la);
+		CHECK(n12.dot(n) > 0.9999f);
+		CHECK(Math::abs(ao_la - 0.6f) <= (0.5f / 255.0f + 1e-5f));
+	}
+
+	// RGB9E5 HDR emission round-trip across zero, sub-unit, unit, bright HDR, and max representable values.
+	CHECK_EQ(nextgeo_gbuffer_pack_rgb9e5(Vector3(0.0f, 0.0f, 0.0f)), 0u);
+	CHECK_EQ(nextgeo_gbuffer_unpack_rgb9e5(0u), Vector3(0.0f, 0.0f, 0.0f));
+	CHECK_EQ(nextgeo_gbuffer_pack_rgb9e5(Vector3(-1.0f, -0.5f, 0.0f)), 0u);
+	const Vector3 emissions[] = {
+		Vector3(0.001f, 0.002f, 0.004f),
+		Vector3(1.0f, 0.5f, 0.25f),
+		Vector3(12.5f, 3.25f, 0.75f),
+		Vector3(250.0f, 120.0f, 45.0f),
+		Vector3(65408.0f, 32768.0f, 16384.0f),
+	};
+	for (const Vector3 &e : emissions) {
+		const Vector3 d = nextgeo_gbuffer_unpack_rgb9e5(nextgeo_gbuffer_pack_rgb9e5(e));
+		const float max_c = MAX(e.x, MAX(e.y, e.z));
+		const float tol = MAX(max_c * (1.0f / 256.0f), 1e-5f);
+		CHECK(Math::abs(d.x - e.x) <= tol);
+		CHECK(Math::abs(d.y - e.y) <= tol);
+		CHECK(Math::abs(d.z - e.z) <= tol);
+	}
+
+	// Packed W word (metallic, specular, ao, flags).
+	const uint32_t flags_in = NEXTGEO_GBUFFER_FLAG_DIFFUSE_BURLEY | NEXTGEO_GBUFFER_FLAG_FOG_DISABLED | NEXTGEO_GBUFFER_FLAG_VALID;
+	const uint32_t w = nextgeo_gbuffer_pack_w(0.8f, 0.5f, 0.25f, flags_in);
+	float metallic = 0.0f;
+	float specular = 0.0f;
+	float ao = 0.0f;
+	uint32_t flags_out = 0u;
+	nextgeo_gbuffer_unpack_w(w, metallic, specular, ao, flags_out);
+	CHECK(Math::abs(metallic - 0.8f) <= (0.5f / 255.0f + 1e-5f));
+	CHECK(Math::abs(specular - 0.5f) <= (0.5f / 255.0f + 1e-5f));
+	CHECK(Math::abs(ao - 0.25f) <= (0.5f / 255.0f + 1e-5f));
+	CHECK_EQ(flags_out, flags_in);
 }

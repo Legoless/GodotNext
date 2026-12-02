@@ -62,6 +62,7 @@ struct ClassifyPush {
 
 static_assert(sizeof(ClassifyPush) == 32);
 static_assert(sizeof(NextGeoResolve::ResolvePush) == 32);
+static_assert(sizeof(NextGeoResolve::GBufferLightingPush) == 32);
 static_assert(sizeof(NextGeoResolve::ClassifyStats) == 16);
 
 struct MaterialDepthPush {
@@ -103,6 +104,8 @@ std::atomic<uint32_t> s_last_published_stage_b_draws{ 0 };
 // GodotNext: nextgeo_shading_bins (#158). Buckets each stage shaded through compute bins.
 std::atomic<uint32_t> s_last_published_stage_a_compute{ 0 };
 std::atomic<uint32_t> s_last_published_stage_b_compute{ 0 };
+// GodotNext: nextgeo_gbuffer_resolve (#322). Single material-free Stage B lighting pass count (0 or 1).
+std::atomic<uint32_t> s_last_published_stage_b_gbuffer_dispatches{ 0 };
 // GodotNext: nextgeo_resolve (#321). Last async readback of classify tile counters.
 std::atomic<uint32_t> s_last_published_mixed_tiles{ 0 };
 std::atomic<uint32_t> s_last_published_tile_bucket_pairs{ 0 };
@@ -144,6 +147,31 @@ uint32_t NextGeoResolve::get_last_published_stage_a_compute() {
 
 uint32_t NextGeoResolve::get_last_published_stage_b_compute() {
 	return s_last_published_stage_b_compute.load(std::memory_order_relaxed);
+}
+
+// GodotNext: nextgeo_gbuffer_resolve (#322)
+uint32_t NextGeoResolve::get_last_published_stage_b_gbuffer_dispatches() {
+	return s_last_published_stage_b_gbuffer_dispatches.load(std::memory_order_relaxed);
+}
+
+RendererRD::NextGeoGBufferReason NextGeoResolve::get_bucket_gbuffer_reason(uint32_t p_bucket, bool p_gbuffer_enabled) const {
+	if (!p_gbuffer_enabled) {
+		return RendererRD::NEXTGEO_GBUFFER_REASON_SETTING;
+	}
+	if (p_bucket >= buckets.size() || buckets[p_bucket].shader == nullptr) {
+		return RendererRD::NEXTGEO_GBUFFER_REASON_SETTING;
+	}
+	return buckets[p_bucket].shader->get_nextgeo_gbuffer_reason();
+}
+
+uint32_t NextGeoResolve::get_gbuffer_bucket_count() const {
+	uint32_t count = 0;
+	for (uint32_t i = 0; i < buckets.size(); i++) {
+		if (is_bucket_gbuffer_eligible(i)) {
+			count++;
+		}
+	}
+	return count;
 }
 
 // GodotNext: nextgeo_resolve (#321)
@@ -431,6 +459,8 @@ bool NextGeoResolve::classify(RendererVirtualMeshStorage *p_storage, RID p_visib
 	// GodotNext: nextgeo_shading_bins (#158)
 	s_last_published_stage_a_compute.store(0, std::memory_order_relaxed);
 	s_last_published_stage_b_compute.store(0, std::memory_order_relaxed);
+	// GodotNext: nextgeo_gbuffer_resolve (#322)
+	s_last_published_stage_b_gbuffer_dispatches.store(0, std::memory_order_relaxed);
 	binned = false;
 	material_bucket_written = false;
 
@@ -689,6 +719,49 @@ RID NextGeoResolve::_build_resolve_uniform_set(RID p_shader_rid, RendererVirtual
 	return uniform_set_cache->get_cache_vec(p_shader_rid, RenderForwardClustered::TRANSFORMS_UNIFORM_SET, uniforms);
 }
 
+// GodotNext: nextgeo_gbuffer_resolve (#322, plan v3.9.27 §5 D7, §7.4).
+void NextGeoResolve::_ensure_gbuffer_eligible_buffer(uint32_t p_bucket_count) {
+	RenderingDevice *rd = RD::get_singleton();
+	if (rd == nullptr) {
+		return;
+	}
+	const uint32_t wanted = round_up_pow2(MAX(p_bucket_count, 16u), 16u);
+	if (!gbuffer_bucket_eligible_buffer.is_valid() || wanted > gbuffer_bucket_eligible_capacity) {
+		if (gbuffer_bucket_eligible_buffer.is_valid()) {
+			rd->free_rid(gbuffer_bucket_eligible_buffer);
+		}
+		gbuffer_bucket_eligible_capacity = wanted;
+		gbuffer_bucket_eligible_buffer = rd->storage_buffer_create(gbuffer_bucket_eligible_capacity * sizeof(uint32_t));
+	}
+}
+
+RID NextGeoResolve::_build_gbuffer_lighting_uniform_set(RID p_shader_rid, RendererVirtualMeshStorage *p_storage, const GBufferTargets &p_gbuffer, const ComputeStage *p_compute) {
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+	if (uniform_set_cache == nullptr || !p_shader_rid.is_valid() || p_storage == nullptr || !gbuffer_bucket_eligible_buffer.is_valid()) {
+		return RID();
+	}
+	const RID record_buf = p_storage->get_record_buffer().is_valid() ? p_storage->get_record_buffer() : dummy_buffer;
+	const RID inst_buf = instance_data_buffer.is_valid() ? instance_data_buffer : dummy_buffer;
+
+	LocalVector<RD::Uniform> uniforms;
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, p_gbuffer.depth_tex));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, p_gbuffer.instance_id_tex));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, p_gbuffer.material_bucket_tex));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 3, p_gbuffer.gbuffer_0_tex));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 4, p_gbuffer.gbuffer_1_tex));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, gbuffer_bucket_eligible_buffer));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, record_buf));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, inst_buf));
+	if (p_compute != nullptr) {
+		for (uint32_t i = 0; i < COMPUTE_IMAGE_COUNT; i++) {
+			if (p_compute->images[i].is_valid()) {
+				uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, COMPUTE_IMAGE_BINDING_BASE + i, p_compute->images[i]));
+			}
+		}
+	}
+	return uniform_set_cache->get_cache_vec(p_shader_rid, RenderForwardClustered::TRANSFORMS_UNIFORM_SET, uniforms);
+}
+
 // GodotNext: nextgeo_shading_bins (#158, plan §21.4 N7).
 bool NextGeoResolve::_ensure_binning() {
 	if (binning_initialized) {
@@ -858,7 +931,7 @@ bool NextGeoResolve::bin(RendererVirtualMeshStorage *p_storage, RID p_visibility
 	return true;
 }
 
-void NextGeoResolve::_prepare_compute_buckets(const ComputeStage &p_compute, RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf, SceneShaderForwardClustered::ShaderSpecialization p_stage_a_spec, const SceneShaderForwardClustered::ShaderSpecialization *p_stage_b_spec, bool p_use_directional_soft_shadow, LocalVector<ComputeBucket> &r_compute) {
+void NextGeoResolve::_prepare_compute_buckets(const ComputeStage &p_compute, RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf, SceneShaderForwardClustered::ShaderSpecialization p_stage_a_spec, const SceneShaderForwardClustered::ShaderSpecialization *p_stage_b_spec, bool p_use_directional_soft_shadow, bool p_gbuffer_active, LocalVector<ComputeBucket> &r_compute) {
 	r_compute.clear();
 	RenderingDevice *rd = RD::get_singleton();
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
@@ -913,6 +986,16 @@ void NextGeoResolve::_prepare_compute_buckets(const ComputeStage &p_compute, Ren
 	resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 24, wind_params_buf));
 	resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 25, wind_meshes_buf));
 
+	// GodotNext: nextgeo_gbuffer_resolve (#322). Stage A G-buffer compute bins also bind GBUFFER_0/1 at 26..27.
+	const bool stage_a_gbuffer_ready = p_gbuffer_active && p_stage_b_spec == nullptr && p_compute.gbuffer_images[0].is_valid() && p_compute.gbuffer_images[1].is_valid();
+	LocalVector<RD::Uniform> resolve_uniforms_gbuffer;
+	if (stage_a_gbuffer_ready) {
+		resolve_uniforms_gbuffer = resolve_uniforms;
+		for (uint32_t i = 0; i < COMPUTE_GBUFFER_COUNT; i++) {
+			resolve_uniforms_gbuffer.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, COMPUTE_GBUFFER_BINDING_BASE + i, p_compute.gbuffer_images[i]));
+		}
+	}
+
 	for (uint32_t i = 0; i < buckets.size(); i++) {
 		const MaterialBucket &bucket = buckets[i];
 		// Only a bucket this frame's bin() binned has a pixel list; a compute form that failed since (in
@@ -920,6 +1003,13 @@ void NextGeoResolve::_prepare_compute_buckets(const ComputeStage &p_compute, Ren
 		if (bucket.shader == nullptr || bucket.material == nullptr || !is_bucket_binned(i) || !bucket.shader->has_resolve_compute()) {
 			continue;
 		}
+		// GodotNext: nextgeo_gbuffer_resolve (#322). G-buffer-eligible buckets shade in the single material-free
+		// Stage B pass rather than per-bucket forward Stage B.
+		if (p_stage_b_spec != nullptr && p_gbuffer_active && is_bucket_gbuffer_eligible(i)) {
+			continue;
+		}
+		const bool bucket_writes_gbuffer = stage_a_gbuffer_ready && is_bucket_gbuffer_eligible(i);
+		const SceneShaderForwardClustered::ResolveComputeVariant variant = bucket_writes_gbuffer ? p_compute.gbuffer_variant : p_compute.variant;
 		// The specialization of the bucket's tile quads.
 		SceneShaderForwardClustered::ShaderSpecialization spec = p_stage_a_spec;
 		if (p_stage_b_spec != nullptr) {
@@ -934,17 +1024,20 @@ void NextGeoResolve::_prepare_compute_buckets(const ComputeStage &p_compute, Ren
 			spec.use_directional_soft_shadows = p_use_directional_soft_shadow;
 			spec.use_lightmap_specular = bucket.specialization.use_lightmap_specular;
 			spec.material_feedback = bucket.specialization.material_feedback;
+		} else if (bucket_writes_gbuffer) {
+			spec.material_feedback = bucket.specialization.material_feedback;
 		}
 		ComputeBucket entry;
 		entry.bucket = i;
-		entry.pipeline = bucket.shader->get_resolve_compute_pipeline(p_compute.variant, spec);
-		const RID shader_rid = bucket.shader->get_resolve_compute_shader(p_compute.variant);
+		entry.writes_gbuffer = bucket_writes_gbuffer;
+		entry.pipeline = bucket.shader->get_resolve_compute_pipeline(variant, spec);
+		const RID shader_rid = bucket.shader->get_resolve_compute_shader(variant);
 		if (!entry.pipeline.is_valid() || !shader_rid.is_valid()) {
 			continue;
 		}
 		entry.sets[RenderForwardClustered::SCENE_UNIFORM_SET] = uniform_set_cache->get_cache_vec(shader_rid, RenderForwardClustered::SCENE_UNIFORM_SET, p_compute.scene_uniforms);
 		entry.sets[RenderForwardClustered::RENDER_PASS_UNIFORM_SET] = uniform_set_cache->get_cache_vec(shader_rid, RenderForwardClustered::RENDER_PASS_UNIFORM_SET, p_compute.pass_uniforms);
-		entry.sets[RenderForwardClustered::TRANSFORMS_UNIFORM_SET] = uniform_set_cache->get_cache_vec(shader_rid, RenderForwardClustered::TRANSFORMS_UNIFORM_SET, resolve_uniforms);
+		entry.sets[RenderForwardClustered::TRANSFORMS_UNIFORM_SET] = uniform_set_cache->get_cache_vec(shader_rid, RenderForwardClustered::TRANSFORMS_UNIFORM_SET, bucket_writes_gbuffer ? resolve_uniforms_gbuffer : resolve_uniforms);
 		if (bucket.material_uniform_set.is_valid()) {
 			Vector<RD::Uniform> material_uniforms;
 			// GodotNext: nextgeo_texture_cache_refresh (#305). Streaming texture swaps refresh texture_cache in
@@ -981,19 +1074,18 @@ void NextGeoResolve::_prepare_compute_buckets(const ComputeStage &p_compute, Ren
 	}
 }
 
-uint32_t NextGeoResolve::_dispatch_compute_buckets(const LocalVector<ComputeBucket> &p_compute, bool p_stage_b, uint32_t p_flags, bool p_reverse_cull, bool p_stage_a_motion, bool p_reset_velocity, float p_vertex_offset_default) {
+uint32_t NextGeoResolve::_dispatch_compute_buckets(RD::ComputeListID p_cl, const LocalVector<ComputeBucket> &p_compute, bool p_stage_b, uint32_t p_flags, bool p_reverse_cull, bool p_stage_a_motion, bool p_reset_velocity, float p_vertex_offset_default) {
 	RenderingDevice *rd = RD::get_singleton();
 	if (p_compute.is_empty() || rd == nullptr || !shading_args_buffer.is_valid()) {
 		return 0;
 	}
 	uint32_t dispatches = 0;
-	RD::ComputeListID cl = rd->compute_list_begin();
 	for (const ComputeBucket &entry : p_compute) {
 		const MaterialBucket &bucket = buckets[entry.bucket];
-		rd->compute_list_bind_compute_pipeline(cl, entry.pipeline);
+		rd->compute_list_bind_compute_pipeline(p_cl, entry.pipeline);
 		for (uint32_t set = 0; set < 4; set++) {
 			if (entry.sets[set].is_valid()) {
-				rd->compute_list_bind_uniform_set(cl, entry.sets[set], set);
+				rd->compute_list_bind_uniform_set(p_cl, entry.sets[set], set);
 			}
 		}
 		bucket.material->set_as_used();
@@ -1007,21 +1099,20 @@ uint32_t NextGeoResolve::_dispatch_compute_buckets(const LocalVector<ComputeBuck
 
 		ResolvePush push;
 		push.bucket_id = entry.bucket;
-		push.material_feedback_index = p_stage_b ? bucket.material_feedback_index : UINT32_MAX;
+		push.material_feedback_index = (p_stage_b || entry.writes_gbuffer) ? bucket.material_feedback_index : UINT32_MAX;
 		push.tile_list_base = compute_flags;
 		push.cull_sign = p_reverse_cull ? -1.0f : 1.0f;
 		push.vertex_offset_max = writes_vertex && bucket.material != nullptr ? bucket.material->get_effective_vertex_offset_max(p_vertex_offset_default) : 0.0f;
 		push.flags = (writes_vertex ? RESOLVE_FLAG_VERTEX_OFFSET : 0u) | (write_velocity ? RESOLVE_FLAG_WRITE_VELOCITY : 0u) | (p_reset_velocity ? RESOLVE_FLAG_RESET_VELOCITY : 0u) | RESOLVE_FLAG_SKIP_BUCKET_CHECK;
 		push.bucket_depth = 0.0f;
-		rd->compute_list_set_push_constant(cl, &push, sizeof(push));
-		rd->compute_list_dispatch_indirect(cl, shading_args_buffer, entry.bucket * RendererRD::NEXTGEO_SHADING_ARGS_WORDS * sizeof(uint32_t));
+		rd->compute_list_set_push_constant(p_cl, &push, sizeof(push));
+		rd->compute_list_dispatch_indirect(p_cl, shading_args_buffer, entry.bucket * RendererRD::NEXTGEO_SHADING_ARGS_WORDS * sizeof(uint32_t));
 		dispatches++;
 	}
-	rd->compute_list_end();
 	return dispatches;
 }
 
-uint32_t NextGeoResolve::draw_stage_a(RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf, RID p_framebuffer, RID p_render_base_uniform_set, RID p_rp_uniform_set, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization, bool p_using_voxelgi, bool p_reverse_cull, const Rect2 &p_region, bool p_megalights_inputs, bool &r_request_redraw, const ComputeStage *p_compute, bool p_with_velocity, bool p_reset_velocity, float p_vertex_offset_default, bool p_use_material_depth, bool p_material_depth_d16) {
+uint32_t NextGeoResolve::draw_stage_a(RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf, RID p_framebuffer, RID p_render_base_uniform_set, RID p_rp_uniform_set, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization, bool p_using_voxelgi, bool p_reverse_cull, const Rect2 &p_region, bool p_megalights_inputs, bool &r_request_redraw, const ComputeStage *p_compute, bool p_with_velocity, bool p_reset_velocity, float p_vertex_offset_default, bool p_use_material_depth, bool p_material_depth_d16, bool p_gbuffer_active, RID p_gbuffer_framebuffer) {
 	if (buckets.is_empty() || current_max_tiles == 0 || !p_framebuffer.is_valid() || !indirect_args_buffer.is_valid()) {
 		return 0;
 	}
@@ -1030,19 +1121,24 @@ uint32_t NextGeoResolve::draw_stage_a(RendererVirtualMeshStorage *p_storage, RID
 		return 0;
 	}
 
-	const RD::FramebufferFormatID fb_format = rd->framebuffer_get_format(p_framebuffer);
-	// GodotNext: megalights_inputs (#136), nextgeo_vertex_offset (#164).
+	const bool gbuffer_enabled = p_gbuffer_active && p_gbuffer_framebuffer.is_valid();
+	// GodotNext: megalights_inputs (#136), nextgeo_vertex_offset (#164), nextgeo_gbuffer_resolve (#322).
 	SceneShaderForwardClustered::PipelineVersion version = SceneShaderForwardClustered::PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES;
+	SceneShaderForwardClustered::PipelineVersion gbuffer_version = SceneShaderForwardClustered::PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_GBUFFER;
 	if (p_with_velocity) {
 		if (p_megalights_inputs) {
 			version = p_using_voxelgi ? SceneShaderForwardClustered::PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_MOTION : SceneShaderForwardClustered::PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_MOTION;
+			gbuffer_version = p_using_voxelgi ? SceneShaderForwardClustered::PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_MOTION_GBUFFER : SceneShaderForwardClustered::PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_MOTION_GBUFFER;
 		} else {
 			version = p_using_voxelgi ? SceneShaderForwardClustered::PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_MOTION : SceneShaderForwardClustered::PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_MOTION;
+			gbuffer_version = p_using_voxelgi ? SceneShaderForwardClustered::PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_MOTION_GBUFFER : SceneShaderForwardClustered::PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_MOTION_GBUFFER;
 		}
 	} else if (p_megalights_inputs) {
 		version = p_using_voxelgi ? SceneShaderForwardClustered::PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML : SceneShaderForwardClustered::PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_ML;
+		gbuffer_version = p_using_voxelgi ? SceneShaderForwardClustered::PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_ML_GBUFFER : SceneShaderForwardClustered::PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_ML_GBUFFER;
 	} else if (p_using_voxelgi) {
 		version = SceneShaderForwardClustered::PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI;
+		gbuffer_version = SceneShaderForwardClustered::PIPELINE_VERSION_VISIBILITY_RESOLVE_GUIDES_VOXEL_GI_GBUFFER;
 	}
 
 	SceneShaderForwardClustered::ShaderSpecialization stage_a_spec = p_base_specialization;
@@ -1057,19 +1153,31 @@ uint32_t NextGeoResolve::draw_stage_a(RendererVirtualMeshStorage *p_storage, RID
 	LocalVector<ComputeBucket> compute;
 	LocalVector<bool> compute_bucket;
 	if (p_compute != nullptr) {
-		_prepare_compute_buckets(*p_compute, p_storage, p_visibility_tex, p_visible_clusters_buf, stage_a_spec, nullptr, false, compute);
+		_prepare_compute_buckets(*p_compute, p_storage, p_visibility_tex, p_visible_clusters_buf, stage_a_spec, nullptr, false, gbuffer_enabled, compute);
 		compute_bucket.resize_initialized(buckets.size());
 		for (const ComputeBucket &entry : compute) {
 			compute_bucket[entry.bucket] = true;
 		}
 	}
-	bool tile_quads = p_compute == nullptr;
-	for (uint32_t i = 0; i < buckets.size() && !tile_quads; i++) {
-		tile_quads = buckets[i].shader != nullptr && buckets[i].material != nullptr && !compute_bucket[i];
+	bool gbuffer_tile_quads = false;
+	bool plain_tile_quads = false;
+	for (uint32_t i = 0; i < buckets.size(); i++) {
+		if (buckets[i].shader == nullptr || buckets[i].material == nullptr) {
+			continue;
+		}
+		if (!compute_bucket.is_empty() && compute_bucket[i]) {
+			continue;
+		}
+		if (gbuffer_enabled && is_bucket_gbuffer_eligible(i)) {
+			gbuffer_tile_quads = true;
+		} else {
+			plain_tile_quads = true;
+		}
 	}
 	uint32_t draws = 0;
-	if (tile_quads) {
-		RD::DrawListID dl = rd->draw_list_begin(p_framebuffer, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_region);
+	auto draw_tile_quad_pass = [&](RID p_fb, SceneShaderForwardClustered::PipelineVersion p_ver, bool p_for_gbuffer) {
+		const RD::FramebufferFormatID fb_format = rd->framebuffer_get_format(p_fb);
+		RD::DrawListID dl = rd->draw_list_begin(p_fb, RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0u, p_region);
 		rd->draw_list_bind_uniform_set(dl, p_render_base_uniform_set, RenderForwardClustered::SCENE_UNIFORM_SET);
 		rd->draw_list_bind_uniform_set(dl, p_rp_uniform_set, RenderForwardClustered::RENDER_PASS_UNIFORM_SET);
 
@@ -1089,17 +1197,25 @@ uint32_t NextGeoResolve::draw_stage_a(RendererVirtualMeshStorage *p_storage, RID
 			if (!compute_bucket.is_empty() && compute_bucket[i]) {
 				continue;
 			}
+			const bool bucket_is_gbuffer = gbuffer_enabled && is_bucket_gbuffer_eligible(i);
+			if (bucket_is_gbuffer != p_for_gbuffer) {
+				continue;
+			}
 
 			const bool writes_vertex = bucket.shader->uses_vertex;
+			SceneShaderForwardClustered::ShaderSpecialization bucket_spec = stage_a_spec;
+			if (p_for_gbuffer) {
+				bucket_spec.material_feedback = bucket.specialization.material_feedback;
+			}
 
 			SceneShaderForwardClustered::ShaderData::PipelineKey key;
 			key.vertex_format_id = RD::INVALID_ID;
 			key.framebuffer_format_id = fb_format;
 			key.cull_mode = RD::POLYGON_CULL_DISABLED;
 			key.primitive_type = RSE::PRIMITIVE_TRIANGLES;
-			key.version = version;
+			key.version = p_ver;
 			key.color_pass_flags = 0;
-			key.shader_specialization = stage_a_spec;
+			key.shader_specialization = bucket_spec;
 			key.wireframe = false;
 			key.ubershader = 0;
 			// GodotNext: nextgeo_vertex_offset (#164). In Stage A motion mode, non-WPO buckets keep
@@ -1113,7 +1229,7 @@ uint32_t NextGeoResolve::draw_stage_a(RendererVirtualMeshStorage *p_storage, RID
 				continue;
 			}
 
-			const RID shader_rid = bucket.shader->get_shader_variant(version, 0, false);
+			const RID shader_rid = bucket.shader->get_shader_variant(p_ver, 0, false);
 			const RID resolve_set = (shader_rid == prev_shader_rid && prev_resolve_set.is_valid()) ? prev_resolve_set : _build_resolve_uniform_set(shader_rid, p_storage, p_visibility_tex, p_visible_clusters_buf);
 			if (!resolve_set.is_valid()) {
 				continue;
@@ -1136,7 +1252,7 @@ uint32_t NextGeoResolve::draw_stage_a(RendererVirtualMeshStorage *p_storage, RID
 
 			ResolvePush push;
 			push.bucket_id = i;
-			push.material_feedback_index = UINT32_MAX;
+			push.material_feedback_index = p_for_gbuffer ? bucket.material_feedback_index : UINT32_MAX;
 			push.tile_list_base = i * current_max_tiles;
 			push.cull_sign = p_reverse_cull ? -1.0f : 1.0f;
 			push.vertex_offset_max = writes_vertex ? bucket.material->get_effective_vertex_offset_max(p_vertex_offset_default) : 0.0f;
@@ -1148,6 +1264,12 @@ uint32_t NextGeoResolve::draw_stage_a(RendererVirtualMeshStorage *p_storage, RID
 		}
 
 		rd->draw_list_end();
+	};
+	if (gbuffer_tile_quads) {
+		draw_tile_quad_pass(p_gbuffer_framebuffer, gbuffer_version, true);
+	}
+	if (plain_tile_quads) {
+		draw_tile_quad_pass(p_framebuffer, version, false);
 	}
 	// GodotNext: nextgeo_shading_bins (#158). Then each compute bucket's bin, in one compute list.
 	if (!compute.is_empty()) {
@@ -1156,7 +1278,9 @@ uint32_t NextGeoResolve::draw_stage_a(RendererVirtualMeshStorage *p_storage, RID
 				r_request_redraw = true;
 			}
 		}
-		const uint32_t dispatches = _dispatch_compute_buckets(compute, false, p_compute->flags, p_reverse_cull, p_with_velocity, p_reset_velocity, p_vertex_offset_default);
+		RD::ComputeListID cl = rd->compute_list_begin();
+		const uint32_t dispatches = _dispatch_compute_buckets(cl, compute, false, p_compute->flags, p_reverse_cull, p_with_velocity, p_reset_velocity, p_vertex_offset_default);
+		rd->compute_list_end();
 		draws += dispatches;
 		s_last_published_stage_a_compute.store(dispatches, std::memory_order_relaxed);
 	}
@@ -1164,12 +1288,13 @@ uint32_t NextGeoResolve::draw_stage_a(RendererVirtualMeshStorage *p_storage, RID
 	return draws;
 }
 
-bool NextGeoResolve::draw_stage_b(RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf, RID p_framebuffer, BitField<RD::DrawFlags> p_draw_flags, const Vector<Color> &p_clear_colors, RID p_render_base_uniform_set, RID p_rp_uniform_set, uint32_t p_pipeline_color_pass_flags, bool p_zero_velocity_write, bool p_use_directional_soft_shadow, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization, bool p_reverse_cull, const Rect2 &p_region, bool &r_request_redraw, uint32_t &r_draws, const ComputeStage *p_compute, bool p_reset_velocity, float p_vertex_offset_default, bool p_use_material_depth, bool p_material_depth_d16) {
+bool NextGeoResolve::draw_stage_b(RendererVirtualMeshStorage *p_storage, RID p_visibility_tex, RID p_visible_clusters_buf, RID p_framebuffer, BitField<RD::DrawFlags> p_draw_flags, const Vector<Color> &p_clear_colors, RID p_render_base_uniform_set, RID p_rp_uniform_set, uint32_t p_pipeline_color_pass_flags, bool p_zero_velocity_write, bool p_use_directional_soft_shadow, SceneShaderForwardClustered::ShaderSpecialization p_base_specialization, bool p_reverse_cull, const Rect2 &p_region, bool &r_request_redraw, uint32_t &r_draws, const ComputeStage *p_compute, bool p_reset_velocity, float p_vertex_offset_default, bool p_use_material_depth, bool p_material_depth_d16, const GBufferTargets *p_gbuffer) {
 	r_draws = 0;
 	if (buckets.is_empty() || current_max_tiles == 0 || !p_framebuffer.is_valid() || !indirect_args_buffer.is_valid()) {
 		return false;
 	}
 	RenderingDevice *rd = RD::get_singleton();
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	if (rd == nullptr) {
 		return false;
 	}
@@ -1177,21 +1302,133 @@ bool NextGeoResolve::draw_stage_b(RendererVirtualMeshStorage *p_storage, RID p_v
 	const RD::FramebufferFormatID fb_format = rd->framebuffer_get_format(p_framebuffer);
 	const SceneShaderForwardClustered::PipelineVersion version = SceneShaderForwardClustered::PIPELINE_VERSION_VISIBILITY_RESOLVE_COLOR;
 
+	// GodotNext: nextgeo_gbuffer_resolve (#322, plan v3.9.27 §5 D7, §7.4). Prepare the single material-free
+	// Stage B lighting pass before opening the draw list; if anything fails to compile/bind, fall back
+	// transparently to per-bucket forward Stage B so every pixel still shades cleanly.
+	SceneShaderForwardClustered *scene_shader = SceneShaderForwardClustered::get_singleton();
+	bool gbuffer_active = p_gbuffer != nullptr &&
+			scene_shader != nullptr &&
+			get_gbuffer_bucket_count() > 0u &&
+			p_gbuffer->depth_tex.is_valid() &&
+			p_gbuffer->instance_id_tex.is_valid() &&
+			p_gbuffer->material_bucket_tex.is_valid() &&
+			p_gbuffer->gbuffer_0_tex.is_valid() &&
+			p_gbuffer->gbuffer_1_tex.is_valid();
+	RID gb_gfx_pipeline;
+	RID gb_gfx_sets[3];
+	RID gb_compute_pipeline;
+	RID gb_compute_sets[3];
+	GBufferLightingPush gb_push;
+	if (gbuffer_active) {
+		_ensure_gbuffer_eligible_buffer(buckets.size());
+		if (!gbuffer_bucket_eligible_buffer.is_valid()) {
+			gbuffer_active = false;
+		} else {
+			gbuffer_bucket_eligible_words.resize(buckets.size());
+			SceneShaderForwardClustered::ShaderSpecialization gb_spec = p_base_specialization;
+			gb_spec.multimesh = 0;
+			gb_spec.multimesh_format_2d = 0;
+			gb_spec.multimesh_has_color = 0;
+			gb_spec.multimesh_has_custom_data = 0;
+			gb_spec.use_forward_gi = 0;
+			gb_spec.use_light_soft_shadows = 0;
+			gb_spec.use_light_projector = 0;
+			gb_spec.use_directional_soft_shadows = p_use_directional_soft_shadow;
+			gb_spec.use_lightmap_specular = 0;
+			gb_spec.material_feedback = 0;
+			for (uint32_t i = 0; i < buckets.size(); i++) {
+				const bool elig = is_bucket_gbuffer_eligible(i);
+				gbuffer_bucket_eligible_words[i] = elig ? 1u : 0u;
+				if (elig) {
+					gb_spec.use_forward_gi |= buckets[i].specialization.use_forward_gi;
+					gb_spec.use_light_soft_shadows |= buckets[i].specialization.use_light_soft_shadows;
+					gb_spec.use_light_projector |= buckets[i].specialization.use_light_projector;
+				}
+			}
+			rd->buffer_update(gbuffer_bucket_eligible_buffer, 0, gbuffer_bucket_eligible_words.size() * sizeof(uint32_t), gbuffer_bucket_eligible_words.ptr());
+
+			const uint32_t vw = uint32_t(MAX(p_gbuffer->viewport_size.x, 0));
+			const uint32_t vh = uint32_t(MAX(p_gbuffer->viewport_size.y, 0));
+			if (p_region.size.x > 0.0f && p_region.size.y > 0.0f) {
+				const uint32_t rx0 = uint32_t(CLAMP(int(p_region.position.x), 0, int(vw)));
+				const uint32_t ry0 = uint32_t(CLAMP(int(p_region.position.y), 0, int(vh)));
+				const uint32_t rx1 = uint32_t(CLAMP(int(p_region.position.x + p_region.size.x), 0, int(vw)));
+				const uint32_t ry1 = uint32_t(CLAMP(int(p_region.position.y + p_region.size.y), 0, int(vh)));
+				gb_push.region_x = rx0;
+				gb_push.region_y = ry0;
+				gb_push.region_w = rx1 > rx0 ? (rx1 - rx0) : 0u;
+				gb_push.region_h = ry1 > ry0 ? (ry1 - ry0) : 0u;
+			} else {
+				gb_push.region_x = 0u;
+				gb_push.region_y = 0u;
+				gb_push.region_w = vw;
+				gb_push.region_h = vh;
+			}
+			gb_push.bucket_count = buckets.size();
+			gb_push.flags = p_compute != nullptr ? p_compute->flags : 0u;
+
+			if (p_compute != nullptr) {
+				const RID shader_rid = scene_shader->get_gbuffer_lighting_compute_shader(p_pipeline_color_pass_flags);
+				gb_compute_pipeline = scene_shader->get_gbuffer_lighting_compute_pipeline(p_pipeline_color_pass_flags, gb_spec);
+				if (uniform_set_cache != nullptr && shader_rid.is_valid() && gb_compute_pipeline.is_valid()) {
+					gb_compute_sets[RenderForwardClustered::SCENE_UNIFORM_SET] = uniform_set_cache->get_cache_vec(shader_rid, RenderForwardClustered::SCENE_UNIFORM_SET, p_compute->scene_uniforms);
+					gb_compute_sets[RenderForwardClustered::RENDER_PASS_UNIFORM_SET] = uniform_set_cache->get_cache_vec(shader_rid, RenderForwardClustered::RENDER_PASS_UNIFORM_SET, p_compute->pass_uniforms);
+					gb_compute_sets[RenderForwardClustered::TRANSFORMS_UNIFORM_SET] = _build_gbuffer_lighting_uniform_set(shader_rid, p_storage, *p_gbuffer, p_compute);
+				}
+				if (!gb_compute_pipeline.is_valid() || !gb_compute_sets[0].is_valid() || !gb_compute_sets[1].is_valid() || !gb_compute_sets[2].is_valid()) {
+					gbuffer_active = false;
+				}
+			} else {
+				const RID shader_rid = scene_shader->get_gbuffer_lighting_shader(p_pipeline_color_pass_flags);
+				gb_gfx_pipeline = scene_shader->get_gbuffer_lighting_pipeline(fb_format, p_pipeline_color_pass_flags, p_zero_velocity_write, gb_spec);
+				if (uniform_set_cache != nullptr && shader_rid.is_valid() && gb_gfx_pipeline.is_valid() && p_gbuffer->scene_uniforms != nullptr && p_gbuffer->pass_uniforms != nullptr && !p_gbuffer->scene_uniforms->is_empty() && !p_gbuffer->pass_uniforms->is_empty()) {
+					LocalVector<RD::Uniform> scene_vec;
+					scene_vec.reserve(p_gbuffer->scene_uniforms->size());
+					for (const RD::Uniform &u : *p_gbuffer->scene_uniforms) {
+						scene_vec.push_back(u);
+					}
+					gb_gfx_sets[RenderForwardClustered::SCENE_UNIFORM_SET] = uniform_set_cache->get_cache_vec(shader_rid, RenderForwardClustered::SCENE_UNIFORM_SET, scene_vec);
+					gb_gfx_sets[RenderForwardClustered::RENDER_PASS_UNIFORM_SET] = uniform_set_cache->get_cache_vec(shader_rid, RenderForwardClustered::RENDER_PASS_UNIFORM_SET, *p_gbuffer->pass_uniforms);
+					gb_gfx_sets[RenderForwardClustered::TRANSFORMS_UNIFORM_SET] = _build_gbuffer_lighting_uniform_set(shader_rid, p_storage, *p_gbuffer, nullptr);
+				}
+				if (!gb_gfx_pipeline.is_valid() || !gb_gfx_sets[0].is_valid() || !gb_gfx_sets[1].is_valid() || !gb_gfx_sets[2].is_valid()) {
+					gbuffer_active = false;
+				}
+			}
+		}
+	}
+
 	// GodotNext: nextgeo_shading_bins (#158). The buckets that shade through their bins. The draw list
 	// still opens first: it applies the colour pass's clears, then the tile quads shade the other buckets.
 	LocalVector<ComputeBucket> compute;
 	LocalVector<bool> compute_bucket;
 	if (p_compute != nullptr) {
-		_prepare_compute_buckets(*p_compute, p_storage, p_visibility_tex, p_visible_clusters_buf, SceneShaderForwardClustered::ShaderSpecialization(), &p_base_specialization, p_use_directional_soft_shadow, compute);
+		_prepare_compute_buckets(*p_compute, p_storage, p_visibility_tex, p_visible_clusters_buf, SceneShaderForwardClustered::ShaderSpecialization(), &p_base_specialization, p_use_directional_soft_shadow, gbuffer_active, compute);
 		compute_bucket.resize_initialized(buckets.size());
 		for (const ComputeBucket &entry : compute) {
 			compute_bucket[entry.bucket] = true;
 		}
 	}
 
+	uint32_t stage_b_gbuffer_dispatches = 0;
+
 	RD::DrawListID dl = rd->draw_list_begin(p_framebuffer, p_draw_flags, p_clear_colors, 0.0f, 0u, p_region);
 	rd->draw_list_bind_uniform_set(dl, p_render_base_uniform_set, RenderForwardClustered::SCENE_UNIFORM_SET);
 	rd->draw_list_bind_uniform_set(dl, p_rp_uniform_set, RenderForwardClustered::RENDER_PASS_UNIFORM_SET);
+
+	if (gbuffer_active && p_compute == nullptr) {
+		rd->draw_list_bind_render_pipeline(dl, gb_gfx_pipeline);
+		rd->draw_list_bind_uniform_set(dl, gb_gfx_sets[0], RenderForwardClustered::SCENE_UNIFORM_SET);
+		rd->draw_list_bind_uniform_set(dl, gb_gfx_sets[1], RenderForwardClustered::RENDER_PASS_UNIFORM_SET);
+		rd->draw_list_bind_uniform_set(dl, gb_gfx_sets[2], RenderForwardClustered::TRANSFORMS_UNIFORM_SET);
+		rd->draw_list_set_push_constant(dl, &gb_push, sizeof(gb_push));
+		rd->draw_list_draw(dl, false, 1u, 3u);
+		r_draws++;
+		stage_b_gbuffer_dispatches = 1u;
+		// Restore SceneForwardClustered Set 0/1 for any ineligible fallback tile-quad buckets in this draw list.
+		rd->draw_list_bind_uniform_set(dl, p_render_base_uniform_set, RenderForwardClustered::SCENE_UNIFORM_SET);
+		rd->draw_list_bind_uniform_set(dl, p_rp_uniform_set, RenderForwardClustered::RENDER_PASS_UNIFORM_SET);
+	}
 
 	RID prev_pipeline;
 	RID prev_shader_rid;
@@ -1205,6 +1442,9 @@ bool NextGeoResolve::draw_stage_b(RendererVirtualMeshStorage *p_storage, RID p_v
 		}
 		if (bucket.shader->uses_time) {
 			r_request_redraw = true;
+		}
+		if (gbuffer_active && is_bucket_gbuffer_eligible(i)) {
+			continue;
 		}
 		if (!compute_bucket.is_empty() && compute_bucket[i]) {
 			continue;
@@ -1279,12 +1519,31 @@ bool NextGeoResolve::draw_stage_b(RendererVirtualMeshStorage *p_storage, RID p_v
 	}
 
 	rd->draw_list_end();
-	// GodotNext: nextgeo_shading_bins (#158)
-	if (!compute.is_empty()) {
-		const uint32_t dispatches = _dispatch_compute_buckets(compute, true, p_compute->flags, p_reverse_cull, false, p_reset_velocity, p_vertex_offset_default);
-		r_draws += dispatches;
-		s_last_published_stage_b_compute.store(dispatches, std::memory_order_relaxed);
+	// GodotNext: nextgeo_shading_bins (#158), nextgeo_gbuffer_resolve (#322).
+	const bool run_gb_compute = gbuffer_active && p_compute != nullptr && gb_push.region_w > 0u && gb_push.region_h > 0u;
+	if (run_gb_compute || !compute.is_empty()) {
+		uint32_t stage_b_compute_dispatches = 0;
+		RD::ComputeListID cl = rd->compute_list_begin();
+		if (run_gb_compute) {
+			rd->compute_list_bind_compute_pipeline(cl, gb_compute_pipeline);
+			rd->compute_list_bind_uniform_set(cl, gb_compute_sets[0], RenderForwardClustered::SCENE_UNIFORM_SET);
+			rd->compute_list_bind_uniform_set(cl, gb_compute_sets[1], RenderForwardClustered::RENDER_PASS_UNIFORM_SET);
+			rd->compute_list_bind_uniform_set(cl, gb_compute_sets[2], RenderForwardClustered::TRANSFORMS_UNIFORM_SET);
+			rd->compute_list_set_push_constant(cl, &gb_push, sizeof(gb_push));
+			rd->compute_list_dispatch(cl, (gb_push.region_w + 7u) / 8u, (gb_push.region_h + 7u) / 8u, 1u);
+			r_draws++;
+			stage_b_compute_dispatches++;
+			stage_b_gbuffer_dispatches = 1u;
+		}
+		if (!compute.is_empty()) {
+			const uint32_t dispatches = _dispatch_compute_buckets(cl, compute, true, p_compute->flags, p_reverse_cull, false, p_reset_velocity, p_vertex_offset_default);
+			r_draws += dispatches;
+			stage_b_compute_dispatches += dispatches;
+		}
+		rd->compute_list_end();
+		s_last_published_stage_b_compute.store(stage_b_compute_dispatches, std::memory_order_relaxed);
 	}
+	s_last_published_stage_b_gbuffer_dispatches.store(stage_b_gbuffer_dispatches, std::memory_order_relaxed);
 	s_last_published_stage_b_draws.store(r_draws, std::memory_order_relaxed);
 	return true;
 }
@@ -1310,6 +1569,9 @@ void NextGeoResolve::free_resources() {
 		}
 		if (instance_data_buffer.is_valid()) {
 			rd->free_rid(instance_data_buffer);
+		}
+		if (gbuffer_bucket_eligible_buffer.is_valid()) {
+			rd->free_rid(gbuffer_bucket_eligible_buffer);
 		}
 		if (dummy_buffer.is_valid()) {
 			rd->free_rid(dummy_buffer);
@@ -1352,6 +1614,9 @@ void NextGeoResolve::free_resources() {
 	bucket_table_byte_capacity = 0;
 	instance_data_buffer = RID();
 	instance_data_byte_capacity = 0;
+	gbuffer_bucket_eligible_buffer = RID();
+	gbuffer_bucket_eligible_capacity = 0;
+	gbuffer_bucket_eligible_words.clear();
 	dummy_buffer = RID();
 	dummy_vis_tex = RID();
 	dummy_bucket_tex = RID();

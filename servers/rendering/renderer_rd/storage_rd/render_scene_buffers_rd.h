@@ -75,6 +75,10 @@
 #define RB_TEX_NEXTGEO_MATERIAL_BUCKET SNAME("material_bucket")
 #define RB_TEX_NEXTGEO_MATERIAL_DEPTH SNAME("material_depth")
 #define RB_TEX_NEXTGEO_MATERIAL_DEPTH_MSAA SNAME("material_depth_msaa")
+// GodotNext: nextgeo_gbuffer_resolve (#322). Compact 2-target G-buffer under RB_SCOPE_NEXTGEO
+// (never RB_SCOPE_MEGALIGHTS) so Stage A writes material outputs once and Stage B lights them.
+#define RB_TEX_NEXTGEO_GBUFFER_0 SNAME("gbuffer_0")
+#define RB_TEX_NEXTGEO_GBUFFER_1 SNAME("gbuffer_1")
 
 // GodotNext: megalights_inputs (#136)
 #define RB_SCOPE_MEGALIGHTS SNAME("megalights")
@@ -415,6 +419,14 @@ public:
 	RID get_nextgeo_material_bucket() const;
 	RID ensure_nextgeo_material_depth(RD::DataFormat p_format, bool p_msaa = false);
 	RID get_nextgeo_material_depth(bool p_msaa = false) const;
+	// GodotNext: nextgeo_gbuffer_resolve (#322, plan v3.9.27 §5 D7, §7.4). Single-sample, single-view
+	// compact material G-buffer (RGBA16F + RGBA32UI = 24 B/px) under RB_SCOPE_NEXTGEO.
+	bool ensure_nextgeo_gbuffer();
+	void free_nextgeo_gbuffer();
+	bool has_nextgeo_gbuffer() const;
+	RID get_nextgeo_gbuffer_0() const;
+	RID get_nextgeo_gbuffer_1() const;
+	uint64_t get_nextgeo_gbuffer_memory_bytes() const;
 
 	// GodotNext: megalights_inputs (#136). RGBA8 direct-light inputs, allocated
 	// only while MegaLights inputs are requested for a view without MSAA.
