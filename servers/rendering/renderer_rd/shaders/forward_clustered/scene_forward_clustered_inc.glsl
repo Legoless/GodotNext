@@ -268,6 +268,12 @@ bool sc_use_megalights_front_layer() {
 	return ((sc_packed_1() >> 18) & 1U) != 0;
 }
 
+// GodotNext: vsm_projection (#319, plan §21.3 contract S6). Opaque pass and NextGeo Stage B sample
+// the precomputed full-screen directional and 16x16 tile-sparse local VSM shadow masks.
+bool sc_use_vsm_mask() {
+	return ((sc_packed_1() >> 19) & 1U) != 0;
+}
+
 float sc_luminance_multiplier() {
 	// Not used in clustered renderer but we share some code with the mobile renderer that requires this.
 	return 1.0;
@@ -785,6 +791,14 @@ layout(set = 1, binding = 77, std430) buffer restrict readonly VSMDynamicMask {
 	uint words[];
 }
 vsm_dynamic_mask;
+// GodotNext: vsm_projection (#319, plan §21.3 contract S6). Precomputed full-screen directional R8
+// shadow mask array, 16x16 tile-sparse local R8 shadow atlas, and per-light tile lookup table.
+layout(set = 1, binding = 78) uniform texture2DArray vsm_dir_shadow_mask;
+layout(set = 1, binding = 79) uniform texture2D vsm_local_shadow_atlas;
+layout(set = 1, binding = 80, std430) buffer restrict readonly VSMShadowTileLookup {
+	uint data[];
+}
+vsm_shadow_tile_lookup;
 
 #define FORWARD_CLUSTERED_LIGHT_GRID
 
@@ -796,6 +810,7 @@ layout(set = 1, binding = 64) uniform texture2DArray ies_profile_atlas;
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 #define LIGHT_FUNCTION_ATLAS
 #define VSM_PROJECTION
+#define VSM_MASK_SAMPLING
 #define RT_SHADOW_SAMPLING
 #define VSM_COARSE_NEAREST_SAMPLER SAMPLER_NEAREST_CLAMP
 #include "../vsm_page_table_inc.glsl"

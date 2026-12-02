@@ -31,6 +31,9 @@ extends Node3D
 ## With --prefiltered=true, Prefiltered Distant is on (the sun's shadow lies in the last two of its three
 ## clipmap levels): the hard sun case must still match its analytic shadow.
 ##
+## A receiver lit from below also checks that wrapped, toon and custom lighting retain their
+## unoccluded response when shadows are enabled.
+##
 ## Prints one "GODOTNEXT_RESULT <json>" line and exits 0 on pass, 1 on failure.
 ## User arguments: --shadows=atlas|vsm (default: vsm when GODOT_DEV_VSM is set), --out=<dir> (saves each
 ## case's shadow factor as <case>.exr), --reference=<dir>, --prefiltered=true|false.
@@ -72,6 +75,7 @@ var _reference := ""
 var _prefiltered := false
 var _viewport: SubViewport
 var _camera: Camera3D
+var _floor: MeshInstance3D
 var _slab: MeshInstance3D
 var _light: Light3D
 var _world_x := PackedFloat32Array()
@@ -133,12 +137,12 @@ func _build_scene() -> void:
 	white.roughness = 1.0
 	white.metallic = 0.0
 	white.metallic_specular = 0.0
-	var floor_mesh := MeshInstance3D.new()
+	_floor = MeshInstance3D.new()
 	var plane := PlaneMesh.new()
 	plane.size = Vector2(12.0, 12.0)
-	floor_mesh.mesh = plane
-	floor_mesh.material_override = white
-	add_child(floor_mesh)
+	_floor.mesh = plane
+	_floor.material_override = white
+	add_child(_floor)
 	_slab = MeshInstance3D.new()
 	var slab_mesh := BoxMesh.new()
 	slab_mesh.size = Vector3(SLAB_HALF * 2.0, SLAB_THICKNESS, SLAB_HALF * 2.0)
@@ -215,7 +219,45 @@ func _run() -> void:
 	_result["widths"] = widths
 	if not _prefiltered:
 		_check_widths(widths, geometric)
+	await _check_backlit_materials()
 	_finish()
+
+
+# The light reaches the underside of a non-casting floor at a shallow angle (N.L < 0).
+# The slab stays above it, so the floor center sees the entire emitter.
+func _check_backlit_materials() -> void:
+	_floor.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	var wrapped := StandardMaterial3D.new()
+	wrapped.diffuse_mode = BaseMaterial3D.DIFFUSE_LAMBERT_WRAP
+	wrapped.roughness = 1.0
+	wrapped.metallic_specular = 0.0
+	var toon := wrapped.duplicate() as StandardMaterial3D
+	toon.diffuse_mode = BaseMaterial3D.DIFFUSE_TOON
+	var custom := ShaderMaterial.new()
+	custom.shader = Shader.new()
+	custom.shader.code = "shader_type spatial; void light() { DIFFUSE_LIGHT += ATTENUATION * LIGHT_COLOR; }"
+	var materials := {"custom": custom, "wrapped": wrapped, "toon": toon}
+	var responses := {}
+	for kind: String in ["sun", "omni"]:
+		_set_light({"light": kind, "size": 0.0})
+		_light.look_at_from_position(Vector3(-2.0, -0.5, 0.0), Vector3.ZERO, Vector3.UP)
+		for material_name: String in materials:
+			_floor.material_override = materials[material_name]
+			_light.shadow_enabled = false
+			await _frames(SETTLE_FRAMES)
+			var reference := _viewport.get_texture().get_image().get_pixel(SIZE >> 1, SIZE >> 1).r
+			_light.shadow_enabled = true
+			await _frames(SETTLE_FRAMES)
+			var shadowed := _viewport.get_texture().get_image().get_pixel(SIZE >> 1, SIZE >> 1).r
+			var name := "%s_%s" % [kind, material_name]
+			responses[name] = {"reference": reference, "shadowed": shadowed}
+			if _mode == "vsm":
+				var projection: Dictionary = RenderingServer.virtual_shadow_maps_get_debug_info().get("projection", {})
+				if int(projection.get("lights_sampled", 0)) < 1:
+					_failures.append("%s: back-lit receiver sampled no VSM light" % name)
+			if not is_finite(reference) or not is_finite(shadowed) or reference < 0.01 or absf(shadowed - reference) > 0.01 * reference:
+				_failures.append("%s: unoccluded back-lit response changed with shadows (%.5f vs %.5f)" % [name, shadowed, reference])
+	_result["backlit_materials"] = responses
 
 
 # The floor point each pixel shows (x, z on y = 0).

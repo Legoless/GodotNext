@@ -6790,3 +6790,113 @@ TEST_CASE("[VSM] Per-page dynamic-layer bitmask skips layer-1 reads on static-on
 	CHECK(read_dyn);
 	CHECK(d_fallback == VSM::depth_unpack(dynamic_near));
 }
+
+TEST_CASE("[VSM] Adaptive SMRT rays and N.L facing skip (#319)") {
+	using VSM = RendererVirtualShadowMapStorage;
+	using TestVirtualShadowMapProjection::ProjectionScene;
+
+	CHECK(VSM::mask_preset_tile_budget(VSM::POOL_QUALITY_LOW) == 16384u);
+	CHECK(VSM::mask_preset_tile_budget(VSM::POOL_QUALITY_MEDIUM) == 32768u);
+	CHECK(VSM::mask_preset_tile_budget(VSM::POOL_QUALITY_HIGH) == 65536u);
+	CHECK(VSM::mask_preset_tile_budget(VSM::POOL_QUALITY_EPIC) == 131072u);
+
+	// Directional clipmap scene: sun straight overhead (-Y), slab centered at x = 0, y = 1, half = 0.5.
+	{
+		const uint32_t count = 4;
+		ProjectionScene scene;
+		scene.set_maps(TestVirtualShadowMapProjection::sun_levels(count));
+		scene.allocate(0, 2);
+		scene.fill();
+
+		const uint32_t flags = VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count);
+		const float tan_half = VSM::directional_tan_half_angle(1.0f - Math::cos(Math::deg_to_rad(4.0f)));
+		VSM::ProjectionInput in = scene.input();
+		in.footprint = std::ldexp(1.0f, -8);
+		in.rays = 8u;
+		in.steps = 6u;
+		in.noise = Vector2(0.37f, 0.61f);
+		uint32_t traced = 99u;
+		in.out_rays_traced = &traced;
+
+		// Fully lit receiver far from slab: 2 adaptive probe rays agree -> 1.0, 2 rays traced.
+		in.adaptive_rays = true;
+		in.penumbra_tile = false;
+		in.skip_backface = true;
+		CHECK(VSM::shadow_directional(in, 0, flags, Vector3(1.5f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f), tan_half) == doctest::Approx(1.0f));
+		CHECK(traced == 2u);
+
+		// Fully shadowed receiver directly under slab center: 2 adaptive probe rays agree -> 0.0, 2 rays traced.
+		CHECK(VSM::shadow_directional(in, 0, flags, Vector3(0.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f), tan_half) == doctest::Approx(0.0f));
+		CHECK(traced == 2u);
+
+		// Penumbra tile forces full preset ray count (8).
+		in.penumbra_tile = true;
+		CHECK(VSM::shadow_directional(in, 0, flags, Vector3(1.5f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f), tan_half) == doctest::Approx(1.0f));
+		CHECK(traced == 8u);
+
+		// Back-facing normal (N.L <= 0) skips SMRT completely (0 rays, returns 0.0).
+		in.penumbra_tile = false;
+		in.skip_backface = true;
+		CHECK(VSM::shadow_directional(in, 0, flags, Vector3(1.5f, 0.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f), tan_half) == doctest::Approx(0.0f));
+		CHECK(traced == 0u);
+
+		// Backlight / transmittance / SSS exemption (skip_backface = false) still evaluates SMRT on N.L <= 0.
+		in.skip_backface = false;
+		CHECK(VSM::shadow_directional(in, 0, flags, Vector3(1.5f, 0.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f), tan_half) == doctest::Approx(1.0f));
+		CHECK(traced == 2u);
+
+		// 0 rays keeps single 2x2 filtered tap (0 SMRT rays).
+		in.rays = 0u;
+		in.skip_backface = true;
+		CHECK(VSM::shadow_directional(in, 0, flags, Vector3(1.5f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f), tan_half) == doctest::Approx(1.0f));
+		CHECK(traced == 0u);
+	}
+
+	// Local spot light scene: light above (0, 3, 0) looking straight down, slab at (0, 1, 0).
+	{
+		ProjectionScene scene;
+		const Transform3D spot(Basis::looking_at(Vector3(0.0f, -1.0f, 0.0f), Vector3(0.0f, 0.0f, -1.0f)), Vector3(0.0f, 3.0f, 0.0f));
+		scene.light_position = spot.origin;
+		LocalVector<VSM::MapData> maps;
+		maps.push_back(VSM::map_data_face(VSM::MAP_KIND_SPOT, 0, spot, 10.0f, 60.0f));
+		scene.set_maps(maps);
+		scene.allocate(0, 0);
+		scene.fill();
+
+		const uint32_t flags = VSM::LIGHT_FLAGS_SAMPLE | (1u << VSM::LIGHT_FLAGS_COUNT_SHIFT);
+		VSM::ProjectionInput in = scene.input();
+		in.footprint = 0.01f;
+		in.rays = 8u;
+		in.steps = 6u;
+		in.noise = Vector2(0.23f, 0.79f);
+		uint32_t traced = 99u;
+		in.out_rays_traced = &traced;
+
+		// Fully lit receiver outside slab shadow: 2 probe rays agree -> 1.0, 2 rays traced.
+		in.adaptive_rays = true;
+		in.penumbra_tile = false;
+		in.skip_backface = true;
+		CHECK(VSM::shadow_local(in, 0, flags, Vector3(2.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f), spot.origin, 0.08f) == doctest::Approx(1.0f));
+		CHECK(traced == 2u);
+
+		// Fully shadowed receiver directly under slab: 2 probe rays agree -> 0.0, 2 rays traced.
+		CHECK(VSM::shadow_local(in, 0, flags, Vector3(0.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f), spot.origin, 0.08f) == doctest::Approx(0.0f));
+		CHECK(traced == 2u);
+
+		// Penumbra tile forces all 8 rays.
+		in.penumbra_tile = true;
+		CHECK(VSM::shadow_local(in, 0, flags, Vector3(2.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f), spot.origin, 0.08f) == doctest::Approx(1.0f));
+		CHECK(traced == 8u);
+
+		// Back-facing normal skips SMRT (0 rays, 0.0).
+		in.penumbra_tile = false;
+		in.skip_backface = true;
+		CHECK(VSM::shadow_local(in, 0, flags, Vector3(2.0f, 0.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f), spot.origin, 0.08f) == doctest::Approx(0.0f));
+		CHECK(traced == 0u);
+
+		// Backlight / transmittance / SSS exemption (skip_backface = false) still traces SMRT on N.L <= 0.
+		in.skip_backface = false;
+		CHECK(VSM::shadow_local(in, 0, flags, Vector3(2.0f, 0.0f, 0.0f), Vector3(0.0f, -1.0f, 0.0f), spot.origin, 0.08f) == doctest::Approx(1.0f));
+		CHECK(traced == 2u);
+	}
+}

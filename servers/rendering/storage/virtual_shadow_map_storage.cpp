@@ -3540,17 +3540,27 @@ static bool _smrt_clipmap_depth(const RendererVirtualShadowMapStorage::Projectio
 }
 
 float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput &p_in, uint32_t p_map_base, uint32_t p_light_flags, const Vector3 &p_world, const Vector3 &p_normal, float p_tan_half_angle) {
+	if (p_in.out_rays_traced != nullptr) {
+		*p_in.out_rays_traced = 0;
+	}
 	const uint32_t count = (p_light_flags >> LIGHT_FLAGS_COUNT_SHIFT) & LIGHT_FLAGS_COUNT_MASK;
 	const uint32_t first = light_map(p_map_base, p_light_flags, 0);
 	if (p_in.table == nullptr || p_in.maps == nullptr || first >= p_in.table_maps || p_in.maps[first].kind != MAP_KIND_DIRECTIONAL) {
 		return 1.0f;
 	}
 	const MapData &level0 = p_in.maps[first];
+	// Row 2 is minus the light's Z axis: the light shines along it, and the light lies along -row 2.
+	const Vector3 toward(-level0.rows[2][0], -level0.rows[2][1], -level0.rows[2][2]);
+	const float n_dot_l = CLAMP(float(p_normal.dot(toward)), -1.0f, 1.0f);
 	const Vector2i initial_texel0 = clipmap_texel0(level0, p_world);
 	uint32_t level = 0;
 	uint32_t mip = 0;
 	if (!clipmap_projection_select(p_in.maps, p_in.table_maps, p_in.map_bias, first, count, initial_texel0, p_in.footprint, p_in.lod_bias, level, mip, p_light_flags)) {
 		return 1.0f;
+	}
+	// GodotNext: #319 Step 4. Skip SMRT where N.L <= 0 (exempting backlight/transmittance/SSS via skip_backface = false).
+	if (p_in.skip_backface && n_dot_l <= 0.0f) {
+		return 0.0f;
 	}
 	// GodotNext: vsm_fog_translucency (#215). Resolve the resident page first so normal bias, PCF spacing
 	// and SMRT reach scale to the actual resident mip (e.g. coarse pages under translucent SMRT or overflow).
@@ -3562,9 +3572,6 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 	level = resident_level;
 	mip = probe.mip;
 	const float texel = std::ldexp(1.0f, int32_t(level + mip) + CLIPMAP_TEXEL0_EXPONENT);
-	// Row 2 is minus the light's Z axis: the light shines along it, and the light lies along -row 2.
-	const Vector3 toward(-level0.rows[2][0], -level0.rows[2][1], -level0.rows[2][2]);
-	const float n_dot_l = CLAMP(float(p_normal.dot(toward)), -1.0f, 1.0f);
 	const float offset = texel * SMRT_NORMAL_BIAS_TEXELS * std::sqrt(MAX(1.0f - n_dot_l * n_dot_l, 0.0f));
 	const Vector3 receiver = p_world + p_normal * offset;
 	const Vector2 t(row_dot(level0.rows[0], receiver), row_dot(level0.rows[1], receiver));
@@ -3611,13 +3618,12 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 	const Vector2 sub_noise(
 			float(p_in.noise.x) + 0.381966f - std::floor(float(p_in.noise.x) + 0.381966f),
 			float(p_in.noise.y) + 0.754878f - std::floor(float(p_in.noise.y) + 0.754878f));
-	uint32_t lit = 0;
-	for (uint32_t ray = 0; ray < rays; ray++) {
+	auto trace_ray = [&](uint32_t p_ray) -> bool {
 		// Stratified sub-texel origin jitter on the receiver's tangent plane gives stochastic bilinear
 		// anti-aliasing even for near-ground contact shadows whose penumbra is narrower than one texel.
 		// Clamp tangent-plane depth shift to <= 0 (uphill only) so curved or bumpy NextGeo geometry
 		// never projects behind its own depth buffer surface.
-		const Vector2 sub_tx = smrt_square(ray, rays, sub_noise) * sub_scale;
+		const Vector2 sub_tx = smrt_square(p_ray, rays, sub_noise) * sub_scale;
 		const Vector2 ray_t = t + sub_tx * scale;
 		const float ray_depth = depth + MIN(float(rp_slope.x * sub_tx.x) + float(rp_slope.y * sub_tx.y), 0.0f) * texel;
 		float init_stored = 0.0f;
@@ -3631,14 +3637,14 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 			prev_behind = init_stored < init_depth - init_texel * SMRT_DEPTH_BIAS_TEXELS;
 		}
 		// The ray's slope across the light: a point of the light's disk, in tangent units.
-		const Vector2 slope = smrt_disk(ray, rays, p_in.noise) * p_tan_half_angle;
+		const Vector2 slope = smrt_disk(p_ray, rays, p_in.noise) * p_tan_half_angle;
 		const float slope_length = float(slope.length());
 		float last_height = level_extent;
 		if (slope_length > 0.0f) {
 			last_height = MIN(SMRT_MAX_TEXELS * texel / slope_length, level_extent);
 		}
 		last_height = MAX(last_height, first_height);
-		const float jitter = smrt_jitter(ray, p_in.noise);
+		const float jitter = smrt_jitter(p_ray, p_in.noise);
 		bool occluded = false;
 		float z_prev = ray_depth;
 		for (uint32_t step = 0; step < steps && !occluded; step++) {
@@ -3661,7 +3667,35 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 			}
 			z_prev = z_curr;
 		}
-		lit += occluded ? 0u : 1u;
+		return !occluded;
+	};
+	// GodotNext: #319 Step 3. Trace 2 stratified probe rays first; trace the remaining rays only when
+	// the two probes disagree or the tile is classified penumbra.
+	uint32_t lit = 0;
+	uint32_t traced = 0;
+	if (p_in.adaptive_rays && !p_in.penumbra_tile && rays > 2u) {
+		const bool p0 = trace_ray(0u);
+		const bool p1 = trace_ray(rays - 1u);
+		lit = (p0 ? 1u : 0u) + (p1 ? 1u : 0u);
+		traced = 2u;
+		if (p0 == p1) {
+			if (p_in.out_rays_traced != nullptr) {
+				*p_in.out_rays_traced = traced;
+			}
+			return p0 ? 1.0f : 0.0f;
+		}
+		for (uint32_t ray = 1u; ray + 1u < rays; ray++) {
+			lit += trace_ray(ray) ? 1u : 0u;
+		}
+		traced = rays;
+	} else {
+		for (uint32_t ray = 0u; ray < rays; ray++) {
+			lit += trace_ray(ray) ? 1u : 0u;
+		}
+		traced = rays;
+	}
+	if (p_in.out_rays_traced != nullptr) {
+		*p_in.out_rays_traced = traced;
 	}
 	return float(lit) / float(rays);
 }
@@ -3749,13 +3783,32 @@ static bool _smrt_face_depth(const RendererVirtualShadowMapStorage::ProjectionIn
 }
 
 float RendererVirtualShadowMapStorage::shadow_local(const ProjectionInput &p_in, uint32_t p_map_base, uint32_t p_light_flags, const Vector3 &p_world, const Vector3 &p_normal, const Vector3 &p_light_position, float p_radius, const Vector3 &p_area_a, const Vector3 &p_area_b) {
+	if (p_in.out_rays_traced != nullptr) {
+		*p_in.out_rays_traced = 0;
+	}
 	if (p_in.table == nullptr || p_in.maps == nullptr) {
 		return 1.0f;
 	}
+	const Vector3 to_light = p_light_position - p_world;
+	const float distance = float(to_light.length());
+	if (!(distance > 0.0f)) {
+		return 1.0f;
+	}
+	const Vector3 light_dir = to_light / distance;
+	const float n_dot_l = CLAMP(float(p_normal.dot(light_dir)), -1.0f, 1.0f);
+	const bool area = p_area_a.length_squared() > 0.0f && p_area_b.length_squared() > 0.0f;
 	float w = 0.0f;
 	const uint32_t map = face_projection_select(p_in.maps, p_in.table_maps, p_map_base, p_light_flags, p_world, w);
 	if (map == MAP_NONE) {
 		return 1.0f;
+	}
+	// GodotNext: #319 Step 4. Skip SMRT where the receiver faces away from the light (for area lights,
+	// test the farthest corner of the rectangle along p_normal so horizon-straddling panels stay lit).
+	if (p_in.skip_backface) {
+		const float facing = area ? (float(p_normal.dot(to_light)) + 0.5f * (std::fabs(float(p_normal.dot(p_area_a))) + std::fabs(float(p_normal.dot(p_area_b))))) : n_dot_l;
+		if (facing <= 0.0f) {
+			return 0.0f;
+		}
 	}
 	const MapData &face = p_in.maps[map];
 	// GodotNext: vsm_settings_debug (#221) / vsm_local_lights (#216). Plus moving bias, per-light resolution
@@ -3777,16 +3830,8 @@ float RendererVirtualShadowMapStorage::shadow_local(const ProjectionInput &p_in,
 	}
 	mip = probe.mip;
 	const float texel = face.texel_scale * w * float(1u << mip);
-	const Vector3 to_light = p_light_position - p_world;
-	const float distance = float(to_light.length());
-	if (!(distance > 0.0f)) {
-		return 1.0f;
-	}
-	const Vector3 light_dir = to_light / distance;
-	const float n_dot_l = CLAMP(float(p_normal.dot(light_dir)), -1.0f, 1.0f);
 	const float offset = texel * SMRT_NORMAL_BIAS_TEXELS * std::sqrt(MAX(1.0f - n_dot_l * n_dot_l, 0.0f));
 	const Vector3 receiver = p_world + p_normal * offset;
-	const bool area = p_area_a.length_squared() > 0.0f && p_area_b.length_squared() > 0.0f;
 
 	float x = 0.0f;
 	float y = 0.0f;
@@ -3842,21 +3887,19 @@ float RendererVirtualShadowMapStorage::shadow_local(const ProjectionInput &p_in,
 	}
 	const uint32_t rays = MIN(p_in.rays, SMRT_MAX_RAYS);
 	const uint32_t steps = CLAMP(p_in.steps, 1u, SMRT_MAX_STEPS);
-	uint32_t lit = 0;
-	for (uint32_t ray = 0; ray < rays; ray++) {
+	auto trace_ray = [&](uint32_t p_ray) -> bool {
 		Vector3 light_offset;
 		if (area) {
-			const Vector2 square = smrt_square(ray, rays, p_in.noise);
+			const Vector2 square = smrt_square(p_ray, rays, p_in.noise);
 			light_offset = p_area_a * square.x + p_area_b * square.y;
 		} else {
-			const Vector2 disk = smrt_disk(ray, rays, p_in.noise) * p_radius;
+			const Vector2 disk = smrt_disk(p_ray, rays, p_in.noise) * p_radius;
 			light_offset = tangent * disk.x + bitangent * disk.y;
 		}
 		const Vector3 ray_vector = p_light_position + light_offset - receiver;
 		const float ray_length = float(ray_vector.length());
 		if (!(ray_length > 0.0f)) {
-			lit++;
-			continue;
+			return true;
 		}
 		const float first = MIN(texel * SMRT_FIRST_STEP_TEXELS / ray_length, SMRT_LOCAL_MAX_REACH);
 		const float offset_length = float(light_offset.length());
@@ -3868,7 +3911,7 @@ float RendererVirtualShadowMapStorage::shadow_local(const ProjectionInput &p_in,
 			last = MIN(c / (1.0f + c), SMRT_LOCAL_MAX_REACH);
 		}
 		last = MAX(last, first);
-		const float jitter = smrt_jitter(ray, p_in.noise);
+		const float jitter = smrt_jitter(p_ray, p_in.noise);
 		bool occluded = false;
 		Vector3 prev_point = receiver;
 		uint32_t prev_map = receiver_map;
@@ -3901,7 +3944,35 @@ float RendererVirtualShadowMapStorage::shadow_local(const ProjectionInput &p_in,
 			}
 			prev_point = point;
 		}
-		lit += occluded ? 0u : 1u;
+		return !occluded;
+	};
+	// GodotNext: #319 Step 3. Trace 2 stratified probe rays first; trace the remaining rays only when
+	// the two probes disagree or the tile is classified penumbra.
+	uint32_t lit = 0;
+	uint32_t traced = 0;
+	if (p_in.adaptive_rays && !p_in.penumbra_tile && rays > 2u) {
+		const bool p0 = trace_ray(0u);
+		const bool p1 = trace_ray(rays - 1u);
+		lit = (p0 ? 1u : 0u) + (p1 ? 1u : 0u);
+		traced = 2u;
+		if (p0 == p1) {
+			if (p_in.out_rays_traced != nullptr) {
+				*p_in.out_rays_traced = traced;
+			}
+			return p0 ? 1.0f : 0.0f;
+		}
+		for (uint32_t ray = 1u; ray + 1u < rays; ray++) {
+			lit += trace_ray(ray) ? 1u : 0u;
+		}
+		traced = rays;
+	} else {
+		for (uint32_t ray = 0u; ray < rays; ray++) {
+			lit += trace_ray(ray) ? 1u : 0u;
+		}
+		traced = rays;
+	}
+	if (p_in.out_rays_traced != nullptr) {
+		*p_in.out_rays_traced = traced;
 	}
 	return float(lit) / float(rays);
 }

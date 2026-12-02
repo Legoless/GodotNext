@@ -69,7 +69,7 @@ struct LightData { //this structure needs to be as packed as possible
 	uint vsm_map_base;
 	uint vsm_flags;
 	uint light_function_index;
-	uint vsm_pad1;
+	uint vsm_shadow_tile_base; // GodotNext: #319. Tile-sparse VSM shadow mask lookup base (UINT32_MAX when unused).
 	// GodotNext: light_source_parity (#140). IES profile, barn-door shading, and per-light contact shadows.
 	uint ies_layer;
 	float ies_scale;
@@ -160,5 +160,5 @@ struct DirectionalLightData {
 	uint rt_shadow_flags;
 	// GodotNext: megalights_frame (#143, plan §21.3 contract M6). Per-light flags (shared with #137 volumetric fog).
 	uint light_flags;
-	uint rt_shadow_pad1;
+	uint vsm_shadow_mask_layer; // GodotNext: #319. Full-screen VSM directional shadow mask layer (UINT32_MAX when unused).
 };

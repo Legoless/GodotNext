@@ -3474,9 +3474,14 @@ void fragment_shader(in SceneData scene_data) {
 						if (vsm_light_sampled(dir_vsm_flags)) {
 							if (sc_use_vsm_coarse()) {
 								shadow = vsm_shadow_coarse_directional(vsm_projection.data.counts.x, directional_lights.data[i].vsm_map_base, dir_vsm_flags, vsm_world_position(vertex), vsm_world_normal(geo_normal), depth_z);
+#if defined(VSM_MASK_SAMPLING) && VSM_CULL_BACKFACES
+							} else if (sc_use_vsm_mask() && directional_lights.data[i].vsm_shadow_mask_layer != 0xFFFFFFFFu) {
+								shadow = texelFetch(sampler2DArray(vsm_dir_shadow_mask, SAMPLER_NEAREST_CLAMP), ivec3(ivec2(NEXTGEO_FRAG_COORD.xy), int(directional_lights.data[i].vsm_shadow_mask_layer)), 0).r;
+#endif
 							} else {
 								float vsm_size = clamp(directional_lights.data[i].size, 0.0, 1.0);
-								shadow = vsm_shadow_directional(directional_lights.data[i].vsm_map_base, dir_vsm_flags, vsm_world_position(vertex), vsm_world_normal(geo_normal), sqrt(vsm_size / (2.0 - vsm_size)), depth_z, vsm_pixel_noise());
+								uint vsm_unused_rays;
+								shadow = vsm_shadow_directional_ex(directional_lights.data[i].vsm_map_base, dir_vsm_flags, vsm_world_position(vertex), vsm_world_normal(geo_normal), sqrt(vsm_size / (2.0 - vsm_size)), depth_z, vsm_pixel_noise(), bool(VSM_CULL_BACKFACES), true, vsm_unused_rays);
 							}
 						} else if (sc_use_directional_soft_shadows() && directional_lights.data[i].softshadow_angle > 0) {
 #else

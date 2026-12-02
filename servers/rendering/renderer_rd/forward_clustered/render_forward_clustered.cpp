@@ -2811,6 +2811,13 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 		vsm_storage->set_megalights_view_active(megalights_view);
 		const RendererVirtualShadowMapStorage::PoolQuality df_quality = vsm_storage->is_active() ? vsm_storage->get_quality() : RendererVirtualShadowMapStorage::read_quality();
 		vsm_storage->set_df_view_enabled(df_shadows_view, RendererVirtualShadowMapStorage::df_read_max_lights(df_quality));
+		// GodotNext: vsm_projection (#319). Open per-view shadow-mask light registration before LightStorage fills LightData.
+		if (vsm_sample_view && rb.is_valid() && rb->get_view_count() == 1 && !p_render_data->reflection_probe.is_valid() && p_render_data->scene_data != nullptr) {
+			const uint32_t mask_budget = RendererVirtualShadowMapStorage::mask_preset_tile_budget(vsm_storage->get_quality());
+			vsm_storage->begin_mask_view(rb->get_internal_size(), NextGIView::view_projection(*p_render_data->scene_data), p_render_data->scene_data->cam_transform.origin, p_render_data->scene_data->z_near, mask_budget);
+		} else {
+			vsm_storage->end_mask_view();
+		}
 	}
 	// GodotNext: rt_shadows (#141). Open per-view RT shadow registration before LightStorage fills LightData.
 	if (rt_shadows_view) {
@@ -2889,9 +2896,20 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 		RENDER_TIMESTAMP("Post VSM");
 	}
 	vsm_mark_view = false;
-	// GodotNext: vsm_projection (#222). What this view's light loop reads to sample the maps.
+	// GodotNext: vsm_projection (#222, #319). What this view's light loop reads to sample the maps,
+	// followed by the tile-classified shadow-mask compute pass for opaque receivers and NextGeo Stage B.
+	vsm_mask_active = false;
+	vsm_bind_dir_mask = RID();
+	vsm_bind_local_atlas = RID();
+	vsm_bind_tile_lookup = RID();
 	if (vsm_sample_view) {
 		_vsm_update_projection(p_render_data);
+		_render_vsm_shadow_mask(p_render_data, p_normal_roughness_slices != nullptr ? p_normal_roughness_slices[0] : RID());
+	} else if (vsm_storage != nullptr) {
+		vsm_storage->record_mask_dispatch(RendererRD::VirtualShadowMapStorage::MaskDispatchInfo());
+	}
+	if (vsm_storage != nullptr) {
+		vsm_storage->end_mask_view();
 	}
 	// GodotNext: df_shadows (#214, plan §21.3 contract S7). Half-resolution cone-traced DF shadow mask pass.
 	if (df_shadows_view) {
@@ -3296,17 +3314,103 @@ void RenderForwardClustered::_ensure_vsm_projection_resources() {
 		vsm_projection_blue_noise = rd->texture_create(format, RD::TextureView(), data);
 		rd->set_resource_name(vsm_projection_blue_noise, "VSM Projection Blue Noise");
 	}
+	// GodotNext: vsm_projection (#319). Default fallback textures and buffers for the shadow-mask pass.
+	if (vsm_mask_nearest_sampler.is_null()) {
+		RD::SamplerState s;
+		s.mag_filter = RD::SAMPLER_FILTER_NEAREST;
+		s.min_filter = RD::SAMPLER_FILTER_NEAREST;
+		s.mip_filter = RD::SAMPLER_FILTER_NEAREST;
+		s.repeat_u = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
+		s.repeat_v = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
+		s.repeat_w = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
+		vsm_mask_nearest_sampler = rd->sampler_create(s);
+	}
+	if (vsm_mask_default_dir.is_null()) {
+		RD::TextureFormat tf;
+		tf.texture_type = RD::TEXTURE_TYPE_2D_ARRAY;
+		tf.format = RD::DATA_FORMAT_R8_UNORM;
+		tf.width = 1;
+		tf.height = 1;
+		tf.mipmaps = 1;
+		tf.array_layers = 1;
+		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+		Vector<uint8_t> one;
+		one.resize(1);
+		one.write[0] = 255;
+		vsm_mask_default_dir = rd->texture_create(tf, RD::TextureView(), Vector<Vector<uint8_t>>({ one }));
+		rd->set_resource_name(vsm_mask_default_dir, "VSM Shadow Mask Default Dir");
+	}
+	if (vsm_mask_default_local.is_null()) {
+		RD::TextureFormat tf;
+		tf.texture_type = RD::TEXTURE_TYPE_2D;
+		tf.format = RD::DATA_FORMAT_R8_UNORM;
+		tf.width = 1;
+		tf.height = 1;
+		tf.mipmaps = 1;
+		tf.array_layers = 1;
+		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+		Vector<uint8_t> one;
+		one.resize(1);
+		one.write[0] = 255;
+		vsm_mask_default_local = rd->texture_create(tf, RD::TextureView(), Vector<Vector<uint8_t>>({ one }));
+		rd->set_resource_name(vsm_mask_default_local, "VSM Shadow Mask Default Local");
+	}
+	if (vsm_mask_view_buffer.is_null()) {
+		vsm_mask_view_buffer = rd->storage_buffer_create(sizeof(VSMMaskViewParamsGPU));
+		rd->set_resource_name(vsm_mask_view_buffer, "VSM Shadow Mask View Params");
+	}
+	if (vsm_mask_stats_buffer.is_null()) {
+		vsm_mask_stats_buffer = rd->storage_buffer_create(10 * sizeof(uint32_t));
+		rd->set_resource_name(vsm_mask_stats_buffer, "VSM Shadow Mask Stats");
+		rd->buffer_clear(vsm_mask_stats_buffer, 0, 10 * sizeof(uint32_t));
+	}
 }
 
 void RenderForwardClustered::_free_vsm_projection_resources() {
-	// GodotNext: vsm_projection (#222).
+	// GodotNext: vsm_projection (#222, #319).
 	RenderingDevice *rd = RD::get_singleton();
-	for (RID *rid : { &vsm_projection_params_buffer, &vsm_projection_default_buffer, &vsm_projection_default_miss_buffer, &vsm_projection_default_pool, &vsm_projection_blue_noise }) {
+	if (rd != nullptr && vsm_mask_pipeline.is_valid()) {
+		rd->free_rid(vsm_mask_pipeline);
+	}
+	vsm_mask_pipeline = RID();
+	if (vsm_mask_shader_version.is_valid()) {
+		vsm_mask_shader.version_free(vsm_mask_shader_version);
+	}
+	vsm_mask_shader_version = RID();
+	vsm_mask_shader_ready = false;
+	vsm_mask_shader_failed = false;
+	for (RID *rid : {
+				 &vsm_projection_params_buffer,
+				 &vsm_projection_default_buffer,
+				 &vsm_projection_default_miss_buffer,
+				 &vsm_projection_default_pool,
+				 &vsm_projection_blue_noise,
+				 &vsm_mask_nearest_sampler,
+				 &vsm_mask_default_dir,
+				 &vsm_mask_default_local,
+				 &vsm_mask_dir_tex,
+				 &vsm_mask_local_atlas,
+				 &vsm_mask_view_buffer,
+				 &vsm_mask_lights_buffer,
+				 &vsm_mask_work_buffer,
+				 &vsm_mask_tile_lookup,
+				 &vsm_mask_stats_buffer,
+		 }) {
 		if (rd != nullptr && rid->is_valid()) {
 			rd->free_rid(*rid);
 		}
 		*rid = RID();
 	}
+	vsm_mask_dir_size = Size2i();
+	vsm_mask_dir_layers = 0;
+	vsm_mask_local_atlas_rows = 0;
+	vsm_mask_lights_capacity = 0;
+	vsm_mask_work_capacity = 0;
+	vsm_mask_tile_lookup_capacity = 0;
+	vsm_bind_dir_mask = RID();
+	vsm_bind_local_atlas = RID();
+	vsm_bind_tile_lookup = RID();
+	vsm_mask_active = false;
 }
 
 void RenderForwardClustered::_vsm_update_projection(const RenderDataRD *p_render_data) {
@@ -3333,6 +3437,266 @@ void RenderForwardClustered::_vsm_update_projection(const RenderDataRD *p_render
 	vsm_translucent_coarse = (translucent_quality == VSM::TRANSLUCENT_QUALITY_COARSE);
 	RD::get_singleton()->buffer_update(vsm_projection_params_buffer, 0, sizeof(VSMProjectionParams), &params);
 	vsm->set_projection_params(params.counts[1], params.counts[2], params.counts[3], params.misc[0] != 0u, uint32_t(translucent_quality));
+}
+
+void RenderForwardClustered::_render_vsm_shadow_mask(const RenderDataRD *p_render_data, RID p_normal_roughness) {
+	// GodotNext: vsm_projection (#319, plan §21.3 contract S6). Tile-classified compute shadow-mask pass.
+	RendererRD::VirtualShadowMapStorage *vsm = RendererRD::VirtualShadowMapStorage::get_singleton();
+	if (vsm == nullptr || !vsm->is_mask_view_active() || !_vsm_projection_buffers_ready(vsm) || p_render_data == nullptr || p_render_data->scene_data == nullptr) {
+		if (vsm != nullptr) {
+			vsm->record_mask_dispatch(RendererRD::VirtualShadowMapStorage::MaskDispatchInfo());
+		}
+		return;
+	}
+	const LocalVector<RendererRD::VirtualShadowMapStorage::MaskViewLight> &lights = vsm->get_mask_lights();
+	if (lights.is_empty()) {
+		vsm->record_mask_dispatch(RendererRD::VirtualShadowMapStorage::MaskDispatchInfo());
+		return;
+	}
+	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
+	if (rb.is_null() || rb->get_view_count() != 1) {
+		vsm->record_mask_dispatch(RendererRD::VirtualShadowMapStorage::MaskDispatchInfo());
+		return;
+	}
+	const Size2i screen_size = rb->get_internal_size();
+	if (screen_size.x <= 0 || screen_size.y <= 0) {
+		vsm->record_mask_dispatch(RendererRD::VirtualShadowMapStorage::MaskDispatchInfo());
+		return;
+	}
+	RID depth_tex = rb->get_depth_texture();
+	if (depth_tex.is_null()) {
+		vsm->record_mask_dispatch(RendererRD::VirtualShadowMapStorage::MaskDispatchInfo());
+		return;
+	}
+	RD *rd = RD::get_singleton();
+	ERR_FAIL_NULL(rd);
+	_ensure_vsm_projection_resources();
+
+	if (!vsm_mask_shader_ready && !vsm_mask_shader_failed) {
+		Vector<String> modes;
+		modes.push_back("");
+		vsm_mask_shader.initialize(modes, RendererVirtualShadowMapStorage::get_glsl_defines());
+		vsm_mask_shader_version = vsm_mask_shader.version_create();
+		if (vsm_mask_shader_version.is_valid()) {
+			vsm_mask_pipeline = rd->compute_pipeline_create(vsm_mask_shader.version_get_shader(vsm_mask_shader_version, 0));
+		}
+		vsm_mask_shader_ready = vsm_mask_pipeline.is_valid();
+		vsm_mask_shader_failed = !vsm_mask_shader_ready;
+		if (vsm_mask_shader_failed) {
+			WARN_PRINT("VSM Shadow Mask compute shader failed to compile; keeping inline SMRT.");
+		}
+	}
+	if (!vsm_mask_shader_ready) {
+		vsm->record_mask_dispatch(RendererRD::VirtualShadowMapStorage::MaskDispatchInfo());
+		return;
+	}
+
+	const uint32_t dir_count = vsm->get_mask_dir_count();
+	const uint32_t local_count = vsm->get_mask_local_count();
+	const uint32_t lookup_words = MAX(vsm->get_mask_lookup_words(), 4u);
+	const uint32_t tile_budget = vsm->get_mask_tile_budget();
+
+	// Ensure directional full-screen R8 array texture when directional lights are present.
+	const uint32_t target_dir_layers = MAX(dir_count, 1u);
+	if (dir_count > 0u && (vsm_mask_dir_tex.is_null() || vsm_mask_dir_size != screen_size || vsm_mask_dir_layers < target_dir_layers)) {
+		if (vsm_mask_dir_tex.is_valid()) {
+			rd->free_rid(vsm_mask_dir_tex);
+		}
+		RD::TextureFormat tf;
+		tf.texture_type = RD::TEXTURE_TYPE_2D_ARRAY;
+		tf.format = RD::DATA_FORMAT_R8_UNORM;
+		tf.width = uint32_t(screen_size.x);
+		tf.height = uint32_t(screen_size.y);
+		tf.mipmaps = 1;
+		tf.array_layers = target_dir_layers;
+		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+		vsm_mask_dir_tex = rd->texture_create(tf, RD::TextureView());
+		rd->set_resource_name(vsm_mask_dir_tex, "VSM Directional Shadow Mask");
+		vsm_mask_dir_size = screen_size;
+		vsm_mask_dir_layers = target_dir_layers;
+	}
+
+	// Build GPU lights, work list (16x16 tiles), and local tile-lookup headers.
+	LocalVector<VSMMaskLightGPU> gpu_lights;
+	gpu_lights.resize(lights.size());
+	LocalVector<uint32_t> work_items;
+	LocalVector<uint32_t> lookup_init;
+	lookup_init.resize(lookup_words);
+	memset(lookup_init.ptr(), 0, lookup_words * sizeof(uint32_t));
+	uint32_t total_local_tiles = 0;
+
+	for (uint32_t i = 0; i < lights.size(); i++) {
+		const RendererRD::VirtualShadowMapStorage::MaskViewLight &src = lights[i];
+		VSMMaskLightGPU &dst = gpu_lights[i];
+		dst.meta[0] = src.type;
+		dst.meta[1] = src.map_base;
+		dst.meta[2] = src.vsm_flags;
+		dst.meta[3] = src.mask_slot;
+		dst.pos_range[0] = float(src.world_pos.x);
+		dst.pos_range[1] = float(src.world_pos.y);
+		dst.pos_range[2] = float(src.world_pos.z);
+		dst.pos_range[3] = src.range;
+		dst.dir_size[0] = float(src.world_dir.x);
+		dst.dir_size[1] = float(src.world_dir.y);
+		dst.dir_size[2] = float(src.world_dir.z);
+		dst.dir_size[3] = src.size_or_tan;
+		dst.area_a[0] = float(src.area_a.x);
+		dst.area_a[1] = float(src.area_a.y);
+		dst.area_a[2] = float(src.area_a.z);
+		dst.area_a[3] = src.spot_cos_or_df_start;
+		dst.area_b[0] = float(src.area_b.x);
+		dst.area_b[1] = float(src.area_b.y);
+		dst.area_b[2] = float(src.area_b.z);
+		dst.area_b[3] = 0.0f;
+		dst.tile_rect[0] = src.tile_min_x;
+		dst.tile_rect[1] = src.tile_min_y;
+		dst.tile_rect[2] = src.tile_w;
+		dst.tile_rect[3] = src.tile_h;
+		if (src.type != 0u && src.mask_slot + 1u < lookup_words) {
+			lookup_init[src.mask_slot] = (src.tile_min_x & 0xFFFFu) | ((src.tile_min_y & 0xFFFFu) << 16u);
+			lookup_init[src.mask_slot + 1u] = (src.tile_w & 0xFFFFu) | ((src.tile_h & 0xFFFFu) << 16u);
+			total_local_tiles += src.tile_w * src.tile_h;
+		}
+		for (uint32_t ty = 0; ty < src.tile_h; ty++) {
+			for (uint32_t tx = 0; tx < src.tile_w; tx++) {
+				work_items.push_back(i);
+				work_items.push_back(((src.tile_min_x + tx) & 0xFFFFu) | (((src.tile_min_y + ty) & 0xFFFFu) << 16u));
+			}
+		}
+	}
+
+	const uint32_t work_count = work_items.size() / 2u;
+	if (work_count == 0u) {
+		vsm->record_mask_dispatch(RendererRD::VirtualShadowMapStorage::MaskDispatchInfo());
+		return;
+	}
+
+	// Ensure tile-sparse local R8 atlas texture when local lights are present.
+	const uint32_t effective_budget = MIN(MAX(total_local_tiles, 256u), tile_budget);
+	const uint32_t needed_rows = (effective_budget + RendererVirtualShadowMapStorage::MASK_ATLAS_TILES_X - 1u) / RendererVirtualShadowMapStorage::MASK_ATLAS_TILES_X;
+	if (local_count > 0u && (vsm_mask_local_atlas.is_null() || vsm_mask_local_atlas_rows < needed_rows)) {
+		if (vsm_mask_local_atlas.is_valid()) {
+			rd->free_rid(vsm_mask_local_atlas);
+		}
+		const uint32_t alloc_rows = MAX(needed_rows, 4u);
+		RD::TextureFormat tf;
+		tf.texture_type = RD::TEXTURE_TYPE_2D;
+		tf.format = RD::DATA_FORMAT_R8_UNORM;
+		tf.width = RendererVirtualShadowMapStorage::MASK_ATLAS_TILES_X * RendererVirtualShadowMapStorage::MASK_TILE_SIZE;
+		tf.height = alloc_rows * RendererVirtualShadowMapStorage::MASK_TILE_SIZE;
+		tf.mipmaps = 1;
+		tf.array_layers = 1;
+		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
+		vsm_mask_local_atlas = rd->texture_create(tf, RD::TextureView());
+		rd->set_resource_name(vsm_mask_local_atlas, "VSM Local Shadow Mask Atlas");
+		vsm_mask_local_atlas_rows = alloc_rows;
+	}
+	const uint32_t atlas_tile_cap = local_count > 0u ? MIN(vsm_mask_local_atlas_rows * RendererVirtualShadowMapStorage::MASK_ATLAS_TILES_X, tile_budget) : 0u;
+
+	if (vsm_mask_lights_buffer.is_null() || vsm_mask_lights_capacity < gpu_lights.size()) {
+		if (vsm_mask_lights_buffer.is_valid()) {
+			rd->free_rid(vsm_mask_lights_buffer);
+		}
+		vsm_mask_lights_capacity = MAX(gpu_lights.size(), 16u);
+		vsm_mask_lights_buffer = rd->storage_buffer_create(vsm_mask_lights_capacity * sizeof(VSMMaskLightGPU));
+		rd->set_resource_name(vsm_mask_lights_buffer, "VSM Shadow Mask Lights");
+	}
+	if (vsm_mask_work_buffer.is_null() || vsm_mask_work_capacity < work_count) {
+		if (vsm_mask_work_buffer.is_valid()) {
+			rd->free_rid(vsm_mask_work_buffer);
+		}
+		vsm_mask_work_capacity = MAX(work_count, 4096u);
+		vsm_mask_work_buffer = rd->storage_buffer_create(vsm_mask_work_capacity * 2u * sizeof(uint32_t));
+		rd->set_resource_name(vsm_mask_work_buffer, "VSM Shadow Mask Work");
+	}
+	if (vsm_mask_tile_lookup.is_null() || vsm_mask_tile_lookup_capacity < lookup_words) {
+		if (vsm_mask_tile_lookup.is_valid()) {
+			rd->free_rid(vsm_mask_tile_lookup);
+		}
+		vsm_mask_tile_lookup_capacity = MAX(lookup_words, 4096u);
+		vsm_mask_tile_lookup = rd->storage_buffer_create(vsm_mask_tile_lookup_capacity * sizeof(uint32_t));
+		rd->set_resource_name(vsm_mask_tile_lookup, "VSM Shadow Mask Tile Lookup");
+	}
+
+	// Upload view params, lights, work list, lookup headers, and clear stats.
+	VSMMaskViewParamsGPU vp;
+	const Projection inv_proj = NextGIView::inv_projection(*p_render_data->scene_data);
+	for (int row = 0; row < 4; row++) {
+		for (int col = 0; col < 4; col++) {
+			vp.inv_projection[row][col] = float(inv_proj.columns[col][row]);
+		}
+	}
+	const Transform3D &cam = p_render_data->scene_data->cam_transform;
+	for (int row = 0; row < 3; row++) {
+		vp.cam_to_world[row][0] = float(cam.basis.rows[row].x);
+		vp.cam_to_world[row][1] = float(cam.basis.rows[row].y);
+		vp.cam_to_world[row][2] = float(cam.basis.rows[row].z);
+		vp.cam_to_world[row][3] = float(cam.origin[row]);
+	}
+	vp.screen[0] = uint32_t(screen_size.x);
+	vp.screen[1] = uint32_t(screen_size.y);
+	vp.screen[2] = p_normal_roughness.is_valid() ? 1u : 0u;
+	vp.screen[3] = atlas_tile_cap;
+	vp.counts[0] = work_count;
+	vp.counts[1] = gpu_lights.size();
+	vp.frame_info[0] = float(p_render_data->scene_data->taa_frame_count);
+
+	rd->buffer_update(vsm_mask_view_buffer, 0, sizeof(vp), &vp);
+	rd->buffer_update(vsm_mask_lights_buffer, 0, gpu_lights.size() * sizeof(VSMMaskLightGPU), gpu_lights.ptr());
+	rd->buffer_update(vsm_mask_work_buffer, 0, work_items.size() * sizeof(uint32_t), work_items.ptr());
+	rd->buffer_update(vsm_mask_tile_lookup, 0, lookup_words * sizeof(uint32_t), lookup_init.ptr());
+	rd->buffer_clear(vsm_mask_stats_buffer, 0, 10 * sizeof(uint32_t));
+
+	const RID nr_tex = p_normal_roughness.is_valid() ? p_normal_roughness : RendererRD::TextureStorage::get_singleton()->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+	const RID dir_out = dir_count > 0u ? vsm_mask_dir_tex : vsm_mask_default_dir;
+	const RID local_out = local_count > 0u ? vsm_mask_local_atlas : vsm_mask_default_local;
+
+	LocalVector<RD::Uniform> u;
+	u.reserve(18);
+	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 0, vsm_mask_nearest_sampler));
+	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, depth_tex));
+	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 2, nr_tex));
+	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 3, vsm->get_pool_texture()));
+	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, vsm->get_page_table_buffer()));
+	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, vsm->get_map_data_buffer()));
+	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, vsm->get_map_state_buffer()));
+	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, vsm_projection_params_buffer));
+	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, vsm_projection_blue_noise));
+	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, vsm->get_coarse_miss_buffer()));
+	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, vsm->get_dynamic_mask_buffer()));
+	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, vsm_mask_view_buffer));
+	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, vsm_mask_lights_buffer));
+	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, vsm_mask_work_buffer));
+	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, vsm_mask_tile_lookup));
+	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, vsm_mask_stats_buffer));
+	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 16, dir_out));
+	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 17, local_out));
+
+	const RID shader_rid = vsm_mask_shader.version_get_shader(vsm_mask_shader_version, 0);
+	const RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rid, 0, u);
+	ERR_FAIL_COND(uset.is_null());
+
+	RENDER_TIMESTAMP("VSM Shadow Mask");
+	rd->draw_command_begin_label("VSM Shadow Mask");
+	const RD::ComputeListID cl = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(cl, vsm_mask_pipeline);
+	rd->compute_list_bind_uniform_set(cl, uset, 0);
+	rd->compute_list_dispatch(cl, work_count, 1, 1);
+	rd->compute_list_end();
+	rd->draw_command_end_label();
+	RENDER_TIMESTAMP("After VSM Shadow Mask");
+
+	vsm_mask_active = true;
+	vsm_bind_dir_mask = dir_out;
+	vsm_bind_local_atlas = local_out;
+	vsm_bind_tile_lookup = vsm_mask_tile_lookup;
+
+	RendererRD::VirtualShadowMapStorage::MaskDispatchInfo info;
+	info.lights = gpu_lights.size();
+	info.directional_lights = dir_count;
+	info.local_lights = local_count;
+	info.stats_buffer = vsm_mask_stats_buffer;
+	vsm->record_mask_dispatch(info);
 }
 
 // GodotNext: df_shadows (#214, plan §21.3 contract S7, GV-10).
@@ -7356,6 +7720,7 @@ void RenderForwardClustered::_render_nextgi_front_layer(RenderDataRD *p_render_d
 	fl_spec.use_megalights = false;
 	fl_spec.use_megalights_translucent = false;
 	fl_spec.use_megalights_front_layer = false;
+	fl_spec.use_vsm_mask = false;
 	const uint32_t uniform_buffer_index = _setup_environment(p_render_data, false, p_screen_size, p_screen_size, Color(), false);
 	const RID uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_ALPHA, p_render_data, false, p_radiance_texture, p_samplers, uniform_buffer_index, true, true);
 	RenderListParameters params(render_list[RENDER_LIST_ALPHA].elements.ptr(), render_list[RENDER_LIST_ALPHA].element_info.ptr(), render_list[RENDER_LIST_ALPHA].elements.size(), p_reverse_cull, PASS_MODE_DEPTH_NORMAL_ROUGHNESS_FRONT_LAYER, 0, false, p_render_data->directional_light_soft_shadows, uniform_set, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, 1, 0, fl_spec, false);
@@ -7938,7 +8303,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	RD::get_singleton()->draw_command_end_label();
 
-	// GodotNext: df_shadows (#214, plan §21.3 contract S7). Need depth + normal-roughness prepass when DF shadows run.
+	// GodotNext: df_shadows (#214, plan §21.3 contract S7) / vsm_projection (#319, contract S6).
+	// Need depth + normal-roughness prepass when VSM or DF shadows run.
+	const bool using_vsm = _vsm_marks_view(p_render_data);
 	const bool using_df_shadows = !is_reflection_probe && _df_view_has_lights(p_render_data);
 
 	if (!is_reflection_probe) {
@@ -7970,7 +8337,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		const bool ml_debug_draw = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_ML_ALBEDO ||
 				get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_ML_MATERIAL ||
 				RendererRD::MegaLights::debug_vis_mode_from_viewport(get_debug_draw_mode()) >= 0;
-		if ((megalights_inputs_active || ml_debug_draw || rr_guides_active || using_df_shadows || using_rt_shadows) && depth_pass_mode == PASS_MODE_DEPTH) {
+		if ((megalights_inputs_active || ml_debug_draw || rr_guides_active || using_vsm || using_df_shadows || using_rt_shadows) && depth_pass_mode == PASS_MODE_DEPTH) {
 			depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
 		}
 
@@ -8191,8 +8558,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// GodotNext: nextgi_frame_block / nextgeo_visibility_raster (#83) / nextgeo_residency (#78)
 	// GodotNext: megalights_inputs (#136) / rr_guides (#205)
 	force_depth_pre_pass = force_depth_pre_pass || using_nextgi || using_nextgeo || megalights_inputs_active || rr_guides_active;
-	// GodotNext: vsm_page_marking (#219) / df_shadows (#214) / rt_shadows (#141). Page marking, DF and RT shadow masks read prepass depth.
-	const bool using_vsm = _vsm_marks_view(p_render_data);
+	// GodotNext: vsm_page_marking (#219) / df_shadows (#214) / rt_shadows (#141). Page marking, VSM/DF/RT shadow masks read prepass depth.
 	force_depth_pre_pass = force_depth_pre_pass || using_vsm || using_df_shadows || using_rt_shadows;
 	// GodotNext: light_grid (#139, plan §21.3 contract M2). Activate packed light grid only when
 	// MegaLights is enabled for this view or positional light count exceeds the legacy bitmask cap.
@@ -8216,6 +8582,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	packed_light_grid_active = using_packed_light_grid;
 	packed_light_grid_has_depth_prepass = depth_pre_pass;
 	vsm_mark_view = using_vsm && depth_pre_pass;
+	vsm_mask_active = false;
+	vsm_bind_dir_mask = RID();
+	vsm_bind_local_atlas = RID();
+	vsm_bind_tile_lookup = RID();
 	df_shadows_view = using_df_shadows && depth_pre_pass;
 	df_bind_mask = RID();
 	df_bind_guide = RID();
@@ -8241,6 +8611,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	SceneShaderForwardClustered::ShaderSpecialization base_specialization = scene_shader.default_specialization;
 	base_specialization.use_depth_fog = p_render_data->environment.is_valid() && environment_get_fog_mode(p_render_data->environment) == RSE::EnvironmentFogMode::ENV_FOG_MODE_DEPTH;
 	base_specialization.use_vsm = vsm_sample_view; // GodotNext: vsm_projection (#222)
+	base_specialization.use_vsm_mask = false; // GodotNext: vsm_projection (#319); enabled after _pre_opaque_render.
 	base_specialization.use_df_shadows = df_shadows_view; // GodotNext: df_shadows (#214)
 	base_specialization.use_rt_shadows = rt_shadows_view; // GodotNext: rt_shadows (#141)
 	base_specialization.use_megalights = false; // GodotNext: megalights_frame (#143); enabled after _pre_opaque_render.
@@ -8575,6 +8946,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	base_specialization.use_megalights = megalights_composite_active;
 	base_specialization.use_megalights_translucent = false;
 	base_specialization.use_megalights_front_layer = false;
+	base_specialization.use_vsm_mask = vsm_mask_active;
 	_render_nextgi_front_layer(p_render_data, reverse_cull, screen_size, radiance_texture, samplers, base_specialization, using_nextgi);
 	if (megalights_pending_compact) {
 		// GodotNext: timing_attribution (#310). Keep deferred compaction copies in line 1b's compaction_copy_ms.
@@ -9107,6 +9479,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		// rendering/lights_and_shadows/virtual_shadows/translucent_quality == 0.
 		SceneShaderForwardClustered::ShaderSpecialization transparent_specialization = base_specialization;
 		transparent_specialization.use_vsm_coarse = vsm_sample_view && vsm_translucent_coarse;
+		transparent_specialization.use_vsm_mask = false; // GodotNext: vsm_projection (#319). Transparents keep coarse or inline SMRT.
 		// GodotNext: light_function_atlas (#138). Forward transparents ignore the Light Function Atlas
 		// by default unless rendering/lights_and_shadows/light_function_atlas/translucent is enabled.
 		transparent_specialization.use_light_function = base_specialization.use_light_function && RendererRD::LightFunctionAtlas::read_translucent_enabled();
@@ -11181,10 +11554,15 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 76, bind_ml_fl ? ml_bind_front_layer_specular : default_ml_black));
 	}
 	{
-		// GodotNext: vsm_dynamic_layer_skip (#319). Per-physical-page dynamic-layer bitmask (zeroed default when VSM is off).
+		// GodotNext: vsm_dynamic_layer_skip & shadow_mask (#319). Per-physical-page dynamic-layer bitmask,
+		// full-screen directional VSM shadow mask array, 16x16 tile-sparse local VSM shadow atlas, and tile lookup.
 		RendererRD::VirtualShadowMapStorage *vsm = RendererRD::VirtualShadowMapStorage::get_singleton();
 		const bool vsm_ready = _vsm_projection_buffers_ready(vsm);
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 77, vsm_ready ? vsm->get_dynamic_mask_buffer() : vsm_projection_default_buffer));
+		const bool bind_vsm_mask = p_render_data != nullptr && vsm_mask_active && vsm_bind_dir_mask.is_valid() && vsm_bind_local_atlas.is_valid() && vsm_bind_tile_lookup.is_valid();
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 78, bind_vsm_mask ? vsm_bind_dir_mask : vsm_mask_default_dir));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 79, bind_vsm_mask ? vsm_bind_local_atlas : vsm_mask_default_local));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 80, bind_vsm_mask ? vsm_bind_tile_lookup : vsm_projection_default_buffer));
 	}
 
 	// GodotNext: nextgeo_shading_bins (#158)

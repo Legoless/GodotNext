@@ -1046,6 +1046,30 @@ public:
 	// overlap), or MAP_NONE; r_w is the face's w at the point.
 	static uint32_t face_projection_select(const MapData *p_maps, uint32_t p_table_maps, uint32_t p_map_base, uint32_t p_light_flags, const Vector3 &p_world, float &r_w);
 
+	// GodotNext: vsm_projection (#222), #319 (tile-classified shadow-mask pass).
+	static constexpr uint32_t MASK_TILE_SIZE = 16u;
+	static constexpr uint32_t MASK_ATLAS_TILES_X = 256u; // 4096 px wide, matches #141 RT shadows.
+	static constexpr uint32_t MASK_MAX_DIRECTIONAL = 8u;
+	static constexpr uint32_t MASK_TILE_LIT = 0u;
+	static constexpr uint32_t MASK_TILE_SHADOWED = 1u;
+	static constexpr uint32_t MASK_TILE_OFFSET = 2u; // tile_id + 2 -> atlas tile.
+	static constexpr uint32_t MASK_TILE_FALLBACK = 0xFFFFFFFEu; // Atlas overflow: fall back to inline SMRT.
+	static constexpr uint32_t MASK_NONE = 0xFFFFFFFFu;
+	enum MaskTileClass : uint32_t {
+		MASK_TILE_CLASS_SKY = 0,
+		MASK_TILE_CLASS_OUT_OF_RANGE = 1,
+		MASK_TILE_CLASS_FACING_AWAY = 2,
+		MASK_TILE_CLASS_FULLY_LIT = 3,
+		MASK_TILE_CLASS_FULLY_SHADOWED = 4,
+		MASK_TILE_CLASS_PENUMBRA = 5,
+		MASK_TILE_CLASS_MAX = 6,
+	};
+	static constexpr uint32_t mask_preset_tile_budget(PoolQuality p_quality) {
+		return p_quality == POOL_QUALITY_LOW ? 16384u :
+				(p_quality == POOL_QUALITY_MEDIUM ? 32768u :
+				(p_quality == POOL_QUALITY_HIGH ? 65536u : 131072u));
+	}
+
 	// What the CPU models of the projection read. pool holds the physical pool as uint texels, layer 0
 	// (static) then layer 1 (dynamic), each pool_width x pool_height.
 	struct ProjectionInput {
@@ -1062,6 +1086,12 @@ public:
 		uint32_t steps = 1;
 		Vector2 noise;
 		bool prefiltered_distant = false;
+		// GodotNext: #319 Steps 3-4. Adaptive 2-ray probe (tile-classified mask pass), penumbra-tile full refinement,
+		// and N.L <= 0 skip. Default adaptive_rays = false for untiled single-pixel callers so penumbra tails stay unbiased.
+		bool adaptive_rays = false;
+		bool penumbra_tile = false;
+		bool skip_backface = true;
+		uint32_t *out_rays_traced = nullptr;
 	};
 	// The nearest depth of a pool texel (the larger packed value of the two layers), +INF when empty.
 	static float pool_depth(const ProjectionInput &p_in, uint32_t p_texel_x, uint32_t p_texel_y);

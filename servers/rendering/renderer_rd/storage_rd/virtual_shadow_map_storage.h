@@ -62,6 +62,34 @@ namespace RendererRD {
 // physical pages (the resident ones first) and emits the dirty-page list and its indirect arguments
 // for the raster passes (#216, #217, #218).
 class VirtualShadowMapStorage : public RendererVirtualShadowMapStorage {
+public:
+	// GodotNext: vsm_projection (#319, plan §21.3 contract S6). One VSM-sampled light registered for
+	// the tile-classified shadow-mask compute pass in the current view.
+	struct MaskViewLight {
+		uint32_t type = 0; // 0=directional, 1=omni, 2=spot, 3=area.
+		uint32_t map_base = MAP_NONE;
+		uint32_t vsm_flags = 0;
+		uint32_t mask_slot = MASK_NONE; // Directional layer index or local tile_lookup base.
+		Vector3 world_pos;
+		float range = 0.0f;
+		Vector3 world_dir; // Directional: toward light; spot/area: shine dir.
+		float size_or_tan = 0.0f; // Directional: tan_half_angle; omni/spot: radius.
+		Vector3 area_a;
+		float spot_cos_or_df_start = 0.0f;
+		Vector3 area_b;
+		uint32_t tile_min_x = 0;
+		uint32_t tile_min_y = 0;
+		uint32_t tile_w = 0;
+		uint32_t tile_h = 0;
+	};
+	struct MaskDispatchInfo {
+		uint32_t lights = 0;
+		uint32_t directional_lights = 0;
+		uint32_t local_lights = 0;
+		RID stats_buffer;
+	};
+
+private:
 	static VirtualShadowMapStorage *singleton;
 
 	enum ShaderMode {
@@ -307,6 +335,19 @@ class VirtualShadowMapStorage : public RendererVirtualShadowMapStorage {
 
 	bool active = false;
 	PoolQuality active_quality = POOL_QUALITY_HIGH;
+	// GodotNext: vsm_projection (#319). Per-view tile-classified shadow-mask light registration and telemetry.
+	bool mask_view_active = false;
+	uint32_t mask_view_tiles_x = 0;
+	uint32_t mask_view_tiles_y = 0;
+	uint32_t mask_view_tile_budget = 65536u;
+	uint32_t mask_view_dir_count = 0;
+	uint32_t mask_view_local_count = 0;
+	uint32_t mask_view_lookup_cursor = 0;
+	Projection mask_view_proj;
+	Vector3 mask_cam_pos;
+	float mask_z_near = 0.05f;
+	LocalVector<MaskViewLight> mask_view_lights;
+	MaskDispatchInfo last_mask_dispatch;
 	// GodotNext: vsm_settings_debug (#221).
 	TierReason tier_reason = TIER_REASON_UNSUPPORTED_RENDERER;
 	bool activation_failed = false;
@@ -459,6 +500,21 @@ public:
 	// GodotNext: megalights_visibility (#146).
 	void set_megalights_view_active(bool p_active) { megalights_view_active = p_active; }
 	bool get_megalights_view_active() const { return megalights_view_active; }
+	// GodotNext: vsm_projection (#319, plan §21.3 contract S6). Per-view tile-classified shadow-mask light registration.
+	void begin_mask_view(const Size2i &p_screen_size, const Projection &p_view_proj, const Vector3 &p_cam_pos, float p_z_near, uint32_t p_tile_budget);
+	void end_mask_view();
+	bool is_mask_view_active() const { return mask_view_active; }
+	uint32_t assign_mask_directional_light(const MaskViewLight &p_light);
+	uint32_t assign_mask_local_light(const MaskViewLight &p_light, float p_cull_radius);
+	const LocalVector<MaskViewLight> &get_mask_lights() const { return mask_view_lights; }
+	uint32_t get_mask_dir_count() const { return mask_view_dir_count; }
+	uint32_t get_mask_local_count() const { return mask_view_local_count; }
+	uint32_t get_mask_lookup_words() const { return mask_view_lookup_cursor; }
+	uint32_t get_mask_tile_budget() const { return mask_view_tile_budget; }
+	uint32_t get_mask_tiles_x() const { return mask_view_tiles_x; }
+	uint32_t get_mask_tiles_y() const { return mask_view_tiles_y; }
+	void record_mask_dispatch(const MaskDispatchInfo &p_info) { last_mask_dispatch = p_info; }
+
 	// GodotNext: df_shadows (#214, plan §21.3 contract S7). Per-view DF shadow mask layer allocation.
 	void set_df_view_enabled(bool p_enabled, uint32_t p_max_lights = DF_MAX_LIGHTS_PER_VIEW);
 	bool get_df_view_enabled() const { return df_view_enabled; }

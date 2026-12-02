@@ -525,6 +525,14 @@ half sample_directional_soft_shadow(texture2D shadow, vec3 pssm_coord, vec2 tex_
 }
 
 #ifdef VSM_PROJECTION
+// The compute mask returns zero on back-facing receivers. Materials that can use
+// attenuation there need inline visibility, with the same facing test disabled.
+#if defined(LIGHT_CODE_USED) || defined(DIFFUSE_LAMBERT_WRAP) || defined(DIFFUSE_TOON) || defined(SPECULAR_TOON) || defined(USE_SHADOW_TO_OPACITY) || defined(LIGHT_RIM_USED) || defined(LIGHT_BACKLIGHT_USED) || defined(LIGHT_TRANSMITTANCE_USED) || defined(ENABLE_TRANSMITTANCE) || defined(ENABLE_SSS) || defined(SSS_MODE_SKIN)
+#define VSM_CULL_BACKFACES 0
+#else
+#define VSM_CULL_BACKFACES 1
+#endif
+
 // GodotNext: vsm_projection (#222). The light loop works in view space, virtual shadow maps in world space.
 // SceneData's inv_view_matrix holds the camera transform's rows.
 vec3 vsm_world_position(vec3 p_view) {
@@ -617,6 +625,45 @@ float df_shadow_upsample(uint p_layer, float p_depth, vec3 p_view_normal) {
 		return 1.0;
 	}
 	return w_sum > 1e-5 ? clamp(v_sum / w_sum, 0.0, 1.0) : clamp(fallback_mask, 0.0, 1.0);
+}
+#endif
+
+#ifdef VSM_MASK_SAMPLING
+// GodotNext: vsm_projection (#319, plan §21.3 contract S6). Sample the 16x16 tile-sparse local VSM
+// shadow mask. Returns false when the tile overflowed the atlas (caller falls back to inline SMRT).
+bool vsm_local_mask_sample(uint p_base, uvec2 p_screen_px, out float r_shadow) {
+	r_shadow = 1.0;
+	if (p_base == 0xFFFFFFFFu) {
+		return false;
+	}
+	uvec2 st = p_screen_px >> 4u;
+	uint pmin = vsm_shadow_tile_lookup.data[p_base];
+	uint pdim = vsm_shadow_tile_lookup.data[p_base + 1u];
+	uvec2 min_t = uvec2(pmin & 0xFFFFu, pmin >> 16u);
+	uvec2 dim_t = uvec2(pdim & 0xFFFFu, pdim >> 16u);
+	if (st.x < min_t.x || st.y < min_t.y) {
+		return true;
+	}
+	uvec2 rel = st - min_t;
+	if (rel.x >= dim_t.x || rel.y >= dim_t.y) {
+		return true;
+	}
+	uint entry = vsm_shadow_tile_lookup.data[p_base + 2u + rel.y * dim_t.x + rel.x];
+	if (entry == 0u) {
+		r_shadow = 1.0;
+		return true;
+	}
+	if (entry == 1u) {
+		r_shadow = 0.0;
+		return true;
+	}
+	if (entry == 0xFFFFFFFEu) {
+		return false;
+	}
+	uint tile_id = entry - 2u;
+	ivec2 atlas_px = ivec2(int((tile_id & 0xFFu) * 16u + (p_screen_px.x & 15u)), int((tile_id >> 8u) * 16u + (p_screen_px.y & 15u)));
+	r_shadow = texelFetch(sampler2D(vsm_local_shadow_atlas, SAMPLER_NEAREST_CLAMP), atlas_px, 0).r;
+	return true;
 }
 #endif
 
@@ -759,8 +806,13 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		float vsm_shadow;
 		if (sc_use_vsm_coarse()) {
 			vsm_shadow = vsm_shadow_coarse_local(vsm_projection.data.counts.x, omni_lights.data[idx].vsm_map_base, omni_lights.data[idx].vsm_flags, vsm_world_position(vertex), vsm_world_normal(vec3(normal)), vsm_world_position(omni_lights.data[idx].position));
+#if defined(VSM_MASK_SAMPLING) && VSM_CULL_BACKFACES
+		} else if (sc_use_vsm_mask() && vsm_local_mask_sample(omni_lights.data[idx].vsm_shadow_tile_base, uvec2(NEXTGEO_FRAG_COORD.xy), vsm_shadow)) {
+			// Sampled from the precomputed 16x16 tile-sparse VSM shadow mask.
+#endif
 		} else {
-			vsm_shadow = vsm_shadow_local(omni_lights.data[idx].vsm_map_base, omni_lights.data[idx].vsm_flags, vsm_world_position(vertex), vsm_world_normal(vec3(normal)), vsm_world_position(omni_lights.data[idx].position), omni_lights.data[idx].size, vec3(0.0), vec3(0.0), -vertex.z, vsm_pixel_noise());
+			uint vsm_unused_rays;
+			vsm_shadow = vsm_shadow_local_ex(omni_lights.data[idx].vsm_map_base, omni_lights.data[idx].vsm_flags, vsm_world_position(vertex), vsm_world_normal(vec3(normal)), vsm_world_position(omni_lights.data[idx].position), omni_lights.data[idx].size, vec3(0.0), vec3(0.0), -vertex.z, vsm_pixel_noise(), bool(VSM_CULL_BACKFACES), true, vsm_unused_rays);
 		}
 		shadow = mix(half(1.0), half(vsm_shadow), half(omni_lights.data[idx].shadow_opacity));
 	}
@@ -1142,8 +1194,13 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		float vsm_shadow;
 		if (sc_use_vsm_coarse()) {
 			vsm_shadow = vsm_shadow_coarse_local(vsm_projection.data.counts.x, spot_lights.data[idx].vsm_map_base, spot_lights.data[idx].vsm_flags, vsm_world_position(vertex), vsm_world_normal(vec3(normal)), vsm_world_position(spot_lights.data[idx].position));
+#if defined(VSM_MASK_SAMPLING) && VSM_CULL_BACKFACES
+		} else if (sc_use_vsm_mask() && vsm_local_mask_sample(spot_lights.data[idx].vsm_shadow_tile_base, uvec2(NEXTGEO_FRAG_COORD.xy), vsm_shadow)) {
+			// Sampled from the precomputed 16x16 tile-sparse VSM shadow mask.
+#endif
 		} else {
-			vsm_shadow = vsm_shadow_local(spot_lights.data[idx].vsm_map_base, spot_lights.data[idx].vsm_flags, vsm_world_position(vertex), vsm_world_normal(vec3(normal)), vsm_world_position(spot_lights.data[idx].position), spot_lights.data[idx].size, vec3(0.0), vec3(0.0), -vertex.z, vsm_pixel_noise());
+			uint vsm_unused_rays;
+			vsm_shadow = vsm_shadow_local_ex(spot_lights.data[idx].vsm_map_base, spot_lights.data[idx].vsm_flags, vsm_world_position(vertex), vsm_world_normal(vec3(normal)), vsm_world_position(spot_lights.data[idx].position), spot_lights.data[idx].size, vec3(0.0), vec3(0.0), -vertex.z, vsm_pixel_noise(), bool(VSM_CULL_BACKFACES), true, vsm_unused_rays);
 		}
 		shadow = mix(half(1.0), half(vsm_shadow), half(spot_lights.data[idx].shadow_opacity));
 	}
@@ -1414,8 +1471,13 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		float vsm_shadow;
 		if (sc_use_vsm_coarse()) {
 			vsm_shadow = vsm_shadow_coarse_local(vsm_projection.data.counts.x, area_lights.data[idx].vsm_map_base, area_lights.data[idx].vsm_flags, vsm_world_position(vertex), vsm_world_normal(vec3(normal)), vsm_world_position(area_lights.data[idx].position));
+#if defined(VSM_MASK_SAMPLING) && VSM_CULL_BACKFACES
+		} else if (sc_use_vsm_mask() && vsm_local_mask_sample(area_lights.data[idx].vsm_shadow_tile_base, uvec2(NEXTGEO_FRAG_COORD.xy), vsm_shadow)) {
+			// Sampled from the precomputed 16x16 tile-sparse VSM shadow mask.
+#endif
 		} else {
-			vsm_shadow = vsm_shadow_local(area_lights.data[idx].vsm_map_base, area_lights.data[idx].vsm_flags, vsm_world_position(vertex), vsm_world_normal(vec3(normal)), vsm_world_position(area_lights.data[idx].position), 0.0, vsm_world_vector(vec3(area_lights.data[idx].area_width)), vsm_world_vector(vec3(area_lights.data[idx].area_height)), -vertex.z, vsm_pixel_noise());
+			uint vsm_unused_rays;
+			vsm_shadow = vsm_shadow_local_ex(area_lights.data[idx].vsm_map_base, area_lights.data[idx].vsm_flags, vsm_world_position(vertex), vsm_world_normal(vec3(normal)), vsm_world_position(area_lights.data[idx].position), 0.0, vsm_world_vector(vec3(area_lights.data[idx].area_width)), vsm_world_vector(vec3(area_lights.data[idx].area_height)), -vertex.z, vsm_pixel_noise(), bool(VSM_CULL_BACKFACES), true, vsm_unused_rays);
 		}
 		shadow = mix(half(1.0), half(vsm_shadow), half(area_lights.data[idx].shadow_opacity));
 	}

@@ -199,7 +199,7 @@ private:
 		uint32_t vsm_map_base;
 		uint32_t vsm_flags;
 		uint32_t light_function_index;
-		uint32_t vsm_pad;
+		uint32_t vsm_shadow_tile_base; // GodotNext: #319. Tile-sparse VSM shadow mask lookup base (UINT32_MAX when unused).
 		// GodotNext: light_source_parity (#140). IES profile, barn-door shading, and per-light contact shadows.
 		uint32_t ies_layer;
 		float ies_scale;
@@ -292,7 +292,7 @@ private:
 		uint32_t rt_shadow_flags;
 		// GodotNext: megalights_frame (#143, plan §21.3 contract M6). Per-light flags (shared with #137 volumetric fog).
 		uint32_t light_flags;
-		uint32_t rt_shadow_pad;
+		uint32_t vsm_shadow_mask_layer; // GodotNext: #319. Full-screen VSM directional shadow mask layer (UINT32_MAX when unused).
 	};
 	// GodotNext: vsm_page_pool (#220), light_source_parity (#140), rt_shadows (#141). An std140 array element: keep the GLSL copy in
 	// light_data_inc.glsl in step.

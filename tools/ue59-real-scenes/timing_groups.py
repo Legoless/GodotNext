@@ -126,6 +126,7 @@ VSM_COLUMNS: tuple[str, ...] = (
     "vsm_page_marking_mark_ms",
     "vsm_page_marking_allocate_ms",
     "vsm_page_marking_clear_ms",
+    "vsm_shadow_mask_ms",
     "vsm_non_nanite_raster_ms",
     "vsm_nanite_raster_ms",
     "vsm_nanite_raster_dir_seed_ms",

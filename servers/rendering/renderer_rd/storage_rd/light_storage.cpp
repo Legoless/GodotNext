@@ -1399,7 +1399,19 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 						dir_lflags |= LIGHT_FLAG_MEGALIGHTS_DISALLOW;
 					}
 					light_data.light_flags = dir_lflags;
-					light_data.rt_shadow_pad = 0;
+					uint32_t vsm_mask_layer = RendererVirtualShadowMapStorage::MASK_NONE;
+					if (vsm != nullptr && vsm->is_mask_view_active() && (vsm_flags & RendererVirtualShadowMapStorage::LIGHT_FLAGS_SAMPLE) != 0u && !df_full && rt_flags == 0u) {
+						VirtualShadowMapStorage::MaskViewLight ml;
+						ml.type = 0u;
+						ml.map_base = vsm_map_base;
+						ml.vsm_flags = vsm_flags;
+						ml.range = light->param[RSE::LIGHT_PARAM_SHADOW_MAX_DISTANCE];
+						ml.world_dir = light_transform.basis.xform(Vector3(0, 0, 1)).normalized();
+						ml.size_or_tan = RendererVirtualShadowMapStorage::directional_tan_half_angle(light_data.size);
+						ml.spot_cos_or_df_start = (df_distance > 0.0f && df_start > 0.0f) ? df_start : 0.0f;
+						vsm_mask_layer = vsm->assign_mask_directional_light(ml);
+					}
+					light_data.vsm_shadow_mask_layer = vsm_mask_layer;
 					// GodotNext: vsm_projection (#222). If this view skipped the directional atlas pass for a VSM light
 					// whose map update failed to produce a sampleable map, do not sample an unrendered atlas slot.
 					if (vsm != nullptr && vsm->get_view_samples() && !df_full && !rt_accepted && RendererVirtualShadowMapStorage::light_uses_vsm(light->shadow_method) &&
@@ -1795,7 +1807,27 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 			} else {
 				light_data.light_function_index = LightFunctionAtlasPacker::ENTRY_NONE;
 			}
-			light_data.vsm_pad = 0;
+			uint32_t vsm_tile_base = RendererVirtualShadowMapStorage::MASK_NONE;
+			if (vsm != nullptr && vsm->is_mask_view_active() && (vsm_flags & RendererVirtualShadowMapStorage::LIGHT_FLAGS_SAMPLE) != 0u &&
+					(vsm_flags & RendererVirtualShadowMapStorage::LIGHT_FLAGS_DF_SAMPLE) == 0u && rt_flags == 0u) {
+				VirtualShadowMapStorage::MaskViewLight ml;
+				ml.type = type == RSE::LIGHT_OMNI ? 1u : (type == RSE::LIGHT_SPOT ? 2u : 3u);
+				ml.map_base = vsm_map_base;
+				ml.vsm_flags = vsm_flags;
+				ml.world_pos = light_transform.origin;
+				ml.range = light->param[RSE::LIGHT_PARAM_RANGE];
+				ml.world_dir = light_transform.basis.xform(Vector3(0, 0, -1)).normalized();
+				ml.size_or_tan = light->param[RSE::LIGHT_PARAM_SIZE];
+				if (type == RSE::LIGHT_SPOT) {
+					ml.spot_cos_or_df_start = Math::cos(Math::deg_to_rad(light->param[RSE::LIGHT_PARAM_SPOT_ANGLE]));
+				} else if (type == RSE::LIGHT_AREA) {
+					ml.area_a = light_transform.basis.xform(Vector3(light->area_size.x, 0.0f, 0.0f));
+					ml.area_b = light_transform.basis.xform(Vector3(0.0f, light->area_size.y, 0.0f));
+				}
+				const float cull_r = type == RSE::LIGHT_AREA ? (ml.range + float(light->area_size.length()) * 0.5f) : ml.range;
+				vsm_tile_base = vsm->assign_mask_local_light(ml, cull_r);
+			}
+			light_data.vsm_shadow_tile_base = vsm_tile_base;
 			light_data.rt_shadow_tile_base = rt_tile_base;
 			light_data.rt_shadow_flags = rt_flags;
 			// GodotNext: megalights_frame (#143, plan §21.3 contract M6).

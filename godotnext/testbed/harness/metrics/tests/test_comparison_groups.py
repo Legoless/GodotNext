@@ -35,9 +35,11 @@ def test_explicit_groups_exclude_end_markers_and_post_blocks() -> None:
         "nextgi_2_ms",
         "after_nextgi_ms",
         "vsm_page_marking_ms",
+        "vsm_shadow_mask_ms",
         "vsm_non_nanite_raster_ms",
         "vsm_nanite_raster_ms",
         "post_vsm_ms",
+        "after_vsm_shadow_mask_ms",
         "nextgeo_shadow_cull_ms",
         "nextgeo_shadow_cull_2_ms",
         "after_nextgeo_shadow_cull_ms",
@@ -57,6 +59,7 @@ def test_explicit_groups_exclude_end_markers_and_post_blocks() -> None:
     vsm = set(tg.gn_select_columns(available, "vsm_total"))
     assert vsm == {
         "vsm_page_marking_ms",
+        "vsm_shadow_mask_ms",
         "vsm_non_nanite_raster_ms",
         "vsm_nanite_raster_ms",
         "nextgeo_shadow_cull_ms",

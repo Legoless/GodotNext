@@ -615,6 +615,118 @@ void VirtualShadowMapStorage::light_instance_freed(RID p_light_instance) {
 	map_free(p_light_instance);
 }
 
+void VirtualShadowMapStorage::begin_mask_view(const Size2i &p_screen_size, const Projection &p_view_proj, const Vector3 &p_cam_pos, float p_z_near, uint32_t p_tile_budget) {
+	mask_view_lights.clear();
+	mask_view_dir_count = 0;
+	mask_view_local_count = 0;
+	mask_view_lookup_cursor = 0;
+	mask_view_active = false;
+	if (p_screen_size.x <= 0 || p_screen_size.y <= 0) {
+		return;
+	}
+	mask_view_tiles_x = (uint32_t(p_screen_size.x) + MASK_TILE_SIZE - 1u) / MASK_TILE_SIZE;
+	mask_view_tiles_y = (uint32_t(p_screen_size.y) + MASK_TILE_SIZE - 1u) / MASK_TILE_SIZE;
+	mask_view_tile_budget = MAX(p_tile_budget, 256u);
+	mask_view_proj = p_view_proj;
+	mask_cam_pos = p_cam_pos;
+	mask_z_near = p_z_near;
+	mask_view_active = true;
+}
+
+void VirtualShadowMapStorage::end_mask_view() {
+	mask_view_active = false;
+}
+
+uint32_t VirtualShadowMapStorage::assign_mask_directional_light(const MaskViewLight &p_light) {
+	if (!mask_view_active || mask_view_dir_count >= MASK_MAX_DIRECTIONAL) {
+		return MASK_NONE;
+	}
+	MaskViewLight entry = p_light;
+	entry.type = 0u;
+	entry.mask_slot = mask_view_dir_count++;
+	entry.tile_min_x = 0u;
+	entry.tile_min_y = 0u;
+	entry.tile_w = mask_view_tiles_x;
+	entry.tile_h = mask_view_tiles_y;
+	mask_view_lights.push_back(entry);
+	return entry.mask_slot;
+}
+
+uint32_t VirtualShadowMapStorage::assign_mask_local_light(const MaskViewLight &p_light, float p_cull_radius) {
+	if (!mask_view_active || !(p_cull_radius > 0.0f) || mask_view_tiles_x == 0u || mask_view_tiles_y == 0u) {
+		return MASK_NONE;
+	}
+	uint32_t min_tx = 0u;
+	uint32_t min_ty = 0u;
+	uint32_t width = 0u;
+	uint32_t height = 0u;
+	const float cam_dist = float(mask_cam_pos.distance_to(p_light.world_pos));
+	const float safe_radius = p_cull_radius + MAX(mask_z_near * 2.0f, 0.25f);
+	if (cam_dist <= safe_radius) {
+		width = mask_view_tiles_x;
+		height = mask_view_tiles_y;
+	} else {
+		float min_u = 1e30f;
+		float max_u = -1e30f;
+		float min_v = 1e30f;
+		float max_v = -1e30f;
+		bool any_behind = false;
+		bool any_in_front = false;
+		for (int corner = 0; corner < 8; corner++) {
+			const Vector3 offset(
+					(corner & 1) ? p_cull_radius : -p_cull_radius,
+					(corner & 2) ? p_cull_radius : -p_cull_radius,
+					(corner & 4) ? p_cull_radius : -p_cull_radius);
+			const Vector3 wp = p_light.world_pos + offset;
+			const Vector4 clip = mask_view_proj.xform(Vector4(wp.x, wp.y, wp.z, 1.0f));
+			if (clip.w <= 1e-4f) {
+				any_behind = true;
+			} else {
+				any_in_front = true;
+				const float u = (clip.x / clip.w) * 0.5f + 0.5f;
+				const float v = (clip.y / clip.w) * 0.5f + 0.5f;
+				min_u = MIN(min_u, u);
+				max_u = MAX(max_u, u);
+				min_v = MIN(min_v, v);
+				max_v = MAX(max_v, v);
+			}
+		}
+		if (!any_in_front) {
+			return MASK_NONE;
+		}
+		if (any_behind) {
+			width = mask_view_tiles_x;
+			height = mask_view_tiles_y;
+		} else {
+			if (max_u < 0.0f || min_u > 1.0f || max_v < 0.0f || min_v > 1.0f) {
+				return MASK_NONE;
+			}
+			const int32_t x0 = CLAMP(int32_t(Math::floor(min_u * float(mask_view_tiles_x))), 0, int32_t(mask_view_tiles_x) - 1);
+			const int32_t x1 = CLAMP(int32_t(Math::floor(max_u * float(mask_view_tiles_x))), 0, int32_t(mask_view_tiles_x) - 1);
+			const int32_t y0 = CLAMP(int32_t(Math::floor(min_v * float(mask_view_tiles_y))), 0, int32_t(mask_view_tiles_y) - 1);
+			const int32_t y1 = CLAMP(int32_t(Math::floor(max_v * float(mask_view_tiles_y))), 0, int32_t(mask_view_tiles_y) - 1);
+			if (x1 < x0 || y1 < y0) {
+				return MASK_NONE;
+			}
+			min_tx = uint32_t(x0);
+			min_ty = uint32_t(y0);
+			width = uint32_t(x1 - x0 + 1);
+			height = uint32_t(y1 - y0 + 1);
+		}
+	}
+	const uint32_t tile_base = mask_view_lookup_cursor;
+	mask_view_lookup_cursor += 2u + width * height;
+	MaskViewLight entry = p_light;
+	entry.mask_slot = tile_base;
+	entry.tile_min_x = min_tx;
+	entry.tile_min_y = min_ty;
+	entry.tile_w = width;
+	entry.tile_h = height;
+	mask_view_lights.push_back(entry);
+	mask_view_local_count++;
+	return tile_base;
+}
+
 Dictionary VirtualShadowMapStorage::get_debug_info() const {
 	Dictionary info;
 	info["active"] = active;
@@ -710,6 +822,28 @@ Dictionary VirtualShadowMapStorage::get_debug_info() const {
 		projection["view_missing_coarse_pages_fog"] = int64_t(miss_fog_view);
 		projection["view_missing_coarse_pages_translucent"] = int64_t(miss_translucent_view);
 		projection["view_missing_coarse_pages"] = int64_t(miss_fog_view + miss_translucent_view);
+		// GodotNext: vsm_projection (#319). Tile-classified shadow-mask pass telemetry.
+		projection["mask_pass_lights"] = int64_t(last_mask_dispatch.lights);
+		projection["mask_pass_directional_lights"] = int64_t(last_mask_dispatch.directional_lights);
+		projection["mask_pass_local_lights"] = int64_t(last_mask_dispatch.local_lights);
+		uint32_t mask_stats[10] = {};
+		if (last_mask_dispatch.lights > 0 && last_mask_dispatch.stats_buffer.is_valid() && RD::get_singleton() != nullptr) {
+			const Vector<uint8_t> stats_bytes = RD::get_singleton()->buffer_get_data(last_mask_dispatch.stats_buffer, 0, sizeof(mask_stats));
+			if (stats_bytes.size() == int(sizeof(mask_stats))) {
+				memcpy(mask_stats, stats_bytes.ptr(), sizeof(mask_stats));
+			}
+		}
+		Dictionary tiles;
+		tiles["sky"] = int64_t(mask_stats[MASK_TILE_CLASS_SKY]);
+		tiles["out_of_range"] = int64_t(mask_stats[MASK_TILE_CLASS_OUT_OF_RANGE]);
+		tiles["facing_away"] = int64_t(mask_stats[MASK_TILE_CLASS_FACING_AWAY]);
+		tiles["fully_lit"] = int64_t(mask_stats[MASK_TILE_CLASS_FULLY_LIT]);
+		tiles["fully_shadowed"] = int64_t(mask_stats[MASK_TILE_CLASS_FULLY_SHADOWED]);
+		tiles["penumbra"] = int64_t(mask_stats[MASK_TILE_CLASS_PENUMBRA]);
+		projection["tiles"] = tiles;
+		projection["rays_traced"] = int64_t(mask_stats[7]);
+		projection["mask_atlas_tiles"] = int64_t(mask_stats[6]);
+		projection["mask_overflow_tiles"] = int64_t(mask_stats[8]);
 		info["projection"] = projection;
 	}
 	// GodotNext: df_shadows (#214, plan §21.3 contract S7). Distance-field shadows status and last-view telemetry.

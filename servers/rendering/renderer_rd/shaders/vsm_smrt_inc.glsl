@@ -229,37 +229,63 @@ float vsm_prefiltered_distant(uint p_first, uint p_count, vec2 p_t, float p_dept
 	return (1.0 - coverage) + coverage * lit;
 }
 
-// The shadow of a directional light at a receiver (RendererVirtualShadowMapStorage::shadow_directional()):
-// 1 lit, 0 shadowed. p_world and p_normal in world space; p_tan_half_angle is tan of half the light's angular
-// diameter; p_view_depth the receiver's view depth (its pixel footprint picks the level and mip).
-float vsm_shadow_directional(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, float p_tan_half_angle, float p_view_depth, vec2 p_noise) {
+// GodotNext: #319 Steps 2-4. Reusable directional SMRT state for both the tile-classified shadow-mask
+// compute pass (vsm_shadow_mask.glsl) and inline fallback paths.
+struct VSMDirSMRTState {
+	uint first;
+	uint count;
+	uint level;
+	uint mip;
+	uint rays;
+	uint steps;
+	float texel;
+	float scale;
+	float texels_per_meter;
+	float depth;
+	float first_height;
+	float level_extent;
+	float tan_half_angle;
+	float sub_scale;
+	vec2 t;
+	vec2 rp_slope;
+	vec2 sub_noise;
+};
+
+// Prepares directional SMRT state. Returns true if SMRT ray marching is required (r_state valid);
+// returns false when resolved immediately into r_immediate (unmapped, facing away, prefiltered distant, or 2x2 tap).
+bool vsm_smrt_dir_prepare(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, float p_tan_half_angle, float p_view_depth, vec2 p_noise, bool p_skip_backface, out VSMDirSMRTState r_state, out float r_immediate) {
+	r_immediate = 1.0;
 	uint table_maps = vsm_projection.data.counts.x;
 	uint count = (p_light_flags >> VSM_LIGHT_FLAGS_COUNT_SHIFT) & VSM_LIGHT_FLAGS_COUNT_MASK;
 	uint first = vsm_light_map(p_map_base, p_light_flags, 0u);
 	if (first >= table_maps || vsm_maps.data[first].kind != VSM_MAP_KIND_DIRECTIONAL) {
-		return 1.0;
+		return false;
 	}
 	VSMMapData level0 = vsm_maps.data[first];
+	// Row 2 is minus the light's Z axis: the light shines along it, and the light lies along -row 2.
+	vec3 toward = -level0.row2.xyz;
+	float n_dot_l = clamp(dot(p_normal, toward), -1.0, 1.0);
 	ivec2 initial_texel0 = vsm_clipmap_texel0(level0, p_world);
 	float footprint = p_view_depth * vsm_projection.data.footprint.x + vsm_projection.data.footprint.y;
 	uint level;
 	uint mip;
 	if (!vsm_clipmap_projection_select(first, count, p_light_flags, initial_texel0, footprint, level, mip)) {
-		return 1.0;
+		return false;
+	}
+	if (p_skip_backface && n_dot_l <= 0.0) {
+		r_immediate = 0.0;
+		return false;
 	}
 	// GodotNext: vsm_fog_translucency (#215). Resolve the resident page first so normal bias, PCF spacing
 	// and SMRT reach scale to the actual resident mip (e.g. coarse pages under translucent SMRT or overflow).
 	uint resident_level;
 	VSMLookup probe = vsm_clipmap_sample_level(first, count, initial_texel0, level, mip, resident_level);
 	if (!probe.valid) {
-		return 1.0;
+		return false;
 	}
 	level = resident_level;
 	mip = probe.mip;
 	float texel = exp2(float(int(level + mip) + VSM_CLIPMAP_TEXEL0_EXPONENT));
-	// Row 2 is minus the light's Z axis: the light shines along it, and the light lies along -row 2.
-	vec3 toward = -level0.row2.xyz;
-	float n_dot_l = clamp(dot(p_normal, toward), -1.0, 1.0);
 	float offset = texel * VSM_SMRT_NORMAL_BIAS_TEXELS * sqrt(max(1.0 - n_dot_l * n_dot_l, 0.0));
 	vec3 receiver = p_world + p_normal * offset;
 	vec2 t = vec2(vsm_row(level0.row0, receiver), vsm_row(level0.row1, receiver));
@@ -273,7 +299,8 @@ float vsm_shadow_directional(uint p_map_base, uint p_light_flags, vec3 p_world, 
 	vec2 rp_slope = clamp(vec2(dot(p_normal, lx), dot(p_normal, ly)) * inv_ndl, vec2(-2.0), vec2(2.0));
 
 	if (vsm_projection.data.misc.x != 0u && count > VSM_PREFILTERED_DISTANT_LEVELS && level + VSM_PREFILTERED_DISTANT_LEVELS >= count) {
-		return vsm_prefiltered_distant(first, count, t, depth, level, mip);
+		r_immediate = vsm_prefiltered_distant(first, count, t, depth, level, mip);
+		return false;
 	}
 	uint rays = min(vsm_projection.data.counts.z, VSM_SMRT_MAX_RAYS);
 	if (rays == 0u || !(p_tan_half_angle > 0.0)) {
@@ -293,67 +320,112 @@ float vsm_shadow_directional(uint p_map_base, uint p_light_flags, vec3 p_world, 
 			bool occluded = vsm_smrt_clipmap_depth(first, count, sample_t, level, mip, stored, sample_texel) && (stored < corner_depth - sample_texel * VSM_SMRT_DEPTH_BIAS_TEXELS);
 			lit += occluded ? 0.0 : weight;
 		}
-		return lit;
+		r_immediate = lit;
+		return false;
 	}
 
-	uint steps = clamp(vsm_projection.data.counts.w, 1u, VSM_SMRT_MAX_STEPS);
-	float first_height = texel * VSM_SMRT_FIRST_STEP_TEXELS;
-	float level_extent = VSM_CLIPMAP_LEVEL0_EXTENT * exp2(float(level));
-	float sub_scale = clamp((n_dot_l - 0.50) * 3.0, 0.0, 1.0);
-	vec2 sub_noise = fract(p_noise + vec2(0.381966, 0.754878));
-	uint lit = 0u;
-	for (uint ray = 0u; ray < rays; ray++) {
-		// Stratified sub-texel origin jitter on the receiver's tangent plane gives stochastic bilinear
-		// anti-aliasing even for near-ground contact shadows whose penumbra is narrower than one texel.
-		// Clamp tangent-plane depth shift to <= 0 (uphill only) so curved or bumpy NextGeo geometry
-		// never projects behind its own depth buffer surface.
-		vec2 sub_tx = vsm_smrt_square(ray, rays, sub_noise) * sub_scale;
-		vec2 ray_t = t + sub_tx * scale;
-		float ray_depth = depth + min(dot(rp_slope, sub_tx), 0.0) * texel;
-		float init_stored;
-		float init_texel;
-		bool prev_behind = false;
-		if (vsm_smrt_clipmap_depth(first, count, ray_t, level, mip, init_stored, init_texel)) {
-			float init_scale = init_texel * texels_per_meter;
-			vec2 init_center = (floor(ray_t / init_scale) + vec2(0.5)) * init_scale;
-			vec2 init_delta_tx = (init_center - ray_t) / init_scale;
-			float init_depth = ray_depth + min(dot(rp_slope, init_delta_tx), 0.0) * init_texel;
-			prev_behind = init_stored < init_depth - init_texel * VSM_SMRT_DEPTH_BIAS_TEXELS;
-		}
-		// The ray's slope across the light: a point of the light's disk, in tangent units.
-		vec2 slope = vsm_smrt_disk(ray, rays, p_noise) * p_tan_half_angle;
-		float slope_length = length(slope);
-		float last_height = level_extent;
-		if (slope_length > 0.0) {
-			last_height = min(VSM_SMRT_MAX_TEXELS * texel / slope_length, level_extent);
-		}
-		last_height = max(last_height, first_height);
-		float jitter = vsm_smrt_jitter(ray, p_noise);
-		bool occluded = false;
-		float z_prev = ray_depth;
-		for (uint step_index = 0u; step_index < steps && !occluded; step_index++) {
-			float height = vsm_smrt_step(step_index, steps, jitter, first_height, last_height);
-			float z_curr = ray_depth - height;
-			vec2 sample_t = ray_t + slope * (height * texels_per_meter);
-			float stored;
-			float sample_texel;
-			if (vsm_smrt_clipmap_depth(first, count, sample_t, level, mip, stored, sample_texel)) {
-				float bias = sample_texel * VSM_SMRT_DEPTH_BIAS_TEXELS;
-				float step_dz = max(z_prev - z_curr, 0.0);
-				float thickness = max(step_dz * 0.5, sample_texel * 2.0);
-				bool behind = stored < z_curr - bias;
-				if ((behind && (z_curr - stored <= thickness)) || (prev_behind && !behind && (stored < z_prev - bias)) || (step_index + 1u == steps && behind)) {
-					occluded = true;
-				}
-				prev_behind = behind;
-			} else {
-				prev_behind = false;
-			}
-			z_prev = z_curr;
-		}
-		lit += occluded ? 0u : 1u;
+	r_state.first = first;
+	r_state.count = count;
+	r_state.level = level;
+	r_state.mip = mip;
+	r_state.rays = rays;
+	r_state.steps = clamp(vsm_projection.data.counts.w, 1u, VSM_SMRT_MAX_STEPS);
+	r_state.texel = texel;
+	r_state.scale = scale;
+	r_state.texels_per_meter = texels_per_meter;
+	r_state.depth = depth;
+	r_state.first_height = texel * VSM_SMRT_FIRST_STEP_TEXELS;
+	r_state.level_extent = VSM_CLIPMAP_LEVEL0_EXTENT * exp2(float(level));
+	r_state.tan_half_angle = p_tan_half_angle;
+	r_state.sub_scale = clamp((n_dot_l - 0.50) * 3.0, 0.0, 1.0);
+	r_state.t = t;
+	r_state.rp_slope = rp_slope;
+	r_state.sub_noise = fract(p_noise + vec2(0.381966, 0.754878));
+	return true;
+}
+
+// Traces one directional SMRT ray (index p_ray of p_state.rays). Returns true when lit.
+bool vsm_smrt_dir_trace_ray(VSMDirSMRTState p_state, uint p_ray, vec2 p_noise) {
+	vec2 sub_tx = vsm_smrt_square(p_ray, p_state.rays, p_state.sub_noise) * p_state.sub_scale;
+	vec2 ray_t = p_state.t + sub_tx * p_state.scale;
+	float ray_depth = p_state.depth + min(dot(p_state.rp_slope, sub_tx), 0.0) * p_state.texel;
+	float init_stored;
+	float init_texel;
+	bool prev_behind = false;
+	if (vsm_smrt_clipmap_depth(p_state.first, p_state.count, ray_t, p_state.level, p_state.mip, init_stored, init_texel)) {
+		float init_scale = init_texel * p_state.texels_per_meter;
+		vec2 init_center = (floor(ray_t / init_scale) + vec2(0.5)) * init_scale;
+		vec2 init_delta_tx = (init_center - ray_t) / init_scale;
+		float init_depth = ray_depth + min(dot(p_state.rp_slope, init_delta_tx), 0.0) * init_texel;
+		prev_behind = init_stored < init_depth - init_texel * VSM_SMRT_DEPTH_BIAS_TEXELS;
 	}
-	return float(lit) / float(rays);
+	vec2 slope = vsm_smrt_disk(p_ray, p_state.rays, p_noise) * p_state.tan_half_angle;
+	float slope_length = length(slope);
+	float last_height = p_state.level_extent;
+	if (slope_length > 0.0) {
+		last_height = min(VSM_SMRT_MAX_TEXELS * p_state.texel / slope_length, p_state.level_extent);
+	}
+	last_height = max(last_height, p_state.first_height);
+	float jitter = vsm_smrt_jitter(p_ray, p_noise);
+	bool occluded = false;
+	float z_prev = ray_depth;
+	for (uint step_index = 0u; step_index < p_state.steps && !occluded; step_index++) {
+		float height = vsm_smrt_step(step_index, p_state.steps, jitter, p_state.first_height, last_height);
+		float z_curr = ray_depth - height;
+		vec2 sample_t = ray_t + slope * (height * p_state.texels_per_meter);
+		float stored;
+		float sample_texel;
+		if (vsm_smrt_clipmap_depth(p_state.first, p_state.count, sample_t, p_state.level, p_state.mip, stored, sample_texel)) {
+			float bias = sample_texel * VSM_SMRT_DEPTH_BIAS_TEXELS;
+			float step_dz = max(z_prev - z_curr, 0.0);
+			float thickness = max(step_dz * 0.5, sample_texel * 2.0);
+			bool behind = stored < z_curr - bias;
+			if ((behind && (z_curr - stored <= thickness)) || (prev_behind && !behind && (stored < z_prev - bias)) || (step_index + 1u == p_state.steps && behind)) {
+				occluded = true;
+			}
+			prev_behind = behind;
+		} else {
+			prev_behind = false;
+		}
+		z_prev = z_curr;
+	}
+	return !occluded;
+}
+
+// The shadow of a directional light at a receiver (RendererVirtualShadowMapStorage::shadow_directional()):
+// 1 lit, 0 shadowed. Adaptive 2-ray probe + full refinement on disagreement or penumbra tile (#319).
+float vsm_shadow_directional_ex(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, float p_tan_half_angle, float p_view_depth, vec2 p_noise, bool p_skip_backface, bool p_penumbra_tile, out uint r_rays_traced) {
+	r_rays_traced = 0u;
+	VSMDirSMRTState state;
+	float immediate;
+	if (!vsm_smrt_dir_prepare(p_map_base, p_light_flags, p_world, p_normal, p_tan_half_angle, p_view_depth, p_noise, p_skip_backface, state, immediate)) {
+		return immediate;
+	}
+	uint lit = 0u;
+	if (!p_penumbra_tile && state.rays > 2u) {
+		bool p0 = vsm_smrt_dir_trace_ray(state, 0u, p_noise);
+		bool p1 = vsm_smrt_dir_trace_ray(state, state.rays - 1u, p_noise);
+		lit = (p0 ? 1u : 0u) + (p1 ? 1u : 0u);
+		r_rays_traced = 2u;
+		if (p0 == p1) {
+			return p0 ? 1.0 : 0.0;
+		}
+		for (uint ray = 1u; ray + 1u < state.rays; ray++) {
+			lit += vsm_smrt_dir_trace_ray(state, ray, p_noise) ? 1u : 0u;
+		}
+		r_rays_traced = state.rays;
+	} else {
+		for (uint ray = 0u; ray < state.rays; ray++) {
+			lit += vsm_smrt_dir_trace_ray(state, ray, p_noise) ? 1u : 0u;
+		}
+		r_rays_traced = state.rays;
+	}
+	return float(lit) / float(state.rays);
+}
+
+float vsm_shadow_directional(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, float p_tan_half_angle, float p_view_depth, vec2 p_noise) {
+	uint unused_rays;
+	return vsm_shadow_directional_ex(p_map_base, p_light_flags, p_world, p_normal, p_tan_half_angle, p_view_depth, p_noise, true, true, unused_rays);
 }
 
 // RendererVirtualShadowMapStorage::face_projection_select(): the face that holds p_world, the one with the
@@ -389,19 +461,52 @@ bool vsm_smrt_face_occluded(uint p_map, float p_x, float p_y, float p_w, uint p_
 	return stored < p_w - texel * VSM_SMRT_DEPTH_BIAS_TEXELS;
 }
 
-// The shadow of a spot, omni or area light at a receiver (RendererVirtualShadowMapStorage::shadow_local()):
-// 1 lit, 0 shadowed. World space; p_radius is a spot or omni light's radius (LIGHT_PARAM_SIZE); an area
-// light passes its two edge vectors (otherwise zero).
-float vsm_shadow_local(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, vec3 p_light_position, float p_radius, vec3 p_area_a, vec3 p_area_b, float p_view_depth, vec2 p_noise) {
+// GodotNext: #319 Steps 2-4. Reusable local SMRT state for both vsm_shadow_mask.glsl and inline paths.
+struct VSMLocalSMRTState {
+	uint map_base;
+	uint light_flags;
+	uint receiver_map;
+	uint mip;
+	uint rays;
+	uint steps;
+	float texel;
+	float rw;
+	float light_distance;
+	float radius;
+	bool area;
+	bool init_behind;
+	vec3 receiver;
+	vec3 light_position;
+	vec3 tangent;
+	vec3 bitangent;
+	vec3 area_a;
+	vec3 area_b;
+};
+
+bool vsm_smrt_local_prepare(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, vec3 p_light_position, float p_radius, vec3 p_area_a, vec3 p_area_b, float p_view_depth, bool p_skip_backface, out VSMLocalSMRTState r_state, out float r_immediate) {
+	r_immediate = 1.0;
+	vec3 to_light = p_light_position - p_world;
+	float light_distance = length(to_light);
+	if (!(light_distance > 0.0)) {
+		return false;
+	}
+	vec3 light_dir = to_light / light_distance;
+	float n_dot_l = clamp(dot(p_normal, light_dir), -1.0, 1.0);
+	bool area = dot(p_area_a, p_area_a) > 0.0 && dot(p_area_b, p_area_b) > 0.0;
 	float w;
 	uint map = vsm_face_projection_select(p_map_base, p_light_flags, p_world, w);
 	if (map == VSM_MAP_NONE) {
-		return 1.0;
+		return false;
+	}
+	if (p_skip_backface) {
+		float facing = area ? (dot(p_normal, to_light) + 0.5 * (abs(dot(p_normal, p_area_a)) + abs(dot(p_normal, p_area_b)))) : n_dot_l;
+		if (facing <= 0.0) {
+			r_immediate = 0.0;
+			return false;
+		}
 	}
 	VSMMapData face = vsm_maps.data[map];
 	float footprint = p_view_depth * vsm_projection.data.footprint.x + vsm_projection.data.footprint.y;
-	// GodotNext: vsm_settings_debug (#221) / vsm_local_lights (#216). Plus moving bias, per-light resolution
-	// bias and distant-light coarse-only policy, as the marking pass.
 	int res_int_bias;
 	float res_scale;
 	vsm_resolution_bias_parts(p_light_flags, res_int_bias, res_scale);
@@ -410,32 +515,22 @@ float vsm_shadow_local(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p
 	if ((p_light_flags & VSM_LIGHT_FLAGS_DISTANT_COARSE) != 0u && mip < VSM_COARSE_FIRST_MIP) {
 		mip = VSM_COARSE_FIRST_MIP;
 	}
-	// GodotNext: vsm_fog_translucency (#215). Resolve the resident mip first so normal bias, PCF spacing
-	// and SMRT reach scale to the actual resident mip (e.g. coarse pages under translucent SMRT or overflow).
 	vec2 initial_uv = vec2(vsm_row(face.row0, p_world) / w * 0.5 + 0.5, vsm_row(face.row1, p_world) / w * 0.5 + 0.5);
 	VSMLookup probe = vsm_lookup(vsm_projection.data.counts.x, map, initial_uv, mip);
 	if (!probe.valid) {
-		return 1.0;
+		return false;
 	}
 	mip = probe.mip;
 	float texel = face.texel_scale * w * float(1u << mip);
-	vec3 to_light = p_light_position - p_world;
-	float light_distance = length(to_light);
-	if (!(light_distance > 0.0)) {
-		return 1.0;
-	}
-	vec3 light_dir = to_light / light_distance;
-	float n_dot_l = clamp(dot(p_normal, light_dir), -1.0, 1.0);
 	float offset = texel * VSM_SMRT_NORMAL_BIAS_TEXELS * sqrt(max(1.0 - n_dot_l * n_dot_l, 0.0));
 	vec3 receiver = p_world + p_normal * offset;
-	bool area = dot(p_area_a, p_area_a) > 0.0 && dot(p_area_b, p_area_b) > 0.0;
 
 	float x;
 	float y;
 	float rw;
 	uint receiver_map = vsm_smrt_face(p_map_base, p_light_flags, map, receiver, x, y, rw);
 	if (receiver_map == VSM_MAP_NONE) {
-		return 1.0;
+		return false;
 	}
 	VSMMapData rmd = vsm_maps.data[receiver_map];
 	float inv_cot = 1.0 / max(length(rmd.row0.xyz), 1.0e-20);
@@ -446,7 +541,6 @@ float vsm_shadow_local(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p
 	vec2 f_slope = clamp(vec2(dot(p_normal, fx), dot(p_normal, fy)) * inv_f_ndl, vec2(-2.0), vec2(2.0));
 	uint rays = min(vsm_projection.data.counts.y, VSM_SMRT_MAX_RAYS);
 	if (rays == 0u || (!area && !(p_radius > 0.0))) {
-		// One 2 x 2 filtered tap at the receiver's mip with uphill receiver-plane depth projection.
 		float mip_size = float(VSM_VIRTUAL_SIZE >> mip);
 		vec2 receiver_tx = vec2(x / rw * 0.5 + 0.5, y / rw * 0.5 + 0.5) * mip_size;
 		vec2 grid = receiver_tx - vec2(0.5);
@@ -464,10 +558,10 @@ float vsm_shadow_local(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p
 			bool occluded = vsm_smrt_face_depth(receiver_map, (uv.x * 2.0 - 1.0) * corner_w, (uv.y * 2.0 - 1.0) * corner_w, corner_w, mip, stored, sample_texel) && (stored < corner_w - sample_texel * VSM_SMRT_DEPTH_BIAS_TEXELS);
 			lit += occluded ? 0.0 : weight;
 		}
-		return lit;
+		r_immediate = lit;
+		return false;
 	}
 
-	// A frame across the direction to the light, for points of a spot or omni light's disk.
 	vec3 up = abs(light_dir.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
 	vec3 tangent = normalize(cross(light_dir, up));
 	vec3 bitangent = cross(light_dir, tangent);
@@ -481,69 +575,120 @@ float vsm_shadow_local(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p
 		float init_w = max(rw + min(dot(f_slope, delta_tx), 0.0) * init_texel, rmd.near_w);
 		init_behind = init_stored < init_w - init_texel * VSM_SMRT_DEPTH_BIAS_TEXELS;
 	}
-	uint steps = clamp(vsm_projection.data.counts.w, 1u, VSM_SMRT_MAX_STEPS);
-	uint lit = 0u;
-	for (uint ray = 0u; ray < rays; ray++) {
-		vec3 light_offset;
-		if (area) {
-			vec2 square = vsm_smrt_square(ray, rays, p_noise);
-			light_offset = p_area_a * square.x + p_area_b * square.y;
-		} else {
-			vec2 disk = vsm_smrt_disk(ray, rays, p_noise) * p_radius;
-			light_offset = tangent * disk.x + bitangent * disk.y;
-		}
-		vec3 ray_vector = p_light_position + light_offset - receiver;
-		float ray_length = length(ray_vector);
-		if (!(ray_length > 0.0)) {
-			lit++;
-			continue;
-		}
-		float first = min(texel * VSM_SMRT_FIRST_STEP_TEXELS / ray_length, VSM_SMRT_LOCAL_MAX_REACH);
-		float offset_length = length(light_offset);
-		float last = VSM_SMRT_LOCAL_MAX_REACH;
-		if (offset_length > 0.0) {
-			// The angle between the sample and the receiver seen from the light is about
-			// s * offset / ((1 - s) * distance): it reaches VSM_SMRT_LOCAL_MAX_TAN_ANGLE at s = c / (1 + c).
-			float c = VSM_SMRT_LOCAL_MAX_TAN_ANGLE * light_distance / offset_length;
-			last = min(c / (1.0 + c), VSM_SMRT_LOCAL_MAX_REACH);
-		}
-		last = max(last, first);
-		float jitter = vsm_smrt_jitter(ray, p_noise);
-		bool occluded = false;
-		vec3 prev_point = receiver;
-		uint prev_map = receiver_map;
-		float prev_w = rw;
-		bool prev_behind = init_behind;
-		for (uint step_index = 0u; step_index < steps && !occluded; step_index++) {
-			vec3 point = receiver + ray_vector * vsm_smrt_step_local(step_index, steps, jitter, first, last);
-			float px;
-			float py;
-			float pw;
-			uint point_map = vsm_smrt_face(p_map_base, p_light_flags, receiver_map, point, px, py, pw);
-			if (point_map != VSM_MAP_NONE) {
-				float stored;
-				float sample_texel;
-				if (vsm_smrt_face_depth(point_map, px, py, pw, mip, stored, sample_texel)) {
-					float z_prev = (point_map == prev_map) ? prev_w : vsm_row(vsm_maps.data[point_map].row3, prev_point);
-					float bias = sample_texel * VSM_SMRT_DEPTH_BIAS_TEXELS;
-					float step_dz = max(z_prev - pw, 0.0);
-					float thickness = max(step_dz * 0.5, sample_texel * 2.0);
-					bool behind = stored < pw - bias;
-					occluded = (behind && (pw - stored <= thickness)) || (prev_behind && !behind && (stored < z_prev - bias)) || (step_index + 1u == steps && behind);
-					prev_behind = behind;
-				} else {
-					prev_behind = false;
-				}
-				prev_map = point_map;
-				prev_w = pw;
+
+	r_state.map_base = p_map_base;
+	r_state.light_flags = p_light_flags;
+	r_state.receiver_map = receiver_map;
+	r_state.mip = mip;
+	r_state.rays = rays;
+	r_state.steps = clamp(vsm_projection.data.counts.w, 1u, VSM_SMRT_MAX_STEPS);
+	r_state.texel = texel;
+	r_state.rw = rw;
+	r_state.light_distance = light_distance;
+	r_state.radius = p_radius;
+	r_state.area = area;
+	r_state.init_behind = init_behind;
+	r_state.receiver = receiver;
+	r_state.light_position = p_light_position;
+	r_state.tangent = tangent;
+	r_state.bitangent = bitangent;
+	r_state.area_a = p_area_a;
+	r_state.area_b = p_area_b;
+	return true;
+}
+
+bool vsm_smrt_local_trace_ray(VSMLocalSMRTState p_state, uint p_ray, vec2 p_noise) {
+	vec3 light_offset;
+	if (p_state.area) {
+		vec2 square = vsm_smrt_square(p_ray, p_state.rays, p_noise);
+		light_offset = p_state.area_a * square.x + p_state.area_b * square.y;
+	} else {
+		vec2 disk = vsm_smrt_disk(p_ray, p_state.rays, p_noise) * p_state.radius;
+		light_offset = p_state.tangent * disk.x + p_state.bitangent * disk.y;
+	}
+	vec3 ray_vector = p_state.light_position + light_offset - p_state.receiver;
+	float ray_length = length(ray_vector);
+	if (!(ray_length > 0.0)) {
+		return true;
+	}
+	float first = min(p_state.texel * VSM_SMRT_FIRST_STEP_TEXELS / ray_length, VSM_SMRT_LOCAL_MAX_REACH);
+	float offset_length = length(light_offset);
+	float last = VSM_SMRT_LOCAL_MAX_REACH;
+	if (offset_length > 0.0) {
+		float c = VSM_SMRT_LOCAL_MAX_TAN_ANGLE * p_state.light_distance / offset_length;
+		last = min(c / (1.0 + c), VSM_SMRT_LOCAL_MAX_REACH);
+	}
+	last = max(last, first);
+	float jitter = vsm_smrt_jitter(p_ray, p_noise);
+	bool occluded = false;
+	vec3 prev_point = p_state.receiver;
+	uint prev_map = p_state.receiver_map;
+	float prev_w = p_state.rw;
+	bool prev_behind = p_state.init_behind;
+	for (uint step_index = 0u; step_index < p_state.steps && !occluded; step_index++) {
+		vec3 point = p_state.receiver + ray_vector * vsm_smrt_step_local(step_index, p_state.steps, jitter, first, last);
+		float px;
+		float py;
+		float pw;
+		uint point_map = vsm_smrt_face(p_state.map_base, p_state.light_flags, p_state.receiver_map, point, px, py, pw);
+		if (point_map != VSM_MAP_NONE) {
+			float stored;
+			float sample_texel;
+			if (vsm_smrt_face_depth(point_map, px, py, pw, p_state.mip, stored, sample_texel)) {
+				float z_prev = (point_map == prev_map) ? prev_w : vsm_row(vsm_maps.data[point_map].row3, prev_point);
+				float bias = sample_texel * VSM_SMRT_DEPTH_BIAS_TEXELS;
+				float step_dz = max(z_prev - pw, 0.0);
+				float thickness = max(step_dz * 0.5, sample_texel * 2.0);
+				bool behind = stored < pw - bias;
+				occluded = (behind && (pw - stored <= thickness)) || (prev_behind && !behind && (stored < z_prev - bias)) || (step_index + 1u == p_state.steps && behind);
+				prev_behind = behind;
 			} else {
 				prev_behind = false;
 			}
-			prev_point = point;
+			prev_map = point_map;
+			prev_w = pw;
+		} else {
+			prev_behind = false;
 		}
-		lit += occluded ? 0u : 1u;
+		prev_point = point;
 	}
-	return float(lit) / float(rays);
+	return !occluded;
+}
+
+// The shadow of a spot, omni or area light at a receiver (RendererVirtualShadowMapStorage::shadow_local()):
+// 1 lit, 0 shadowed. Adaptive 2-ray probe + full refinement on disagreement or penumbra tile (#319).
+float vsm_shadow_local_ex(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, vec3 p_light_position, float p_radius, vec3 p_area_a, vec3 p_area_b, float p_view_depth, vec2 p_noise, bool p_skip_backface, bool p_penumbra_tile, out uint r_rays_traced) {
+	r_rays_traced = 0u;
+	VSMLocalSMRTState state;
+	float immediate;
+	if (!vsm_smrt_local_prepare(p_map_base, p_light_flags, p_world, p_normal, p_light_position, p_radius, p_area_a, p_area_b, p_view_depth, p_skip_backface, state, immediate)) {
+		return immediate;
+	}
+	uint lit = 0u;
+	if (!p_penumbra_tile && state.rays > 2u) {
+		bool p0 = vsm_smrt_local_trace_ray(state, 0u, p_noise);
+		bool p1 = vsm_smrt_local_trace_ray(state, state.rays - 1u, p_noise);
+		lit = (p0 ? 1u : 0u) + (p1 ? 1u : 0u);
+		r_rays_traced = 2u;
+		if (p0 == p1) {
+			return p0 ? 1.0 : 0.0;
+		}
+		for (uint ray = 1u; ray + 1u < state.rays; ray++) {
+			lit += vsm_smrt_local_trace_ray(state, ray, p_noise) ? 1u : 0u;
+		}
+		r_rays_traced = state.rays;
+	} else {
+		for (uint ray = 0u; ray < state.rays; ray++) {
+			lit += vsm_smrt_local_trace_ray(state, ray, p_noise) ? 1u : 0u;
+		}
+		r_rays_traced = state.rays;
+	}
+	return float(lit) / float(state.rays);
+}
+
+float vsm_shadow_local(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, vec3 p_light_position, float p_radius, vec3 p_area_a, vec3 p_area_b, float p_view_depth, vec2 p_noise) {
+	uint unused_rays;
+	return vsm_shadow_local_ex(p_map_base, p_light_flags, p_world, p_normal, p_light_position, p_radius, p_area_a, p_area_b, p_view_depth, p_noise, true, true, unused_rays);
 }
 
 // The distance from the first occluder toward the light to the receiver along the light, for

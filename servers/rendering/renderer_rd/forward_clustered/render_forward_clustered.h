@@ -53,9 +53,10 @@
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/best_fit_normal.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/forward_clustered/integrate_dfg.glsl.gen.h"
-// GodotNext: vsm_non_nanite (#218)
+// GodotNext: vsm_non_nanite (#218) / vsm_projection (#319)
 #include "servers/rendering/renderer_rd/shaders/df_shadow.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/vsm_instance_cull.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/vsm_shadow_mask.glsl.gen.h"
 // GodotNext: spline_meshes (#161)
 #include "servers/rendering/storage/spline_deform.h"
 #include "servers/rendering/storage/virtual_shadow_map_storage.h"
@@ -1425,6 +1426,50 @@ private:
 	void _free_vsm_projection_resources();
 	// Fills the params buffer for the view after its pages are marked.
 	void _vsm_update_projection(const RenderDataRD *p_render_data);
+	// GodotNext: vsm_projection (#319, plan §21.3 contract S6). Tile-classified shadow-mask compute pass.
+	struct VSMMaskViewParamsGPU {
+		float inv_projection[4][4] = {};
+		float cam_to_world[3][4] = {};
+		uint32_t screen[4] = {}; // width, height, has_normal_roughness, local_tile_budget.
+		uint32_t counts[4] = {}; // work_count, light_count, unused, unused.
+		float frame_info[4] = {}; // taa_frame_count, unused.
+	};
+	static_assert(sizeof(VSMMaskViewParamsGPU) == 160, "VSMMaskViewParamsGPU must match VSMMaskViewParams in vsm_shadow_mask.glsl.");
+	struct VSMMaskLightGPU {
+		uint32_t meta[4] = {}; // type, map_base, vsm_flags, dir_layer_or_tile_base.
+		float pos_range[4] = {};
+		float dir_size[4] = {};
+		float area_a[4] = {};
+		float area_b[4] = {};
+		uint32_t tile_rect[4] = {}; // min_tx, min_ty, width, height.
+	};
+	static_assert(sizeof(VSMMaskLightGPU) == 96, "VSMMaskLightGPU must match VSMMaskLight in vsm_shadow_mask.glsl.");
+	VsmShadowMaskShaderRD vsm_mask_shader;
+	RID vsm_mask_shader_version;
+	RID vsm_mask_pipeline;
+	bool vsm_mask_shader_ready = false;
+	bool vsm_mask_shader_failed = false;
+	bool vsm_mask_active = false;
+	RID vsm_mask_nearest_sampler;
+	RID vsm_mask_default_dir;
+	RID vsm_mask_default_local;
+	RID vsm_mask_dir_tex;
+	Size2i vsm_mask_dir_size;
+	uint32_t vsm_mask_dir_layers = 0;
+	RID vsm_mask_local_atlas;
+	uint32_t vsm_mask_local_atlas_rows = 0;
+	RID vsm_mask_view_buffer;
+	RID vsm_mask_lights_buffer;
+	uint32_t vsm_mask_lights_capacity = 0;
+	RID vsm_mask_work_buffer;
+	uint32_t vsm_mask_work_capacity = 0;
+	RID vsm_mask_tile_lookup;
+	uint32_t vsm_mask_tile_lookup_capacity = 0;
+	RID vsm_mask_stats_buffer;
+	RID vsm_bind_dir_mask;
+	RID vsm_bind_local_atlas;
+	RID vsm_bind_tile_lookup;
+	void _render_vsm_shadow_mask(const RenderDataRD *p_render_data, RID p_normal_roughness);
 	// The project setting rendering/lights_and_shadows/virtual_shadows/<p_name>, or p_default.
 	static Variant _vsm_setting(const char *p_name, const Variant &p_default);
 
