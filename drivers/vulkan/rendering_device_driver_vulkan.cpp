@@ -4709,12 +4709,27 @@ Error RenderingDeviceDriverVulkan::swap_chain_resize(CommandQueueID p_cmd_queue,
 	subpass.colorAttachmentCount = 1;
 	subpass.pColorAttachments = &color_reference;
 
+	// GodotNext: vk_render_pass_external_dep. Match the color external dependency added by
+	// render_pass_create() so pipelines built against the swapchain framebuffer format remain
+	// render-pass compatible with the swapchain render pass (VUID-vkCmdDrawIndexed-renderPass-02684).
+	VkSubpassDependency2KHR external_dep = {};
+	external_dep.sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
+	external_dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+	external_dep.dstSubpass = 0;
+	external_dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	external_dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	external_dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	external_dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	external_dep.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+
 	VkRenderPassCreateInfo2KHR pass_info = {};
 	pass_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2_KHR;
 	pass_info.attachmentCount = 1;
 	pass_info.pAttachments = &attachment;
 	pass_info.subpassCount = 1;
 	pass_info.pSubpasses = &subpass;
+	pass_info.dependencyCount = 1;
+	pass_info.pDependencies = &external_dep;
 
 	VkRenderPass vk_render_pass = VK_NULL_HANDLE;
 	err = _create_render_pass(vk_device, &pass_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_RENDER_PASS), &vk_render_pass);
@@ -6573,7 +6588,45 @@ RDD::RenderPassID RenderingDeviceDriverVulkan::render_pass_create(VectorView<Att
 		}
 	}
 
-	VkSubpassDependency2KHR *vk_subpass_dependencies = ALLOCA_ARRAY(VkSubpassDependency2KHR, p_subpass_dependencies.size());
+	// GodotNext: vk_render_pass_external_dep. Godot's render graph places draw lists whose
+	// renderAreas do not intersect into the same level with no pipeline barrier between them
+	// (e.g. directional shadow cascade quadrants in Shadow Render and NextGeo Shadow Raster).
+	// Because attachments keep initialLayout == finalLayout, Vulkan adds no implicit external
+	// dependency, leaving consecutive LOAD/CLEAR render passes on the same image subresource
+	// unsynchronized against the prior pass's storeOp. Derive the by-region external dependency
+	// solely from subpass 0's attachment references (never loadOp/storeOp) so the pipeline's
+	// compatible render pass and every runtime render pass share identical dependencies.
+	VkSubpassDependency2KHR external_dep = {};
+	bool add_external_dep = false;
+	if (p_subpasses.size() > 0) {
+		external_dep.sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
+		external_dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+		external_dep.dstSubpass = 0;
+		external_dep.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+
+		const Subpass &subpass0 = p_subpasses[0];
+		for (uint32_t j = 0; j < subpass0.color_references.size(); j++) {
+			const uint32_t att = subpass0.color_references[j].attachment;
+			if (att != AttachmentReference::UNUSED && att < p_attachments.size()) {
+				external_dep.srcStageMask |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+				external_dep.dstStageMask |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+				external_dep.srcAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+				external_dep.dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+				add_external_dep = true;
+				break;
+			}
+		}
+		if (subpass0.depth_stencil_reference.attachment != AttachmentReference::UNUSED && subpass0.depth_stencil_reference.attachment < p_attachments.size()) {
+			external_dep.srcStageMask |= VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+			external_dep.dstStageMask |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+			external_dep.srcAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+			external_dep.dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+			add_external_dep = true;
+		}
+	}
+
+	const uint32_t dependency_count = p_subpass_dependencies.size() + (add_external_dep ? 1u : 0u);
+	VkSubpassDependency2KHR *vk_subpass_dependencies = ALLOCA_ARRAY(VkSubpassDependency2KHR, dependency_count);
 	for (uint32_t i = 0; i < p_subpass_dependencies.size(); i++) {
 		vk_subpass_dependencies[i] = {};
 		vk_subpass_dependencies[i].sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
@@ -6584,6 +6637,9 @@ RDD::RenderPassID RenderingDeviceDriverVulkan::render_pass_create(VectorView<Att
 		vk_subpass_dependencies[i].srcAccessMask = _rd_to_vk_access_flags(p_subpass_dependencies[i].src_access);
 		vk_subpass_dependencies[i].dstAccessMask = _rd_to_vk_access_flags(p_subpass_dependencies[i].dst_access);
 	}
+	if (add_external_dep) {
+		vk_subpass_dependencies[p_subpass_dependencies.size()] = external_dep;
+	}
 
 	VkRenderPassCreateInfo2KHR create_info = {};
 	create_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2_KHR;
@@ -6591,7 +6647,7 @@ RDD::RenderPassID RenderingDeviceDriverVulkan::render_pass_create(VectorView<Att
 	create_info.pAttachments = vk_attachments;
 	create_info.subpassCount = p_subpasses.size();
 	create_info.pSubpasses = vk_subpasses;
-	create_info.dependencyCount = p_subpass_dependencies.size();
+	create_info.dependencyCount = dependency_count;
 	create_info.pDependencies = vk_subpass_dependencies;
 	create_info.correlatedViewMaskCount = p_view_count == 1 ? 0 : 1;
 	create_info.pCorrelatedViewMasks = p_view_count == 1 ? nullptr : &correlation_mask;
