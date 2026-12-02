@@ -3345,6 +3345,7 @@ Error RenderingDevice::_texture_initialize(RID p_texture, uint32_t p_layer, cons
 				RDD::TextureBarrier tb;
 				tb.texture = texture->driver_id;
 				tb.src_access = RDD::BARRIER_ACCESS_COPY_WRITE_BIT;
+				tb.dst_access = RDD::BARRIER_ACCESS_SHADER_READ_BIT;
 				tb.prev_layout = p_dst_layout;
 				// GodotNext: rd_readonly_depth (#301). Keep depth/stencil textures in the shared read-only layout.
 				tb.next_layout = (texture->barrier_aspect_flags.has_flag(RDD::TEXTURE_ASPECT_DEPTH_BIT) || texture->barrier_aspect_flags.has_flag(RDD::TEXTURE_ASPECT_STENCIL_BIT)) ? RDD::TEXTURE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : RDD::TEXTURE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
