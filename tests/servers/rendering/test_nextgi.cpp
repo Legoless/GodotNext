@@ -6158,4 +6158,16 @@ TEST_CASE("[NextGI][Reflect] Rough reflection pixels shade from denoised screen-
 		CHECK_GT(wrc_call, wrc_fallback);
 	}
 }
+
+TEST_CASE("[NextGI][WRC] HWRT WRC lookups test the highest-weight probe first and fall back on occlusion (#311 Part B)") {
+	const String gather_hw = RendererRD::NextGIGather::build_shader_source(0);
+	const String mark_hw = RendererRD::NextGIHitLighting::build_mark_shader_source();
+	for (const String &src : { gather_hw, mark_hw }) {
+		REQUIRE_FALSE(src.is_empty());
+		CHECK(src.contains("ivec3 best_offset = ivec3(greaterThanEqual(frac, vec3(0.5)));"));
+		CHECK(src.contains("primary_clear = !nextgi_trace_occluded(p, 0.0, -best_to_p / best_dist, best_dist - 0.01);"));
+		CHECK(src.contains("} else if (primary_clear) {"));
+		CHECK(src.contains("nextgi_trace_occluded(p, 0.0, -to_p / dist_to_p, dist_to_p - 0.01)"));
+	}
+}
 #endif // RD_ENABLED

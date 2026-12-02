@@ -128,6 +128,31 @@ vec3 hl_wrc_sample(vec3 p_world, vec3 p_dir, out bool r_hit_cache) {
 #ifdef NEXTGI_DETAIL_COUNTERS
 	uint wrc_vis_rays = 0u;
 #endif
+	// GodotNext: nextgi_wrc_vis_part_b (#311). Match nextgi_wrc_sample(): trace one first-hit
+	// visibility ray toward the highest-trilinear-weight probe; if clear, filter the remaining 7
+	// probes with Chebyshev moments; if blocked, fall back to exact rays on the remaining 7 probes.
+	ivec3 best_offset = ivec3(greaterThanEqual(frac, vec3(0.5)));
+	uint best_i = uint(best_offset.x) | (uint(best_offset.y) << 1u) | (uint(best_offset.z) << 2u);
+	ivec3 best_cell = ivec3(base) + best_offset;
+	bool primary_tested = false;
+	bool primary_clear = false;
+	if (all(greaterThanEqual(best_cell, ivec3(0))) && all(lessThan(best_cell, ivec3(16)))) {
+		vec3 best_pos = level_origin + (vec3(best_cell) - vec3(7.5)) * spacing;
+		vec3 best_to_p = p_world - best_pos;
+		float best_dist = length(best_to_p);
+		primary_tested = true;
+		if (best_dist <= 0.02) {
+			primary_clear = true;
+		} else {
+#ifdef NEXTGI_DETAIL_COUNTERS
+			wrc_vis_rays++;
+#endif
+			rayQueryEXT primary_rq;
+			rayQueryInitializeEXT(primary_rq, hit_tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, NEXTGI_HL_MASK_GI, p_world, 0.0, -best_to_p / best_dist, best_dist - 0.01);
+			rayQueryProceedEXT(primary_rq);
+			primary_clear = rayQueryGetIntersectionTypeEXT(primary_rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+		}
+	}
 	for (uint i = 0u; i < 8u; i++) {
 		ivec3 offset = ivec3(i & 1u, (i >> 1u) & 1u, (i >> 2u) & 1u);
 		ivec3 cell = ivec3(base) + offset;
@@ -140,21 +165,43 @@ vec3 hl_wrc_sample(vec3 p_world, vec3 p_dir, out bool r_hit_cache) {
 		vec3 probe_pos = level_origin + (vec3(cell) - vec3(7.5)) * spacing;
 		vec3 to_p = p_world - probe_pos;
 		float dist_to_p = length(to_p);
-		if (dist_to_p > 0.02) {
+		float chebyshev = 1.0;
+		if (dist_to_p > 1e-4) {
+			if (i == best_i && primary_tested) {
+				chebyshev = primary_clear ? 1.0 : 0.0;
+			} else if (primary_clear) {
+				vec2 vis_oct = hl_wrc_oct_uv(to_p / dist_to_p);
+				ivec2 vis_local = clamp(ivec2(vis_oct * 8.0), ivec2(0), ivec2(7));
+				vec2 moments = texelFetch(sampler2D(hit_light_wrc_visibility, SAMPLER_LINEAR_CLAMP), ivec2(tile) * 8 + vis_local, 0).rg;
+				float depth_bias = 0.05 * spacing;
+				if (moments.r > 0.0 && dist_to_p > moments.r + depth_bias) {
+					float delta = dist_to_p - (moments.r + depth_bias);
+					float variance = max(moments.g - moments.r * moments.r, 1e-4);
+					float p_vis = variance / (variance + delta * delta);
+					chebyshev = p_vis * p_vis;
+					if (chebyshev < 0.05) {
+						chebyshev = 0.0;
+					}
+				}
+			} else if (dist_to_p > 0.02) {
 #ifdef NEXTGI_DETAIL_COUNTERS
-			wrc_vis_rays++;
+				wrc_vis_rays++;
 #endif
-			rayQueryEXT vis_rq;
-			rayQueryInitializeEXT(vis_rq, hit_tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, NEXTGI_HL_MASK_GI, p_world, 0.0, -to_p / dist_to_p, dist_to_p - 0.01);
-			rayQueryProceedEXT(vis_rq);
-			if (rayQueryGetIntersectionTypeEXT(vis_rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
-				continue;
+				rayQueryEXT vis_rq;
+				rayQueryInitializeEXT(vis_rq, hit_tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, NEXTGI_HL_MASK_GI, p_world, 0.0, -to_p / dist_to_p, dist_to_p - 0.01);
+				rayQueryProceedEXT(vis_rq);
+				if (rayQueryGetIntersectionTypeEXT(vis_rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+					chebyshev = 0.0;
+				}
 			}
+		}
+		if (chebyshev <= 0.0) {
+			continue;
 		}
 		vec2 uv = (vec2(tile) * 10.0 + vec2(1.0) + oct * 8.0) / vec2(1280.0);
 		vec3 rad = textureLod(sampler2D(hit_light_wrc_radiance, SAMPLER_LINEAR_CLAMP), uv, 0.0).rgb;
 		vec3 trilinear = mix(vec3(1.0) - frac, frac, vec3(offset));
-		float weight = trilinear.x * trilinear.y * trilinear.z;
+		float weight = trilinear.x * trilinear.y * trilinear.z * chebyshev;
 		accum += rad * weight;
 		weight_sum += weight;
 	}

@@ -85,6 +85,32 @@ vec3 nextgi_wrc_sample(vec3 p, vec3 dir) {
 	float weight_sum = 0.0;
 	float max_vis = 0.0;
 	bool any_probe_in_bounds = false;
+#ifdef NEXTGI_TLAS
+	// GodotNext: nextgi_wrc_vis_part_b (#311). Trace one first-hit visibility ray toward the
+	// highest-trilinear-weight probe first. When unobstructed, keep that probe at full weight and
+	// filter the other 7 probes with the free Chebyshev visibility moments (preventing thin-wall
+	// leaks without 7 extra rays or open-room false occlusion). When the primary probe is blocked,
+	// fall back to exact HWRT wall-visibility rays on the remaining 7 probes.
+	ivec3 best_offset = ivec3(greaterThanEqual(frac, vec3(0.5)));
+	uint best_i = uint(best_offset.x) | (uint(best_offset.y) << 1u) | (uint(best_offset.z) << 2u);
+	ivec3 best_cell = ivec3(base) + best_offset;
+	bool primary_tested = false;
+	bool primary_clear = false;
+	if (all(greaterThanEqual(best_cell, ivec3(0))) && all(lessThan(best_cell, ivec3(16)))) {
+		vec3 best_pos = level_origin + (vec3(best_cell) - vec3(7.5)) * spacing;
+		vec3 best_to_p = p - best_pos;
+		float best_dist = length(best_to_p);
+		primary_tested = true;
+		if (best_dist <= 0.02) {
+			primary_clear = true;
+		} else {
+#ifdef NEXTGI_DETAIL_COUNTERS
+			nextgi_wrc_vis_rays_traced++;
+#endif
+			primary_clear = !nextgi_trace_occluded(p, 0.0, -best_to_p / best_dist, best_dist - 0.01);
+		}
+	}
+#endif
 	for (uint i = 0u; i < 8u; i++) {
 		ivec3 offset = ivec3(i & 1u, (i >> 1u) & 1u, (i >> 2u) & 1u);
 		ivec3 cell = ivec3(base) + offset;
@@ -100,10 +126,23 @@ vec3 nextgi_wrc_sample(vec3 p, vec3 dir) {
 		float chebyshev = 1.0;
 		if (dist_to_p > 1e-4) {
 #ifdef NEXTGI_TLAS
-			// Exact wall-visibility test from p toward the grid probe (reuses D5 nextgi_trace_opaque
-			// with first-hit termination, #311). Prevents probes across thin dividing walls or outside
-			// rooms/courtyards from leaking without coarse 8x8 octahedral Chebyshev false-occlusion.
-			if (dist_to_p > 0.02) {
+			if (i == best_i && primary_tested) {
+				chebyshev = primary_clear ? 1.0 : 0.0;
+			} else if (primary_clear) {
+				vec2 vis_oct = nextgi_wrc_oct_uv(to_p / dist_to_p);
+				ivec2 vis_local = clamp(ivec2(vis_oct * 8.0), ivec2(0), ivec2(7));
+				vec2 moments = texelFetch(nextgi_wrc_visibility, ivec2(tile) * 8 + vis_local, 0).rg;
+				float depth_bias = 0.05 * spacing;
+				if (moments.r > 0.0 && dist_to_p > moments.r + depth_bias) {
+					float delta = dist_to_p - (moments.r + depth_bias);
+					float variance = max(moments.g - moments.r * moments.r, 1e-4);
+					float p_vis = variance / (variance + delta * delta);
+					chebyshev = p_vis * p_vis;
+					if (chebyshev < 0.05) {
+						chebyshev = 0.0;
+					}
+				}
+			} else if (dist_to_p > 0.02) {
 #ifdef NEXTGI_DETAIL_COUNTERS
 				nextgi_wrc_vis_rays_traced++;
 #endif
