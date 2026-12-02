@@ -120,10 +120,16 @@ layout(set = 0, binding = 24, std430) buffer NextGITranslucencyIndices {
 }
 translucency_indices;
 layout(set = 0, binding = 34) uniform sampler translucency_sampler;
+#else
+layout(set = 0, binding = 38, std430) restrict readonly buffer NextGIWRCWorklist {
+	uint data[];
+}
+probe_worklist;
 #endif
 
 shared uint wrc_backfaces;
 shared uint wrc_probe;
+shared uint wrc_flags;
 shared vec3 wrc_escape_samples[64];
 
 #if defined(NEXTGI_TRACE_SDF) && !defined(MODE_TRANSLUCENCY_TRACE)
@@ -500,9 +506,30 @@ ivec3 nextgi_wrc_probe_cell(uint probe) {
 void nextgi_wrc_trace() {
 	if (gl_LocalInvocationIndex == 0u) {
 		wrc_backfaces = 0u;
+		wrc_flags = 0u;
 #ifdef MODE_TRANSLUCENCY_TRACE
 		wrc_probe = 0xFFFFFFFFu;
 		uint candidate = gl_WorkGroupID.x;
+		uint cand_level = candidate / 4096u;
+		bool cand_reset = (params.fresh_levels & (1u << cand_level)) != 0u;
+		if (!cand_reset && (params.pad1 & 0x40000000u) != 0u) {
+			uint packed = (params.pad1 >> (cand_level * 15u)) & 0x7FFFu;
+			ivec3 delta = ivec3(int(packed & 31u) - 16, int((packed >> 5u) & 31u) - 16, int((packed >> 10u) & 31u) - 16);
+			if (delta != ivec3(0)) {
+				ivec3 cand_cell = nextgi_wrc_probe_cell(candidate);
+				float cand_spacing = params.origin_spacing.w * float(1u << cand_level);
+				ivec3 cand_origin = ivec3(floor(params.origin_spacing.xyz / cand_spacing));
+				ivec3 cand_logical = (ivec3(cand_cell.xy, cand_cell.z % 16) - cand_origin) & ivec3(15);
+				ivec3 prev_logical = cand_logical + delta;
+				if (any(lessThan(prev_logical, ivec3(0))) || any(greaterThanEqual(prev_logical, ivec3(16)))) {
+					cand_reset = true;
+				}
+			}
+		}
+		if (cand_reset) {
+			imageStore(offset_image, nextgi_wrc_probe_cell(candidate), vec4(0.0));
+			wrc_flags = 0x10000u;
+		}
 		uint mask = 1u << (candidate % 32u);
 		if ((translucency_marks.data[candidate / 32u] & mask) != 0u) {
 			uint slot = atomicAdd(translucency_indices.count, 1u);
@@ -514,8 +541,16 @@ void nextgi_wrc_trace() {
 				atomicAnd(translucency_marks.data[candidate / 32u], ~mask);
 			}
 		}
+#elif !defined(MODE_TRANSLUCENCY_MARK) && !defined(MODE_TRANSLUCENCY_VOLUME) && !defined(MODE_TRANSLUCENCY_PROJECT)
+		if (gl_WorkGroupID.x < params.dispatch.y) {
+			uint work = probe_worklist.data[gl_WorkGroupID.x];
+			wrc_probe = work & 0xFFFFu;
+			wrc_flags = work & 0xFFFF0000u;
+		} else {
+			wrc_probe = 0xFFFFFFFFu;
+		}
 #else
-		wrc_probe = (params.dispatch.x + gl_WorkGroupID.x) % 16384u;
+		wrc_probe = 0xFFFFFFFFu;
 #endif
 	}
 	wrc_escape_samples[gl_LocalInvocationIndex] = vec3(0.0);
@@ -525,7 +560,7 @@ void nextgi_wrc_trace() {
 		return;
 	}
 #else
-	if (gl_WorkGroupID.x >= params.dispatch.y) {
+	if (gl_WorkGroupID.x >= params.dispatch.y || wrc_probe == 0xFFFFFFFFu) {
 		return;
 	}
 #endif
@@ -535,12 +570,17 @@ void nextgi_wrc_trace() {
 	ivec3 cell = nextgi_wrc_probe_cell(probe);
 	uint level = probe / 4096u;
 	float spacing = params.origin_spacing.w * float(1u << level);
-	vec3 level_origin = floor(params.origin_spacing.xyz / spacing) * spacing;
-	vec3 probe_pos = level_origin + (vec3(cell.xy, cell.z % 16) - vec3(7.5)) * spacing;
-	// GodotNext: nextgi_wrc_shift (#254). Since the level's origin moved, this cell's offset and
-	// radiance belong to another position: no relocation, no blend and no stale fallback.
-	bool fresh = (params.fresh_levels & (1u << level)) != 0u;
-	vec4 previous_offset = fresh ? vec4(0.0) : imageLoad(offset_image, cell);
+	ivec3 origin_cell = ivec3(floor(params.origin_spacing.xyz / spacing));
+	vec3 level_origin = vec3(origin_cell) * spacing;
+	ivec3 logical_cell = (ivec3(cell.xy, cell.z % 16) - origin_cell) & ivec3(15);
+	vec3 base_pos = level_origin + (vec3(logical_cell) - vec3(7.5)) * spacing;
+	vec3 probe_pos = base_pos;
+	// GodotNext: nextgi_wrc_shift (#254). Toroidal clipmap slots keep their history across camera
+	// shifts; only newly entered boundary probes reset offset and history, while SRC/SWRT settle
+	// refreshes radiance without un-relocating probes.
+	bool reset_offset = (wrc_flags & 0x10000u) != 0u;
+	vec4 previous_offset = reset_offset ? vec4(0.0) : imageLoad(offset_image, cell);
+	bool fresh = reset_offset || (wrc_flags & 0x20000u) != 0u || previous_offset.w < 0.5;
 	probe_pos += previous_offset.xyz;
 	ivec2 radiance_texel = nextgi_wrc_radiance_texel(probe, local);
 	vec3 previous = fresh ? vec3(0.0) : imageLoad(radiance_image, radiance_texel).rgb;
@@ -634,7 +674,6 @@ void nextgi_wrc_trace() {
 			escape_sum += wrc_escape_samples[i];
 		}
 		float fraction = float(wrc_backfaces) / 64.0;
-		vec3 base_pos = level_origin + (vec3(cell.xy, cell.z % 16) - vec3(7.5)) * spacing;
 		vec3 moved = probe_pos;
 		if (fraction > 0.25 && dot(escape_sum, escape_sum) > 0.0) {
 			float travel = min(length(escape_sum), 0.4 * spacing);
@@ -661,11 +700,13 @@ void nextgi_wrc_project() {
 		return;
 	}
 	uint probe = translucency_indices.data[gl_WorkGroupID.x];
-#else
+#elif !defined(MODE_TRANSLUCENCY_MARK) && !defined(MODE_TRANSLUCENCY_VOLUME) && !defined(MODE_TRANSLUCENCY_TRACE)
 	if (gl_WorkGroupID.x >= params.dispatch.y) {
 		return;
 	}
-	uint probe = (params.dispatch.x + gl_WorkGroupID.x) % 16384u;
+	uint probe = probe_worklist.data[gl_WorkGroupID.x] & 0xFFFFu;
+#else
+	uint probe = 0u;
 #endif
 	vec3 sum = vec3(0.0);
 	vec3 l1r = vec3(0.0);
@@ -737,9 +778,11 @@ void nextgi_translucency_mark_main() {
 	}
 	uint level = distance <= 8.0 ? 0u : 1u;
 	float spacing = params.origin_spacing.w * float(1u << level);
-	vec3 level_origin = floor(params.origin_spacing.xyz / spacing) * spacing;
-	ivec3 cell = clamp(ivec3(round((world.xyz - level_origin) / spacing + 7.5)), ivec3(0), ivec3(15));
-	uint probe = level * 4096u + uint(cell.x + cell.y * 16 + cell.z * 256);
+	ivec3 origin_cell = ivec3(floor(params.origin_spacing.xyz / spacing));
+	vec3 level_origin = vec3(origin_cell) * spacing;
+	ivec3 logical_cell = clamp(ivec3(round((world.xyz - level_origin) / spacing + 7.5)), ivec3(0), ivec3(15));
+	ivec3 slot = (origin_cell + logical_cell) & ivec3(15);
+	uint probe = level * 4096u + uint(slot.x + slot.y * 16 + slot.z * 256);
 	atomicOr(translucency_marks.data[probe / 32u], 1u << (probe % 32u));
 }
 #endif
@@ -770,9 +813,11 @@ void nextgi_translucency_volume_main() {
 	float base_level = clamp(floor(log2(max(cam_distance / 8.0, 1.0))), 0.0, 3.0);
 	float level = min(base_level + (params.history.y > 0.5 ? 1.0 : 0.0), 3.0);
 	float spacing = params.origin_spacing.w * exp2(level);
-	vec3 level_origin = floor(params.origin_spacing.xyz / spacing) * spacing;
+	ivec3 origin_cell = ivec3(floor(params.origin_spacing.xyz / spacing));
+	vec3 level_origin = vec3(origin_cell) * spacing;
 	vec3 rel = (world - level_origin) / spacing + 7.5;
-	ivec3 cell = clamp(ivec3(round(rel)), ivec3(0), ivec3(15));
+	ivec3 logical_cell = clamp(ivec3(round(rel)), ivec3(0), ivec3(15));
+	ivec3 cell = (origin_cell + logical_cell) & ivec3(15);
 	uint probe = uint(level) * 4096u + uint(cell.x + cell.y * 16 + cell.z * 256);
 	bool traced = params.history.y < 0.5 && level < 2.0 && (translucency_marks.data[probe / 32u] & (1u << (probe % 32u))) != 0u;
 	vec4 red;

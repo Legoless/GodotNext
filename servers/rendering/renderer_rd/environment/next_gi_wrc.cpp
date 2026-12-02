@@ -218,6 +218,123 @@ uint32_t nextgi_wrc_probes_to_trace(bool p_had_previous) {
 	return p_had_previous ? uint32_t(NEXTGI_WRC_PROBES_PER_FRAME) : uint32_t(NEXTGI_WRC_PROBE_COUNT);
 }
 
+uint32_t nextgi_wrc_rolling_slot(uint32_t p_index) {
+	const uint32_t k = p_index & 4095u;
+	const uint32_t x = (((k >> 0) & 1u) << 3) | (((k >> 3) & 1u) << 2) | (((k >> 6) & 1u) << 1) | (((k >> 9) & 1u) << 0);
+	const uint32_t y = (((k >> 1) & 1u) << 3) | (((k >> 4) & 1u) << 2) | (((k >> 7) & 1u) << 1) | (((k >> 10) & 1u) << 0);
+	const uint32_t z = (((k >> 2) & 1u) << 3) | (((k >> 5) & 1u) << 2) | (((k >> 8) & 1u) << 1) | (((k >> 11) & 1u) << 0);
+	return x + y * 16u + z * 256u;
+}
+
+void nextgi_wrc_build_worklist(const Vector3 &p_previous_origin, const Vector3 &p_origin, bool p_had_previous, uint32_t p_settle_levels_mask, uint32_t r_level_cursors[4], LocalVector<uint32_t> &r_worklist) {
+	r_worklist.clear();
+	if (!p_had_previous) {
+		r_worklist.resize(NEXTGI_WRC_PROBE_COUNT);
+		for (uint32_t probe = 0; probe < NEXTGI_WRC_PROBE_COUNT; probe++) {
+			r_worklist[probe] = probe | NEXTGI_WRC_WORK_RESET;
+		}
+		return;
+	}
+
+	uint64_t seen[NEXTGI_WRC_PROBE_COUNT / 64] = {};
+	auto try_push = [&](uint32_t p_probe, uint32_t p_flag) {
+		const uint32_t word = p_probe >> 6;
+		const uint64_t bit = 1ull << (p_probe & 63u);
+		if ((seen[word] & bit) != 0ull) {
+			return;
+		}
+		seen[word] |= bit;
+		r_worklist.push_back(p_probe | p_flag);
+	};
+
+	// Immediately trace newly entered boundary slabs on any shifted clipmap level so toroidal
+	// slots wrapping from the opposite edge never expose stale probes for even a single frame.
+	for (uint32_t level = 0; level < NEXTGI_WRC_LEVELS; level++) {
+		const float spacing = float(1u << level);
+		const Vector3i prev_cell(
+				int(Math::floor(p_previous_origin.x / spacing)),
+				int(Math::floor(p_previous_origin.y / spacing)),
+				int(Math::floor(p_previous_origin.z / spacing)));
+		const Vector3i cur_cell(
+				int(Math::floor(p_origin.x / spacing)),
+				int(Math::floor(p_origin.y / spacing)),
+				int(Math::floor(p_origin.z / spacing)));
+		const Vector3i delta = cur_cell - prev_cell;
+		if (delta == Vector3i(0, 0, 0)) {
+			continue;
+		}
+		const uint32_t level_base = level * 4096u;
+		if (Math::abs(delta.x) >= NEXTGI_WRC_GRID || Math::abs(delta.y) >= NEXTGI_WRC_GRID || Math::abs(delta.z) >= NEXTGI_WRC_GRID) {
+			for (uint32_t slot = 0; slot < 4096u; slot++) {
+				try_push(level_base + slot, NEXTGI_WRC_WORK_RESET);
+			}
+			continue;
+		}
+		for (int lz = 0; lz < NEXTGI_WRC_GRID; lz++) {
+			const int pz = lz + delta.z;
+			const bool z_new = pz < 0 || pz >= NEXTGI_WRC_GRID;
+			const uint32_t sz = uint32_t((cur_cell.z + lz) & 15) * 256u;
+			for (int ly = 0; ly < NEXTGI_WRC_GRID; ly++) {
+				const int py = ly + delta.y;
+				const bool yz_new = z_new || py < 0 || py >= NEXTGI_WRC_GRID;
+				const uint32_t syz = sz + uint32_t((cur_cell.y + ly) & 15) * 16u;
+				for (int lx = 0; lx < NEXTGI_WRC_GRID; lx++) {
+					const int px = lx + delta.x;
+					if (yz_new || px < 0 || px >= NEXTGI_WRC_GRID) {
+						const uint32_t sx = uint32_t((cur_cell.x + lx) & 15);
+						try_push(level_base + syz + sx, NEXTGI_WRC_WORK_RESET);
+					}
+				}
+			}
+		}
+	}
+
+	// Steady-state rolling refresh interleaved across all 4 levels every frame using a uniform
+	// 3D bit-reversed Morton lattice so level 0 never stalls and lighting converges smoothly.
+	for (uint32_t level = 0; level < NEXTGI_WRC_LEVELS; level++) {
+		const uint32_t level_base = level * 4096u;
+		const uint32_t budget = NEXTGI_WRC_LEVEL_BUDGET[level];
+		const uint32_t flag = (p_settle_levels_mask & (1u << level)) != 0u ? NEXTGI_WRC_WORK_SETTLE : 0u;
+		uint32_t level_cursor = r_level_cursors[level] & 4095u;
+		for (uint32_t i = 0; i < budget; i++) {
+			const uint32_t slot = nextgi_wrc_rolling_slot(level_cursor);
+			level_cursor = (level_cursor + 1u) & 4095u;
+			try_push(level_base + slot, flag);
+		}
+		r_level_cursors[level] = level_cursor;
+	}
+}
+
+uint32_t nextgi_wrc_pack_translucency_shift(const Vector3 &p_previous_origin, const Vector3 &p_origin, bool p_had_previous, uint32_t &r_teleport_mask) {
+	r_teleport_mask = 0u;
+	if (!p_had_previous) {
+		return 0u;
+	}
+	uint32_t packed = 0x40000000u;
+	for (uint32_t level = 0; level < 2; level++) {
+		const float spacing = float(1u << level);
+		const Vector3i prev_cell(
+				int(Math::floor(p_previous_origin.x / spacing)),
+				int(Math::floor(p_previous_origin.y / spacing)),
+				int(Math::floor(p_previous_origin.z / spacing)));
+		const Vector3i cur_cell(
+				int(Math::floor(p_origin.x / spacing)),
+				int(Math::floor(p_origin.y / spacing)),
+				int(Math::floor(p_origin.z / spacing)));
+		const Vector3i delta = cur_cell - prev_cell;
+		if (Math::abs(delta.x) >= NEXTGI_WRC_GRID || Math::abs(delta.y) >= NEXTGI_WRC_GRID || Math::abs(delta.z) >= NEXTGI_WRC_GRID) {
+			r_teleport_mask |= 1u << level;
+			packed |= (16u | (16u << 5) | (16u << 10)) << (level * 15u);
+		} else {
+			const uint32_t px = uint32_t(delta.x + 16) & 31u;
+			const uint32_t py = uint32_t(delta.y + 16) & 31u;
+			const uint32_t pz = uint32_t(delta.z + 16) & 31u;
+			packed |= (px | (py << 5) | (pz << 10)) << (level * 15u);
+		}
+	}
+	return packed;
+}
+
 void nextgi_wrc_mark_fresh(uint32_t p_shifted_levels, uint32_t r_fresh_frames[4]) {
 	for (uint32_t level = 0; level < NEXTGI_WRC_LEVELS; level++) {
 		if ((p_shifted_levels & (1u << level)) != 0u) {
@@ -286,7 +403,15 @@ int32_t nextgi_translucency_probe_index(const Vector3 &p_world, const Vector3 &p
 			CLAMP(int(Math::round(rel.x)), 0, 15),
 			CLAMP(int(Math::round(rel.y)), 0, 15),
 			CLAMP(int(Math::round(rel.z)), 0, 15));
-	return level * 4096 + cell.x + cell.y * 16 + cell.z * 256;
+	const Vector3i origin_cell(
+			int(Math::floor(p_origin.x / spacing)),
+			int(Math::floor(p_origin.y / spacing)),
+			int(Math::floor(p_origin.z / spacing)));
+	const Vector3i slot(
+			(origin_cell.x + cell.x) & 15,
+			(origin_cell.y + cell.y) & 15,
+			(origin_cell.z + cell.z) & 15);
+	return level * 4096 + slot.x + slot.y * 16 + slot.z * 256;
 }
 
 uint32_t nextgi_translucency_volume_level(float p_distance, bool p_lite) {
@@ -344,7 +469,7 @@ void NextGIWRC::free_resources() {
 		rd->free_rid(readback_buffer);
 		readback_buffer = RID();
 	}
-	RID resources[31] = { radiance, mip4, mip2, visibility, sh_r, sh_g, sh_b, offsets, translucency_r, translucency_g, translucency_b, translucency_history_r, translucency_history_g, translucency_history_b, translucency_radiance, translucency_mip4, translucency_mip2, translucency_visibility, translucency_sh_r, translucency_sh_g, translucency_sh_b, translucency_offsets, translucency_mark_framebuffer, translucency_mark_texture, translucency_marks, translucency_indices, params_buffer, counter_buffer, sampler, dummy_tex, dummy_buffer };
+	RID resources[32] = { radiance, mip4, mip2, visibility, sh_r, sh_g, sh_b, offsets, translucency_r, translucency_g, translucency_b, translucency_history_r, translucency_history_g, translucency_history_b, translucency_radiance, translucency_mip4, translucency_mip2, translucency_visibility, translucency_sh_r, translucency_sh_g, translucency_sh_b, translucency_offsets, translucency_mark_framebuffer, translucency_mark_texture, translucency_marks, translucency_indices, params_buffer, probe_worklist, counter_buffer, sampler, dummy_tex, dummy_buffer };
 	for (RID resource : resources) {
 		if (resource.is_valid()) {
 			rd->free_rid(resource);
@@ -379,6 +504,7 @@ void NextGIWRC::free_resources() {
 	translucency_mark_size = Size2i();
 	translucency_size = Vector3i();
 	params_buffer = RID();
+	probe_worklist = RID();
 	counter_buffer = RID();
 	sampler = RID();
 	dummy_tex = RID();
@@ -387,7 +513,13 @@ void NextGIWRC::free_resources() {
 	has_previous_camera = false;
 	// GodotNext: nextgi_wrc_per_view (#253). The textures come back cleared: the next update is a first one.
 	has_previous_origin = false;
+	has_translucency_previous_origin = false;
 	cursor = 0;
+	for (uint32_t level = 0; level < NEXTGI_WRC_LEVELS; level++) {
+		level_cursors[level] = 0;
+		fresh_frames[level] = 0;
+	}
+	settle_sweeps_remaining = 0;
 	previous_sky_read = false;
 	grid_camera_valid = false;
 	translucency_marked = 0;
@@ -560,6 +692,16 @@ bool NextGIWRC::_ensure_textures() {
 	state.min_filter = RD::SAMPLER_FILTER_LINEAR;
 	sampler = rd->sampler_create(state);
 	params_buffer = rd->storage_buffer_create(sizeof(NextGIWRCParamsGPU));
+	{
+		Vector<uint32_t> initial_worklist;
+		initial_worklist.resize(NEXTGI_WRC_PROBE_COUNT);
+		for (uint32_t i = 0; i < NEXTGI_WRC_PROBE_COUNT; i++) {
+			initial_worklist.write[i] = i | NEXTGI_WRC_WORK_RESET;
+		}
+		probe_worklist = rd->storage_buffer_create(
+				NEXTGI_WRC_PROBE_COUNT * sizeof(uint32_t),
+				Span<uint8_t>((const uint8_t *)initial_worklist.ptr(), NEXTGI_WRC_PROBE_COUNT * sizeof(uint32_t)));
+	}
 	counter_buffer = rd->storage_buffer_create(sizeof(NextGIWRCCountersGPU));
 	RD::TextureFormat dummy_format;
 	dummy_format.width = 1;
@@ -568,7 +710,7 @@ bool NextGIWRC::_ensure_textures() {
 	dummy_format.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 	dummy_tex = rd->texture_create(dummy_format, RD::TextureView());
 	dummy_buffer = rd->storage_buffer_create(16);
-	return radiance.is_valid() && counter_buffer.is_valid() && dummy_tex.is_valid();
+	return radiance.is_valid() && probe_worklist.is_valid() && counter_buffer.is_valid() && dummy_tex.is_valid();
 }
 
 bool NextGIWRC::_ensure_translucency_cache() {
@@ -848,27 +990,30 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 	params.origin_spacing[1] = origin.y;
 	params.origin_spacing[2] = origin.z;
 	params.origin_spacing[3] = 1.0f;
-	// GodotNext: nextgi_wrc_per_view (#253). A first update traces every probe.
-	const uint32_t trace_probes = nextgi_wrc_probes_to_trace(has_previous_origin);
-	params.probe_base = cursor;
-	params.probe_count = trace_probes;
-	// GodotNext: nextgi_wrc_shift (#254)
-	nextgi_wrc_mark_fresh(nextgi_wrc_shifted_levels(previous_origin, origin, has_previous_origin), fresh_frames);
 	// When SRC newly captures cards or HWRT still has newly placed/re-cut pages awaiting their
-	// initial relight, keep WRC probes fresh so multi-bounce SRC<->WRC converges cleanly before
-	// steady-state temporal blending (blend=0.1) resumes.
+	// initial relight, keep WRC probes settling (blend=1, keeping offsets) so multi-bounce
+	// SRC<->WRC converges cleanly before steady-state temporal blending (blend=0.1) resumes.
+	// Camera clipmap shifts are handled toroidally: interior probes keep their exact slots and
+	// only newly entered boundary slabs are traced with RESET immediately on the shift frame.
+	auto mark_settle_levels = [&](uint32_t p_mask) {
+		for (uint32_t level = 0; level < NEXTGI_WRC_LEVELS; level++) {
+			if ((p_mask & (1u << level)) != 0u) {
+				fresh_frames[level] = NEXTGI_WRC_LEVEL_CYCLE[level];
+			}
+		}
+	};
 	NextGISRC *src_check = NextGISRC::get_singleton();
 	NextGIRelight *relight_check = NextGIRelight::get_singleton();
 	const bool src_streaming = (src_check != nullptr && src_check->get_stats().capture_texels > 0) ||
 			(!swrt && relight_check != nullptr && relight_check->get_unrelit_page_count() > 0);
 	if (src_streaming) {
-		nextgi_wrc_mark_fresh(0xFu, fresh_frames);
+		mark_settle_levels(0xFu);
 		settle_sweeps_remaining = 2u;
 	} else if (fresh_frames[0] == 0u && settle_sweeps_remaining > 0u) {
 		settle_sweeps_remaining--;
-		nextgi_wrc_mark_fresh(0xFu, fresh_frames);
+		mark_settle_levels(0xFu);
 	}
-	// On SWRT, keep each clipmap level fresh while its initial voxel-lighting bricks are still
+	// On SWRT, keep each clipmap level settling while its initial voxel-lighting bricks are still
 	// filling so probes capture the shaded voxels before steady-state temporal blending (blend=0.1)
 	// resumes on that level.
 	if (swrt && next_gi->get_voxel_lighting() != nullptr) {
@@ -880,10 +1025,17 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 			}
 		}
 		if (swrt_fill_mask != 0u) {
-			nextgi_wrc_mark_fresh(swrt_fill_mask, fresh_frames);
+			mark_settle_levels(swrt_fill_mask);
 		}
 	}
-	params.fresh_levels = nextgi_wrc_fresh_mask(fresh_frames);
+	const uint32_t settle_mask = nextgi_wrc_fresh_mask(fresh_frames);
+	nextgi_wrc_build_worklist(previous_origin, origin, has_previous_origin, settle_mask, level_cursors, worklist_scratch);
+	const uint32_t trace_probes = worklist_scratch.size();
+	params.probe_base = cursor;
+	params.probe_count = trace_probes;
+	uint32_t translucency_teleport_mask = 0u;
+	params.pad[0] = nextgi_wrc_pack_translucency_shift(translucency_previous_origin, origin, has_translucency_previous_origin, translucency_teleport_mask);
+	params.fresh_levels = translucency_teleport_mask;
 	previous_origin = origin;
 	has_previous_origin = true;
 	params.frame = frame;
@@ -940,6 +1092,9 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 		params.previous_view_proj[i] = history_projection.columns[i / 4][i % 4];
 	}
 	rd->buffer_update(params_buffer, 0, sizeof(params), &params);
+	if (trace_probes > 0u) {
+		rd->buffer_update(probe_worklist, 0, trace_probes * sizeof(uint32_t), worklist_scratch.ptr());
+	}
 	// GodotNext: ps_lumen_lite (#183). The grid the probes are read on from here on.
 	grid_camera = camera;
 	grid_camera_valid = true;
@@ -1021,11 +1176,12 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 	};
 	const int uniform_start = swrt ? 1 : 0;
 	LocalVector<RD::Uniform> trace_uniforms;
-	trace_uniforms.reserve(25);
+	trace_uniforms.reserve(26);
 	for (int i = uniform_start; i < 22; i++) {
 		trace_uniforms.push_back(uniforms[i]);
 	}
 	trace_uniforms.push_back(uniforms[35]);
+	trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 38, probe_worklist));
 	const RID uniform_set = usc->get_cache_vec(active_shader.version_get_shader(active.version, 0), 0, trace_uniforms);
 
 	LocalVector<RD::Uniform> all_uniforms;
@@ -1139,6 +1295,8 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 		bind_trace_set(project_list);
 		rd->compute_list_dispatch(project_list, NEXTGI_TRANSLUCENCY_PROBE_CAP, 1, 1);
 		rd->compute_list_end();
+		translucency_previous_origin = origin;
+		has_translucency_previous_origin = true;
 	}
 	// One shared volume feeds forward translucency and volumetric fog.
 	if (volume_uniform_set.is_valid() && translucency_r.is_valid()) {
@@ -1214,6 +1372,7 @@ bool NextGIWRC::benchmark_swrt_update(const NextGISWRTTrace &p_tracer, const Vec
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, wrc.params_buffer));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 21, wrc.counter_buffer));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 35, Vector<RID>({ wrc.sampler, wrc.dummy_tex })));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 38, wrc.probe_worklist));
 	const RID set0 = rd->uniform_set_create(uniforms, shader, 0);
 	const RID set1 = p_tracer.create_trace_uniform_set(shader, 1, false, nullptr);
 	if (!set0.is_valid() || !set1.is_valid()) {

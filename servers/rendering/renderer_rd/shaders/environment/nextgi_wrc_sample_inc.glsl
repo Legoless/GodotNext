@@ -78,6 +78,7 @@ vec3 nextgi_wrc_sample(vec3 p, vec3 dir) {
 			break;
 		}
 	}
+	ivec3 origin_cell = ivec3(floor(nextgi_wrc.origin_spacing.xyz / spacing));
 	vec3 base = floor(local);
 	vec3 frac = local - base;
 	vec2 oct = nextgi_wrc_oct_uv(dir);
@@ -118,7 +119,8 @@ vec3 nextgi_wrc_sample(vec3 p, vec3 dir) {
 			continue;
 		}
 		any_probe_in_bounds = true;
-		uint probe = uint(cell.x) + uint(cell.y) * 16u + uint(cell.z) * 256u + level * 4096u;
+		ivec3 slot = (origin_cell + cell) & ivec3(15);
+		uint probe = uint(slot.x) + uint(slot.y) * 16u + uint(slot.z) * 256u + level * 4096u;
 		uvec2 tile = uvec2(probe % 128u, probe / 128u);
 		vec3 probe_pos = level_origin + (vec3(cell) - vec3(7.5)) * spacing;
 		vec3 to_p = p - probe_pos;

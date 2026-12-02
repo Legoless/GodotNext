@@ -202,13 +202,15 @@ bool lite_probe_weights(vec3 world, vec3 normal, out uint corner_probe[8], out f
 		return false;
 	}
 	float spacing = params.level_origin[level].w;
+	ivec3 origin_cell = ivec3(floor(params.level_origin[level].xyz / spacing));
 	vec3 base_f = min(floor(grid), vec3(14.0));
 	vec3 frac = grid - base_f;
 	ivec3 base = ivec3(base_f);
 	for (uint corner = 0u; corner < 8u; corner++) {
 		ivec3 delta = ivec3(int(corner & 1u), int((corner >> 1u) & 1u), int((corner >> 2u) & 1u));
 		ivec3 cell = base + delta;
-		uint probe = uint(level) * 4096u + uint(cell.x) + uint(cell.y) * 16u + uint(cell.z) * 256u;
+		ivec3 slot = (origin_cell + cell) & ivec3(15);
+		uint probe = uint(level) * 4096u + uint(slot.x) + uint(slot.y) * 16u + uint(slot.z) * 256u;
 		vec4 probe_l0 = probes.data[probe * 4u];
 		if (probe_l0.a > params.rules.x) {
 			continue;
@@ -230,7 +232,7 @@ bool lite_probe_weights(vec3 world, vec3 normal, out uint corner_probe[8], out f
 		if (params.camera.w > 0.5) {
 			// The WRC traced the probe from its relocated position. The receiver is lifted off its
 			// surface so the surface's own hit does not occlude it.
-			ivec3 wrc_cell = ivec3(cell.xy, cell.z + level * 16);
+			ivec3 wrc_cell = ivec3(slot.xy, slot.z + level * 16);
 			vec3 traced_pos = probe_pos + texelFetch(wrc_offsets, wrc_cell, 0).xyz;
 			vec3 to_pixel = world + normal * (0.1 * spacing) - traced_pos;
 			float hit_distance = length(to_pixel);

@@ -1137,7 +1137,7 @@ void NextGIHitLighting::_upload_hl_params(const ExecuteParams &p_params, uint32_
 	hp.fog_light_color[2] = p_params.fog_light_color.b;
 	hp.fog_light_color[3] = p_params.fog_light_energy;
 	if (p_params.wrc != nullptr && p_params.wrc->is_ready()) {
-		const Vector3 wrc_cam = p_params.camera_pos;
+		const Vector3 wrc_cam = p_params.wrc->has_grid_camera() ? p_params.wrc->get_grid_camera() : p_params.camera_pos;
 		const Vector3 wrc_origin = nextgi_wrc_snap_origin(wrc_cam, 1.0f);
 		hp.wrc_camera[0] = wrc_cam.x;
 		hp.wrc_camera[1] = wrc_cam.y;

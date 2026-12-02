@@ -3141,6 +3141,109 @@ TEST_CASE("[NextGI] WRC: a level whose origin moved re-traces every probe withou
 	CHECK_EQ(nextgi_wrc_fresh_mask(fresh), 3u);
 }
 
+TEST_CASE("[NextGI] WRC: toroidal rolling worklist preserves interior probes and refreshes newly entered boundary slabs") {
+	using namespace RendererRD;
+	// 3D Morton bit-reversal visits every slot in [0..4095] exactly once and spreads aligned
+	// power-of-two batches uniformly across all 8 octants of the 16^3 volume.
+	uint8_t visited[4096] = {};
+	for (uint32_t i = 0; i < 4096; i++) {
+		const uint32_t slot = nextgi_wrc_rolling_slot(i);
+		REQUIRE_LT(slot, 4096u);
+		visited[slot]++;
+	}
+	for (uint32_t slot = 0; slot < 4096; slot++) {
+		CHECK_EQ(visited[slot], 1u);
+	}
+	uint32_t octants_in_first_8 = 0u;
+	for (uint32_t i = 0; i < 8; i++) {
+		const uint32_t slot = nextgi_wrc_rolling_slot(i);
+		const uint32_t ox = (slot & 15u) >= 8u ? 1u : 0u;
+		const uint32_t oy = ((slot >> 4) & 15u) >= 8u ? 1u : 0u;
+		const uint32_t oz = ((slot >> 8) & 15u) >= 8u ? 1u : 0u;
+		octants_in_first_8 |= 1u << (ox | (oy << 1) | (oz << 2));
+	}
+	CHECK_EQ(octants_in_first_8, 0xFFu);
+
+	// First update traces every probe with RESET.
+	uint32_t cursors[4] = {};
+	LocalVector<uint32_t> worklist;
+	nextgi_wrc_build_worklist(Vector3(), Vector3(1, 2, -3), false, 0u, cursors, worklist);
+	REQUIRE_EQ(worklist.size(), uint32_t(NEXTGI_WRC_PROBE_COUNT));
+	for (uint32_t i = 0; i < NEXTGI_WRC_PROBE_COUNT; i++) {
+		CHECK_EQ(worklist[i], i | NEXTGI_WRC_WORK_RESET);
+	}
+
+	// Steady frame with no origin shift schedules 512 unique probes interleaved across all 4 levels.
+	nextgi_wrc_build_worklist(Vector3(1, 2, -3), Vector3(1, 2, -3), true, 0u, cursors, worklist);
+	REQUIRE_EQ(worklist.size(), uint32_t(NEXTGI_WRC_PROBES_PER_FRAME));
+	uint32_t per_level[4] = {};
+	for (uint32_t entry : worklist) {
+		CHECK_EQ(entry & ~NEXTGI_WRC_WORK_PROBE_MASK, 0u);
+		per_level[(entry & NEXTGI_WRC_WORK_PROBE_MASK) / 4096u]++;
+	}
+	CHECK_EQ(per_level[0], 256u);
+	CHECK_EQ(per_level[1], 128u);
+	CHECK_EQ(per_level[2], 64u);
+	CHECK_EQ(per_level[3], 64u);
+
+	// Crossing a 1 m boundary shifts level 0 only: exactly 256 newly entered slab probes get RESET,
+	// while all 3840 interior level-0 probes keep their toroidal slots untouched.
+	nextgi_wrc_build_worklist(Vector3(0, 1, 0), Vector3(0, 2, 0), true, 0u, cursors, worklist);
+	uint32_t reset_l0 = 0u;
+	uint32_t reset_l1 = 0u;
+	uint32_t non_reset = 0u;
+	for (uint32_t entry : worklist) {
+		const uint32_t probe = entry & NEXTGI_WRC_WORK_PROBE_MASK;
+		const uint32_t level = probe / 4096u;
+		if ((entry & NEXTGI_WRC_WORK_RESET) != 0u) {
+			if (level == 0u) {
+				// World cell y = 2 + 15 = 17 -> toroidal slot y = 17 & 15 = 1.
+				CHECK_EQ((probe >> 4) & 15u, 1u);
+				reset_l0++;
+			} else if (level == 1u) {
+				reset_l1++;
+			}
+		} else {
+			non_reset++;
+		}
+	}
+	CHECK_EQ(reset_l0, 256u);
+	CHECK_EQ(reset_l1, 256u); // y=1->2 also crosses the 2 m level-1 boundary (floor(1/2)=0 -> floor(2/2)=1).
+	CHECK_GT(non_reset, 0u);
+
+	// Settle mask marks rolling probes with SETTLE (not RESET) so relocation offsets stay intact.
+	nextgi_wrc_build_worklist(Vector3(0, 2, 0), Vector3(0, 2, 0), true, 1u, cursors, worklist);
+	REQUIRE_EQ(worklist.size(), uint32_t(NEXTGI_WRC_PROBES_PER_FRAME));
+	for (uint32_t entry : worklist) {
+		const uint32_t level = (entry & NEXTGI_WRC_WORK_PROBE_MASK) / 4096u;
+		CHECK_EQ((entry & NEXTGI_WRC_WORK_RESET), 0u);
+		CHECK_EQ((entry & NEXTGI_WRC_WORK_SETTLE) != 0u, level == 0u);
+	}
+
+	// Teleport resets all 4096 probes of every shifted level without duplicates.
+	nextgi_wrc_build_worklist(Vector3(0, 0, 0), Vector3(200, 0, 0), true, 0u, cursors, worklist);
+	CHECK_EQ(worklist.size(), uint32_t(NEXTGI_WRC_PROBE_COUNT));
+
+	// Translucency shift packing encodes signed deltas and flags teleports.
+	uint32_t teleport = 0u;
+	const uint32_t packed_small = nextgi_wrc_pack_translucency_shift(Vector3(0, 1, 0), Vector3(1, 0, -1), true, teleport);
+	CHECK_EQ(teleport, 0u);
+	CHECK_NE(packed_small & 0x40000000u, 0u);
+	CHECK_EQ(int(packed_small & 31u) - 16, 1);
+	CHECK_EQ(int((packed_small >> 5) & 31u) - 16, -1);
+	CHECK_EQ(int((packed_small >> 10) & 31u) - 16, -1);
+	nextgi_wrc_pack_translucency_shift(Vector3(0, 0, 0), Vector3(40, 0, 0), true, teleport);
+	CHECK_EQ(teleport, 3u);
+
+	// Both HWRT and SWRT WRC shaders and gather readers use toroidal slot wrapping.
+	const String update_hw = NextGIWRC::build_update_shader_source(0);
+	const String update_sw = NextGIWRC::build_update_swrt_shader_source(0);
+	CHECK(update_hw.contains("ivec3 logical_cell = (ivec3(cell.xy, cell.z % 16) - origin_cell) & ivec3(15);"));
+	CHECK(update_sw.contains("ivec3 logical_cell = (ivec3(cell.xy, cell.z % 16) - origin_cell) & ivec3(15);"));
+	CHECK(NextGIGather::build_shader_source(0).contains("ivec3 slot = (origin_cell + cell) & ivec3(15);"));
+	CHECK(NextGIGather::build_swrt_shader_source(0).contains("ivec3 slot = (origin_cell + cell) & ivec3(15);"));
+}
+
 // GodotNext: nextgi_wrc_history (#266)
 TEST_CASE("[NextGI] WRC: a probe texel keeps its history only while its ray sees the same thing") {
 	using namespace RendererRD;
@@ -5690,6 +5793,13 @@ TEST_CASE("[NextGI] Translucency probe mapping and temporal history") {
 	CHECK_EQ(RendererRD::nextgi_translucency_probe_index(Vector3(17, 0, 0), Vector3(), Vector3()), -1);
 	CHECK_EQ(RendererRD::nextgi_translucency_probe_index(Vector3(-15, 0, 0), Vector3(), Vector3()), 6272);
 	CHECK_EQ(RendererRD::nextgi_translucency_probe_index(Vector3(4, 4, 4), Vector3(), Vector3()), 3276);
+	// Toroidal slot invariance: shifting the clipmap origin keeps the same world probe in the same slot.
+	CHECK_EQ(
+			RendererRD::nextgi_translucency_probe_index(Vector3(0.5, 0.5, 0.5), Vector3(1, 0, 0), Vector3(1, 0, 0)),
+			RendererRD::nextgi_translucency_probe_index(Vector3(0.5, 0.5, 0.5), Vector3(), Vector3()));
+	CHECK_EQ(
+			RendererRD::nextgi_translucency_probe_index(Vector3(0.5, 0.5, 0.5), Vector3(-2, 1, -3), Vector3(-2, 1, -3)),
+			RendererRD::nextgi_translucency_probe_index(Vector3(0.5, 0.5, 0.5), Vector3(), Vector3()));
 	CHECK_EQ(RendererRD::nextgi_translucency_volume_level(8.0f, true), 1u);
 	CHECK_EQ(RendererRD::nextgi_translucency_volume_level(32.0f, true), 3u);
 	CHECK_EQ(RendererRD::nextgi_translucency_volume_level(8.0f, false), 0u);

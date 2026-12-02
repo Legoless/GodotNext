@@ -53,9 +53,11 @@
 
 // GodotNext: vsm_non_nanite (#218) / vsm_projection (#222) / nextgeo_gbuffer_resolve (#322).
 // The include builder inlines a file once per stage, so these stay outside any variant branch.
+// clang-format off
 #include "../vsm_mark_inc.glsl"
 #include "../vsm_raster_inc.glsl"
 #include "../nextgeo/nextgeo_gbuffer_inc.glsl"
+// clang-format on
 
 #if !defined(MODE_RENDER_DEPTH) || defined(MODE_RENDER_MATERIAL) || defined(MODE_RENDER_SDF) || defined(MODE_RENDER_NORMAL_ROUGHNESS) || defined(MODE_RENDER_VOXEL_GI) || defined(TANGENT_USED) || defined(NORMAL_MAP_USED) || defined(BENT_NORMAL_MAP_USED) || defined(LIGHT_ANISOTROPY_USED)
 #ifndef NORMAL_USED
@@ -828,9 +830,11 @@ layout(set = 1, binding = 64) uniform texture2DArray ies_profile_atlas;
 #define VSM_MASK_SAMPLING
 #define RT_SHADOW_SAMPLING
 #define VSM_COARSE_NEAREST_SAMPLER SAMPLER_NEAREST_CLAMP
+// clang-format off
 #include "../vsm_page_table_inc.glsl"
 #include "../vsm_coarse_inc.glsl"
 #include "../vsm_smrt_inc.glsl"
+// clang-format on
 #endif
 
 #endif
@@ -1036,9 +1040,11 @@ vec3 nextgi_wrc_translucency_sh(vec3 p_world) {
 	float distance = length(p_world - nextgi_wrc_fwd.camera.xyz);
 	float level = clamp(floor(log2(max(distance / 8.0, 1.0))), 0.0, 3.0);
 	float spacing = nextgi_wrc_fwd.origin_spacing.w * exp2(level);
-	vec3 level_origin = floor(nextgi_wrc_fwd.origin_spacing.xyz / spacing) * spacing;
+	ivec3 origin_cell = ivec3(floor(nextgi_wrc_fwd.origin_spacing.xyz / spacing));
+	vec3 level_origin = vec3(origin_cell) * spacing;
 	vec3 rel = (p_world - level_origin) / spacing + 7.5;
-	ivec3 cell = clamp(ivec3(round(rel)), ivec3(0), ivec3(15));
+	ivec3 logical_cell = clamp(ivec3(round(rel)), ivec3(0), ivec3(15));
+	ivec3 cell = (origin_cell + logical_cell) & ivec3(15);
 	cell.z += int(level) * 16;
 	vec3 sh;
 	sh.r = texelFetch(sampler3D(nextgi_wrc_sh_r, SAMPLER_LINEAR_CLAMP), cell, 0).r;

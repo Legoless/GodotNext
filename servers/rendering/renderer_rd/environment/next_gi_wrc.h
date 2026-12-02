@@ -35,6 +35,7 @@
 #include "core/math/vector3.h"
 #include "core/math/vector3i.h"
 #include "core/math/vector4.h"
+#include "core/templates/local_vector.h"
 #include "core/templates/rid.h"
 #include "core/variant/dictionary.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_buffer_custom_data_rd.h"
@@ -54,7 +55,18 @@ enum {
 	NEXTGI_WRC_PROBE_COUNT = NEXTGI_WRC_LEVELS * NEXTGI_WRC_GRID * NEXTGI_WRC_GRID * NEXTGI_WRC_GRID,
 	NEXTGI_WRC_PROBE_BYTES = 896,
 	NEXTGI_WRC_PROBES_PER_FRAME = 512,
+	// Per-entry flags in NextGIWRCWorklist (binding 38):
+	// RESET marks newly entered toroidal boundary probes (reset offset, radiance and visibility).
+	// SETTLE marks existing probes refreshing during SRC/SWRT convergence (blend=1, keep offset).
+	NEXTGI_WRC_WORK_PROBE_MASK = 0xFFFFu,
+	NEXTGI_WRC_WORK_RESET = 0x10000u,
+	NEXTGI_WRC_WORK_SETTLE = 0x20000u,
 };
+
+// Interleaved per-level rolling refresh budget: sums to NEXTGI_WRC_PROBES_PER_FRAME (512)
+// so level 0 refreshes every frame (16-frame cycle) instead of stalling 24 of 32 frames.
+static constexpr uint32_t NEXTGI_WRC_LEVEL_BUDGET[NEXTGI_WRC_LEVELS] = { 256u, 128u, 64u, 64u };
+static constexpr uint32_t NEXTGI_WRC_LEVEL_CYCLE[NEXTGI_WRC_LEVELS] = { 16u, 32u, 64u, 64u };
 
 static_assert(NEXTGI_WRC_PROBE_COUNT == 16384, "The WRC is 4 * 16^3 probes.");
 static_assert(uint64_t(NEXTGI_WRC_PROBE_BYTES) * NEXTGI_WRC_PROBE_COUNT == 14ull * 1024ull * 1024ull, "The WRC layout is 14 MiB.");
@@ -93,6 +105,14 @@ void nextgi_wrc_age_fresh(uint32_t r_fresh_frames[4]);
 // update, so a new view (or one rendered once) has its GI on its first frame, as a new Lite field
 // packs every probe on its first frame; then one budget (NEXTGI_WRC_PROBES_PER_FRAME) per frame.
 uint32_t nextgi_wrc_probes_to_trace(bool p_had_previous);
+// Low-discrepancy 3D Morton bit-reversal within a 16^3 level [0..4095].
+uint32_t nextgi_wrc_rolling_slot(uint32_t p_index);
+// Builds the per-frame toroidal probe worklist: immediate RESET probes for any newly entered
+// clipmap boundary slabs plus the interleaved 512-probe rolling budget across all four levels.
+void nextgi_wrc_build_worklist(const Vector3 &p_previous_origin, const Vector3 &p_origin, bool p_had_previous, uint32_t p_settle_levels_mask, uint32_t r_level_cursors[4], LocalVector<uint32_t> &r_worklist);
+// Packs signed cell deltas for levels 0-1 (5 bits/axis + valid bit 30) and teleport level mask
+// so MODE_TRANSLUCENCY_TRACE invalidates only newly entered toroidal boundary slabs.
+uint32_t nextgi_wrc_pack_translucency_shift(const Vector3 &p_previous_origin, const Vector3 &p_origin, bool p_had_previous, uint32_t &r_teleport_mask);
 
 // GodotNext: nextgi_wrc_history (#266). A probe texel's radiance belongs to what its ray saw at its
 // last trace, p_previous_t (the visibility distance, 0 for a miss). The texel keeps that history
@@ -133,6 +153,7 @@ class NextGIWRC {
 	RID sh_b;
 	RID offsets;
 	RID params_buffer;
+	RID probe_worklist;
 	// GodotNext: nextgi_translucency_volume (#61). 1/16-screen x 32-slice SH volume.
 	RID translucency_r;
 	RID translucency_g;
@@ -169,10 +190,14 @@ class NextGIWRC {
 	RID dummy_buffer;
 	bool packed_radiance = true;
 	uint32_t cursor = 0;
+	uint32_t level_cursors[4] = {};
+	LocalVector<uint32_t> worklist_scratch;
 	// GodotNext: nextgi_wrc_shift (#254). The level-0 origin of the last update, and the frames each
-	// level stays fresh after its origin moved.
+	// level stays settling after SRC/SWRT streaming.
 	Vector3 previous_origin;
 	bool has_previous_origin = false;
+	Vector3 translucency_previous_origin;
+	bool has_translucency_previous_origin = false;
 	uint32_t fresh_frames[4] = {};
 	uint32_t settle_sweeps_remaining = 0;
 	uint32_t frame = 0;
