@@ -4319,3 +4319,45 @@ bool RendererVirtualShadowMapStorage::resolve_sub_batch_thread(const uint32_t *p
 	r_sub_index = p_tid - begin;
 	return true;
 }
+
+const char *const RendererVirtualShadowMapStorage::SETTING_NON_NANITE_PAGE_ROUTING = "rendering/lights_and_shadows/virtual_shadows/non_nanite_page_routing";
+
+bool RendererVirtualShadowMapStorage::get_non_nanite_page_routing() {
+	const StringName name = SETTING_NON_NANITE_PAGE_ROUTING;
+	if (ProjectSettings::get_singleton() != nullptr && ProjectSettings::get_singleton()->has_setting(name)) {
+		return bool(ProjectSettings::get_singleton()->get(name));
+	}
+	return true;
+}
+
+Vector4 RendererVirtualShadowMapStorage::routed_clip_position(const MapData &p_map, uint32_t p_mip, const Vector3 &p_world, float &r_depth) {
+	const float wx = float(p_world.x);
+	const float wy = float(p_world.y);
+	const float wz = float(p_world.z);
+	auto row = [&](const float r[4]) -> float {
+		return r[0] * wx + r[1] * wy + r[2] * wz + r[3];
+	};
+	if (p_map.kind == MAP_KIND_DIRECTIONAL) {
+		const int32_t mip_ox = p_map.origin[0] >> int32_t(p_mip);
+		const int32_t mip_oy = p_map.origin[1] >> int32_t(p_mip);
+		const float mip_scale = 1.0f / float(1u << p_mip);
+		const float tx_mip = row(p_map.rows[0]) * mip_scale;
+		const float ty_mip = row(p_map.rows[1]) * mip_scale;
+		const float rel_x = tx_mip - float(mip_ox) * float(PAGE_SIZE);
+		const float rel_y = ty_mip - float(mip_oy) * float(PAGE_SIZE);
+		const float ndc_x = (rel_x / float(VIRTUAL_SIZE)) * 2.0f - 1.0f;
+		const float ndc_y = (rel_y / float(VIRTUAL_SIZE)) * 2.0f - 1.0f;
+		r_depth = row(p_map.rows[2]);
+		return Vector4(ndc_x, ndc_y, 0.5f, 1.0f);
+	}
+	const float x = row(p_map.rows[0]);
+	const float y = row(p_map.rows[1]);
+	const float w = row(p_map.rows[3]);
+	const float s = 1.0f / float(1u << p_mip);
+	const float xc = x * s + w * (s - 1.0f);
+	const float yc = y * s + w * (s - 1.0f);
+	const float k = p_map.max_distance / MAX(p_map.max_distance - p_map.near_w, 1.0e-5f);
+	const float zc = (w - p_map.near_w) * k;
+	r_depth = w;
+	return Vector4(xc, yc, zc, w);
+}

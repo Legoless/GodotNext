@@ -92,3 +92,34 @@ vec4 vsm_page_clip_position(VSMMapData map_data, uint mip, uvec2 slot, vec3 worl
 	r_depth = w;
 	return vec4(xc, yc, zc, w);
 }
+
+// GodotNext: vsm_non_nanite_page_routing (#318, step 3). First entry index of mip in a map's page table.
+uint vsm_raster_mip_entry_offset(uint mip) {
+	return ((1u << (2u * VSM_MIP_COUNT)) - (1u << (2u * (VSM_MIP_COUNT - mip)))) / 3u;
+}
+
+// GodotNext: vsm_non_nanite_page_routing (#318, step 3). Projects world into the first
+// (VSM_VIRTUAL_SIZE >> mip)^2 texels of a VSM_VIRTUAL_SIZE x VSM_VIRTUAL_SIZE empty framebuffer,
+// matching vsm_page_clip_position() texel-for-texel across every virtual page of (map_data, mip).
+// RendererVirtualShadowMapStorage::routed_clip_position() is the CPU model.
+vec4 vsm_routed_clip_position(VSMMapData map_data, uint mip, vec3 world, out float r_depth) {
+	if (map_data.kind == VSM_MAP_KIND_DIRECTIONAL) {
+		ivec2 mip_origin = map_data.origin >> int(mip);
+		float mip_scale = 1.0 / float(1u << mip);
+		vec2 t_mip = vec2(vsm_row(map_data.row0, world), vsm_row(map_data.row1, world)) * mip_scale;
+		vec2 rel_t = t_mip - vec2(mip_origin) * float(VSM_PAGE_SIZE);
+		vec2 ndc = (rel_t / float(VSM_VIRTUAL_SIZE)) * 2.0 - 1.0;
+		r_depth = vsm_row(map_data.row2, world);
+		return vec4(ndc, 0.5, 1.0);
+	}
+	float x = vsm_row(map_data.row0, world);
+	float y = vsm_row(map_data.row1, world);
+	float w = vsm_row(map_data.row3, world);
+	float s = 1.0 / float(1u << mip);
+	float xc = x * s + w * (s - 1.0);
+	float yc = y * s + w * (s - 1.0);
+	float k = map_data.max_distance / max(map_data.max_distance - map_data.near_w, 1.0e-5);
+	float zc = (w - map_data.near_w) * k;
+	r_depth = w;
+	return vec4(xc, yc, zc, w);
+}

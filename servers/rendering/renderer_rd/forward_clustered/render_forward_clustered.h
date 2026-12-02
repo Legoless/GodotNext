@@ -1061,9 +1061,12 @@ private:
 		VSM_CULL_STATE_REDRAW_MARKS, // Pairs not drawn whose page was marked to be drawn again.
 		VSM_CULL_STATE_WRITE_MISMATCH, // Pairs the write pass emitted that its count pass did not, or the reverse.
 		VSM_CULL_STATE_DF_FAR_CULLED, // GodotNext: df_shadows (#214). Non-Nanite directional casters dropped beyond distance_field_shadow_start.
-		VSM_CULL_STATE_WORDS = 8,
+		VSM_CULL_STATE_TOTAL_ROUTED, // GodotNext: vsm_non_nanite_page_routing (#318, step 3). Total page-routed draws emitted.
+		VSM_CULL_STATE_DROPPED_ROUTED, // Page-routed draws past routed_capacity.
+		VSM_CULL_STATE_WORDS = 9,
 	};
 	static constexpr uint32_t VSM_CULL_FLAG_CAPTURE = 1u; // A raster check: write each pair's cull box.
+	static constexpr uint32_t VSM_CULL_FLAG_PAGE_ROUTING = 2u; // Route casters with >= 3 dirty pages per (map, mip) through one routed draw.
 	static constexpr uint32_t VSM_SUB_FLAG_VIEW_FACING = 1u; // The shadow material writes MODELVIEW_MATRIX (billboards).
 	// The pair list grows past RendererVirtualShadowMapStorage::raster_pair_capacity() after an overflow, up to this.
 	static constexpr uint32_t VSM_PAIR_CAPACITY_MAX = 1u << 22;
@@ -1103,7 +1106,7 @@ private:
 		uint32_t grid_width = 0; // Physical pool page grid width for dirty-index lookup (#317).
 		uint32_t sub_batch_count = 0; // GodotNext: vsm_non_nanite_cache (#318). Sub-records sharing one sub_transforms buffer.
 		uint32_t sub_batch_total_instances = 0; // Total sub-instances across this sub-record batch.
-		uint32_t pad0 = 0;
+		uint32_t routed_capacity = 0; // GodotNext: vsm_non_nanite_page_routing (#318, step 3). Capacity of routed_draws.
 		uint32_t pad1 = 0;
 	};
 	static_assert(sizeof(VSMCullPushConstant) == 64, "VSMCullPushConstant must match vsm_instance_cull.glsl.");
@@ -1262,9 +1265,11 @@ private:
 	struct VSMRasterCheckCapture {
 		bool captured = false;
 		bool used_indirect_count = false;
+		bool page_routing_enabled = false;
 		uint32_t table_maps = 0;
 		uint32_t pool_pages = 0;
 		uint32_t pair_capacity = 0;
+		uint32_t routed_capacity = 0;
 		float min_caster_texels = 1.0f;
 		Vector3 camera_position;
 		uint32_t light_count = 0;
@@ -1302,6 +1307,11 @@ private:
 		RID cull_state_snap;
 		RID pairs_snap;
 		RID pair_texels_snap;
+		RID routed_group_counts_snap;
+		RID routed_group_offsets_snap;
+		RID routed_indirect_commands_snap;
+		RID routed_indirect_counts_snap;
+		RID routed_draws_snap;
 		RID page_table_snap; // After the cull: the pages that a full pair list marked to be drawn again.
 		uint32_t page_table_maps = 0;
 		RID pool_snap;
@@ -1313,6 +1323,7 @@ private:
 	bool vsm_cull_ready = false;
 	bool vsm_cull_failed = false;
 	RID vsm_empty_fb;
+	RID vsm_routed_empty_fb; // GodotNext: vsm_non_nanite_page_routing (#318, step 3). VIRTUAL_SIZE x VIRTUAL_SIZE empty FB.
 	PagedArray<RenderGeometryInstance *> vsm_cull_instances;
 
 	RID vsm_box_records_buffer;
@@ -1329,16 +1340,24 @@ private:
 	RID vsm_group_cursors_buffer;
 	RID vsm_indirect_commands_buffer;
 	RID vsm_indirect_counts_buffer;
+	RID vsm_routed_group_counts_buffer;
+	RID vsm_routed_group_offsets_buffer;
+	RID vsm_routed_group_cursors_buffer;
+	RID vsm_routed_indirect_commands_buffer;
+	RID vsm_routed_indirect_counts_buffer;
 	uint32_t vsm_groups_capacity = 0;
 	RID vsm_pairs_buffer;
 	uint32_t vsm_pairs_capacity = 0;
+	RID vsm_routed_draws_buffer;
+	uint32_t vsm_routed_capacity = 0;
+	uint32_t vsm_pair_texels_words = 0;
 	RID vsm_cull_state_buffer;
 	uint64_t vsm_next_caster_uid = 1;
 	VSMNonNaniteCache vsm_non_nanite_cache;
-	// Word 0: the #277 sink; word 1 + 2p: fragments that pair p wrote, word 2 + 2p: its vertices outside its
-	// cull box (only while a raster check captures).
+	// Word 0: #277 sink; per-page [1 + 2p, 2 + 2p]; routed [1 + 2*(pair_cap+r), 2 + 2*(pair_cap+r)];
+	// routed per-dirty-page-layer fragments [1 + 2*(pair_cap+routed_cap) + 2*d + layer].
 	RID vsm_pair_texels_buffer;
-	RID vsm_pair_boxes_buffer; // Each pair's cull box while a raster check captures (two vec4 per pair).
+	RID vsm_pair_boxes_buffer; // Cull boxes while a raster check captures (two vec4 per pair + per routed draw).
 	uint32_t vsm_pair_boxes_capacity = 0;
 	VSMRasterCheckCapture vsm_raster_check;
 	// The page entries a capture's full pair list marked, and its frame: the next frame's capture checks that
@@ -1356,6 +1375,8 @@ private:
 	uint32_t vsm_last_pair_capacity = 0;
 	uint64_t vsm_overflow_frames = 0;
 	uint64_t vsm_dropped_pairs_total = 0;
+	uint64_t vsm_total_routed_last = 0;
+	uint64_t vsm_dropped_routed_total = 0;
 	uint64_t vsm_redraw_marks_total = 0;
 	uint64_t vsm_write_mismatch_total = 0;
 	uint64_t vsm_df_far_culled_total = 0;
@@ -1363,7 +1384,7 @@ private:
 	static void _vsm_cull_state_received(const Vector<uint8_t> &p_data);
 
 	bool _ensure_vsm_cull_shader();
-	bool _ensure_vsm_cull_buffers(uint32_t p_box_records, uint32_t p_sub_records, uint32_t p_groups, uint32_t p_instance_elements, uint32_t p_spline_entries, uint32_t p_pair_capacity, bool p_capture);
+	bool _ensure_vsm_cull_buffers(uint32_t p_box_records, uint32_t p_sub_records, uint32_t p_groups, uint32_t p_instance_elements, uint32_t p_spline_entries, uint32_t p_pair_capacity, uint32_t p_pool_pages, bool p_capture);
 	void _free_vsm_raster_check_buffers();
 	void _free_vsm_raster_resources();
 	RID _setup_vsm_render_pass_uniform_set(const RendererRD::MaterialStorage::Samplers &p_samplers, uint32_t p_uniform_buffer_index);

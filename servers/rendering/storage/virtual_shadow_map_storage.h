@@ -1192,6 +1192,18 @@ public:
 	// CPU twin of the GLSL binary search in MODE_COUNT_INSTANCES / MODE_WRITE_INSTANCES.
 	static bool resolve_sub_batch_thread(const uint32_t *p_batch_begins, const uint32_t *p_batch_ends, uint32_t p_record_count, uint32_t p_total_instances, uint32_t p_tid, uint32_t &r_local_record, uint32_t &r_sub_index);
 
+	// GodotNext: vsm_non_nanite_page_routing (#318, step 3). Draw one routed instance per
+	// (surface element, sub-instance, map, mip) when a caster overlaps >= 3 dirty pages of its layer.
+	static const char *const SETTING_NON_NANITE_PAGE_ROUTING;
+	static constexpr uint32_t NON_NANITE_PAGE_ROUTING_THRESHOLD = 3u;
+	static bool get_non_nanite_page_routing();
+	static bool should_route_dirty_pages(uint32_t p_dirty_count, bool p_enabled) {
+		return p_enabled && p_dirty_count >= NON_NANITE_PAGE_ROUTING_THRESHOLD;
+	}
+	// CPU twin of vsm_routed_clip_position() in vsm_raster_inc.glsl: projects world into the first
+	// VIRTUAL_SIZE >> mip texels of the VIRTUAL_SIZE x VIRTUAL_SIZE empty framebuffer.
+	static Vector4 routed_clip_position(const MapData &p_map, uint32_t p_mip, const Vector3 &p_world, float &r_depth);
+
 private:
 	struct FreeRange {
 		uint32_t first = 0;

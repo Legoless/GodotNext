@@ -6469,6 +6469,92 @@ TEST_CASE("[VSM] Non-Nanite sub-record batching prefix sums and binary search lo
 	}
 }
 
+TEST_CASE("[VSM] Non-Nanite page-routed draw threshold and clip projection parity (#318)") {
+	using VSM = RendererVirtualShadowMapStorage;
+
+	// Threshold: 1-2 dirty pages stay per-page; >= 3 dirty pages route through one draw when enabled.
+	CHECK_FALSE(VSM::should_route_dirty_pages(0u, true));
+	CHECK_FALSE(VSM::should_route_dirty_pages(1u, true));
+	CHECK_FALSE(VSM::should_route_dirty_pages(2u, true));
+	CHECK(VSM::should_route_dirty_pages(3u, true));
+	CHECK(VSM::should_route_dirty_pages(64u, true));
+	CHECK_FALSE(VSM::should_route_dirty_pages(3u, false));
+	CHECK_FALSE(VSM::should_route_dirty_pages(64u, false));
+
+	// Directional clipmap: routed_clip_position() must map every world point into the exact same
+	// (slot, local_px) and linear depth as page_clip_position() across positive and negative toroidal origins.
+	const Vector2i origins[] = { Vector2i(0, 0), Vector2i(13, -29), Vector2i(-77, 105) };
+	for (const Vector2i &origin : origins) {
+		VSM::MapData dmap;
+		dmap.kind = VSM::MAP_KIND_DIRECTIONAL;
+		dmap.origin[0] = origin.x;
+		dmap.origin[1] = origin.y;
+		dmap.texel_scale = 0.05f;
+		// Simple orthonormal directional projection: world (x, y, z) -> texels (x/0.05, y/0.05), depth z.
+		dmap.rows[0][0] = 20.0f;
+		dmap.rows[1][1] = 20.0f;
+		dmap.rows[2][2] = 1.0f;
+		dmap.rows[2][3] = 5.0f;
+
+		for (uint32_t mip = 0u; mip < VSM::MIP_COUNT; mip++) {
+			const uint32_t side = VSM::PAGES_PER_SIDE >> mip;
+			const uint32_t mask = side - 1u;
+			const int32_t mip_ox = origin.x >> int32_t(mip);
+			const int32_t mip_oy = origin.y >> int32_t(mip);
+			const uint32_t win_x = side / 3u;
+			const uint32_t win_y = (2u * side) / 3u;
+			const int32_t abs_px = mip_ox + int32_t(win_x);
+			const int32_t abs_py = mip_oy + int32_t(win_y);
+			const uint32_t slot_x = uint32_t(abs_px) & mask;
+			const uint32_t slot_y = uint32_t(abs_py) & mask;
+			const float local_tx = 17.25f;
+			const float local_ty = 41.75f;
+			const float world_x = (float(abs_px) * float(VSM::PAGE_SIZE) + local_tx) * float(1u << mip) / 20.0f;
+			const float world_y = (float(abs_py) * float(VSM::PAGE_SIZE) + local_ty) * float(1u << mip) / 20.0f;
+			const Vector3 world(world_x, world_y, 12.5f);
+
+			float routed_depth = 0.0f;
+			const Vector4 rclip = VSM::routed_clip_position(dmap, mip, world, routed_depth);
+			CHECK(Math::is_equal_approx(rclip.w, 1.0f));
+			CHECK(Math::is_equal_approx(routed_depth, 17.5f));
+			const float r_px = (rclip.x * 0.5f + 0.5f) * float(VSM::VIRTUAL_SIZE);
+			const float r_py = (rclip.y * 0.5f + 0.5f) * float(VSM::VIRTUAL_SIZE);
+			const uint32_t got_win_x = uint32_t(Math::floor(r_px)) >> VSM::PAGE_SIZE_SHIFT;
+			const uint32_t got_win_y = uint32_t(Math::floor(r_py)) >> VSM::PAGE_SIZE_SHIFT;
+			CHECK_EQ(got_win_x, win_x);
+			CHECK_EQ(got_win_y, win_y);
+			const uint32_t got_slot_x = uint32_t(mip_ox + int32_t(got_win_x)) & mask;
+			const uint32_t got_slot_y = uint32_t(mip_oy + int32_t(got_win_y)) & mask;
+			CHECK_EQ(got_slot_x, slot_x);
+			CHECK_EQ(got_slot_y, slot_y);
+			CHECK(Math::abs((r_px - float(win_x * VSM::PAGE_SIZE)) - local_tx) < 1e-2f);
+			CHECK(Math::abs((r_py - float(win_y * VSM::PAGE_SIZE)) - local_ty) < 1e-2f);
+		}
+	}
+
+	// Local perspective map: routed_clip_position() must map into [0, VIRTUAL_SIZE >> mip) with matching
+	// page slot, local texel, and perspective depth w across all mips.
+	VSM::MapData lmap;
+	lmap.kind = VSM::MAP_KIND_SPOT;
+	lmap.rows[0][0] = 1.0f; // x_clip = x
+	lmap.rows[1][1] = 1.0f; // y_clip = y
+	lmap.rows[3][2] = 1.0f; // w_clip = z
+	lmap.near_w = 0.2f;
+	lmap.max_distance = 20.0f;
+	const Vector3 lworld(1.5f, -2.25f, 5.0f); // u = (1.5/5)*0.5+0.5 = 0.65, v = (-2.25/5)*0.5+0.5 = 0.275
+	for (uint32_t mip = 0u; mip < VSM::MIP_COUNT; mip++) {
+		float routed_depth = 0.0f;
+		const Vector4 rclip = VSM::routed_clip_position(lmap, mip, lworld, routed_depth);
+		CHECK(Math::is_equal_approx(routed_depth, 5.0f));
+		CHECK(Math::is_equal_approx(rclip.w, 5.0f));
+		const float r_px = ((rclip.x / rclip.w) * 0.5f + 0.5f) * float(VSM::VIRTUAL_SIZE);
+		const float r_py = ((rclip.y / rclip.w) * 0.5f + 0.5f) * float(VSM::VIRTUAL_SIZE);
+		const float dim = float(VSM::VIRTUAL_SIZE >> mip);
+		CHECK(Math::abs(r_px - 0.65f * dim) < 1e-3f);
+		CHECK(Math::abs(r_py - 0.275f * dim) < 1e-3f);
+	}
+}
+
 // GodotNext: vsm_page_management (#320). Indirect request dispatch sizing, marking load-check /
 // subgroup deduplication equivalence, and empty-chain adaptive slice preservation.
 TEST_CASE("[VSM] Page management (#320): indirect request grids, marking deduplication, and empty-chain skip") {

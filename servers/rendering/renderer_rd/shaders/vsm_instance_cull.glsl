@@ -65,8 +65,12 @@ vsm_page_table;
 #define VSM_CULL_STATE_WRITE_MISMATCH 5u // Pairs the write pass emitted that its count pass did not, or the reverse.
 // GodotNext: df_shadows (#214). Non-Nanite directional casters dropped beyond distance_field_shadow_start.
 #define VSM_CULL_STATE_DF_FAR_CULLED 6u
+// GodotNext: vsm_non_nanite_page_routing (#318, step 3). Page-routed draw counts (>= 3 dirty pages per map/mip).
+#define VSM_CULL_STATE_TOTAL_ROUTED 7u
+#define VSM_CULL_STATE_DROPPED_ROUTED 8u
 
 #define VSM_CULL_FLAG_CAPTURE 1u // A raster check: write each pair's cull box.
+#define VSM_CULL_FLAG_PAGE_ROUTING 2u // Route casters with >= 3 dirty pages per (map, mip) through one routed draw.
 #define VSM_SUB_FLAG_VIEW_FACING 1u // The shadow material writes MODELVIEW_MATRIX (billboards).
 
 struct VSMBoxCullRecord {
@@ -104,7 +108,7 @@ layout(push_constant, std430) uniform Params {
 	uint grid_width; // GodotNext: vsm_footprint_culling (#317). Physical pool page grid width.
 	uint sub_batch_count; // GodotNext: vsm_non_nanite_cache (#318). Sub-records sharing this sub_transforms buffer.
 	uint sub_batch_total_instances; // Total sub-instances across [sub_batch_first, sub_batch_first + sub_batch_count).
-	uint pad0;
+	uint routed_capacity; // GodotNext: vsm_non_nanite_page_routing (#318, step 3). Capacity of routed_draws.
 	uint pad1;
 }
 params;
@@ -202,6 +206,38 @@ layout(set = 0, binding = 18, std430) restrict buffer VSMDynamicMask {
 }
 vsm_dynamic_mask;
 
+// GodotNext: vsm_non_nanite_page_routing (#318, step 3). Per-group counts, offsets, cursors, routed draw
+// records (2 uvec4 per draw) and indirect draw arguments for page-routed draws (>= 3 dirty pages per map/mip).
+layout(set = 0, binding = 19, std430) restrict buffer RoutedGroupCounts {
+	uint data[];
+}
+routed_group_counts;
+
+layout(set = 0, binding = 20, std430) restrict buffer RoutedGroupOffsets {
+	uint data[];
+}
+routed_group_offsets;
+
+layout(set = 0, binding = 21, std430) restrict buffer RoutedGroupCursors {
+	uint data[];
+}
+routed_group_cursors;
+
+layout(set = 0, binding = 22, std430) restrict writeonly buffer RoutedDraws {
+	uvec4 data[];
+}
+routed_draws;
+
+layout(set = 0, binding = 23, std430) restrict buffer RoutedIndirectCommands {
+	uint data[];
+}
+routed_indirect_commands;
+
+layout(set = 0, binding = 24, std430) restrict writeonly buffer RoutedIndirectCounts {
+	uint data[];
+}
+routed_indirect_counts;
+
 #if defined(MODE_COUNT_INSTANCES) || defined(MODE_WRITE_INSTANCES)
 layout(set = 1, binding = 0, std430) restrict readonly buffer SubTransforms {
 	vec4 data[];
@@ -220,6 +256,21 @@ uint vsm_map_state_idx(uint region, uint map) {
 	return region * params.table_maps + map;
 }
 
+void vsm_mark_dynamic_page(uvec4 rec) {
+	uvec2 phys = vsm_entry_page(rec.z);
+	uint p = phys.y * params.grid_width + phys.x;
+	if (p < params.pool_pages) {
+		uint bit = 1u << (p & 31u);
+		if ((vsm_dynamic_mask.words[p >> 5u] & bit) == 0u) {
+			uint prev_mask = atomicOr(vsm_dynamic_mask.words[p >> 5u], bit);
+			// Keep the atomic result live for D3D12 GBV (#277) without tripping VSM_CULL_STATE_SINK when all 32 pages in a word are dynamic (0xFFFFFFFFu).
+			if (prev_mask == 0xFFFFFFFFu && params.pool_pages == 0xFFFFFFFFu) {
+				cull_state.data[VSM_CULL_STATE_SINK] = prev_mask;
+			}
+		}
+	}
+}
+
 // Writes one pair into its group's range of the list. A pair the list cannot hold (the list is full, or
 // the write pass found more pairs than the count pass) is not drawn; its page keeps its allocation but
 // is marked scrolled, so the next view that requests it draws it again in full instead of caching it
@@ -230,18 +281,7 @@ void vsm_write_pair(uint group_index, uint group_base, uint group_cap, uint elem
 		uint pair = group_base + local_slot;
 		pairs.data[pair] = uvec4(element_index, sub_index, d | (is_dynamic << 31u), caster_id);
 		if (is_dynamic != 0u) {
-			uvec2 phys = vsm_entry_page(rec.z);
-			uint p = phys.y * params.grid_width + phys.x;
-			if (p < params.pool_pages) {
-				uint bit = 1u << (p & 31u);
-				if ((vsm_dynamic_mask.words[p >> 5u] & bit) == 0u) {
-					uint prev_mask = atomicOr(vsm_dynamic_mask.words[p >> 5u], bit);
-					// Keep the atomic result live for D3D12 GBV (#277) without tripping VSM_CULL_STATE_SINK when all 32 pages in a word are dynamic (0xFFFFFFFFu).
-					if (prev_mask == 0xFFFFFFFFu && params.pool_pages == 0xFFFFFFFFu) {
-						cull_state.data[VSM_CULL_STATE_SINK] = prev_mask;
-					}
-				}
-			}
+			vsm_mark_dynamic_page(rec);
 		}
 		if ((params.flags & VSM_CULL_FLAG_CAPTURE) != 0u) {
 			pair_boxes.data[pair * 2u + 0u] = vec4(box_min, 0.0);
@@ -257,6 +297,42 @@ void vsm_write_pair(uint group_index, uint group_base, uint group_cap, uint elem
 	uvec2 page = uvec2((rec.y >> 8u) & 0xFFu, (rec.y >> 16u) & 0xFFu);
 	vsm_cull_sink(atomicOr(vsm_page_table.entries[vsm_entry_index(map, mip, page)], VSM_ENTRY_SCROLLED));
 	vsm_cull_sink(atomicAdd(cull_state.data[VSM_CULL_STATE_REDRAW_MARKS], 1u));
+}
+
+// GodotNext: vsm_non_nanite_page_routing (#318, step 3). Writes one routed draw into its group's range
+// of routed_draws. On overflow, marks every dirty page in [wp_min, wp_max] of (map, mip) to be redrawn.
+void vsm_write_routed_draw(uint group_index, uint routed_base, uint routed_cap, uint element_index, uint sub_index, uint map, uint mip, uvec2 wp_min, uvec2 wp_max, uint is_dynamic, uint caster_id, vec3 box_min, vec3 box_max, uint d_offset, uint d_end, uint req_dirty, bool is_directional, ivec2 map_origin) {
+	uint local_slot = atomicAdd(routed_group_cursors.data[group_index], 1u);
+	if (local_slot < routed_cap) {
+		uint r_idx = routed_base + local_slot;
+		uint bounds_packed = (wp_min.x & 0xFFu) | ((wp_min.y & 0xFFu) << 8u) | ((wp_max.x & 0xFFu) << 16u) | ((wp_max.y & 0xFFu) << 24u);
+		routed_draws.data[r_idx * 2u + 0u] = uvec4(element_index, sub_index, (map & 0xFFFFu) | ((mip & 0xFFu) << 16u) | (is_dynamic << 31u), caster_id);
+		routed_draws.data[r_idx * 2u + 1u] = uvec4(bounds_packed, params.grid_width, params.pair_capacity, params.routed_capacity);
+		if ((params.flags & VSM_CULL_FLAG_CAPTURE) != 0u) {
+			uint box_slot = params.pair_capacity + r_idx;
+			pair_boxes.data[box_slot * 2u + 0u] = vec4(box_min, 0.0);
+			pair_boxes.data[box_slot * 2u + 1u] = vec4(box_max, 0.0);
+		}
+		return;
+	}
+	if (map >= params.table_maps) {
+		return;
+	}
+	uint mask = (VSM_PAGES_PER_SIDE >> mip) - 1u;
+	ivec2 mip_origin = map_origin >> int(mip);
+	for (uint d = d_offset; d < d_end; d++) {
+		uvec4 rec = vsm_dirty.data[d];
+		if ((rec.w & req_dirty) == 0u || (rec.y & 0xFFu) != mip) {
+			continue;
+		}
+		uvec2 slot = uvec2((rec.y >> 8u) & 0xFFu, (rec.y >> 16u) & 0xFFu);
+		uvec2 wp = is_directional ? ((slot - uvec2(mip_origin)) & uvec2(mask)) : slot;
+		if (wp.x < wp_min.x || wp.x > wp_max.x || wp.y < wp_min.y || wp.y > wp_max.y) {
+			continue;
+		}
+		vsm_cull_sink(atomicOr(vsm_page_table.entries[vsm_entry_index(map, mip, slot)], VSM_ENTRY_SCROLLED));
+		vsm_cull_sink(atomicAdd(cull_state.data[VSM_CULL_STATE_REDRAW_MARKS], 1u));
+	}
 }
 
 bool vsm_cull_resolve_dirty_idx(uint map_entry_base, uint local, uint d_offset, uint d_end, out uint r_dirty_idx) {
@@ -304,11 +380,53 @@ void vsm_emit_or_count_box(uint element_index, uint sub_index, uint group_index,
 	float box_extent = max(max(dx, dy), dz);
 	uint req_dirty = is_dynamic != 0u ? VSM_ENTRY_DIRTY_DYNAMIC : VSM_ENTRY_DIRTY_STATIC;
 	uint map_count = (light_flags >> VSM_LIGHT_FLAGS_COUNT_SHIFT) & VSM_LIGHT_FLAGS_COUNT_MASK;
+	bool page_routing = (params.flags & VSM_CULL_FLAG_PAGE_ROUTING) != 0u;
 	uint group_base = write_pairs ? group_offsets.data[group_index] : 0u;
 	uint group_cap = write_pairs ? min(group_counts.data[group_index], group_base < params.pair_capacity ? (params.pair_capacity - group_base) : 0u) : 0u;
+	uint routed_base = (write_pairs && page_routing) ? routed_group_offsets.data[group_index] : 0u;
+	uint routed_cap = (write_pairs && page_routing) ? min(routed_group_counts.data[group_index], routed_base < params.routed_capacity ? (params.routed_capacity - routed_base) : 0u) : 0u;
 
 	uint matched = 0u;
+	uint matched_routed = 0u;
 	uint small_culled = 0u;
+
+	uint mip_cnt[VSM_MIP_COUNT];
+	uint mip_d0[VSM_MIP_COUNT];
+	uint mip_d1[VSM_MIP_COUNT];
+	uvec4 mip_r0[VSM_MIP_COUNT];
+	uvec4 mip_r1[VSM_MIP_COUNT];
+	uvec2 mip_wp0[VSM_MIP_COUNT];
+	uvec2 mip_wp1[VSM_MIP_COUNT];
+
+#define VSM_ACCEPT_PAGE(M_MIP, M_D, M_REC, M_WP)                                                                                     \
+	do {                                                                                                                             \
+		if (!page_routing) {                                                                                                         \
+			if (write_pairs) {                                                                                                       \
+				vsm_write_pair(group_index, group_base, group_cap, element_index, sub_index, M_D, M_REC, is_dynamic, caster_id, box_min, box_max); \
+			} else {                                                                                                                 \
+				matched++;                                                                                                           \
+			}                                                                                                                        \
+		} else {                                                                                                                     \
+			if (write_pairs && is_dynamic != 0u) {                                                                                   \
+				vsm_mark_dynamic_page(M_REC);                                                                                        \
+			}                                                                                                                        \
+			uint _mc = mip_cnt[M_MIP];                                                                                               \
+			if (_mc == 0u) {                                                                                                         \
+				mip_d0[M_MIP] = M_D;                                                                                                 \
+				mip_r0[M_MIP] = M_REC;                                                                                               \
+				mip_wp0[M_MIP] = M_WP;                                                                                               \
+				mip_wp1[M_MIP] = M_WP;                                                                                               \
+			} else {                                                                                                                 \
+				if (_mc == 1u) {                                                                                                     \
+					mip_d1[M_MIP] = M_D;                                                                                             \
+					mip_r1[M_MIP] = M_REC;                                                                                           \
+				}                                                                                                                    \
+				mip_wp0[M_MIP] = min(mip_wp0[M_MIP], M_WP);                                                                          \
+				mip_wp1[M_MIP] = max(mip_wp1[M_MIP], M_WP);                                                                          \
+			}                                                                                                                        \
+			mip_cnt[M_MIP] = _mc + 1u;                                                                                               \
+		}                                                                                                                            \
+	} while (false)
 
 	for (uint m_idx = 0u; m_idx < map_count; m_idx++) {
 		uint map = vsm_raster_light_map(map_base, light_flags, m_idx);
@@ -325,6 +443,13 @@ void vsm_emit_or_count_box(uint element_index, uint sub_index, uint group_index,
 		VSMMapData md = vsm_maps.data[map];
 		if (md.kind == VSM_MAP_KIND_NONE) {
 			continue;
+		}
+		if (page_routing) {
+			for (uint mm = 0u; mm < VSM_MIP_COUNT; mm++) {
+				mip_cnt[mm] = 0u;
+				mip_wp0[mm] = uvec2(VSM_PAGES_PER_SIDE);
+				mip_wp1[mm] = uvec2(0u);
+			}
 		}
 		uint map_mask_base = map * VSM_DIRTY_MASK_WORDS_PER_MAP;
 		uint map_entry_base = map * VSM_ENTRIES_PER_MAP;
@@ -411,7 +536,8 @@ void vsm_emit_or_count_box(uint element_index, uint sub_index, uint group_index,
 					uvec2 slot = uvec2((rec.y >> 8u) & 0xFFu, (rec.y >> 16u) & 0xFFu);
 					uint mask = (VSM_PAGES_PER_SIDE >> mip) - 1u;
 					ivec2 mip_origin = md.origin >> int(mip);
-					ivec2 abs_p = mip_origin + ivec2((slot - uvec2(mip_origin)) & uvec2(mask));
+					uvec2 win_p = (slot - uvec2(mip_origin)) & uvec2(mask);
+					ivec2 abs_p = mip_origin + ivec2(win_p);
 					int page_texels = int(VSM_PAGE_SIZE << mip);
 					ivec2 p_min = abs_p * page_texels;
 					ivec2 p_max = p_min + ivec2(page_texels - 1);
@@ -423,11 +549,7 @@ void vsm_emit_or_count_box(uint element_index, uint sub_index, uint group_index,
 						small_culled++;
 						continue;
 					}
-					if (write_pairs) {
-						vsm_write_pair(group_index, group_base, group_cap, element_index, sub_index, d, rec, is_dynamic, caster_id, box_min, box_max);
-					} else {
-						matched++;
-					}
+					VSM_ACCEPT_PAGE(mip, d, rec, win_p);
 				}
 			} else {
 				for (uint mip = 0u; mip < VSM_MIP_COUNT; mip++) {
@@ -438,6 +560,7 @@ void vsm_emit_or_count_box(uint element_index, uint sub_index, uint group_index,
 					}
 					uint side = VSM_PAGES_PER_SIDE >> mip;
 					uint mask = side - 1u;
+					ivec2 mip_origin = md.origin >> int(mip);
 					uint mip_off = vsm_mip_entry_offset(mip);
 					uint xm0 = mip_xm0[mip];
 					uint xm1 = mip_xm1[mip];
@@ -445,6 +568,7 @@ void vsm_emit_or_count_box(uint element_index, uint sub_index, uint group_index,
 					bool is_small = params.min_caster_texels > 0.0 && box_extent < params.min_caster_texels * mip_texel;
 					for (int ay = p0.y; ay <= p1.y; ay++) {
 						uint sy = uint(ay) & mask;
+						uint wy = uint(ay - mip_origin.y);
 						uint row_base = mip_off + sy * side;
 						if (side > 32u) {
 							uint row_word = map_mask_base + (row_base >> 5u);
@@ -465,11 +589,7 @@ void vsm_emit_or_count_box(uint element_index, uint sub_index, uint group_index,
 										small_culled++;
 										continue;
 									}
-									if (write_pairs) {
-										vsm_write_pair(group_index, group_base, group_cap, element_index, sub_index, d, rec, is_dynamic, caster_id, box_min, box_max);
-									} else {
-										matched++;
-									}
+									VSM_ACCEPT_PAGE(mip, d, rec, uvec2((b - uint(mip_origin.x)) & mask, wy));
 								}
 							}
 							if (xm1 != 0u) {
@@ -489,11 +609,7 @@ void vsm_emit_or_count_box(uint element_index, uint sub_index, uint group_index,
 										small_culled++;
 										continue;
 									}
-									if (write_pairs) {
-										vsm_write_pair(group_index, group_base, group_cap, element_index, sub_index, d, rec, is_dynamic, caster_id, box_min, box_max);
-									} else {
-										matched++;
-									}
+									VSM_ACCEPT_PAGE(mip, d, rec, uvec2(((32u + b) - uint(mip_origin.x)) & mask, wy));
 								}
 							}
 						} else {
@@ -514,11 +630,7 @@ void vsm_emit_or_count_box(uint element_index, uint sub_index, uint group_index,
 									small_culled++;
 									continue;
 								}
-								if (write_pairs) {
-									vsm_write_pair(group_index, group_base, group_cap, element_index, sub_index, d, rec, is_dynamic, caster_id, box_min, box_max);
-								} else {
-									matched++;
-								}
+								VSM_ACCEPT_PAGE(mip, d, rec, uvec2((b - uint(mip_origin.x)) & mask, wy));
 							}
 						}
 					}
@@ -632,11 +744,7 @@ void vsm_emit_or_count_box(uint element_index, uint sub_index, uint group_index,
 						small_culled++;
 						continue;
 					}
-					if (write_pairs) {
-						vsm_write_pair(group_index, group_base, group_cap, element_index, sub_index, d, rec, is_dynamic, caster_id, box_min, box_max);
-					} else {
-						matched++;
-					}
+					VSM_ACCEPT_PAGE(mip, d, rec, page);
 				}
 			} else {
 				for (uint mip = 0u; mip < VSM_MIP_COUNT; mip++) {
@@ -669,11 +777,7 @@ void vsm_emit_or_count_box(uint element_index, uint sub_index, uint group_index,
 										small_culled++;
 										continue;
 									}
-									if (write_pairs) {
-										vsm_write_pair(group_index, group_base, group_cap, element_index, sub_index, d, rec, is_dynamic, caster_id, box_min, box_max);
-									} else {
-										matched++;
-									}
+									VSM_ACCEPT_PAGE(mip, d, rec, uvec2(b, sy));
 								}
 							}
 							if (xm1 != 0u) {
@@ -693,11 +797,7 @@ void vsm_emit_or_count_box(uint element_index, uint sub_index, uint group_index,
 										small_culled++;
 										continue;
 									}
-									if (write_pairs) {
-										vsm_write_pair(group_index, group_base, group_cap, element_index, sub_index, d, rec, is_dynamic, caster_id, box_min, box_max);
-									} else {
-										matched++;
-									}
+									VSM_ACCEPT_PAGE(mip, d, rec, uvec2(32u + b, sy));
 								}
 							}
 						} else {
@@ -718,22 +818,49 @@ void vsm_emit_or_count_box(uint element_index, uint sub_index, uint group_index,
 									small_culled++;
 									continue;
 								}
-								if (write_pairs) {
-									vsm_write_pair(group_index, group_base, group_cap, element_index, sub_index, d, rec, is_dynamic, caster_id, box_min, box_max);
-								} else {
-									matched++;
-								}
+								VSM_ACCEPT_PAGE(mip, d, rec, uvec2(b, sy));
 							}
 						}
 					}
 				}
 			}
 		}
+
+		if (page_routing) {
+			bool is_dir = (md.kind == VSM_MAP_KIND_DIRECTIONAL);
+			for (uint mm = 0u; mm < VSM_MIP_COUNT; mm++) {
+				uint c = mip_cnt[mm];
+				if (c == 0u) {
+					continue;
+				}
+				if (c <= 2u) {
+					if (write_pairs) {
+						vsm_write_pair(group_index, group_base, group_cap, element_index, sub_index, mip_d0[mm], mip_r0[mm], is_dynamic, caster_id, box_min, box_max);
+						if (c == 2u) {
+							vsm_write_pair(group_index, group_base, group_cap, element_index, sub_index, mip_d1[mm], mip_r1[mm], is_dynamic, caster_id, box_min, box_max);
+						}
+					} else {
+						matched += c;
+					}
+				} else {
+					if (write_pairs) {
+						vsm_write_routed_draw(group_index, routed_base, routed_cap, element_index, sub_index, map, mm, mip_wp0[mm], mip_wp1[mm], is_dynamic, caster_id, box_min, box_max, d_offset, d_end, req_dirty, is_dir, md.origin);
+					} else {
+						matched_routed += 1u;
+					}
+				}
+			}
+		}
 	}
+
+#undef VSM_ACCEPT_PAGE
 
 	if (!write_pairs) {
 		if (matched > 0u) {
 			vsm_cull_sink(atomicAdd(group_counts.data[group_index], matched));
+		}
+		if (matched_routed > 0u) {
+			vsm_cull_sink(atomicAdd(routed_group_counts.data[group_index], matched_routed));
 		}
 		if (small_culled > 0u) {
 			vsm_cull_sink(atomicAdd(cull_state.data[VSM_CULL_STATE_SMALL_CULLED], small_culled));
@@ -849,6 +976,8 @@ void main() {
 	if (g < params.group_count) {
 		group_counts.data[g] = 0u;
 		group_cursors.data[g] = 0u;
+		routed_group_counts.data[g] = 0u;
+		routed_group_cursors.data[g] = 0u;
 	}
 	if (g == 0u) {
 		cull_state.data[VSM_CULL_STATE_TOTAL_PAIRS] = 0u;
@@ -858,6 +987,8 @@ void main() {
 		cull_state.data[VSM_CULL_STATE_REDRAW_MARKS] = 0u;
 		cull_state.data[VSM_CULL_STATE_WRITE_MISMATCH] = 0u;
 		cull_state.data[VSM_CULL_STATE_DF_FAR_CULLED] = 0u;
+		cull_state.data[VSM_CULL_STATE_TOTAL_ROUTED] = 0u;
+		cull_state.data[VSM_CULL_STATE_DROPPED_ROUTED] = 0u;
 	}
 }
 #endif
@@ -928,6 +1059,41 @@ void main() {
 		cull_state.data[VSM_CULL_STATE_TOTAL_PAIRS] = running;
 		cull_state.data[VSM_CULL_STATE_DROPPED_PAIRS] = running > params.pair_capacity ? (running - params.pair_capacity) : 0u;
 	}
+
+	uint routed_running = 0u;
+	for (uint base = 0u; base < params.group_count; base += 256u) {
+		uint g = base + id;
+		uint raw = g < params.group_count ? routed_group_counts.data[g] : 0u;
+		shared_scan[id] = raw;
+		barrier();
+		for (uint step = 1u; step < 256u; step <<= 1u) {
+			uint add = id >= step ? shared_scan[id - step] : 0u;
+			barrier();
+			shared_scan[id] += add;
+			barrier();
+		}
+		uint excl = routed_running + (shared_scan[id] - raw);
+		if (g < params.group_count) {
+			uint clamped_offset = min(excl, params.routed_capacity);
+			uint avail = excl < params.routed_capacity ? (params.routed_capacity - excl) : 0u;
+			uint clamped_count = min(raw, avail);
+			routed_group_offsets.data[g] = clamped_offset;
+			uvec2 meta = group_draw_meta.data[g];
+			uint cmd = g * 5u;
+			routed_indirect_commands.data[cmd + 0u] = meta.x;
+			routed_indirect_commands.data[cmd + 1u] = clamped_count;
+			routed_indirect_commands.data[cmd + 2u] = 0u;
+			routed_indirect_commands.data[cmd + 3u] = 0u;
+			routed_indirect_commands.data[cmd + 4u] = 0u;
+			routed_indirect_counts.data[g] = clamped_count > 0u ? 1u : 0u;
+		}
+		routed_running += shared_scan[255];
+		barrier();
+	}
+	if (id == 0u) {
+		cull_state.data[VSM_CULL_STATE_TOTAL_ROUTED] = routed_running;
+		cull_state.data[VSM_CULL_STATE_DROPPED_ROUTED] = routed_running > params.routed_capacity ? (routed_running - params.routed_capacity) : 0u;
+	}
 }
 #endif
 
@@ -947,6 +1113,15 @@ void main() {
 	indirect_counts.data[g] = drawn > 0u ? 1u : 0u;
 	if (written != counted) {
 		vsm_cull_sink(atomicAdd(cull_state.data[VSM_CULL_STATE_WRITE_MISMATCH], written > counted ? written - counted : counted - written));
+	}
+
+	uint r_counted = routed_group_counts.data[g];
+	uint r_written = routed_group_cursors.data[g];
+	uint r_drawn = min(routed_indirect_commands.data[g * 5u + 1u], r_written);
+	routed_indirect_commands.data[g * 5u + 1u] = r_drawn;
+	routed_indirect_counts.data[g] = r_drawn > 0u ? 1u : 0u;
+	if (r_written != r_counted) {
+		vsm_cull_sink(atomicAdd(cull_state.data[VSM_CULL_STATE_WRITE_MISMATCH], r_written > r_counted ? r_written - r_counted : r_counted - r_written));
 	}
 }
 #endif

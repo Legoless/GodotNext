@@ -4171,13 +4171,20 @@ bool RenderForwardClustered::_ensure_vsm_cull_shader() {
 	return true;
 }
 
-bool RenderForwardClustered::_ensure_vsm_cull_buffers(uint32_t p_box_records, uint32_t p_sub_records, uint32_t p_groups, uint32_t p_instance_elements, uint32_t p_spline_entries, uint32_t p_pair_capacity, bool p_capture) {
+bool RenderForwardClustered::_ensure_vsm_cull_buffers(uint32_t p_box_records, uint32_t p_sub_records, uint32_t p_groups, uint32_t p_instance_elements, uint32_t p_spline_entries, uint32_t p_pair_capacity, uint32_t p_pool_pages, bool p_capture) {
 	RenderingDevice *rd = RD::get_singleton();
 	ERR_FAIL_NULL_V(rd, false);
 	bool data_buffers_reallocated = false;
 
 	if (vsm_empty_fb.is_null()) {
 		vsm_empty_fb = rd->framebuffer_create_empty(Size2i(int32_t(RendererVirtualShadowMapStorage::PAGE_SIZE), int32_t(RendererVirtualShadowMapStorage::PAGE_SIZE)));
+	}
+	if (vsm_routed_empty_fb.is_null()) {
+		const uint64_t max_w = rd->limit_get(RD::LIMIT_MAX_FRAMEBUFFER_WIDTH);
+		const uint64_t max_h = rd->limit_get(RD::LIMIT_MAX_FRAMEBUFFER_HEIGHT);
+		if (max_w >= RendererVirtualShadowMapStorage::VIRTUAL_SIZE && max_h >= RendererVirtualShadowMapStorage::VIRTUAL_SIZE) {
+			vsm_routed_empty_fb = rd->framebuffer_create_empty(Size2i(int32_t(RendererVirtualShadowMapStorage::VIRTUAL_SIZE), int32_t(RendererVirtualShadowMapStorage::VIRTUAL_SIZE)));
+		}
 	}
 	if (vsm_cull_state_buffer.is_null()) {
 		vsm_cull_state_buffer = rd->storage_buffer_create(VSM_CULL_STATE_WORDS * uint32_t(sizeof(uint32_t)));
@@ -4229,7 +4236,7 @@ bool RenderForwardClustered::_ensure_vsm_cull_buffers(uint32_t p_box_records, ui
 
 	const uint32_t want_groups = MAX(p_groups, 1u);
 	if (vsm_group_draw_meta_buffer.is_null() || vsm_groups_capacity < want_groups) {
-		for (RID *buf : { &vsm_group_draw_meta_buffer, &vsm_group_counts_buffer, &vsm_group_offsets_buffer, &vsm_group_cursors_buffer, &vsm_indirect_commands_buffer, &vsm_indirect_counts_buffer }) {
+		for (RID *buf : { &vsm_group_draw_meta_buffer, &vsm_group_counts_buffer, &vsm_group_offsets_buffer, &vsm_group_cursors_buffer, &vsm_indirect_commands_buffer, &vsm_indirect_counts_buffer, &vsm_routed_group_counts_buffer, &vsm_routed_group_offsets_buffer, &vsm_routed_group_cursors_buffer, &vsm_routed_indirect_commands_buffer, &vsm_routed_indirect_counts_buffer }) {
 			if (buf->is_valid()) {
 				rd->free_rid(*buf);
 				*buf = RID();
@@ -4248,28 +4255,49 @@ bool RenderForwardClustered::_ensure_vsm_cull_buffers(uint32_t p_box_records, ui
 		rd->set_resource_name(vsm_indirect_commands_buffer, "VSM Indirect Commands");
 		vsm_indirect_counts_buffer = rd->storage_buffer_create(vsm_groups_capacity * uint32_t(sizeof(uint32_t)), Span<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 		rd->set_resource_name(vsm_indirect_counts_buffer, "VSM Indirect Counts");
+		vsm_routed_group_counts_buffer = rd->storage_buffer_create(vsm_groups_capacity * uint32_t(sizeof(uint32_t)));
+		rd->set_resource_name(vsm_routed_group_counts_buffer, "VSM Routed Group Counts");
+		vsm_routed_group_offsets_buffer = rd->storage_buffer_create(vsm_groups_capacity * uint32_t(sizeof(uint32_t)));
+		rd->set_resource_name(vsm_routed_group_offsets_buffer, "VSM Routed Group Offsets");
+		vsm_routed_group_cursors_buffer = rd->storage_buffer_create(vsm_groups_capacity * uint32_t(sizeof(uint32_t)));
+		rd->set_resource_name(vsm_routed_group_cursors_buffer, "VSM Routed Group Cursors");
+		vsm_routed_indirect_commands_buffer = rd->storage_buffer_create(vsm_groups_capacity * 5u * uint32_t(sizeof(uint32_t)), Span<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+		rd->set_resource_name(vsm_routed_indirect_commands_buffer, "VSM Routed Indirect Commands");
+		vsm_routed_indirect_counts_buffer = rd->storage_buffer_create(vsm_groups_capacity * uint32_t(sizeof(uint32_t)), Span<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+		rd->set_resource_name(vsm_routed_indirect_counts_buffer, "VSM Routed Indirect Counts");
 		data_buffers_reallocated = true;
 	}
 
 	const uint32_t want_pairs = MAX(p_pair_capacity, RendererVirtualShadowMapStorage::RASTER_PAIR_LIST_MIN);
+	const uint32_t want_routed = want_pairs;
 	if (vsm_pairs_buffer.is_null() || vsm_pairs_capacity != want_pairs) {
-		for (RID *buf : { &vsm_pairs_buffer, &vsm_pair_texels_buffer }) {
+		for (RID *buf : { &vsm_pairs_buffer, &vsm_routed_draws_buffer }) {
 			if (buf->is_valid()) {
 				rd->free_rid(*buf);
 				*buf = RID();
 			}
 		}
 		vsm_pairs_capacity = want_pairs;
+		vsm_routed_capacity = want_routed;
 		vsm_pairs_buffer = rd->storage_buffer_create(vsm_pairs_capacity * 4u * uint32_t(sizeof(uint32_t)));
 		rd->set_resource_name(vsm_pairs_buffer, "VSM Instance-Page Pairs");
-		// A fragment counter and an outside-vertex counter per pair, written only by a raster check's view
-		// (the pair's w is then its caster).
-		vsm_pair_texels_buffer = rd->storage_buffer_create((2u * vsm_pairs_capacity + 1u) * uint32_t(sizeof(uint32_t)));
-		rd->set_resource_name(vsm_pair_texels_buffer, "VSM Pair Texels");
-		rd->buffer_clear(vsm_pair_texels_buffer, 0, (2u * vsm_pairs_capacity + 1u) * uint32_t(sizeof(uint32_t)));
+		vsm_routed_draws_buffer = rd->storage_buffer_create(vsm_routed_capacity * 8u * uint32_t(sizeof(uint32_t)));
+		rd->set_resource_name(vsm_routed_draws_buffer, "VSM Routed Draws");
 	}
-	// The pairs' cull boxes are written only while a raster check captures; otherwise one unused entry.
-	const uint32_t want_boxes_pairs = p_capture ? vsm_pairs_capacity : 1u;
+	const uint32_t want_texel_words = 1u + 2u * vsm_pairs_capacity + 2u * vsm_routed_capacity + 2u * MAX(p_pool_pages, 1u);
+	if (vsm_pair_texels_buffer.is_null() || vsm_pair_texels_words != want_texel_words) {
+		if (vsm_pair_texels_buffer.is_valid()) {
+			rd->free_rid(vsm_pair_texels_buffer);
+		}
+		vsm_pair_texels_words = want_texel_words;
+		// Fragment and outside-vertex counters per pair and per routed draw, plus routed per-dirty-page-layer
+		// fragment counters, written only while a raster check captures.
+		vsm_pair_texels_buffer = rd->storage_buffer_create(vsm_pair_texels_words * uint32_t(sizeof(uint32_t)));
+		rd->set_resource_name(vsm_pair_texels_buffer, "VSM Pair Texels");
+		rd->buffer_clear(vsm_pair_texels_buffer, 0, vsm_pair_texels_words * uint32_t(sizeof(uint32_t)));
+	}
+	// The pairs' and routed draws' cull boxes are written only while a raster check captures; otherwise one unused entry.
+	const uint32_t want_boxes_pairs = p_capture ? (vsm_pairs_capacity + vsm_routed_capacity) : 1u;
 	if (vsm_pair_boxes_buffer.is_null() || vsm_pair_boxes_capacity != want_boxes_pairs) {
 		if (vsm_pair_boxes_buffer.is_valid()) {
 			rd->free_rid(vsm_pair_boxes_buffer);
@@ -4284,7 +4312,7 @@ bool RenderForwardClustered::_ensure_vsm_cull_buffers(uint32_t p_box_records, ui
 void RenderForwardClustered::_free_vsm_raster_check_buffers() {
 	RenderingDevice *rd = RD::get_singleton();
 	if (rd != nullptr) {
-		for (RID *buf : { &vsm_raster_check.dirty_snap, &vsm_raster_check.alloc_state_snap, &vsm_raster_check.map_state_snap, &vsm_raster_check.group_counts_snap, &vsm_raster_check.group_offsets_snap, &vsm_raster_check.indirect_commands_snap, &vsm_raster_check.indirect_counts_snap, &vsm_raster_check.cull_state_snap, &vsm_raster_check.pairs_snap, &vsm_raster_check.pair_texels_snap, &vsm_raster_check.page_table_snap, &vsm_raster_check.pool_snap }) {
+		for (RID *buf : { &vsm_raster_check.dirty_snap, &vsm_raster_check.alloc_state_snap, &vsm_raster_check.map_state_snap, &vsm_raster_check.group_counts_snap, &vsm_raster_check.group_offsets_snap, &vsm_raster_check.indirect_commands_snap, &vsm_raster_check.indirect_counts_snap, &vsm_raster_check.cull_state_snap, &vsm_raster_check.pairs_snap, &vsm_raster_check.pair_texels_snap, &vsm_raster_check.routed_group_counts_snap, &vsm_raster_check.routed_group_offsets_snap, &vsm_raster_check.routed_indirect_commands_snap, &vsm_raster_check.routed_indirect_counts_snap, &vsm_raster_check.routed_draws_snap, &vsm_raster_check.page_table_snap, &vsm_raster_check.pool_snap }) {
 			if (buf->is_valid()) {
 				rd->free_rid(*buf);
 				*buf = RID();
@@ -4305,7 +4333,7 @@ void RenderForwardClustered::_free_vsm_raster_resources() {
 	vsm_instance_data_buffer.uninit();
 	RenderingDevice *rd = RD::get_singleton();
 	if (rd != nullptr) {
-		for (RID *buf : { &vsm_box_records_buffer, &vsm_sub_records_buffer, &vsm_spline_deform_buffer, &vsm_group_draw_meta_buffer, &vsm_group_counts_buffer, &vsm_group_offsets_buffer, &vsm_group_cursors_buffer, &vsm_indirect_commands_buffer, &vsm_indirect_counts_buffer, &vsm_pairs_buffer, &vsm_cull_state_buffer, &vsm_pair_texels_buffer, &vsm_pair_boxes_buffer, &vsm_empty_fb }) {
+		for (RID *buf : { &vsm_box_records_buffer, &vsm_sub_records_buffer, &vsm_spline_deform_buffer, &vsm_group_draw_meta_buffer, &vsm_group_counts_buffer, &vsm_group_offsets_buffer, &vsm_group_cursors_buffer, &vsm_indirect_commands_buffer, &vsm_indirect_counts_buffer, &vsm_routed_group_counts_buffer, &vsm_routed_group_offsets_buffer, &vsm_routed_group_cursors_buffer, &vsm_routed_indirect_commands_buffer, &vsm_routed_indirect_counts_buffer, &vsm_pairs_buffer, &vsm_routed_draws_buffer, &vsm_cull_state_buffer, &vsm_pair_texels_buffer, &vsm_pair_boxes_buffer, &vsm_empty_fb, &vsm_routed_empty_fb }) {
 			if (buf->is_valid()) {
 				rd->free_rid(*buf);
 				*buf = RID();
@@ -4326,6 +4354,8 @@ void RenderForwardClustered::_free_vsm_raster_resources() {
 	vsm_spline_deform_capacity = 0;
 	vsm_groups_capacity = 0;
 	vsm_pairs_capacity = 0;
+	vsm_routed_capacity = 0;
+	vsm_pair_texels_words = 0;
 	vsm_pair_boxes_capacity = 0;
 }
 
@@ -4344,16 +4374,21 @@ void RenderForwardClustered::_vsm_cull_state_received(const Vector<uint8_t> &p_d
 	memcpy(state, p_data.ptr(), sizeof(state));
 	const uint32_t total = state[VSM_CULL_STATE_TOTAL_PAIRS];
 	const uint32_t dropped = state[VSM_CULL_STATE_DROPPED_PAIRS];
+	const uint32_t total_routed = state[VSM_CULL_STATE_TOTAL_ROUTED];
+	const uint32_t dropped_routed = state[VSM_CULL_STATE_DROPPED_ROUTED];
+	self->vsm_total_routed_last = total_routed;
+	self->vsm_dropped_routed_total += dropped_routed;
 	self->vsm_redraw_marks_total += state[VSM_CULL_STATE_REDRAW_MARKS];
 	self->vsm_write_mismatch_total += state[VSM_CULL_STATE_WRITE_MISMATCH];
 	self->vsm_df_far_culled_last = state[VSM_CULL_STATE_DF_FAR_CULLED];
 	self->vsm_df_far_culled_total += self->vsm_df_far_culled_last;
-	if (dropped == 0) {
+	if (dropped == 0 && dropped_routed == 0) {
 		return;
 	}
 	self->vsm_overflow_frames++;
 	self->vsm_dropped_pairs_total += dropped;
-	const uint64_t wanted = uint64_t(total) + uint64_t(total) / 4u;
+	const uint32_t peak = MAX(total, total_routed);
+	const uint64_t wanted = uint64_t(peak) + uint64_t(peak) / 4u;
 	const uint32_t grown = wanted >= uint64_t(VSM_PAIR_CAPACITY_MAX) ? VSM_PAIR_CAPACITY_MAX : Math::nearest_power_of_2_templated(uint32_t(wanted));
 	if (grown > self->vsm_pair_capacity_floor) {
 		self->vsm_pair_capacity_floor = grown;
@@ -4721,7 +4756,7 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 	const Size2i page_screen_size = Size2i(int32_t(RendererVirtualShadowMapStorage::PAGE_SIZE), int32_t(RendererVirtualShadowMapStorage::PAGE_SIZE));
 	const uint32_t uniform_buffer_index = _setup_environment(&vsm_rd, true, page_screen_size, page_screen_size, Color(), false, false, false);
 
-	bool data_buffers_reallocated = _ensure_vsm_cull_buffers(1u, 1u, 1u, 1u, 1u, pair_capacity, capture);
+	bool data_buffers_reallocated = _ensure_vsm_cull_buffers(1u, 1u, 1u, 1u, 1u, pair_capacity, pool_pages, capture);
 	const RD::FramebufferFormatID empty_fb_format = rd->framebuffer_get_format(vsm_empty_fb);
 
 	const uint64_t current_frame = RSG::rasterizer->get_frame_number();
@@ -5424,7 +5459,7 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 			}
 		}
 
-		_ensure_vsm_cull_buffers(cache.box_records.size(), cache.sub_records.size(), cache.groups.size(), cache.instance_data.size(), cache.spline_deform_entries.size(), pair_capacity, capture);
+		_ensure_vsm_cull_buffers(cache.box_records.size(), cache.sub_records.size(), cache.groups.size(), cache.instance_data.size(), cache.spline_deform_entries.size(), pair_capacity, pool_pages, capture);
 
 		if (!cache.instance_data.is_empty()) {
 			vsm_instance_data_buffer.prepare_for_upload();
@@ -5535,7 +5570,7 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 			}
 		}
 
-		data_buffers_reallocated = _ensure_vsm_cull_buffers(cache.box_records.size(), cache.sub_records.size(), cache.groups.size(), cache.instance_data.size(), cache.spline_deform_entries.size(), pair_capacity, capture) || data_buffers_reallocated;
+		data_buffers_reallocated = _ensure_vsm_cull_buffers(cache.box_records.size(), cache.sub_records.size(), cache.groups.size(), cache.instance_data.size(), cache.spline_deform_entries.size(), pair_capacity, pool_pages, capture) || data_buffers_reallocated;
 
 		if (data_buffers_reallocated) {
 			if (!cache.instance_data.is_empty()) {
@@ -5594,8 +5629,10 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 	const LocalVector<VSMSubCullRecord> &sub_records = cache.sub_records;
 	const LocalVector<VSMSubBatch> &sub_batches = cache.sub_batches;
 
+	const uint32_t routed_capacity = vsm_routed_capacity;
+	const bool page_routing_enabled = RendererVirtualShadowMapStorage::get_non_nanite_page_routing() && vsm_routed_empty_fb.is_valid();
 	if (capture) {
-		rd->buffer_clear(vsm_pair_texels_buffer, 0, (pair_capacity + 1u) * uint32_t(sizeof(uint32_t)));
+		rd->buffer_clear(vsm_pair_texels_buffer, 0, vsm_pair_texels_words * uint32_t(sizeof(uint32_t)));
 	}
 
 	rd->draw_command_begin_label("VSM Non-Nanite Cull and Raster");
@@ -5624,6 +5661,13 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 		cull_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, dirty_index_buf));
 		// GodotNext: vsm_dynamic_layer_skip (#319). Per-physical-page dynamic-layer bitmask.
 		cull_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, dynamic_mask_buf));
+		// GodotNext: vsm_non_nanite_page_routing (#318, step 3). Routed draw lists and indirect commands.
+		cull_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, vsm_routed_group_counts_buffer));
+		cull_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, vsm_routed_group_offsets_buffer));
+		cull_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 21, vsm_routed_group_cursors_buffer));
+		cull_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 22, vsm_routed_draws_buffer));
+		cull_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 23, vsm_routed_indirect_commands_buffer));
+		cull_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 24, vsm_routed_indirect_counts_buffer));
 
 		VSMCullPushConstant push;
 		push.table_maps = table_maps;
@@ -5633,7 +5677,7 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 		push.box_record_count = box_records.size();
 		push.sub_batch_first = 0u;
 		push.min_caster_texels = min_caster_texels;
-		push.flags = capture ? VSM_CULL_FLAG_CAPTURE : 0u;
+		push.flags = (capture ? VSM_CULL_FLAG_CAPTURE : 0u) | (page_routing_enabled ? VSM_CULL_FLAG_PAGE_ROUTING : 0u);
 		const Vector3 cam_origin = p_render_data->scene_data->cam_transform.origin;
 		push.camera_pos[0] = float(cam_origin.x);
 		push.camera_pos[1] = float(cam_origin.y);
@@ -5641,6 +5685,7 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 		push.grid_width = uint32_t(RendererVirtualShadowMapStorage::pool_page_grid(pool_pages).x);
 		push.sub_batch_count = 0u;
 		push.sub_batch_total_instances = 0u;
+		push.routed_capacity = routed_capacity;
 
 		auto bind_cull = [&](RD::ComputeListID p_list, VSMCullMode p_mode) -> RID {
 			const RID shader_rid = vsm_cull_shader.version_get_shader(vsm_cull_version, p_mode);
@@ -5719,72 +5764,78 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 
 		const RID vsm_rp_uniform_set = _setup_vsm_render_pass_uniform_set(RendererRD::MaterialStorage::get_singleton()->samplers_rd_get_default(), uniform_buffer_index);
 		if (vsm_rp_uniform_set.is_valid()) {
-			RD::DrawListID dlist = rd->draw_list_begin(vsm_empty_fb, RD::DRAW_DEFAULT_ALL);
-			rd->draw_list_bind_uniform_set(dlist, render_base_uniform_set, SCENE_UNIFORM_SET);
-			rd->draw_list_bind_uniform_set(dlist, vsm_rp_uniform_set, RENDER_PASS_UNIFORM_SET);
-			rd->draw_list_bind_uniform_set(dlist, scene_shader.default_vec4_xform_uniform_set, TRANSFORMS_UNIFORM_SET);
+			auto emit_vsm_pass = [&](RID p_fb, bool p_routed, RID p_cmd_buf, RID p_cnt_buf) {
+				RD::DrawListID dlist = rd->draw_list_begin(p_fb, RD::DRAW_DEFAULT_ALL);
+				rd->draw_list_bind_uniform_set(dlist, render_base_uniform_set, SCENE_UNIFORM_SET);
+				rd->draw_list_bind_uniform_set(dlist, vsm_rp_uniform_set, RENDER_PASS_UNIFORM_SET);
+				rd->draw_list_bind_uniform_set(dlist, scene_shader.default_vec4_xform_uniform_set, TRANSFORMS_UNIFORM_SET);
 
-			RID prev_pipeline;
-			RID prev_vertex_array;
-			RID prev_index_array;
-			RID prev_xforms_set = scene_shader.default_vec4_xform_uniform_set;
-			RID prev_material_set;
+				RID prev_pipeline;
+				RID prev_vertex_array;
+				RID prev_index_array;
+				RID prev_xforms_set = scene_shader.default_vec4_xform_uniform_set;
+				RID prev_material_set;
 
-			for (uint32_t g = 0; g < groups.size(); g++) {
-				const VSMGroupKey &grp = groups[g];
-				if (prev_vertex_array != grp.vertex_array_rd) {
-					rd->draw_list_bind_vertex_array(dlist, grp.vertex_array_rd);
-					prev_vertex_array = grp.vertex_array_rd;
-				}
-				if (prev_index_array != grp.index_array_rd) {
-					if (grp.index_array_rd.is_valid()) {
-						rd->draw_list_bind_index_array(dlist, grp.index_array_rd);
+				for (uint32_t g = 0; g < groups.size(); g++) {
+					const VSMGroupKey &grp = groups[g];
+					if (prev_vertex_array != grp.vertex_array_rd) {
+						rd->draw_list_bind_vertex_array(dlist, grp.vertex_array_rd);
+						prev_vertex_array = grp.vertex_array_rd;
 					}
-					prev_index_array = grp.index_array_rd;
-				}
-				if (prev_pipeline != grp.pipeline_rd) {
-					rd->draw_list_bind_render_pipeline(dlist, grp.pipeline_rd);
-					prev_pipeline = grp.pipeline_rd;
-				}
-				const RID want_xforms = grp.xforms_uniform_set.is_valid() ? grp.xforms_uniform_set : scene_shader.default_vec4_xform_uniform_set;
-				if (prev_xforms_set != want_xforms) {
-					rd->draw_list_bind_uniform_set(dlist, want_xforms, TRANSFORMS_UNIFORM_SET);
-					prev_xforms_set = want_xforms;
-				}
-				if (prev_material_set != grp.material_uniform_set) {
-					if (grp.material_uniform_set.is_valid() && rd->uniform_set_is_valid(grp.material_uniform_set)) {
-						rd->draw_list_bind_uniform_set(dlist, grp.material_uniform_set, MATERIAL_UNIFORM_SET);
+					if (prev_index_array != grp.index_array_rd) {
+						if (grp.index_array_rd.is_valid()) {
+							rd->draw_list_bind_index_array(dlist, grp.index_array_rd);
+						}
+						prev_index_array = grp.index_array_rd;
 					}
-					prev_material_set = grp.material_uniform_set;
-				}
+					if (prev_pipeline != grp.pipeline_rd) {
+						rd->draw_list_bind_render_pipeline(dlist, grp.pipeline_rd);
+						prev_pipeline = grp.pipeline_rd;
+					}
+					const RID want_xforms = grp.xforms_uniform_set.is_valid() ? grp.xforms_uniform_set : scene_shader.default_vec4_xform_uniform_set;
+					if (prev_xforms_set != want_xforms) {
+						rd->draw_list_bind_uniform_set(dlist, want_xforms, TRANSFORMS_UNIFORM_SET);
+						prev_xforms_set = want_xforms;
+					}
+					if (prev_material_set != grp.material_uniform_set) {
+						if (grp.material_uniform_set.is_valid() && rd->uniform_set_is_valid(grp.material_uniform_set)) {
+							rd->draw_list_bind_uniform_set(dlist, grp.material_uniform_set, MATERIAL_UNIFORM_SET);
+						}
+						prev_material_set = grp.material_uniform_set;
+					}
 
-				SceneState::PushConstant push_constant = {};
-				push_constant.base_index = 0;
-				push_constant.uv_offset = g;
-				push_constant.multimesh_motion_vectors_current_offset = grp.current_offset;
-				push_constant.multimesh_motion_vectors_previous_offset = 0;
-				size_t push_size = sizeof(SceneState::PushConstant) - sizeof(SceneState::PushConstantUbershader);
-				if (grp.ubershader) {
-					push_constant.ubershader.specialization.packed_0 = grp.spec0;
-					push_constant.ubershader.specialization.packed_1 = grp.spec1;
-					push_constant.ubershader.specialization.packed_2 = grp.spec2;
-					push_constant.ubershader.constants = {};
-					push_constant.ubershader.constants.cull_mode = grp.cull_mode;
-					push_size = sizeof(SceneState::PushConstant);
-				}
-				rd->draw_list_set_push_constant(dlist, &push_constant, push_size);
+					SceneState::PushConstant push_constant = {};
+					push_constant.base_index = p_routed ? 1u : 0u;
+					push_constant.uv_offset = g;
+					push_constant.multimesh_motion_vectors_current_offset = grp.current_offset;
+					push_constant.multimesh_motion_vectors_previous_offset = 0;
+					size_t push_size = sizeof(SceneState::PushConstant) - sizeof(SceneState::PushConstantUbershader);
+					if (grp.ubershader) {
+						push_constant.ubershader.specialization.packed_0 = grp.spec0;
+						push_constant.ubershader.specialization.packed_1 = grp.spec1;
+						push_constant.ubershader.specialization.packed_2 = grp.spec2;
+						push_constant.ubershader.constants = {};
+						push_constant.ubershader.constants.cull_mode = grp.cull_mode;
+						push_size = sizeof(SceneState::PushConstant);
+					}
+					rd->draw_list_set_push_constant(dlist, &push_constant, push_size);
 
-				const bool use_indices = grp.index_array_rd.is_valid();
-				const uint32_t cmd_offset = g * 5u * uint32_t(sizeof(uint32_t));
-				const uint32_t cnt_offset = g * uint32_t(sizeof(uint32_t));
-				if (use_indirect_count) {
-					rd->draw_list_draw_indirect_count(dlist, use_indices, vsm_indirect_commands_buffer, cmd_offset, vsm_indirect_counts_buffer, cnt_offset, 1, 0);
-				} else {
-					rd->draw_list_draw_indirect(dlist, use_indices, vsm_indirect_commands_buffer, cmd_offset, 1, 0);
+					const bool use_indices = grp.index_array_rd.is_valid();
+					const uint32_t cmd_offset = g * 5u * uint32_t(sizeof(uint32_t));
+					const uint32_t cnt_offset = g * uint32_t(sizeof(uint32_t));
+					if (use_indirect_count) {
+						rd->draw_list_draw_indirect_count(dlist, use_indices, p_cmd_buf, cmd_offset, p_cnt_buf, cnt_offset, 1, 0);
+					} else {
+						rd->draw_list_draw_indirect(dlist, use_indices, p_cmd_buf, cmd_offset, 1, 0);
+					}
+					indirect_draw_count++;
 				}
-				indirect_draw_count++;
+				rd->draw_list_end();
+			};
+			emit_vsm_pass(vsm_empty_fb, false, vsm_indirect_commands_buffer, vsm_indirect_counts_buffer);
+			if (page_routing_enabled) {
+				emit_vsm_pass(vsm_routed_empty_fb, true, vsm_routed_indirect_commands_buffer, vsm_routed_indirect_counts_buffer);
 			}
-			rd->draw_list_end();
 		}
 
 		// The cull state reaches _vsm_cull_state_received() a frame or more late: an overflow grows the list.
@@ -5817,6 +5868,9 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 	stats["pair_capacity_floor"] = int64_t(vsm_pair_capacity_floor);
 	stats["overflow_frames"] = int64_t(vsm_overflow_frames);
 	stats["dropped_pairs_total"] = int64_t(vsm_dropped_pairs_total);
+	stats["page_routing_enabled"] = page_routing_enabled;
+	stats["routed_draws_last"] = int64_t(vsm_total_routed_last);
+	stats["dropped_routed_total"] = int64_t(vsm_dropped_routed_total);
 	stats["redraw_marks_total"] = int64_t(vsm_redraw_marks_total);
 	stats["write_mismatch_total"] = int64_t(vsm_write_mismatch_total);
 	stats["df_far_culled"] = int64_t(vsm_df_far_culled_last);
@@ -5826,9 +5880,11 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 	if (capture) {
 		vsm_raster_check.captured = true;
 		vsm_raster_check.used_indirect_count = use_indirect_count;
+		vsm_raster_check.page_routing_enabled = page_routing_enabled;
 		vsm_raster_check.table_maps = table_maps;
 		vsm_raster_check.pool_pages = pool_pages;
 		vsm_raster_check.pair_capacity = pair_capacity;
+		vsm_raster_check.routed_capacity = routed_capacity;
 		vsm_raster_check.min_caster_texels = min_caster_texels;
 		vsm_raster_check.camera_position = p_render_data->scene_data->cam_transform.origin;
 		vsm_raster_check.light_count = active_vsm_lights;
@@ -5869,7 +5925,12 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 			vsm_raster_check.indirect_counts_snap = vsm->snapshot_buffer(vsm_indirect_counts_buffer, 0, gcount * uint32_t(sizeof(uint32_t)), "Raster Indirect Counts");
 			vsm_raster_check.cull_state_snap = vsm->snapshot_buffer(vsm_cull_state_buffer, 0, VSM_CULL_STATE_WORDS * uint32_t(sizeof(uint32_t)), "Raster Cull State");
 			vsm_raster_check.pairs_snap = vsm->snapshot_buffer(vsm_pairs_buffer, 0, pair_capacity * 4u * uint32_t(sizeof(uint32_t)), "Raster Pairs");
-			vsm_raster_check.pair_texels_snap = vsm->snapshot_buffer(vsm_pair_texels_buffer, 0, (2u * pair_capacity + 1u) * uint32_t(sizeof(uint32_t)), "Raster Pair Texels");
+			vsm_raster_check.pair_texels_snap = vsm->snapshot_buffer(vsm_pair_texels_buffer, 0, vsm_pair_texels_words * uint32_t(sizeof(uint32_t)), "Raster Pair Texels");
+			vsm_raster_check.routed_group_counts_snap = vsm->snapshot_buffer(vsm_routed_group_counts_buffer, 0, gcount * uint32_t(sizeof(uint32_t)), "Raster Routed Group Counts");
+			vsm_raster_check.routed_group_offsets_snap = vsm->snapshot_buffer(vsm_routed_group_offsets_buffer, 0, gcount * uint32_t(sizeof(uint32_t)), "Raster Routed Group Offsets");
+			vsm_raster_check.routed_indirect_commands_snap = vsm->snapshot_buffer(vsm_routed_indirect_commands_buffer, 0, gcount * 5u * uint32_t(sizeof(uint32_t)), "Raster Routed Indirect Cmds");
+			vsm_raster_check.routed_indirect_counts_snap = vsm->snapshot_buffer(vsm_routed_indirect_counts_buffer, 0, gcount * uint32_t(sizeof(uint32_t)), "Raster Routed Indirect Counts");
+			vsm_raster_check.routed_draws_snap = vsm->snapshot_buffer(vsm_routed_draws_buffer, 0, routed_capacity * 8u * uint32_t(sizeof(uint32_t)), "Raster Routed Draws");
 		}
 		const uint32_t page_table_maps = MIN(table_maps, vsm->get_table_capacity());
 		if (vsm->get_page_table_buffer().is_valid() && page_table_maps > 0) {
@@ -6204,6 +6265,7 @@ Dictionary RenderForwardClustered::get_vsm_raster_check_result() {
 	const uint32_t table_maps = vsm_raster_check.table_maps;
 	const uint32_t pool_pages = vsm_raster_check.pool_pages;
 	const uint32_t pair_capacity = vsm_raster_check.pair_capacity;
+	const uint32_t routed_capacity = vsm_raster_check.routed_capacity;
 	const float min_texels = vsm_raster_check.min_caster_texels;
 	const uint32_t group_count = vsm_raster_check.group_draw_meta.size() / 2u;
 
@@ -6217,6 +6279,11 @@ Dictionary RenderForwardClustered::get_vsm_raster_check_result() {
 	const LocalVector<uint32_t> cull_state = _vsm_read_words(vsm_raster_check.cull_state_snap);
 	const LocalVector<uint32_t> pairs_words = _vsm_read_words(vsm_raster_check.pairs_snap);
 	const LocalVector<uint32_t> pair_texels = _vsm_read_words(vsm_raster_check.pair_texels_snap);
+	const LocalVector<uint32_t> routed_group_counts = _vsm_read_words(vsm_raster_check.routed_group_counts_snap);
+	const LocalVector<uint32_t> routed_group_offsets = _vsm_read_words(vsm_raster_check.routed_group_offsets_snap);
+	const LocalVector<uint32_t> routed_indirect_cmds = _vsm_read_words(vsm_raster_check.routed_indirect_commands_snap);
+	const LocalVector<uint32_t> routed_indirect_counts = _vsm_read_words(vsm_raster_check.routed_indirect_counts_snap);
+	const LocalVector<uint32_t> routed_draws_words = _vsm_read_words(vsm_raster_check.routed_draws_snap);
 	const LocalVector<uint32_t> page_table = _vsm_read_words(vsm_raster_check.page_table_snap);
 
 	LocalVector<LocalVector<float>> sub_transforms;
@@ -6245,7 +6312,8 @@ Dictionary RenderForwardClustered::get_vsm_raster_check_result() {
 		result["pass"] = false;
 		return result;
 	}
-	if (group_count > 0 && (group_counts.size() < group_count || group_offsets.size() < group_count || indirect_cmds.size() < group_count * 5u || indirect_counts.size() < group_count || cull_state.size() < uint32_t(VSM_CULL_STATE_WORDS) || pairs_words.size() < pair_capacity * 4u || pair_texels.size() < 2u * pair_capacity + 1u)) {
+	const uint32_t expected_texel_words = 1u + 2u * pair_capacity + 2u * routed_capacity + 2u * MAX(pool_pages, 1u);
+	if (group_count > 0 && (group_counts.size() < group_count || group_offsets.size() < group_count || indirect_cmds.size() < group_count * 5u || indirect_counts.size() < group_count || cull_state.size() < uint32_t(VSM_CULL_STATE_WORDS) || pairs_words.size() < pair_capacity * 4u || pair_texels.size() < expected_texel_words || routed_group_counts.size() < group_count || routed_group_offsets.size() < group_count || routed_indirect_cmds.size() < group_count * 5u || routed_indirect_counts.size() < group_count || routed_draws_words.size() < routed_capacity * 8u)) {
 		failures.push_back("incomplete non-Nanite cull/raster snapshot buffers");
 		result["failures"] = failures;
 		result["pass"] = false;
@@ -6364,6 +6432,8 @@ Dictionary RenderForwardClustered::get_vsm_raster_check_result() {
 	LocalVector<VSMPairTuple> exact_differences; // Pairs in only one of the GPU and the exact CPU model.
 	const uint32_t gpu_total_pairs = group_count > 0 ? cull_state[VSM_CULL_STATE_TOTAL_PAIRS] : 0u;
 	const uint32_t gpu_dropped_pairs = group_count > 0 ? cull_state[VSM_CULL_STATE_DROPPED_PAIRS] : 0u;
+	const uint32_t gpu_total_routed = group_count > 0 ? cull_state[VSM_CULL_STATE_TOTAL_ROUTED] : 0u;
+	const uint32_t gpu_dropped_routed = group_count > 0 ? cull_state[VSM_CULL_STATE_DROPPED_ROUTED] : 0u;
 	const uint32_t gpu_small_culled = group_count > 0 ? cull_state[VSM_CULL_STATE_SMALL_CULLED] : 0u;
 	const uint32_t cull_sink = group_count > 0 ? cull_state[VSM_CULL_STATE_SINK] : 0u;
 	const uint32_t redraw_marks = group_count > 0 ? cull_state[VSM_CULL_STATE_REDRAW_MARKS] : 0u;
@@ -6429,6 +6499,7 @@ Dictionary RenderForwardClustered::get_vsm_raster_check_result() {
 	uint64_t total_fragments = 0;
 
 	uint32_t running_excl = 0;
+	uint32_t routed_running_excl = 0;
 	for (uint32_t g = 0; g < group_count; g++) {
 		const uint32_t raw = group_counts[g];
 		const uint32_t expected_ofs = MIN(running_excl, pair_capacity);
@@ -6447,6 +6518,23 @@ Dictionary RenderForwardClustered::get_vsm_raster_check_result() {
 			scan_mismatches++;
 		}
 		running_excl += raw;
+
+		const uint32_t r_raw = routed_group_counts[g];
+		const uint32_t r_expected_ofs = MIN(routed_running_excl, routed_capacity);
+		const uint32_t r_avail = routed_running_excl < routed_capacity ? (routed_capacity - routed_running_excl) : 0u;
+		const uint32_t r_expected_cnt = MIN(r_raw, r_avail);
+		const uint32_t r_expected_icnt = r_expected_cnt > 0u ? 1u : 0u;
+
+		if (routed_group_offsets[g] != r_expected_ofs ||
+				routed_indirect_cmds[g * 5u + 0u] != expected_drawn ||
+				routed_indirect_cmds[g * 5u + 1u] != r_expected_cnt ||
+				routed_indirect_cmds[g * 5u + 2u] != 0u ||
+				routed_indirect_cmds[g * 5u + 3u] != 0u ||
+				routed_indirect_cmds[g * 5u + 4u] != 0u ||
+				routed_indirect_counts[g] != r_expected_icnt) {
+			scan_mismatches++;
+		}
+		routed_running_excl += r_raw;
 
 		const uint32_t gpu_ofs = group_offsets[g];
 		const uint32_t gpu_cnt = MIN(indirect_cmds[g * 5u + 1u], gpu_ofs < pair_capacity ? (pair_capacity - gpu_ofs) : 0u);
@@ -6500,19 +6588,121 @@ Dictionary RenderForwardClustered::get_vsm_raster_check_result() {
 			page_layer_pairs[d * 2u + layer]++;
 			page_layer_fragments[d * 2u + layer] += fragments;
 		}
+
+		// GodotNext: vsm_non_nanite_page_routing (#318, step 3). Expand each routed draw into its covered
+		// dirty pages for CPU-model parity and accumulate its fragment / outside-vertex counters.
+		const uint32_t r_gpu_ofs = routed_group_offsets[g];
+		const uint32_t r_gpu_cnt = MIN(routed_indirect_cmds[g * 5u + 1u], r_gpu_ofs < routed_capacity ? (routed_capacity - r_gpu_ofs) : 0u);
+		for (uint32_t k = 0; k < r_gpu_cnt; k++) {
+			const uint32_t r_idx = r_gpu_ofs + k;
+			const uint32_t *rw = routed_draws_words.ptr() + r_idx * 8u;
+			const uint32_t elem = rw[0];
+			const uint32_t sub = rw[1];
+			const uint32_t map = rw[2] & 0xFFFFu;
+			const uint32_t mip = (rw[2] >> 16u) & 0xFFu;
+			const uint32_t layer = rw[2] >> 31u;
+			const uint32_t caster = rw[3];
+			const uint32_t bpack = rw[4];
+			const uint32_t p0x = bpack & 0xFFu;
+			const uint32_t p0y = (bpack >> 8u) & 0xFFu;
+			const uint32_t p1x = (bpack >> 16u) & 0xFFu;
+			const uint32_t p1y = (bpack >> 24u) & 0xFFu;
+
+			const uint32_t box_slot = pair_capacity + r_idx;
+			const uint32_t fragments = (2u * box_slot + 1u) < pair_texels.size() ? pair_texels[2u * box_slot + 1u] : 0u;
+			const uint32_t outside = (2u * box_slot + 2u) < pair_texels.size() ? pair_texels[2u * box_slot + 2u] : 0u;
+			total_fragments += fragments;
+			total_outside_vertices += outside;
+			if (caster < caster_pairs.size()) {
+				caster_fragments[caster] += fragments;
+				caster_outside[caster] += outside;
+				caster_groups[caster].insert(g);
+				const uint32_t *light_index = map_light.getptr(map);
+				if (light_index != nullptr) {
+					caster_light_fragments[caster][*light_index] += fragments;
+				}
+			}
+			if (map >= table_maps || mip >= RendererVirtualShadowMapStorage::MIP_COUNT) {
+				pair_bad_target++;
+				continue;
+			}
+			const uint32_t d_off = map_dirty_offsets[map];
+			const uint32_t d_cnt = map_dirty_counts[map];
+			const uint32_t d_end = MIN(d_off + d_cnt, dirty_limit);
+			const uint32_t layer_flag = layer != 0u ? RendererVirtualShadowMapStorage::ENTRY_DIRTY_DYNAMIC : RendererVirtualShadowMapStorage::ENTRY_DIRTY_STATIC;
+			const uint32_t side = RendererVirtualShadowMapStorage::PAGES_PER_SIDE >> mip;
+			const uint32_t mask = side - 1u;
+			const bool is_dir = maps[map].kind == RendererVirtualShadowMapStorage::MAP_KIND_DIRECTIONAL;
+			const int32_t mip_ox = maps[map].origin[0] >> int32_t(mip);
+			const int32_t mip_oy = maps[map].origin[1] >> int32_t(mip);
+			uint32_t covered_pages = 0u;
+			for (uint32_t d = d_off; d < d_end; d++) {
+				const RendererVirtualShadowMapStorage::DirtyPageRecord &dr = dirty_recs[d];
+				if ((dr.flags & layer_flag) == 0u || (dr.packed_page & 0xFFu) != mip) {
+					continue;
+				}
+				const uint32_t sx = (dr.packed_page >> 8u) & 0xFFu;
+				const uint32_t sy = (dr.packed_page >> 16u) & 0xFFu;
+				const uint32_t wx = is_dir ? ((sx - uint32_t(mip_ox)) & mask) : sx;
+				const uint32_t wy = is_dir ? ((sy - uint32_t(mip_oy)) & mask) : sy;
+				if (wx < p0x || wx > p1x || wy < p0y || wy > p1y) {
+					continue;
+				}
+				covered_pages++;
+				const VSMPairTuple tup{ g, elem, sub, d | (layer << 31u), caster };
+				if (gpu_emitted.has(tup)) {
+					pair_duplicates++;
+				} else {
+					gpu_emitted.insert(tup);
+				}
+				if (!cpu_union.has(tup)) {
+					pair_unexpected++;
+				}
+				if (!cpu_exact.has(tup)) {
+					exact_unexplained++;
+					exact_differences.push_back(tup);
+				}
+				if (caster < caster_pairs.size()) {
+					caster_pairs[caster]++;
+					if (layer != 0u) {
+						caster_layer1_pairs[caster]++;
+					} else {
+						caster_layer0_pairs[caster]++;
+						if (cap.casters[caster].shadow_cache_invalidation == uint32_t(RSE::SHADOW_CACHE_INVALIDATION_ALWAYS)) {
+							always_layer0_pairs++;
+						}
+					}
+				}
+				page_layer_pairs[d * 2u + layer]++;
+			}
+			if (covered_pages == 0u) {
+				pair_bad_target++;
+			}
+		}
+	}
+	// Add routed per-dirty-page-layer fragment counts recorded during capture.
+	const uint32_t routed_page_frag_base = 1u + 2u * (pair_capacity + routed_capacity);
+	for (uint32_t d = 0; d < dirty_limit; d++) {
+		for (uint32_t layer = 0; layer < 2u; layer++) {
+			const uint32_t idx = routed_page_frag_base + 2u * d + layer;
+			if (idx < pair_texels.size()) {
+				page_layer_fragments[d * 2u + layer] += pair_texels[idx];
+			}
+		}
 	}
 	if (group_count > 0) {
 		const uint32_t expected_dropped = running_excl > pair_capacity ? (running_excl - pair_capacity) : 0u;
-		if (gpu_total_pairs != running_excl || gpu_dropped_pairs != expected_dropped) {
+		const uint32_t expected_routed_dropped = routed_running_excl > routed_capacity ? (routed_running_excl - routed_capacity) : 0u;
+		if (gpu_total_pairs != running_excl || gpu_dropped_pairs != expected_dropped || gpu_total_routed != routed_running_excl || gpu_dropped_routed != expected_routed_dropped) {
 			scan_mismatches++;
 		}
 	}
-	// A pair the GPU did not draw is a failure, unless the full pair list dropped it and marked its page
+	// A pair the GPU did not draw is a failure, unless the full pair/routed list dropped it and marked its page
 	// to be drawn again in full.
 	uint32_t pair_missing_marked = 0;
 	for (const VSMPairTuple &tup : cpu_robust) {
 		if (!gpu_emitted.has(tup)) {
-			if (gpu_dropped_pairs > 0 && dirty_marked(tup.dirty & 0x7FFFFFFFu)) {
+			if ((gpu_dropped_pairs > 0 || gpu_dropped_routed > 0) && dirty_marked(tup.dirty & 0x7FFFFFFFu)) {
 				pair_missing_marked++;
 			} else {
 				pair_missing++;
@@ -6546,7 +6736,7 @@ Dictionary RenderForwardClustered::get_vsm_raster_check_result() {
 	const uint32_t previous_marked = vsm_check_marked_entries.size();
 	vsm_check_marked_entries = marked_entries;
 	vsm_check_marked_frame = cap.frame;
-	if (gpu_dropped_pairs == 0) {
+	if (gpu_dropped_pairs == 0 && gpu_dropped_routed == 0) {
 		for (const VSMPairTuple &tup : cpu_exact) {
 			if (!gpu_emitted.has(tup)) {
 				exact_missing++;
@@ -6702,6 +6892,30 @@ Dictionary RenderForwardClustered::get_vsm_raster_check_result() {
 					pd["dynamic_row32"] = d_row;
 					pd["static_col32"] = s_col;
 					pd["dynamic_col32"] = d_col;
+					// GodotNext: vsm_non_nanite_page_routing (#318, step 4). Export full 64x64 page depths so
+					// non_nanite.gd can report texel-by-texel routed-against-per-page differences.
+					if (s_nz > 0) {
+						PackedFloat32Array s_texels;
+						s_texels.resize(psize * psize);
+						float *sw = s_texels.ptrw();
+						for (uint32_t ly = 0; ly < psize; ly++) {
+							for (uint32_t lx = 0; lx < psize; lx++) {
+								sw[ly * psize + lx] = sample_texel(layer0, lx, ly);
+							}
+						}
+						pd["static_texels"] = s_texels;
+					}
+					if (d_nz > 0) {
+						PackedFloat32Array d_texels;
+						d_texels.resize(psize * psize);
+						float *dw = d_texels.ptrw();
+						for (uint32_t ly = 0; ly < psize; ly++) {
+							for (uint32_t lx = 0; lx < psize; lx++) {
+								dw[ly * psize + lx] = sample_texel(layer1, lx, ly);
+							}
+						}
+						pd["dynamic_texels"] = d_texels;
+					}
 				}
 				dirty_pages_arr.push_back(pd);
 			}
@@ -6774,9 +6988,12 @@ Dictionary RenderForwardClustered::get_vsm_raster_check_result() {
 	if (sub_snapshot_short > 0) {
 		failures.push_back(vformat("%d MultiMesh or particle records had a short transform snapshot", sub_snapshot_short));
 	}
-	if (gpu_dropped_pairs > 0 && write_mismatch == 0 && redraw_marks != gpu_dropped_pairs) {
+	if (gpu_dropped_pairs > 0 && gpu_dropped_routed == 0 && write_mismatch == 0 && redraw_marks != gpu_dropped_pairs) {
 		// Every pair past the list's capacity marks its page to be drawn again.
 		failures.push_back(vformat("the pair list dropped %d pairs but marked %d pages to be drawn again", gpu_dropped_pairs, redraw_marks));
+	}
+	if (gpu_dropped_routed > 0 && write_mismatch == 0 && redraw_marks < gpu_dropped_pairs + gpu_dropped_routed * RendererVirtualShadowMapStorage::NON_NANITE_PAGE_ROUTING_THRESHOLD) {
+		failures.push_back(vformat("the routed list dropped %d draws (plus %d pairs) but marked only %d pages to be drawn again", gpu_dropped_routed, gpu_dropped_pairs, redraw_marks));
 	}
 	if (write_mismatch > 0) {
 		failures.push_back(vformat("the cull's write pass and count pass disagreed by %d pairs", write_mismatch));
@@ -6821,6 +7038,7 @@ Dictionary RenderForwardClustered::get_vsm_raster_check_result() {
 	}
 
 	result["used_indirect_count"] = cap.used_indirect_count;
+	result["page_routing_enabled"] = cap.page_routing_enabled;
 	result["light_count"] = int64_t(cap.light_count);
 	result["view_vsm_lights"] = int64_t(cap.view_vsm_lights);
 	result["lights_without_casters"] = int64_t(cap.lights_without_casters.size());
@@ -6837,7 +7055,10 @@ Dictionary RenderForwardClustered::get_vsm_raster_check_result() {
 	result["vsm_extra_casters"] = int64_t(cap.vsm_extra_casters);
 	result["gpu_total_pairs"] = int64_t(gpu_total_pairs);
 	result["gpu_dropped_pairs"] = int64_t(gpu_dropped_pairs);
+	result["gpu_total_routed"] = int64_t(gpu_total_routed);
+	result["gpu_dropped_routed"] = int64_t(gpu_dropped_routed);
 	result["pair_capacity"] = int64_t(pair_capacity);
+	result["routed_capacity"] = int64_t(routed_capacity);
 	result["redraw_marks"] = int64_t(redraw_marks);
 	result["pair_missing_marked"] = int64_t(pair_missing_marked);
 	result["marked_pages"] = int64_t(marked_entries.size());
@@ -11400,6 +11621,12 @@ RID RenderForwardClustered::_setup_vsm_render_pass_uniform_set(const RendererRD:
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 28, vsm->get_map_data_buffer()));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 29, vsm_pair_texels_buffer));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 30, vsm_pair_boxes_buffer));
+	// GodotNext: vsm_non_nanite_page_routing (#318, step 3). Page-routed draw bindings in Set 1.
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 31, vsm->get_page_table_buffer()));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 32, vsm->get_dirty_mask_buffer()));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 33, vsm->get_dirty_index_buffer()));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 34, vsm_routed_group_offsets_buffer));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 35, vsm_routed_draws_buffer));
 
 	{
 		RD::Uniform u;

@@ -3512,6 +3512,9 @@
 		<member name="rendering/lights_and_shadows/virtual_shadows/nanite_sw_raster_max_edge_texels" type="float" setter="" getter="" default="8.0">
 			The triangle-size switch for NextGeo clusters rasterized into virtual shadow map pages, in shadow texels of the target page's mip. A cluster goes to the software compute rasterizer when its longest edge projects below this value and (for local perspective faces) it lies entirely in front of the near plane; every other cluster goes to the hardware rasterizer. [code]0[/code] sends every cluster to the hardware rasterizer. Values above [code]64[/code] are clamped to [code]64[/code], so every software-rasterized triangle keeps full subpixel precision. The default is provisional.
 		</member>
+		<member name="rendering/lights_and_shadows/virtual_shadows/non_nanite_page_routing" type="bool" setter="" getter="" default="true">
+			If [code]true[/code], non-NextGeo shadow casters overlapping three or more dirty virtual shadow map pages of a map and mip are drawn once per (surface element, sub-instance, map, mip) into a page-routed pass instead of once per dirty page. Casters touching one or two dirty pages keep per-page draws. Set to [code]false[/code] for A/B debugging against the per-page path.
+		</member>
 		<member name="rendering/lights_and_shadows/virtual_shadows/prefiltered_distant" type="bool" setter="" getter="" default="false" experimental="Prefiltered Distant is experimental and off by default, as in Unreal Engine.">
 			If [code]true[/code], pixels shaded by the two coarsest clipmap levels of a [DirectionalLight3D] sampled through virtual shadow maps use a filtered moments lookup instead of Shadow Map Ray Tracing (SMRT). This gives smoother, cheaper shadows in the distance, at the cost of some light bleeding where occluders overlap. Only lights whose clipmap has more than two levels are affected.
 			[b]Note:[/b] Virtual shadow maps are only used with the Forward+ renderer.

@@ -4366,6 +4366,9 @@ void RenderingServer::init() {
 		// GodotNext: df_shadows (#214, plan §21.3 contract S7). Max DF shadow mask layers per view
 		// (-1 = VSM quality preset, clamped to 8).
 		GLOBAL_DEF(PropertyInfo(Variant::INT, VSM::SETTING_DF_MAX_LIGHTS, PROPERTY_HINT_RANGE, vformat("-1,%d,1", VSM::DF_MAX_LIGHTS_PER_VIEW)), -1);
+		// GodotNext: vsm_non_nanite_page_routing (#318, step 3). Route non-Nanite casters spanning >= 3 dirty pages
+		// of a map/mip through one page-routed draw instead of per-page instances.
+		GLOBAL_DEF(PropertyInfo(Variant::BOOL, VSM::SETTING_NON_NANITE_PAGE_ROUTING), true);
 	}
 	// GodotNext: light_function_atlas (#138, plan §21.3 contract M8, GM-11, M-9).
 	// Atlas size, format (R8 monochrome default or RGBA8 RGB), and forward translucency opt-in (off by default).

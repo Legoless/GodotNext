@@ -244,14 +244,20 @@ uint cluster_get_range_clip_mask(uint i, uint z_min, uint z_max) {
 layout(location = 14) out vec2 point_coord_interp;
 #endif
 
-// GodotNext: vsm_non_nanite (#218). x: the physical page and the layer (bit 24); y: the pair whose
-// fragments a raster check counts, or 0xFFFFFFFF; z: the map, whose light camera the fragment stage uses too.
+// GodotNext: vsm_non_nanite (#218, #318 step 3).
+// Per-page (bit 31 clear): x = (phys_entry & 0x00FFFFFF) | (layer << 24), y = pair_counter, z = map, w = 0.
+// Page-routed (bit 31 set): x = mip | (layer << 24) | 0x80000000, y = routed_counter, z = map, w = routed_index.
 #ifdef MODE_VSM
-layout(location = 12) out flat uvec3 vsm_page_info_interp;
+layout(location = 12) out flat uvec4 vsm_page_info_interp;
 layout(location = 13) out float vsm_depth_interp;
+out float gl_ClipDistance[4];
+bool vsm_is_routed = false;
 uint vsm_pair_dirty = 0u;
 uint vsm_pair_counter = 0xFFFFFFFFu;
+uint vsm_routed_index = 0u;
 uvec4 vsm_pair_record = uvec4(0u); // The pair's dirty page record: map, mip and slot, physical page, flags.
+uvec4 vsm_routed_meta0 = uvec4(0u);
+uvec4 vsm_routed_meta1 = uvec4(0u);
 #endif
 
 invariant gl_Position;
@@ -314,10 +320,11 @@ void vertex_shader(vec3 vertex_input,
 			scene_data.inv_view_matrix[1],
 			scene_data.inv_view_matrix[2],
 			vec4(0.0, 0.0, 0.0, 1.0)));
-	// GodotNext: vsm_non_nanite (#218). The pair's map is the camera, as the light's camera is in the shadow atlas.
+	// GodotNext: vsm_non_nanite (#218, #318 step 3). The pair's or routed draw's map is the camera.
 #ifdef MODE_VSM
 	mat4 vsm_view_matrix;
-	vsm_map_view(vsm_maps.data[vsm_pair_record.x], scene_data.main_cam_inv_view_matrix[3].xyz, vsm_view_matrix, inv_view_matrix);
+	uint vsm_view_map = vsm_is_routed ? (vsm_routed_meta0.z & 0xFFFFu) : vsm_pair_record.x;
+	vsm_map_view(vsm_maps.data[vsm_view_map], scene_data.main_cam_inv_view_matrix[3].xyz, vsm_view_matrix, inv_view_matrix);
 #endif
 
 	mat4 model_matrix = transpose(mat4(in_model_matrix[0],
@@ -608,29 +615,61 @@ void vertex_shader(vec3 vertex_input,
 #else
 	gl_Position = projection_matrix * vec4(vertex_interp, 1.0);
 #endif
-	// GodotNext: vsm_non_nanite (#218). The pair's dirty page: its map, mip and slot place the vertex.
+	// GodotNext: vsm_non_nanite (#218, #318 step 3). Project into one dirty page (64x64 FB) or into the
+	// map's (VIRTUAL_SIZE >> mip) window of the 4096x4096 empty FB with dirty-page clip distances.
 #ifdef MODE_VSM
 	{
-		uint layer = vsm_pair_dirty >> 31u;
-		uint map = vsm_pair_record.x;
-		uint mip = vsm_pair_record.y & 0xFFu;
-		uvec2 slot = uvec2((vsm_pair_record.y >> 8u) & 0xFFu, (vsm_pair_record.y >> 16u) & 0xFFu);
-		VSMMapData map_data = vsm_maps.data[map];
 		vec3 vsm_world = (inv_view_matrix * vec4(vertex_interp, 1.0)).xyz;
 		float vsm_depth = 0.0;
-		gl_Position = vsm_page_clip_position(map_data, mip, slot, vsm_world, vsm_depth);
-		vsm_page_info_interp = uvec3((vsm_pair_record.z & 0x00FFFFFFu) | (layer << 24u), vsm_pair_counter, map);
+		uint vsm_box_slot = 0xFFFFFFFFu;
+		if (!vsm_is_routed) {
+			uint layer = vsm_pair_dirty >> 31u;
+			uint map = vsm_pair_record.x;
+			uint mip = vsm_pair_record.y & 0xFFu;
+			uvec2 slot = uvec2((vsm_pair_record.y >> 8u) & 0xFFu, (vsm_pair_record.y >> 16u) & 0xFFu);
+			VSMMapData map_data = vsm_maps.data[map];
+			gl_Position = vsm_page_clip_position(map_data, mip, slot, vsm_world, vsm_depth);
+			gl_ClipDistance[0] = 1.0;
+			gl_ClipDistance[1] = 1.0;
+			gl_ClipDistance[2] = 1.0;
+			gl_ClipDistance[3] = 1.0;
+			vsm_page_info_interp = uvec4((vsm_pair_record.z & 0x00FFFFFFu) | (layer << 24u), vsm_pair_counter, map, 0u);
+			vsm_box_slot = vsm_pair_counter;
+		} else {
+			uint map = vsm_routed_meta0.z & 0xFFFFu;
+			uint mip = (vsm_routed_meta0.z >> 16u) & 0xFFu;
+			uint layer = vsm_routed_meta0.z >> 31u;
+			VSMMapData map_data = vsm_maps.data[map];
+			gl_Position = vsm_routed_clip_position(map_data, mip, vsm_world, vsm_depth);
+			uint bpack = vsm_routed_meta1.x;
+			float px0 = max(0.0, float((bpack & 0xFFu) * VSM_PAGE_SIZE) - 0.5);
+			float py0 = max(0.0, float(((bpack >> 8u) & 0xFFu) * VSM_PAGE_SIZE) - 0.5);
+			float px1 = min(float(VSM_VIRTUAL_SIZE), float((((bpack >> 16u) & 0xFFu) + 1u) * VSM_PAGE_SIZE) + 0.5);
+			float py1 = min(float(VSM_VIRTUAL_SIZE), float((((bpack >> 24u) & 0xFFu) + 1u) * VSM_PAGE_SIZE) + 0.5);
+			float x0_ndc = (px0 / float(VSM_VIRTUAL_SIZE)) * 2.0 - 1.0;
+			float x1_ndc = (px1 / float(VSM_VIRTUAL_SIZE)) * 2.0 - 1.0;
+			float y0_ndc = (py0 / float(VSM_VIRTUAL_SIZE)) * 2.0 - 1.0;
+			float y1_ndc = (py1 / float(VSM_VIRTUAL_SIZE)) * 2.0 - 1.0;
+			gl_ClipDistance[0] = gl_Position.x - x0_ndc * gl_Position.w;
+			gl_ClipDistance[1] = x1_ndc * gl_Position.w - gl_Position.x;
+			gl_ClipDistance[2] = gl_Position.y - y0_ndc * gl_Position.w;
+			gl_ClipDistance[3] = y1_ndc * gl_Position.w - gl_Position.y;
+			vsm_page_info_interp = uvec4((mip & 0xFFu) | (layer << 24u) | 0x80000000u, vsm_pair_counter, map, vsm_routed_index);
+			if (vsm_pair_counter != 0xFFFFFFFFu) {
+				vsm_box_slot = vsm_routed_meta1.z + vsm_pair_counter;
+			}
+		}
 		vsm_depth_interp = vsm_depth;
-		// A raster check counts the vertices outside the box that culled the pair: a cull box that does not
-		// hold its geometry drops shadow from the pages it misses.
-		if (vsm_pair_counter != 0xFFFFFFFFu) {
-			vec3 box_min = vsm_pair_boxes.data[vsm_pair_counter * 2u + 0u].xyz;
-			vec3 box_max = vsm_pair_boxes.data[vsm_pair_counter * 2u + 1u].xyz;
+		// A raster check counts the vertices outside the box that culled the pair/routed draw: a cull box
+		// that does not hold its geometry drops shadow from the pages it misses.
+		if (vsm_box_slot != 0xFFFFFFFFu) {
+			vec3 box_min = vsm_pair_boxes.data[vsm_box_slot * 2u + 0u].xyz;
+			vec3 box_max = vsm_pair_boxes.data[vsm_box_slot * 2u + 1u].xyz;
 			vec3 box_abs = max(abs(box_min), abs(box_max));
 			float box_eps = 1.0e-4 * (1.0 + max(max(box_abs.x, box_abs.y), box_abs.z));
 			if (any(lessThan(vsm_world, box_min - vec3(box_eps))) || any(greaterThan(vsm_world, box_max + vec3(box_eps)))) {
 				// #277: every atomic's result is used.
-				if (atomicAdd(vsm_pair_texels.data[2u + 2u * vsm_pair_counter], 1u) == 0xFFFFFFFFu) {
+				if (atomicAdd(vsm_pair_texels.data[2u + 2u * vsm_box_slot], 1u) == 0xFFFFFFFFu) {
 					vsm_pair_texels.data[0] = 1u;
 				}
 			}
@@ -924,16 +963,27 @@ void _unpack_vertex_attributes(vec4 p_vertex_in, vec3 p_compressed_aabb_position
 }
 
 void main() {
-	// GodotNext: vsm_non_nanite (#218). One instance per (element, sub-instance, dirty page) pair; the
-	// draw's group (uv_offset) gives the first pair. A pair's w is its caster only in a raster check.
+	// GodotNext: vsm_non_nanite (#218, #318 step 3). Per-page (draw_call.instance_index == 0) or
+	// page-routed (draw_call.instance_index != 0); draw_call.uv_offset is the group index.
 #ifdef MODE_VSM
-	uint vsm_pair_index = vsm_group_offsets.data[draw_call.uv_offset] + uint(gl_InstanceIndex);
-	uvec4 vsm_pair = vsm_pairs.data[vsm_pair_index];
-	uint instance_index = vsm_pair.x;
-	vsm_sub_instance = int(vsm_pair.y);
-	vsm_pair_dirty = vsm_pair.z;
-	vsm_pair_counter = vsm_pair.w != 0xFFFFFFFFu ? vsm_pair_index : 0xFFFFFFFFu;
-	vsm_pair_record = vsm_dirty.data[vsm_pair_dirty & 0x7FFFFFFFu];
+	uint instance_index = 0u;
+	vsm_is_routed = (draw_call.instance_index != 0u);
+	if (!vsm_is_routed) {
+		uint vsm_pair_index = vsm_group_offsets.data[draw_call.uv_offset] + uint(gl_InstanceIndex);
+		uvec4 vsm_pair = vsm_pairs.data[vsm_pair_index];
+		instance_index = vsm_pair.x;
+		vsm_sub_instance = int(vsm_pair.y);
+		vsm_pair_dirty = vsm_pair.z;
+		vsm_pair_counter = vsm_pair.w != 0xFFFFFFFFu ? vsm_pair_index : 0xFFFFFFFFu;
+		vsm_pair_record = vsm_dirty.data[vsm_pair_dirty & 0x7FFFFFFFu];
+	} else {
+		vsm_routed_index = vsm_routed_group_offsets.data[draw_call.uv_offset] + uint(gl_InstanceIndex);
+		vsm_routed_meta0 = vsm_routed_draws.data[vsm_routed_index * 2u + 0u];
+		vsm_routed_meta1 = vsm_routed_draws.data[vsm_routed_index * 2u + 1u];
+		instance_index = vsm_routed_meta0.x;
+		vsm_sub_instance = int(vsm_routed_meta0.y);
+		vsm_pair_counter = vsm_routed_meta0.w != 0xFFFFFFFFu ? vsm_routed_index : 0xFFFFFFFFu;
+	}
 #else
 	uint instance_index = draw_call.instance_index;
 	if (!sc_multimesh()) {
@@ -1282,7 +1332,7 @@ layout(location = 14) in vec2 point_coord_interp;
 
 // GodotNext: vsm_non_nanite (#218). The VSM variant has no depth attachment: a DEPTH write is dropped.
 #ifdef MODE_VSM
-layout(location = 12) in flat uvec3 vsm_page_info_interp;
+layout(location = 12) in flat uvec4 vsm_page_info_interp;
 layout(location = 13) in float vsm_depth_interp;
 float _vsm_unused_frag_depth = 0.0;
 #define gl_FragDepth _vsm_unused_frag_depth
@@ -4206,29 +4256,75 @@ void fragment_shader(in SceneData scene_data) {
 
 #endif
 
-	// GodotNext: vsm_non_nanite (#218). After the alpha discard: the nearest depth wins the texel.
+	// GodotNext: vsm_non_nanite (#218, #318 step 3). After the alpha discard: the nearest depth wins the texel.
 #ifdef MODE_VSM
 	if (!gl_HelperInvocation) {
-		ivec2 local_px = ivec2(gl_FragCoord.xy);
-		if (all(greaterThanEqual(local_px, ivec2(0))) && all(lessThan(local_px, ivec2(int(VSM_PAGE_SIZE))))) {
-			float vsm_depth = vsm_depth_interp;
+		float vsm_depth = vsm_depth_interp;
 #ifdef DEPTH_OFFSET_USED
-			vsm_depth += depth_offset_clamped;
+		vsm_depth += depth_offset_clamped;
 #endif
-			uint packed_depth = vsm_depth_pack(vsm_depth);
-			if (packed_depth != 0u) {
-				uvec2 phys_page = vsm_raster_entry_page(vsm_page_info_interp.x);
-				int layer = int((vsm_page_info_interp.x >> 24u) & 1u);
-				ivec3 pool_coord = ivec3(ivec2(phys_page * VSM_PAGE_SIZE) + local_px, layer);
-				uint prev_depth = imageAtomicMax(vsm_pool, pool_coord, packed_depth);
-				uint counter = vsm_page_info_interp.y;
-				uint prev_count = 0u;
-				if (counter != 0xFFFFFFFFu) {
-					prev_count = atomicAdd(vsm_pair_texels.data[1u + 2u * counter], 1u);
+		uint packed_depth = vsm_depth_pack(vsm_depth);
+		if (packed_depth != 0u) {
+			int layer = int((vsm_page_info_interp.x >> 24u) & 1u);
+			uint counter = vsm_page_info_interp.y;
+			if ((vsm_page_info_interp.x & 0x80000000u) == 0u) {
+				ivec2 local_px = ivec2(gl_FragCoord.xy);
+				if (all(greaterThanEqual(local_px, ivec2(0))) && all(lessThan(local_px, ivec2(int(VSM_PAGE_SIZE))))) {
+					uvec2 phys_page = vsm_raster_entry_page(vsm_page_info_interp.x);
+					ivec3 pool_coord = ivec3(ivec2(phys_page * VSM_PAGE_SIZE) + local_px, layer);
+					uint prev_depth = imageAtomicMax(vsm_pool, pool_coord, packed_depth);
+					uint prev_count = 0u;
+					if (counter != 0xFFFFFFFFu) {
+						prev_count = atomicAdd(vsm_pair_texels.data[1u + 2u * counter], 1u);
+					}
+					// #277: every atomic's result is used.
+					if (prev_depth == 0xFFFFFFFFu || prev_count == 0xFFFFFFFFu) {
+						vsm_pair_texels.data[0] = 1u;
+					}
 				}
-				// #277: every atomic's result is used.
-				if (prev_depth == 0xFFFFFFFFu || prev_count == 0xFFFFFFFFu) {
-					vsm_pair_texels.data[0] = 1u;
+			} else {
+				ivec2 rel_px = ivec2(gl_FragCoord.xy);
+				uint mip = vsm_page_info_interp.x & 0xFFu;
+				int dim = int(VSM_VIRTUAL_SIZE >> mip);
+				if (all(greaterThanEqual(rel_px, ivec2(0))) && all(lessThan(rel_px, ivec2(dim)))) {
+					uvec4 rmeta1 = vsm_routed_draws.data[vsm_page_info_interp.w * 2u + 1u];
+					uint bpack = rmeta1.x;
+					uvec2 win_page = uvec2(rel_px) >> VSM_PAGE_SIZE_SHIFT;
+					uvec2 p0 = uvec2(bpack & 0xFFu, (bpack >> 8u) & 0xFFu);
+					uvec2 p1 = uvec2((bpack >> 16u) & 0xFFu, (bpack >> 24u) & 0xFFu);
+					if (win_page.x >= p0.x && win_page.x <= p1.x && win_page.y >= p0.y && win_page.y <= p1.y) {
+						uint map = vsm_page_info_interp.z;
+						uint side = VSM_PAGES_PER_SIDE >> mip;
+						VSMMapData md = vsm_maps.data[map];
+						uvec2 slot = (md.kind == VSM_MAP_KIND_DIRECTIONAL) ? (uvec2((md.origin >> int(mip)) + ivec2(win_page)) & uvec2(side - 1u)) : win_page;
+						uint local_entry = vsm_raster_mip_entry_offset(mip) + slot.y * side + slot.x;
+						uint mask_word = vsm_dirty_mask.data[map * VSM_DIRTY_MASK_WORDS_PER_MAP + (local_entry >> 5u)];
+						if ((mask_word & (1u << (local_entry & 31u))) != 0u) {
+							uint entry = vsm_page_table.entries[map * VSM_ENTRIES_PER_MAP + local_entry];
+							if ((entry & VSM_ENTRY_ALLOCATED) != 0u) {
+								uvec2 phys_page = vsm_raster_entry_page(entry);
+								uint p = phys_page.y * rmeta1.y + phys_page.x;
+								uint d = vsm_dirty_index.data[p];
+								uint req_dirty = layer != 0 ? VSM_ENTRY_DIRTY_DYNAMIC : VSM_ENTRY_DIRTY_STATIC;
+								if ((vsm_dirty.data[d].w & req_dirty) != 0u) {
+									ivec2 local_px = rel_px & ivec2(int(VSM_PAGE_SIZE - 1u));
+									ivec3 pool_coord = ivec3(ivec2(phys_page * VSM_PAGE_SIZE) + local_px, layer);
+									uint prev_depth = imageAtomicMax(vsm_pool, pool_coord, packed_depth);
+									uint prev_count = 0u;
+									uint prev_page_count = 0u;
+									if (counter != 0xFFFFFFFFu) {
+										uint box_slot = rmeta1.z + counter;
+										prev_count = atomicAdd(vsm_pair_texels.data[1u + 2u * box_slot], 1u);
+										prev_page_count = atomicAdd(vsm_pair_texels.data[1u + 2u * (rmeta1.z + rmeta1.w) + 2u * d + uint(layer)], 1u);
+									}
+									// #277: every atomic's result is used.
+									if (prev_depth == 0xFFFFFFFFu || prev_count == 0xFFFFFFFFu || prev_page_count == 0xFFFFFFFFu) {
+										vsm_pair_texels.data[0] = 1u;
+									}
+								}
+							}
+						}
+					}
 				}
 			}
 		}

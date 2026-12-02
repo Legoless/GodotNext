@@ -607,6 +607,27 @@ layout(set = 1, binding = 30, std430) buffer restrict readonly VSMPairBoxes {
 	vec4 data[]; // A raster check's cull box of each pair: min, max.
 }
 vsm_pair_boxes;
+// GodotNext: vsm_non_nanite_page_routing (#318, step 3). Page-routed draw buffers in Set 1.
+layout(set = 1, binding = 31, std430) buffer restrict readonly VSMRasterPageTable {
+	uint entries[];
+}
+vsm_page_table;
+layout(set = 1, binding = 32, std430) buffer restrict readonly VSMRasterDirtyMask {
+	uint data[];
+}
+vsm_dirty_mask;
+layout(set = 1, binding = 33, std430) buffer restrict readonly VSMRasterDirtyIndex {
+	uint data[];
+}
+vsm_dirty_index;
+layout(set = 1, binding = 34, std430) buffer restrict readonly VSMRoutedGroupOffsets {
+	uint data[];
+}
+vsm_routed_group_offsets;
+layout(set = 1, binding = 35, std430) buffer restrict readonly VSMRoutedDraws {
+	uvec4 data[]; // 2 uvec4 per routed draw: meta0 (elem, sub, map|mip<<16|layer<<31, caster), meta1 (bounds, grid_w, pair_cap, routed_cap).
+}
+vsm_routed_draws;
 
 #define depth_buffer shadow_atlas
 #define color_buffer shadow_atlas

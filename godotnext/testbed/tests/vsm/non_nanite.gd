@@ -82,6 +82,7 @@ var _gallery_cameras: Array[Camera3D] = []
 var _gallery_casters := {} # label -> VisualInstance3D
 
 var _captures: Array = []
+var _routed_rest_pages := {} # "map:mip:px:py" -> dirty page dict from rest_pose (routed) for #318 diff diagnostic.
 var _failures := PackedStringArray()
 var _result := {}
 
@@ -748,20 +749,31 @@ func _step_controlled() -> void:
 			# #212's 8-frame cooldown (a MultiMesh whose buffer changed in the last 8 frames is dynamic),
 			# then make every page dirty.
 			if _stage_frame == REST_POSE_FRAME - 1:
+				ProjectSettings.set_setting("rendering/lights_and_shadows/virtual_shadows/non_nanite_page_routing", true)
 				_set_shadows(false)
 			elif _stage_frame == REST_POSE_FRAME:
 				_set_shadows(true)
 				_arm("rest_pose")
 		1:
-			# Stage 1: set BlendShapePlate weight = 1.0 (+1.5 m -> y = 3.0 -> w = 5.0 m), with fresh pages.
+			# Stage 1 (#318 step 4): capture the same rest_pose with per-page draws to report the
+			# routed-against-per-page texel and depth difference diagnostic, then restore page routing.
 			if _stage_frame == 1:
+				ProjectSettings.set_setting("rendering/lights_and_shadows/virtual_shadows/non_nanite_page_routing", false)
+				_set_shadows(false)
+			elif _stage_frame == 2:
+				_set_shadows(true)
+				_arm("rest_pose_per_page")
+		2:
+			# Stage 2: set BlendShapePlate weight = 1.0 (+1.5 m -> y = 3.0 -> w = 5.0 m), with fresh pages.
+			if _stage_frame == 1:
+				ProjectSettings.set_setting("rendering/lights_and_shadows/virtual_shadows/non_nanite_page_routing", true)
 				_blend_plate.set_blend_shape_value(0, 1.0)
 				_set_shadows(false)
 			elif _stage_frame == 2:
 				_set_shadows(true)
 				_arm("blend_lifted")
-		2:
-			# Stage 2: pose Skeleton3D Bone 1 by +3.0 m in Y (y = 4.5 -> w = 3.5 m), with fresh pages.
+		3:
+			# Stage 3: pose Skeleton3D Bone 1 by +3.0 m in Y (y = 4.5 -> w = 3.5 m), with fresh pages.
 			if _stage_frame == 1:
 				_skinned_skeleton.set_bone_pose_position(1, Vector3(0.0, 3.0, 0.0))
 				_set_shadows(false)
@@ -769,6 +781,7 @@ func _step_controlled() -> void:
 				_set_shadows(true)
 				_arm("bone_posed")
 		_:
+			ProjectSettings.set_setting("rendering/lights_and_shadows/virtual_shadows/non_nanite_page_routing", true)
 			_result["info"] = RenderingServer.virtual_shadow_maps_get_debug_info()
 			_result["captures"] = _captures
 			_finish()
@@ -850,6 +863,8 @@ func _evaluate_capture(p_name: String, p_res: Dictionary) -> void:
 		"missing_from_vsm": int(p_res.get("missing_from_vsm", -1)),
 		"vsm_extra_casters": int(p_res.get("vsm_extra_casters", 0)),
 		"gpu_total_pairs": int(p_res.get("gpu_total_pairs", 0)),
+		"gpu_total_routed": int(p_res.get("gpu_total_routed", 0)),
+		"page_routing_enabled": bool(p_res.get("page_routing_enabled", false)),
 		"cpu_total_pairs": int(p_res.get("cpu_total_pairs", 0)),
 		"gpu_small_culled": int(p_res.get("gpu_small_culled", 0)),
 		"cpu_small_culled": int(p_res.get("cpu_small_culled", 0)),
@@ -872,8 +887,8 @@ func _evaluate_capture(p_name: String, p_res: Dictionary) -> void:
 		"nonzero_static_texels": int(p_res.get("nonzero_static_texels", 0)),
 		"nonzero_dynamic_texels": int(p_res.get("nonzero_dynamic_texels", 0)),
 	}
-	if int(p_res.get("gpu_total_pairs", 0)) <= 0 or int(p_res.get("total_fragments", 0)) <= 0:
-		_failures.append("%s: the view drew no pair (pairs=%d, fragments=%d)" % [p_name, int(p_res.get("gpu_total_pairs", 0)), int(p_res.get("total_fragments", 0))])
+	if (int(p_res.get("gpu_total_pairs", 0)) + int(p_res.get("gpu_total_routed", 0))) <= 0 or int(p_res.get("total_fragments", 0)) <= 0:
+		_failures.append("%s: the view drew no pair or routed draw (pairs=%d, routed=%d, fragments=%d)" % [p_name, int(p_res.get("gpu_total_pairs", 0)), int(p_res.get("gpu_total_routed", 0)), int(p_res.get("total_fragments", 0))])
 	for f in p_res.get("failures", PackedStringArray()):
 		_failures.append("%s: %s" % [p_name, f])
 	# Every caster of these scenes is closed or double-sided, so a caster whose pairs drew no fragment
@@ -893,8 +908,8 @@ func _evaluate_capture(p_name: String, p_res: Dictionary) -> void:
 	if int(p_res.get("missing_from_vsm", 1)) != 0:
 		_failures.append("%s: missing_from_vsm=%d" % [p_name, int(p_res.get("missing_from_vsm", 1))])
 	# Without GODOT_DEV_VSM_PAIR_CAPACITY the list holds every pair; the overflow run tests the recovery.
-	if int(p_res.get("gpu_dropped_pairs", 1)) != 0:
-		_failures.append("%s: the pair list dropped %d pairs" % [p_name, int(p_res.get("gpu_dropped_pairs", 1))])
+	if int(p_res.get("gpu_dropped_pairs", 1)) != 0 or int(p_res.get("gpu_dropped_routed", 0)) != 0:
+		_failures.append("%s: the pair/routed list dropped %d pairs and %d routed draws" % [p_name, int(p_res.get("gpu_dropped_pairs", 1)), int(p_res.get("gpu_dropped_routed", 0))])
 	if int(p_res.get("vertices_outside_box", 1)) != 0:
 		_failures.append("%s: %d vertices lie outside the box that culled their pair" % [p_name, int(p_res.get("vertices_outside_box", 1))])
 
@@ -924,6 +939,12 @@ func _evaluate_capture(p_name: String, p_res: Dictionary) -> void:
 
 	# Controlled scene checks:
 	if p_name == "rest_pose":
+		if bool(p_res.get("page_routing_enabled", false)) and int(p_res.get("gpu_total_routed", 0)) <= 0:
+			_failures.append("rest_pose: page_routing_enabled=true but gpu_total_routed == 0")
+		_routed_rest_pages.clear()
+		for pd in p_res.get("dirty_pages", []):
+			var key := "%d:%d:%d:%d" % [int(pd.get("map", -1)), int(pd.get("mip", -1)), int(pd.get("page_x", -1)), int(pd.get("page_y", -1))]
+			_routed_rest_pages[key] = pd
 		# The four boxes share mesh, material and pipeline: their pairs go to the same indirect draws.
 		var box_groups: Array = []
 		for box in _static_boxes:
@@ -1030,6 +1051,74 @@ func _evaluate_capture(p_name: String, p_res: Dictionary) -> void:
 		summary["saw_cutout_transition"] = saw_cutout_transition
 		if not saw_cutout_transition:
 			_failures.append("rest_pose: alpha-scissor checkerboard did not show both card (~5.0 m) and discarded hole (~8.0 m) depths on any spot page profile")
+
+	if p_name == "rest_pose_per_page":
+		# GodotNext: vsm_non_nanite_page_routing (#318, step 4). Report texel-by-texel routed vs per-page
+		# differences (changed texels and largest depth difference per page) as a diagnostic.
+		var pages_compared := 0
+		var changed_pages := 0
+		var total_changed_static := 0
+		var total_changed_dynamic := 0
+		var overall_max_static_diff := 0.0
+		var overall_max_dynamic_diff := 0.0
+		var page_diffs: Array = []
+		for pd_pp in p_res.get("dirty_pages", []):
+			var key := "%d:%d:%d:%d" % [int(pd_pp.get("map", -1)), int(pd_pp.get("mip", -1)), int(pd_pp.get("page_x", -1)), int(pd_pp.get("page_y", -1))]
+			if not _routed_rest_pages.has(key):
+				continue
+			var pd_rt: Dictionary = _routed_rest_pages[key]
+			pages_compared += 1
+			var s_changed := 0
+			var d_changed := 0
+			var s_max_diff := 0.0
+			var d_max_diff := 0.0
+			var s_rt: PackedFloat32Array = pd_rt.get("static_texels", PackedFloat32Array())
+			var s_pp: PackedFloat32Array = pd_pp.get("static_texels", PackedFloat32Array())
+			if not s_rt.is_empty() or not s_pp.is_empty():
+				var count := maxi(s_rt.size(), s_pp.size())
+				for i in count:
+					var a := s_rt[i] if i < s_rt.size() else INF
+					var b := s_pp[i] if i < s_pp.size() else INF
+					if is_finite(a) != is_finite(b):
+						s_changed += 1
+					elif is_finite(a) and absf(a - b) > 1e-5:
+						s_changed += 1
+						s_max_diff = maxf(s_max_diff, absf(a - b))
+			var d_rt: PackedFloat32Array = pd_rt.get("dynamic_texels", PackedFloat32Array())
+			var d_pp: PackedFloat32Array = pd_pp.get("dynamic_texels", PackedFloat32Array())
+			if not d_rt.is_empty() or not d_pp.is_empty():
+				var count := maxi(d_rt.size(), d_pp.size())
+				for i in count:
+					var a := d_rt[i] if i < d_rt.size() else INF
+					var b := d_pp[i] if i < d_pp.size() else INF
+					if is_finite(a) != is_finite(b):
+						d_changed += 1
+					elif is_finite(a) and absf(a - b) > 1e-5:
+						d_changed += 1
+						d_max_diff = maxf(d_max_diff, absf(a - b))
+			if s_changed > 0 or d_changed > 0:
+				changed_pages += 1
+				total_changed_static += s_changed
+				total_changed_dynamic += d_changed
+				overall_max_static_diff = maxf(overall_max_static_diff, s_max_diff)
+				overall_max_dynamic_diff = maxf(overall_max_dynamic_diff, d_max_diff)
+				if page_diffs.size() < 16:
+					page_diffs.append({
+						"page": key,
+						"static_changed": s_changed,
+						"static_max_diff": snappedf(s_max_diff, 1e-6),
+						"dynamic_changed": d_changed,
+						"dynamic_max_diff": snappedf(d_max_diff, 1e-6),
+					})
+		_result["routed_vs_per_page_diff"] = {
+			"pages_compared": pages_compared,
+			"changed_pages": changed_pages,
+			"static_changed_texels": total_changed_static,
+			"static_max_depth_diff": snappedf(overall_max_static_diff, 1e-6),
+			"dynamic_changed_texels": total_changed_dynamic,
+			"dynamic_max_depth_diff": snappedf(overall_max_dynamic_diff, 1e-6),
+			"sample_pages": page_diffs,
+		}
 
 	# Verify ProbeSpot minimum dynamic depth across stages:
 	# - rest_pose: BlendShapePlate and SkinnedPlate both at y = 1.5 -> w = 6.5 m
