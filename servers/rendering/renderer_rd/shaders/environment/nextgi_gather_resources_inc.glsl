@@ -128,7 +128,7 @@ layout(set = 0, binding = 18, std430) restrict readonly buffer NextGIGatherParam
 	float fog_depth_begin;
 	float fog_depth_end;
 	float fog_depth_curve;
-	uint fog_pad0; // GodotNext: nextgi_view_math. Explicit std430 padding, as in GatherParamsGPU.
+	uint rough_from_probes; // GodotNext: nextgi_rough_from_probes (#312). 1 when denoised probe_mean_image is ready for rough reflections.
 	uint fog_pad1;
 	vec4 fog_light_color;
 	float far_distance;

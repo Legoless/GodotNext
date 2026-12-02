@@ -368,7 +368,7 @@ class NextGIGather {
 	RID _pipeline(int p_variant) const;
 	void _bind_trace_set(int64_t p_list) const;
 	bool _ensure_targets(uint32_t p_screen_w, uint32_t p_screen_h);
-	bool _bind(RenderDataRD *p_render_data, uint32_t p_feedback_count, uint32_t p_feedback_stride);
+	bool _bind(RenderDataRD *p_render_data, uint32_t p_feedback_count, uint32_t p_feedback_stride, bool p_rough_from_probes = false);
 	void _denoise_probes();
 	void _denoise_specular();
 	bool _ensure_debug_textures();

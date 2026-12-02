@@ -6115,4 +6115,47 @@ TEST_CASE("[NextGI][Relight] Separation, re-traced shadow, and indirect wall ray
 		CHECK_GT(flush_pos, wall_pos);
 	}
 }
+
+TEST_CASE("[NextGI][Reflect] Rough reflection pixels shade from denoised screen-probe means with WRC fallback (#312)") {
+	const String gather_sources[3] = {
+		RendererRD::NextGIGather::build_shader_source(5),
+		RendererRD::NextGIGather::build_swrt_shader_source(5),
+		RendererRD::NextGIGather::build_detail_shader_source(5),
+	};
+	for (const String &src : gather_sources) {
+		REQUIRE_FALSE(src.is_empty());
+		CHECK(src.contains("bool nextgi_sample_rough_probes("));
+		CHECK(src.contains("imageLoad(probe_mean_image, id)"));
+		const int refl_pos = src.find("void nextgi_reflect_main()");
+		REQUIRE_GT(refl_pos, 0);
+		const int rough_pos = src.find("params.rough_from_probes != 0u", refl_pos);
+		REQUIRE_GT(rough_pos, refl_pos);
+		const int probe_call = src.find("nextgi_sample_rough_probes(", rough_pos);
+		CHECK_GT(probe_call, rough_pos);
+		const int wrc_fallback = src.find("if (!shaded_from_probes)", probe_call);
+		CHECK_GT(wrc_fallback, probe_call);
+		const int wrc_call = src.find("nextgi_wrc_sample(origin, direction)", wrc_fallback);
+		CHECK_GT(wrc_call, wrc_fallback);
+	}
+
+	const String mark_sources[2] = {
+		RendererRD::NextGIHitLighting::build_mark_shader_source(),
+		RendererRD::NextGIHitLighting::build_mark_detail_shader_source(),
+	};
+	for (const String &src : mark_sources) {
+		REQUIRE_FALSE(src.is_empty());
+		CHECK(src.contains("layout(rgba32f, set = 0, binding = 20) uniform restrict readonly image2D probe_mean_image;"));
+		CHECK(src.contains("bool mark_sample_rough_probes("));
+		const int rough_pos = src.find("if (roughness > max_trace_roughness)");
+		REQUIRE_GT(rough_pos, 0);
+		const int flag_pos = src.find("(mark_params.counts1.z & 8u) != 0u", rough_pos);
+		CHECK_GT(flag_pos, rough_pos);
+		const int probe_call = src.find("mark_sample_rough_probes(", flag_pos);
+		CHECK_GT(probe_call, flag_pos);
+		const int wrc_fallback = src.find("if (!shaded_from_probes)", probe_call);
+		CHECK_GT(wrc_fallback, probe_call);
+		const int wrc_call = src.find("nextgi_wrc_sample(origin, dir)", wrc_fallback);
+		CHECK_GT(wrc_call, wrc_fallback);
+	}
+}
 #endif // RD_ENABLED

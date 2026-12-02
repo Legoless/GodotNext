@@ -545,6 +545,7 @@ void NextGIHitLighting::free_resources() {
 			mark_params_buffer,
 			hl_params_buffer,
 			readback_buffer,
+			dummy_probe_mean,
 		};
 		for (const RID &b : buffers) {
 			if (b.is_valid()) {
@@ -563,6 +564,7 @@ void NextGIHitLighting::free_resources() {
 	mark_params_buffer = RID();
 	hl_params_buffer = RID();
 	readback_buffer = RID();
+	dummy_probe_mean = RID();
 	ray_capacity = 0;
 	light_capacity = 0;
 }
@@ -899,11 +901,28 @@ bool NextGIHitLighting::_dispatch_mark(const ExecuteParams &p_params, uint32_t p
 	mp.counts0[1] = p_params.hit_materials->get_record_count();
 	mp.counts0[2] = p_params.hit_materials->get_material_count();
 	mp.counts0[3] = p_max_rays;
+	const bool use_probe_mean = p_params.probe_mean_valid && p_params.probe_mean_image.is_valid() && !p_params.front_layer;
 	mp.counts1[0] = p_params.reflect_enabled ? 1u : 0u;
 	mp.counts1[1] = p_params.reflect_debug ? 1u : 0u;
-	mp.counts1[2] = (p_params.blue_noise_mode ? 1u : 0u) | (p_params.front_layer ? 2u : 0u) | (has_translucent ? 4u : 0u);
+	mp.counts1[2] = (p_params.blue_noise_mode ? 1u : 0u) | (p_params.front_layer ? 2u : 0u) | (has_translucent ? 4u : 0u) | (use_probe_mean ? 8u : 0u);
 	mp.counts1[3] = p_params.hiz_max_mip;
 	rd->buffer_update(mark_params_buffer, 0, sizeof(mp), &mp);
+
+	RID probe_mean_tex = p_params.probe_mean_image;
+	if (!probe_mean_tex.is_valid()) {
+		if (!dummy_probe_mean.is_valid()) {
+			RD::TextureFormat tf;
+			tf.width = 1;
+			tf.height = 1;
+			tf.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
+			tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+			dummy_probe_mean = rd->texture_create(tf, RD::TextureView());
+			if (dummy_probe_mean.is_valid()) {
+				rd->texture_clear(dummy_probe_mean, Color(0, 0, 0, 0), 0, 1, 0, 1);
+			}
+		}
+		probe_mean_tex = dummy_probe_mean;
+	}
 
 	const RID wrc_rad = (p_params.wrc != nullptr && p_params.wrc->is_ready() && p_params.wrc->get_radiance().is_valid()) ? p_params.wrc->get_radiance() : p_params.dummy_color;
 	const RID wrc_vis = (p_params.wrc != nullptr && p_params.wrc->is_ready() && p_params.wrc->get_visibility().is_valid()) ? p_params.wrc->get_visibility() : p_params.dummy_color;
@@ -912,7 +931,7 @@ bool NextGIHitLighting::_dispatch_mark(const ExecuteParams &p_params, uint32_t p
 	const RID hit_surf_buf = p_params.hit_materials->get_hit_surface_buffer().is_valid() ? p_params.hit_materials->get_hit_surface_buffer() : p_params.dummy_buffer;
 	const RID hit_mat_buf = p_params.hit_materials->get_material_table_buffer().is_valid() ? p_params.hit_materials->get_material_table_buffer() : p_params.dummy_buffer;
 
-	RD::Uniform mark_uniforms[20] = {
+	RD::Uniform mark_uniforms[21] = {
 		RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, p_params.rt_scene->get_tlas()),
 		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ p_params.sampler_nearest, p_params.depth })),
 		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ p_params.sampler_nearest, p_params.normal_roughness })),
@@ -933,11 +952,12 @@ bool NextGIHitLighting::_dispatch_mark(const ExecuteParams &p_params, uint32_t p
 		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 17, p_params.reflection_out),
 		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, p_params.hit_distance_out.is_valid() ? p_params.hit_distance_out : p_params.reflection_out),
 		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, p_params.debug_out.is_valid() ? p_params.debug_out : p_params.reflection_out),
+		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 20, probe_mean_tex),
 	};
 	const bool detail_counters = GLOBAL_GET_CACHED(bool, "debug/settings/profiler/detail_timestamps") && _ensure_mark_detail_shader();
 	const RID active_mark_shader = detail_counters ? shaders->mark_detail_shader_rid : shaders->mark_shader_rid;
 	const RID active_mark_pipeline = detail_counters ? shaders->mark_detail_pipeline : shaders->mark_pipeline;
-	const RID mark_set = rd->uniform_set_create(VectorView<RD::Uniform>(mark_uniforms, 20), active_mark_shader, 0);
+	const RID mark_set = rd->uniform_set_create(VectorView<RD::Uniform>(mark_uniforms, 21), active_mark_shader, 0);
 	ERR_FAIL_COND_V(mark_set.is_null(), false);
 	rd->draw_command_begin_label("NextGI Hit Mark");
 	const RD::ComputeListID list = rd->compute_list_begin();

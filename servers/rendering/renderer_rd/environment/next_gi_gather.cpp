@@ -117,9 +117,10 @@ struct GatherParamsGPU {
 	float fog_depth_begin;
 	float fog_depth_end;
 	float fog_depth_curve;
-	// GodotNext: nextgi_view_math. std430 aligns the vec4 below to 16 bytes; without these
-	// the shader read fog_light_color, far_distance and front_layer 8 bytes off.
-	uint32_t fog_pad[2];
+	// GodotNext: nextgi_view_math / nextgi_rough_from_probes (#312). std430 aligns the vec4 below
+	// to 16 bytes; slot 0 carries rough_from_probes while slot 1 remains explicit padding.
+	uint32_t rough_from_probes;
+	uint32_t fog_pad1;
 	float fog_light_color[4];
 	float far_distance;
 	uint32_t far_occlusion_only;
@@ -754,7 +755,7 @@ void NextGIGather::init() {
 #endif
 }
 
-bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count, uint32_t p_feedback_stride) {
+bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count, uint32_t p_feedback_stride, bool p_rough_from_probes) {
 	RenderingDevice *rd = RenderingDevice::get_singleton();
 	NextGI *next_gi = NextGI::get_singleton();
 	NextGIRelight *relight = NextGIRelight::get_singleton();
@@ -944,8 +945,8 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 	last_inv_projection = view.inv_projection; // GodotNext: nextgi_view_math
 	last_velocity = have_velocity ? velocity : RID();
 	params.front_layer = front_layer ? 1u : 0u;
-	params.fog_pad[0] = 0u;
-	params.fog_pad[1] = 0u;
+	params.rough_from_probes = p_rough_from_probes ? 1u : 0u;
+	params.fog_pad1 = 0u;
 	params.front_pad = 0u;
 	NextGIViewMath::store_basis(view.view_to_world, params.view_to_world); // GodotNext: nextgi_view_math
 	_store_projection(view.view_proj, params.view_proj);
@@ -1374,7 +1375,10 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 	const uint32_t feedback_count = feedback.size() / 4;
 	// local_size is 8x8. Stride matches local_size_x so gid.x + gid.y * stride covers the list once.
 	const uint32_t stride = 8u;
-	if (!_bind(p_render_data, feedback_count, stride)) {
+	// GodotNext: nextgi_rough_from_probes (#312). Denoised probe_mean_image is populated before
+	// MODE_REFLECT / standalone hit lighting only when diffuse gather runs on the main full-NextGI view.
+	const bool rough_from_probes = p_diffuse && !front_layer && !NextGI::is_lumen_lite();
+	if (!_bind(p_render_data, feedback_count, stride, rough_from_probes)) {
 		return;
 	}
 	GatherCountersGPU zero;
@@ -1447,6 +1451,10 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 		ep.fog_light_color = last_fog_light_color;
 		ep.fog_light_energy = last_fog_light_energy;
 		ep.time = p_render_data->scene_data != nullptr ? float(p_render_data->scene_data->time) : 0.0f;
+		// Combined GI+reflect mark runs before _denoise_probes() / MODE_PROBE_MEAN, so keep
+		// probe_mean_valid false until MODE_PROBE_MEAN completes below.
+		ep.probe_mean_image = probe_mean_image;
+		ep.probe_mean_valid = false;
 	}
 
 	bool ran_gi_hit_lighting = false;
@@ -1597,6 +1605,7 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 			_bind_trace_set(list);
 			rd->compute_list_dispatch(list, groups_x, groups_y, 1);
 			rd->compute_list_end();
+			ep.probe_mean_valid = rough_from_probes;
 		}
 	}
 	// GodotNext: nextgi_reflect (#60). One specular trace per trace pixel.

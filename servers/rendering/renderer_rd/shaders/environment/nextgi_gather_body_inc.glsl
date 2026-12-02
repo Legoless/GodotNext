@@ -1198,6 +1198,87 @@ vec3 nextgi_reflection_fog(vec3 p_radiance, vec3 p_world, float p_distance) {
 	return mix(p_radiance, params.fog_light_color.rgb * params.fog_light_color.a, clamp(amount, 0.0, 1.0));
 }
 
+// GodotNext: nextgi_rough_from_probes (#312). Shade rough reflection pixels from the denoised
+// screen-probe means using the same 2x2 depth/normal interpolation and 3x3 ring fallback as
+// nextgi_integrate_main(). Returns false when no valid probe covers the pixel (caller falls back to WRC).
+bool nextgi_sample_rough_probes(vec2 p_full, vec3 p_world, vec3 p_normal, out vec3 r_irradiance) {
+	float view_dist = max(length(p_world - params.camera_pos.xyz), 0.05);
+	ivec2 screen_i = ivec2(max(params.screen_jitter.xy, vec2(1.0)));
+	vec2 probe_f = (p_full - 8.0) / 16.0;
+	ivec2 base = ivec2(floor(probe_f));
+	vec2 fract_p = probe_f - vec2(base);
+	vec3 accum = vec3(0.0);
+	float weight = 0.0;
+	vec3 fallback_accum = vec3(0.0);
+	float fallback_weight = 0.0;
+	for (int oy = 0; oy <= 1; oy++) {
+		for (int ox = 0; ox <= 1; ox++) {
+			ivec2 id = base + ivec2(ox, oy);
+			if (id.x < 0 || id.y < 0 || id.x >= int(params.probes_x) || id.y >= int(params.probes_y)) {
+				continue;
+			}
+			float bilinear = (ox == 0 ? 1.0 - fract_p.x : fract_p.x) * (oy == 0 ? 1.0 - fract_p.y : fract_p.y);
+			vec4 probe = imageLoad(probe_mean_image, id);
+			if (probe.a <= 0.0) {
+				continue;
+			}
+			ivec2 p_anchor = clamp(id * 16 + ivec2(8), ivec2(0), screen_i - ivec2(1));
+			float p_depth = texelFetch(depth_tex, p_anchor, 0).r;
+			if (p_depth <= 0.0) {
+				continue;
+			}
+			vec3 p_world_anchor = nextgi_unproject(vec2(p_anchor), p_depth);
+			vec3 p_normal_anchor = nextgi_surface_normal(p_anchor, p_depth, p_world_anchor);
+			float plane_dist = abs(dot(p_world_anchor - p_world, p_normal));
+			float depth_weight = 1.0 / (1.0 + (plane_dist / (0.05 * view_dist)) + abs(view_dist - probe.a) * 0.5);
+			float normal_weight = pow(max(dot(p_normal, p_normal_anchor), 0.0), 4.0);
+			float w = bilinear * depth_weight * normal_weight;
+			accum += probe.rgb * w;
+			weight += w;
+			float fw = bilinear * depth_weight;
+			fallback_accum += probe.rgb * fw;
+			fallback_weight += fw;
+		}
+	}
+	if (weight <= 1e-5 && fallback_weight <= 0.0) {
+		for (int oy = -1; oy <= 2; oy++) {
+			for (int ox = -1; ox <= 2; ox++) {
+				if (ox >= 0 && ox <= 1 && oy >= 0 && oy <= 1) {
+					continue;
+				}
+				ivec2 id = base + ivec2(ox, oy);
+				if (id.x < 0 || id.y < 0 || id.x >= int(params.probes_x) || id.y >= int(params.probes_y)) {
+					continue;
+				}
+				vec4 probe = imageLoad(probe_mean_image, id);
+				if (probe.a <= 0.0) {
+					continue;
+				}
+				ivec2 p_anchor = clamp(id * 16 + ivec2(8), ivec2(0), screen_i - ivec2(1));
+				float p_depth = texelFetch(depth_tex, p_anchor, 0).r;
+				if (p_depth <= 0.0) {
+					continue;
+				}
+				vec3 p_world_anchor = nextgi_unproject(vec2(p_anchor), p_depth);
+				float plane_dist = abs(dot(p_world_anchor - p_world, p_normal));
+				float depth_weight = 1.0 / (1.0 + (plane_dist / (0.05 * view_dist)) + abs(view_dist - probe.a) * 0.5);
+				fallback_accum += probe.rgb * depth_weight;
+				fallback_weight += depth_weight;
+			}
+		}
+	}
+	if (weight > 1e-5) {
+		r_irradiance = accum / weight;
+		return true;
+	}
+	if (fallback_weight > 0.0) {
+		r_irradiance = fallback_accum / fallback_weight;
+		return true;
+	}
+	r_irradiance = vec3(0.0);
+	return false;
+}
+
 void nextgi_reflect_main() {
 	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 full_size = ivec2(params.screen_jitter.xy);
@@ -1343,11 +1424,20 @@ void nextgi_reflect_main() {
 			hit_distance = 65504.0;
 		}
 	} else {
-		vec3 direction = reflect(-view_dir, normal);
-		radiance = nextgi_wrc_sample(origin, direction);
-		NEXTGI_FLUSH_WRC_VIS_RAYS();
-		if (!nextgi_wrc_hit_cache) {
-			radiance = nextgi_miss_radiance(direction);
+		// GodotNext: nextgi_rough_from_probes (#312). Shade rough pixels from denoised screen-probe
+		// means when diffuse probes ran for this view; fall back to WRC on reflections-only, front
+		// layer, Lumen Lite, or when no nearby probe has nonzero weight.
+		bool shaded_from_probes = false;
+		if (params.rough_from_probes != 0u) {
+			shaded_from_probes = nextgi_sample_rough_probes(vec2(full), world, normal, radiance);
+		}
+		if (!shaded_from_probes) {
+			vec3 direction = reflect(-view_dir, normal);
+			radiance = nextgi_wrc_sample(origin, direction);
+			NEXTGI_FLUSH_WRC_VIS_RAYS();
+			if (!nextgi_wrc_hit_cache) {
+				radiance = nextgi_miss_radiance(direction);
+			}
 		}
 		confidence = 1.0;
 	}

@@ -116,7 +116,7 @@ layout(set = 0, binding = 13, std430) restrict readonly buffer MarkParams {
 	vec4 fog_light_color; // rgb color, a energy
 	vec4 view_to_world[3];
 	uvec4 counts0; // x frame, y record_count, z material_count, w max_rays
-	uvec4 counts1; // x reflect_enabled, y reflect_debug, z flags (b0 blue_noise, b1 front_layer, b2 has_translucent), w hiz_max_mip
+	uvec4 counts1; // x reflect_enabled, y reflect_debug, z flags (b0 blue_noise, b1 front_layer, b2 has_translucent, b3 probe_mean_valid), w hiz_max_mip
 }
 mark_params;
 
@@ -154,6 +154,8 @@ reflect_counters;
 layout(rgba16f, set = 0, binding = 17) restrict uniform image2D reflection_image;
 layout(r16f, set = 0, binding = 18) restrict uniform image2D specular_hit_image;
 layout(rgba16f, set = 0, binding = 19) restrict uniform image2D specular_debug_image;
+// GodotNext: nextgi_rough_from_probes (#312). Denoised per-probe mean irradiance (RGBA32F).
+layout(rgba32f, set = 0, binding = 20) uniform restrict readonly image2D probe_mean_image;
 
 #define NEXTGI_SCREEN_HIZ_TEX hiz_tex
 #define NEXTGI_SCREEN_LAST_FRAME_TEX last_frame_tex
@@ -177,6 +179,86 @@ void mark_write_debug(ivec2 p_pixel, float p_hit_distance) {
 		float scaled = p_hit_distance >= 65504.0 ? 1.0 : clamp(log2(1.0 + p_hit_distance) / 8.0, 0.0, 1.0);
 		imageStore(specular_debug_image, p_pixel, vec4(vec3(scaled), 1.0));
 	}
+}
+
+// GodotNext: nextgi_rough_from_probes (#312). Shade rough reflection pixels from the denoised
+// screen-probe means using 2x2 depth/normal interpolation and a 3x3 ring fallback.
+bool mark_sample_rough_probes(vec2 p_full, ivec2 p_full_size, vec3 p_world, vec3 p_normal, mat3 p_view_to_world, out vec3 r_irradiance) {
+	ivec2 probe_dims = imageSize(probe_mean_image);
+	float view_dist = max(length(p_world - mark_params.camera_pos_radius.xyz), 0.05);
+	vec2 probe_f = (p_full - 8.0) / 16.0;
+	ivec2 base = ivec2(floor(probe_f));
+	vec2 fract_p = probe_f - vec2(base);
+	vec3 accum = vec3(0.0);
+	float weight = 0.0;
+	vec3 fallback_accum = vec3(0.0);
+	float fallback_weight = 0.0;
+	for (int oy = 0; oy <= 1; oy++) {
+		for (int ox = 0; ox <= 1; ox++) {
+			ivec2 id = base + ivec2(ox, oy);
+			if (id.x < 0 || id.y < 0 || id.x >= probe_dims.x || id.y >= probe_dims.y) {
+				continue;
+			}
+			float bilinear = (ox == 0 ? 1.0 - fract_p.x : fract_p.x) * (oy == 0 ? 1.0 - fract_p.y : fract_p.y);
+			vec4 probe = imageLoad(probe_mean_image, id);
+			if (probe.a <= 0.0) {
+				continue;
+			}
+			ivec2 p_anchor = clamp(id * 16 + ivec2(8), ivec2(0), p_full_size - ivec2(1));
+			float p_depth = texelFetch(depth_tex, p_anchor, 0).r;
+			if (p_depth <= 0.0) {
+				continue;
+			}
+			vec3 p_world_anchor = nextgi_view_reconstruct(mark_params.inv_view_proj, (vec2(p_anchor) + 0.5) / mark_params.screen_size_origin.xy, p_depth);
+			vec3 p_normal_anchor = nextgi_view_world_normal(p_view_to_world, texelFetch(normal_roughness_tex, p_anchor, 0).xyz);
+			float plane_dist = abs(dot(p_world_anchor - p_world, p_normal));
+			float depth_weight = 1.0 / (1.0 + (plane_dist / (0.05 * view_dist)) + abs(view_dist - probe.a) * 0.5);
+			float normal_weight = pow(max(dot(p_normal, p_normal_anchor), 0.0), 4.0);
+			float w = bilinear * depth_weight * normal_weight;
+			accum += probe.rgb * w;
+			weight += w;
+			float fw = bilinear * depth_weight;
+			fallback_accum += probe.rgb * fw;
+			fallback_weight += fw;
+		}
+	}
+	if (weight <= 1e-5 && fallback_weight <= 0.0) {
+		for (int oy = -1; oy <= 2; oy++) {
+			for (int ox = -1; ox <= 2; ox++) {
+				if (ox >= 0 && ox <= 1 && oy >= 0 && oy <= 1) {
+					continue;
+				}
+				ivec2 id = base + ivec2(ox, oy);
+				if (id.x < 0 || id.y < 0 || id.x >= probe_dims.x || id.y >= probe_dims.y) {
+					continue;
+				}
+				vec4 probe = imageLoad(probe_mean_image, id);
+				if (probe.a <= 0.0) {
+					continue;
+				}
+				ivec2 p_anchor = clamp(id * 16 + ivec2(8), ivec2(0), p_full_size - ivec2(1));
+				float p_depth = texelFetch(depth_tex, p_anchor, 0).r;
+				if (p_depth <= 0.0) {
+					continue;
+				}
+				vec3 p_world_anchor = nextgi_view_reconstruct(mark_params.inv_view_proj, (vec2(p_anchor) + 0.5) / mark_params.screen_size_origin.xy, p_depth);
+				float plane_dist = abs(dot(p_world_anchor - p_world, p_normal));
+				float depth_weight = 1.0 / (1.0 + (plane_dist / (0.05 * view_dist)) + abs(view_dist - probe.a) * 0.5);
+				fallback_accum += probe.rgb * depth_weight;
+				fallback_weight += depth_weight;
+			}
+		}
+	}
+	if (weight > 1e-5) {
+		r_irradiance = accum / weight;
+		return true;
+	}
+	if (fallback_weight > 0.0) {
+		r_irradiance = fallback_accum / fallback_weight;
+		return true;
+	}
+	r_irradiance = vec3(0.0);
+	return false;
 }
 
 void main() {
@@ -211,13 +293,20 @@ void main() {
 
 	float max_trace_roughness = mark_params.screen_size_origin.w;
 	if (roughness > max_trace_roughness) {
-		vec3 dir = reflect(-view_dir, normal);
-		vec3 radiance = nextgi_wrc_sample(origin, dir);
-		NEXTGI_FLUSH_MARK_WRC_VIS_RAYS();
-		if (!nextgi_wrc_hit_cache) {
-			radiance = mark_miss_radiance(dir);
+		vec3 radiance;
+		bool shaded_from_probes = false;
+		if ((mark_params.counts1.z & 8u) != 0u) {
+			shaded_from_probes = mark_sample_rough_probes(vec2(full), full_size, world, normal, view_to_world, radiance);
 		}
-		// Resolved by NextGI (WRC or sky): publish 1.0 confidence so dark interiors never leak unoccluded sky cubemap.
+		if (!shaded_from_probes) {
+			vec3 dir = reflect(-view_dir, normal);
+			radiance = nextgi_wrc_sample(origin, dir);
+			NEXTGI_FLUSH_MARK_WRC_VIS_RAYS();
+			if (!nextgi_wrc_hit_cache) {
+				radiance = mark_miss_radiance(dir);
+			}
+		}
+		// Resolved by NextGI (screen probes, WRC, or sky): publish 1.0 confidence so dark interiors never leak unoccluded sky cubemap.
 		imageStore(reflection_image, pixel, vec4(radiance, 1.0));
 		imageStore(specular_hit_image, pixel, vec4(65504.0));
 		mark_write_debug(pixel, 65504.0);
