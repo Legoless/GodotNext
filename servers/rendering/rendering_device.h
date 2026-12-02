@@ -1723,6 +1723,7 @@ private:
 
 	struct DrawList {
 		Rect2i viewport;
+		Rect2i render_area;
 		bool active = false;
 
 		struct SetState {
@@ -1876,6 +1877,9 @@ public:
 	void draw_list_set_viewport(DrawListID p_list, const Rect2i &p_rect);
 	void draw_list_enable_scissor(DrawListID p_list, const Rect2 &p_rect);
 	void draw_list_disable_scissor(DrawListID p_list);
+	// GodotNext: nextgi_src_rebind. Clears color attachments 0..p_clear_colors.size()-1 inside p_rect
+	// of the active draw list without disturbing the rest of the framebuffer.
+	void draw_list_clear_color_attachments(DrawListID p_list, VectorView<Color> p_clear_colors, const Rect2i &p_rect);
 
 	uint32_t draw_list_get_current_pass();
 	DrawListID draw_list_switch_to_next_pass();

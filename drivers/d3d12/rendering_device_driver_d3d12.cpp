@@ -5898,7 +5898,8 @@ void RenderingDeviceDriverD3D12::command_render_clear_attachments(CommandBufferI
 					p_rects[j].position.y,
 					p_rects[j].position.x + p_rects[j].size.x,
 					p_rects[j].position.y + p_rects[j].size.y);
-			const D3D12_RECT *rect_ptr = cmd_buf_info->render_pass_state.region_is_all ? nullptr : &rect;
+			const bool rect_is_all = rect.left == 0 && rect.top == 0 && rect.right == fb_info->size.x && rect.bottom == fb_info->size.y;
+			const D3D12_RECT *rect_ptr = rect_is_all ? nullptr : &rect;
 
 			if (is_render_target) {
 				uint32_t color_idx = fb_info->attachments_handle_inds[attachment];

@@ -597,6 +597,7 @@ public:
 	// none or an unknown material), whether its code reads the global shader parameter buffer, and the serial of
 	// that buffer's values, so the path tracer restarts its history only for the materials it traces.
 	uint64_t material_get_change_serial(RID p_material) const;
+	uint64_t get_material_change_serial() const { return material_change_serial; }
 	bool material_uses_global_shader_uniforms(RID p_material) const;
 	uint64_t get_global_shader_uniform_serial() const { return global_shader_uniform_serial; }
 

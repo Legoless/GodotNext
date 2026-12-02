@@ -8247,6 +8247,32 @@ void RenderingDevice::draw_list_disable_scissor(DrawListID p_list) {
 	draw_graph.add_draw_list_set_scissor(draw_list.viewport);
 }
 
+void RenderingDevice::draw_list_clear_color_attachments(DrawListID p_list, VectorView<Color> p_clear_colors, const Rect2i &p_rect) {
+	ERR_RENDER_THREAD_GUARD();
+
+	ERR_FAIL_COND(!draw_list.active);
+	if (p_clear_colors.size() == 0) {
+		return;
+	}
+
+	const Rect2i rect = draw_list.render_area.intersection(p_rect);
+	if (!rect.has_area()) {
+		return;
+	}
+
+	LocalVector<RDD::AttachmentClear> clears;
+	clears.resize(p_clear_colors.size());
+	for (uint32_t i = 0; i < p_clear_colors.size(); i++) {
+		RDD::AttachmentClear clear;
+		clear.aspect.set_flag(RDD::TEXTURE_ASPECT_COLOR_BIT);
+		clear.color_attachment = i;
+		clear.value.color = p_clear_colors[i];
+		clears[i] = clear;
+	}
+
+	draw_graph.add_draw_list_clear_attachments(clears, VectorView<Rect2i>(&rect, 1));
+}
+
 uint32_t RenderingDevice::draw_list_get_current_pass() {
 	ERR_RENDER_THREAD_GUARD_V(0);
 
@@ -8265,12 +8291,14 @@ RenderingDevice::DrawListID RenderingDevice::draw_list_switch_to_next_pass() {
 	// GodotNext: rd_readonly_depth (#301). Keep read-only depth validation active across subpasses.
 	const bool read_only_depth = draw_list.validation.read_only_depth;
 #endif
+	const Rect2i render_area = draw_list.render_area;
 	Rect2i viewport;
 	_draw_list_end(&viewport);
 
 	draw_graph.add_draw_list_next_subpass(RDD::COMMAND_BUFFER_TYPE_PRIMARY);
 
 	_draw_list_start(viewport);
+	draw_list.render_area = render_area;
 #ifdef DEBUG_ENABLED
 	draw_list.validation.read_only_depth = read_only_depth;
 #endif
@@ -8286,6 +8314,7 @@ Error RenderingDevice::draw_list_switch_to_next_pass_split(uint32_t p_splits, Dr
 
 void RenderingDevice::_draw_list_start(const Rect2i &p_viewport) {
 	draw_list.viewport = p_viewport;
+	draw_list.render_area = p_viewport;
 	draw_list.active = true;
 }
 

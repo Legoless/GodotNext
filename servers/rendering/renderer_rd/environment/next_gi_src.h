@@ -207,6 +207,9 @@ uint32_t nextgi_src_page_level_hysteresis(float p_solid_angle, uint32_t p_curren
 
 // FNV-1a of the mesh, the override and the surface materials. Equal keys share one material capture.
 uint64_t nextgi_src_material_key(uint64_t p_mesh_id, uint64_t p_override_id, const uint64_t *p_surface_ids, uint32_t p_surface_count);
+// FNV-1a of the change serials of the materials referenced by a card set, used to invalidate stale
+// SRC cards after live texture swaps or material edits without re-capturing untouched sets.
+uint64_t nextgi_src_material_serial_hash(uint64_t p_override_serial, const uint64_t *p_surface_serials, uint32_t p_surface_count);
 
 // GodotNext: ps_swrt_trace (#186, #188). One mesh surface, for the card-set surface rule.
 struct NextGISRCSurface {
@@ -353,6 +356,12 @@ private:
 		LocalVector<RenderGeometryInstance *> proxy_instances;
 		RID material_override;
 		Vector<RID> surface_materials;
+		// Tracks live material/texture updates so card sets re-capture after texture_replace_compatible(),
+		// texture_replace(), or material parameter edits.
+		uint64_t material_serial_hash = 0;
+		uint64_t checked_material_serial = 0;
+		bool material_serial_initialized = false;
+		uint32_t capture_generation = 0;
 	};
 
 	NextGIShelfPacker packer;
@@ -384,6 +393,7 @@ private:
 	bool _ensure_stage2_proxy_instances(CardSetState &r_state);
 	void _release_stage2_proxy_instances(CardSetState &r_state);
 	void _check_emissive_contract(RenderGeometryInstance *p_instance, uint32_t p_set_index);
+	void _refresh_card_set_materials(uint32_t p_set_index, RID p_mesh, RenderGeometryInstance *p_instance, uint64_t p_global_material_serial);
 	void _upload_gpu_data();
 	void _request_dump();
 	void _on_dump_data(const Vector<uint8_t> &p_data, int p_target);
@@ -419,6 +429,9 @@ public:
 		return true;
 	}
 	void invalidate_captures(uint32_t p_card_set);
+	uint32_t get_card_set_generation(uint32_t p_card_set) const {
+		return p_card_set < card_set_states.size() ? card_set_states[p_card_set].capture_generation : 0u;
+	}
 	bool copy_card_set(uint32_t p_index, NextGICardSet &r_set) const {
 		if (p_index >= card_sets.size()) {
 			return false;

@@ -1365,6 +1365,9 @@ uint32_t NextGIRelight::assign_card_pages(RenderGeometryInstance *p_instance, Ne
 	pages.record = r_record;
 	pages.record_index = r_record.tlas_index;
 	pages.card_set = r_record.card_set;
+	if (NextGISRC *src = NextGISRC::get_singleton()) {
+		pages.card_set_generation = src->get_card_set_generation(r_record.card_set);
+	}
 	pages.record_pass = record_pass;
 	pages.solid_angle = p_solid_angle;
 	// GodotNext: nextgi_src_page_levels (#247). Every card of the set takes the set's level.
@@ -1720,6 +1723,9 @@ void NextGIRelight::relight(RenderDataRD *p_render_data) {
 		if (max_scale > 0.0f) {
 			instance_pages.captured_scale = max_scale;
 		}
+		const uint32_t src_gen = src->get_card_set_generation(instance_pages.record.card_set);
+		const bool card_set_dirty = src_gen != instance_pages.card_set_generation;
+		instance_pages.card_set_generation = src_gen;
 		for (uint32_t c = 0; c < instance_pages.cards.size(); c++) {
 			CardPage &card_page = instance_pages.cards[c];
 			NextGICard card;
@@ -1729,7 +1735,7 @@ void NextGIRelight::relight(RenderDataRD *p_render_data) {
 				bounds = _card_world_aabb(card, instance_pages.record);
 				center = bounds.get_center();
 				const bool directional = work_events != nullptr && work_events->nextgi_directional_light_dirty;
-				bool dirty = directional;
+				bool dirty = directional || card_set_dirty;
 				if (work_events != nullptr) {
 					for (uint32_t v = 0; v < work_events->nextgi_dirty_volume_count && !dirty; v++) {
 						const AABB swept = work_events->nextgi_dirty_volumes[v];

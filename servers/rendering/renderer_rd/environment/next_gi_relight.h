@@ -91,6 +91,7 @@ class NextGIRelight {
 		// GodotNext: ps_lumen_lite (#183). The card set the pages were cut for, and the record
 		// pass that last saw the instance. record_index is only valid in that pass.
 		uint32_t card_set = UINT32_MAX;
+		uint32_t card_set_generation = 0;
 		uint64_t record_pass = 0;
 		// GodotNext: nextgi_src_page_levels (#247). The page level and the solid angle of the last
 		// pass that claimed or touched the set.

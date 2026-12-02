@@ -2998,6 +2998,15 @@ TEST_CASE("[NextGI] SRC production: atlas budget, material sharing, capture cap,
 	CHECK(created);
 	CHECK_EQ(captures.get_count(), 2u);
 
+	const uint64_t serials_a[2] = { 101, 1 };
+	const uint64_t serials_b[2] = { 101, 2 };
+	const uint64_t serials_c[2] = { 102, 1 };
+	const uint64_t sh_a = RendererRD::nextgi_src_material_serial_hash(0, serials_a, 2);
+	CHECK_EQ(sh_a, RendererRD::nextgi_src_material_serial_hash(0, serials_a, 2));
+	CHECK_NE(sh_a, RendererRD::nextgi_src_material_serial_hash(0, serials_b, 2));
+	CHECK_NE(sh_a, RendererRD::nextgi_src_material_serial_hash(0, serials_c, 2));
+	CHECK_NE(RendererRD::nextgi_src_material_serial_hash(1, nullptr, 0), RendererRD::nextgi_src_material_serial_hash(2, nullptr, 0));
+
 	CHECK_EQ(RendererRD::nextgi_src_page_level(Math::PI, 128), 0u);
 	CHECK(RendererRD::nextgi_src_page_level(0.0f, 128) <= 3u);
 

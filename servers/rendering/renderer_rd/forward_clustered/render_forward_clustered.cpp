@@ -9866,8 +9866,16 @@ uint32_t RenderForwardClustered::_render_nextgi_card_batch(const NextGICardCaptu
 	}
 
 	const RD::FramebufferFormatID fb_format = rd->framebuffer_get_format(p_framebuffer);
-	// Depth of new rects must start at 0. Color stays: earlier cards already live in this atlas.
+	// Depth of new rects must start at 0. Color stays across the rest of the atlas because earlier
+	// cards already live there, while each rect in this batch is cleared in place so re-captured
+	// cards (e.g. after texture swaps or scale changes) never keep stale alpha-discarded texels.
 	const RD::DrawListID draw_list = rd->draw_list_begin(p_framebuffer, RD::DRAW_CLEAR_DEPTH, Vector<Color>(), 0.0f);
+	static const Color zero_colors[5] = { Color(0, 0, 0, 0), Color(0, 0, 0, 0), Color(0, 0, 0, 0), Color(0, 0, 0, 0), Color(0, 0, 0, 0) };
+	for (const CardPass &pass : passes) {
+		if (pass.rect.has_area()) {
+			rd->draw_list_clear_color_attachments(draw_list, VectorView<Color>(zero_colors, 5), pass.rect);
+		}
+	}
 	for (const CardPass &pass : passes) {
 		if (pass.element_count == 0) {
 			continue;

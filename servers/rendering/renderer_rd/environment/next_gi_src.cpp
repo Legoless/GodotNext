@@ -946,6 +946,20 @@ uint64_t nextgi_src_material_key(uint64_t p_mesh_id, uint64_t p_override_id, con
 	return hash;
 }
 
+uint64_t nextgi_src_material_serial_hash(uint64_t p_override_serial, const uint64_t *p_surface_serials, uint32_t p_surface_count) {
+	uint64_t hash = 14695981039346656037ull;
+	auto mix = [&](uint64_t p_value) {
+		hash ^= p_value;
+		hash *= 1099511628211ull;
+	};
+	mix(p_override_serial);
+	mix(p_surface_count);
+	for (uint32_t i = 0; i < p_surface_count; i++) {
+		mix(p_surface_serials != nullptr ? p_surface_serials[i] : 0);
+	}
+	return hash;
+}
+
 uint32_t NextGIMaterialCaptures::capture(uint64_t p_key, bool &r_new) {
 	if (uint32_t *found = ids.getptr(p_key)) {
 		r_new = false;
@@ -2154,6 +2168,45 @@ void NextGISRC::_upload_gpu_data() {
 	}
 }
 
+void NextGISRC::_refresh_card_set_materials(uint32_t p_set_index, RID p_mesh, RenderGeometryInstance *p_instance, uint64_t p_global_material_serial) {
+	if (p_set_index >= card_set_states.size() || p_instance == nullptr) {
+		return;
+	}
+	CardSetState &state = card_set_states[p_set_index];
+	if (state.material_serial_initialized && state.checked_material_serial == p_global_material_serial) {
+		return;
+	}
+	MaterialStorage *material_storage = MaterialStorage::get_singleton();
+	MeshStorage *mesh_storage = MeshStorage::get_singleton();
+	RenderGeometryInstanceBase *geometry = static_cast<RenderGeometryInstanceBase *>(p_instance);
+	if (material_storage == nullptr || mesh_storage == nullptr || geometry->data == nullptr || !mesh_storage->owns_mesh(p_mesh)) {
+		return;
+	}
+	uint64_t override_serial = 0;
+	LocalVector<uint64_t> surface_serials;
+	if (geometry->data->material_override.is_valid()) {
+		override_serial = material_storage->material_get_change_serial(geometry->data->material_override);
+	} else {
+		const int surface_count = mesh_storage->mesh_get_surface_count(p_mesh);
+		surface_serials.reserve(uint32_t(MAX(surface_count, 0)) * 2u);
+		for (int s = 0; s < surface_count; s++) {
+			const RID surface_override = s < geometry->data->surface_materials.size() ? geometry->data->surface_materials[s] : RID();
+			const RID mat = surface_override.is_valid() ? surface_override : mesh_storage->mesh_surface_get_material(p_mesh, s);
+			surface_serials.push_back(mat.get_id());
+			surface_serials.push_back(mat.is_valid() ? material_storage->material_get_change_serial(mat) : 0u);
+		}
+	}
+	const uint64_t serial_hash = nextgi_src_material_serial_hash(override_serial, surface_serials.ptr(), surface_serials.size());
+	if (state.material_serial_initialized && state.material_serial_hash != serial_hash) {
+		if (state.captured > 0 || !state.proxy_instances.is_empty()) {
+			invalidate_captures(p_set_index);
+		}
+	}
+	state.material_serial_hash = serial_hash;
+	state.material_serial_initialized = true;
+	state.checked_material_serial = p_global_material_serial;
+}
+
 void NextGISRC::capture(RenderDataRD *p_render_data, bool p_shadow_batch_open) {
 	// Capture shares RENDER_LIST_SECONDARY with the shadow batch (§8.3), so it runs only after
 	// _render_shadow_end.
@@ -2168,6 +2221,7 @@ void NextGISRC::capture(RenderDataRD *p_render_data, bool p_shadow_batch_open) {
 	}
 
 	MeshStorage *mesh_storage = MeshStorage::get_singleton();
+	const uint64_t global_material_serial = MaterialStorage::get_singleton() != nullptr ? MaterialStorage::get_singleton()->get_material_change_serial() : 0u;
 	const RendererSceneRender::RenderSDFGIUpdateData *update_data = p_render_data->sdfgi_update_data;
 	struct PendingCard {
 		RenderGeometryInstance *instance = nullptr;
@@ -2243,6 +2297,7 @@ void NextGISRC::capture(RenderDataRD *p_render_data, bool p_shadow_batch_open) {
 				_check_emissive_contract(geometry_instance, *set_index);
 			}
 			CardSetState &state = card_set_states[*set_index];
+			_refresh_card_set_materials(*set_index, mesh, geometry_instance, global_material_serial);
 			RenderGeometryInstance *capture_instance = geometry_instance;
 			Transform3D capture_transform = fed.has_rt_transform ? fed.rt_transform : geometry_instance->transform;
 			if (state.is_stage2) {
@@ -2294,6 +2349,7 @@ void NextGISRC::capture(RenderDataRD *p_render_data, bool p_shadow_batch_open) {
 				ERR_CONTINUE(set_index == nullptr);
 				_check_emissive_contract(source.instance, *set_index);
 			}
+			_refresh_card_set_materials(*set_index, source.mesh, source.instance, global_material_serial);
 			const NextGICardSet &set = card_sets[*set_index];
 			for (uint32_t card = set.first_card; card < set.first_card + set.card_count; card++) {
 				if (card_capture_counts[card] != 0 || queued_cards.has(card)) {
@@ -2478,6 +2534,7 @@ void NextGISRC::invalidate_captures(uint32_t p_card_set) {
 	}
 	state.captured = 0;
 	state.released = false;
+	state.capture_generation++;
 }
 
 void NextGISRC::fill_info(Dictionary &r_info) const {
