@@ -483,6 +483,9 @@ void RenderingDeviceGraph::async_barriers_for_test(BarrierSelection p_selection,
 				r_barriers.buffer_barriers.push_back(barrier);
 			}
 #endif
+			for (const RDD::AccelerationStructureBarrier &barrier : barrier_group.acceleration_structure_barriers) {
+				r_barriers.acceleration_structure_barriers.push_back(barrier);
+			}
 		}
 		level_start = level_end;
 	}
@@ -521,6 +524,9 @@ void RenderingDeviceGraph::main_level_barriers_for_test(uint32_t p_level, bool p
 			r_barriers.buffer_barriers.push_back(barrier);
 		}
 #endif
+		for (const RDD::AccelerationStructureBarrier &barrier : barrier_group.acceleration_structure_barriers) {
+			r_barriers.acceleration_structure_barriers.push_back(barrier);
+		}
 	}
 }
 

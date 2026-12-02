@@ -944,20 +944,25 @@ TEST_CASE("[RD][AsyncCompute] compute lists record on the main queue unless asyn
 	memdelete(rd);
 }
 
-TEST_CASE("[RD][Graph] a buffer written again in a later frame gets a barrier with its last write") {
-	// GodotNext: rdg_cross_frame_waw (#262). The canvas state uniform buffer is copied to in one
-	// frame and copied to again in the next with no read between: same usage, so only this rule
-	// orders the two copies.
+TEST_CASE("[RD][Graph] a resource written again in a later frame gets a barrier with its last write") {
+	// GodotNext: rdg_cross_frame_waw (#262). Buffers, unread color/depth attachments (e.g. velocity
+	// cleared in consecutive frames), and acceleration structures keep their usage across frames
+	// while clearing their write index, so the same write usage in consecutive frames needs a
+	// cross-frame WAW barrier.
 	using G = RenderingDeviceGraph;
-	CHECK(G::cross_frame_write_after_write(G::RESOURCE_USAGE_COPY_TO, G::RESOURCE_USAGE_COPY_TO, true, true));
-	CHECK(G::cross_frame_write_after_write(G::RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE, G::RESOURCE_USAGE_COPY_TO, true, true));
+	CHECK(G::cross_frame_write_after_write(G::RESOURCE_USAGE_COPY_TO, G::RESOURCE_USAGE_COPY_TO, true));
+	CHECK(G::cross_frame_write_after_write(G::RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE, G::RESOURCE_USAGE_COPY_TO, true));
+	CHECK(G::cross_frame_write_after_write(G::RESOURCE_USAGE_ATTACHMENT_COLOR_READ_WRITE, G::RESOURCE_USAGE_ATTACHMENT_COLOR_READ_WRITE, true));
+	CHECK(G::cross_frame_write_after_write(G::RESOURCE_USAGE_ATTACHMENT_DEPTH_STENCIL_READ_WRITE, G::RESOURCE_USAGE_ATTACHMENT_DEPTH_STENCIL_READ_WRITE, true));
+	CHECK(G::cross_frame_write_after_write(G::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE, G::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ_WRITE, true));
 	// Within a frame the write index already orders them; a read in between changes the usage.
-	CHECK_FALSE(G::cross_frame_write_after_write(G::RESOURCE_USAGE_COPY_TO, G::RESOURCE_USAGE_COPY_TO, false, true));
-	CHECK_FALSE(G::cross_frame_write_after_write(G::RESOURCE_USAGE_UNIFORM_BUFFER_READ, G::RESOURCE_USAGE_COPY_TO, true, true));
-	CHECK_FALSE(G::cross_frame_write_after_write(G::RESOURCE_USAGE_COPY_TO, G::RESOURCE_USAGE_UNIFORM_BUFFER_READ, true, true));
-	// A buffer never used before, and textures (their layout transitions), are left as they were.
-	CHECK_FALSE(G::cross_frame_write_after_write(G::RESOURCE_USAGE_NONE, G::RESOURCE_USAGE_COPY_TO, true, true));
-	CHECK_FALSE(G::cross_frame_write_after_write(G::RESOURCE_USAGE_COPY_TO, G::RESOURCE_USAGE_COPY_TO, true, false));
+	CHECK_FALSE(G::cross_frame_write_after_write(G::RESOURCE_USAGE_COPY_TO, G::RESOURCE_USAGE_COPY_TO, false));
+	CHECK_FALSE(G::cross_frame_write_after_write(G::RESOURCE_USAGE_UNIFORM_BUFFER_READ, G::RESOURCE_USAGE_COPY_TO, true));
+	CHECK_FALSE(G::cross_frame_write_after_write(G::RESOURCE_USAGE_COPY_TO, G::RESOURCE_USAGE_UNIFORM_BUFFER_READ, true));
+	CHECK_FALSE(G::cross_frame_write_after_write(G::RESOURCE_USAGE_TEXTURE_SAMPLE, G::RESOURCE_USAGE_ATTACHMENT_COLOR_READ_WRITE, true));
+	// A resource never used before has no prior write to wait on.
+	CHECK_FALSE(G::cross_frame_write_after_write(G::RESOURCE_USAGE_NONE, G::RESOURCE_USAGE_COPY_TO, true));
+	CHECK_FALSE(G::cross_frame_write_after_write(G::RESOURCE_USAGE_NONE, G::RESOURCE_USAGE_ATTACHMENT_COLOR_READ_WRITE, true));
 }
 
 TEST_CASE("[RD][Graph] a texture's barriers wait on the stages of an access from an earlier frame") {
@@ -2330,6 +2335,215 @@ TEST_CASE("[RD][AsyncCompute][Graph] slice-aware fork barriers keep disjoint sli
 
 		free_trackers(trackers, 5);
 	}
+}
+
+TEST_CASE("[RD][Graph] a color attachment written in consecutive frames gets a cross-frame WAW barrier") {
+	// GodotNext: rdg_cross_frame_waw (#262). An unread velocity color attachment written in frame 0
+	// and cleared/written again in frame 1 stays in COLOR_ATTACHMENT_OPTIMAL across the frame
+	// boundary, so frame 1's first write must still emit a same-layout WAW barrier.
+	RDG graph;
+	graph.set_driver_traits_for_test(true, true, false);
+	RDG::ResourceTracker *velocity = texture_tracker(40, 1);
+
+	// Frame 0: render pass writes velocity and nothing reads it.
+	graph.begin();
+	add_color_pass(graph, velocity);
+
+	// Frame 1: render pass writes velocity again as its first use of the frame.
+	graph.begin();
+	add_color_pass(graph, velocity);
+
+	RDG::AsyncPlan plan;
+	RDG::AsyncBarriers barriers;
+	graph.main_level_barriers_for_test(0, false, plan, barriers);
+	CHECK_EQ(count_texture_barriers(barriers.texture_barriers, 40, RDD::TEXTURE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, RDD::TEXTURE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL), 1u);
+	CHECK(barriers.src_stages.has_flag(RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT));
+	CHECK(barriers.dst_stages.has_flag(RDD::PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT));
+	const RDD::TextureBarrier *b = find_texture_barrier(barriers.texture_barriers, 40);
+	REQUIRE(b != nullptr);
+	CHECK(b->src_access.has_flag(RDD::BARRIER_ACCESS_COLOR_ATTACHMENT_WRITE_BIT));
+	CHECK(b->dst_access.has_flag(RDD::BARRIER_ACCESS_COLOR_ATTACHMENT_WRITE_BIT));
+
+	free_trackers(&velocity, 1);
+}
+
+TEST_CASE("[RD][Graph] reordered buffer readers both get a barrier from the prior write") {
+	// GodotNext: rdg_multi_reader_visibility. Reproduces MegaLights sample_buffer where reader1
+	// (recorded first) depends on an extra pass and lands at L2 while reader2 (recorded second,
+	// e.g. ml_guiding) depends only on the writer at L0 and lands at L1. Both L1 and L2 must wait
+	// on the writer's SHADER_WRITE without stealing the barrier from L1.
+	RDG graph;
+	graph.set_driver_traits_for_test(true, true, false);
+	RDG::ResourceTracker *sample_buf = tracker();
+	sample_buf->buffer_driver_id = buffer_id(50);
+	RDG::ResourceTracker *other_buf = tracker();
+	other_buf->buffer_driver_id = buffer_id(51);
+	RDG::ResourceTracker *out1 = tracker();
+	out1->buffer_driver_id = buffer_id(52);
+	RDG::ResourceTracker *out2 = tracker();
+	out2->buffer_driver_id = buffer_id(53);
+	RDG::ResourceTracker *trackers[] = { sample_buf, other_buf, out1, out2 };
+
+	graph.begin();
+	// L0: writer writes sample_buf; also a producer writes other_buf.
+	graph.add_compute_list_begin();
+	graph.add_compute_list_bind_pipeline(RDD::PipelineID(1));
+	graph.add_compute_list_usage(sample_buf, RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE);
+	graph.add_compute_list_dispatch(1, 1, 1);
+	graph.add_compute_list_end();
+
+	graph.add_compute_list_begin();
+	graph.add_compute_list_bind_pipeline(RDD::PipelineID(1));
+	graph.add_compute_list_usage(other_buf, RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE);
+	graph.add_compute_list_dispatch(1, 1, 1);
+	graph.add_compute_list_end();
+
+	// L1: intermediate pass mutates other_buf so reader1 will land at L2.
+	graph.add_compute_list_begin();
+	graph.add_compute_list_bind_pipeline(RDD::PipelineID(1));
+	graph.add_compute_list_usage(other_buf, RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE);
+	graph.add_compute_list_dispatch(1, 1, 1);
+	graph.add_compute_list_end();
+
+	// Recorded FIRST: reader1 reads sample_buf AND other_buf -> lands at L2.
+	graph.add_compute_list_begin();
+	graph.add_compute_list_bind_pipeline(RDD::PipelineID(1));
+	graph.add_compute_list_usage(sample_buf, RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ);
+	graph.add_compute_list_usage(other_buf, RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ);
+	graph.add_compute_list_usage(out1, RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE);
+	graph.add_compute_list_dispatch(1, 1, 1);
+	graph.add_compute_list_end();
+
+	// Recorded SECOND: reader2 reads ONLY sample_buf -> lands at L1 (before reader1 at L2!).
+	graph.add_compute_list_begin();
+	graph.add_compute_list_bind_pipeline(RDD::PipelineID(1));
+	graph.add_compute_list_usage(sample_buf, RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ);
+	graph.add_compute_list_usage(out2, RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE);
+	graph.add_compute_list_dispatch(1, 1, 1);
+	graph.add_compute_list_end();
+
+	RDG::AsyncPlan plan;
+	RDG::AsyncBarriers l1_barriers;
+	graph.main_level_barriers_for_test(1, false, plan, l1_barriers);
+	CHECK(l1_barriers.src_stages.has_flag(RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT));
+	CHECK(l1_barriers.dst_stages.has_flag(RDD::PIPELINE_STAGE_COMPUTE_SHADER_BIT));
+	CHECK(l1_barriers.memory_barrier.src_access.has_flag(RDD::BARRIER_ACCESS_SHADER_WRITE_BIT));
+	CHECK(l1_barriers.memory_barrier.dst_access.has_flag(RDD::BARRIER_ACCESS_SHADER_READ_BIT));
+
+	RDG::AsyncBarriers l2_barriers;
+	graph.main_level_barriers_for_test(2, false, plan, l2_barriers);
+	CHECK(l2_barriers.memory_barrier.src_access.has_flag(RDD::BARRIER_ACCESS_SHADER_WRITE_BIT));
+	CHECK(l2_barriers.memory_barrier.dst_access.has_flag(RDD::BARRIER_ACCESS_SHADER_READ_BIT));
+
+	free_trackers(trackers, 4);
+}
+
+TEST_CASE("[RD][Graph] multi-stage acceleration structure readers each get visibility from the TLAS build") {
+	// GodotNext: rdg_multi_reader_visibility. Reproduces NextGI compute rayQuery + Path Tracer
+	// vkCmdTraceRaysKHR sharing a TLAS built at L0, and verifies cross-frame visibility caching.
+	RDG graph;
+	graph.set_driver_traits_for_test(true, true, false);
+	RDG::ResourceTracker *tlas = tracker();
+	tlas->acceleration_structure_driver_id = RDD::AccelerationStructureID(60);
+	RDG::ResourceTracker *delay_buf = tracker();
+	delay_buf->buffer_driver_id = buffer_id(61);
+	RDG::ResourceTracker *out_buf = tracker();
+	out_buf->buffer_driver_id = buffer_id(62);
+	RDG::ResourceTracker *trackers[] = { tlas, delay_buf, out_buf };
+
+	// Frame 0: TLAS build at L0, delayed compute rayQuery reader at L2, raytracing reader at L1.
+	graph.begin();
+	graph.add_tlas_build(tlas->acceleration_structure_driver_id, buffer_id(63), 0, buffer_id(64), 0, 1, tlas, VectorView<RDG::ResourceTracker *>(), RDD::ACCELERATION_STRUCTURE_BUILD_MODE_BUILD);
+
+	// Push delay_buf to L1 so the compute rayQuery reader lands at L2.
+	graph.add_compute_list_begin();
+	graph.add_compute_list_bind_pipeline(RDD::PipelineID(1));
+	graph.add_compute_list_usage(delay_buf, RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE);
+	graph.add_compute_list_dispatch(1, 1, 1);
+	graph.add_compute_list_end();
+
+	graph.add_compute_list_begin();
+	graph.add_compute_list_bind_pipeline(RDD::PipelineID(1));
+	graph.add_compute_list_usage(delay_buf, RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE);
+	graph.add_compute_list_dispatch(1, 1, 1);
+	graph.add_compute_list_end();
+
+	// Recorded FIRST: compute rayQuery reads TLAS -> lands at L2.
+	graph.add_compute_list_begin();
+	graph.add_compute_list_bind_pipeline(RDD::PipelineID(1));
+	graph.add_compute_list_usage(tlas, RDG::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ);
+	graph.add_compute_list_usage(delay_buf, RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ);
+	graph.add_compute_list_dispatch(1, 1, 1);
+	graph.add_compute_list_end();
+
+	// Recorded SECOND: raytracing pipeline reads TLAS -> lands at L1 (before L2!).
+	graph.add_raytracing_list_begin();
+	graph.add_raytracing_list_bind_pipeline(RDD::RaytracingPipelineID(1));
+	graph.add_raytracing_list_usage(tlas, RDG::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ);
+	graph.add_raytracing_list_usage(out_buf, RDG::RESOURCE_USAGE_STORAGE_BUFFER_READ_WRITE);
+	graph.add_raytracing_list_end();
+
+	RDG::AsyncPlan plan;
+	RDG::AsyncBarriers l1_barriers;
+	graph.main_level_barriers_for_test(1, false, plan, l1_barriers);
+	REQUIRE_EQ(l1_barriers.acceleration_structure_barriers.size(), 1u);
+	CHECK_EQ(l1_barriers.acceleration_structure_barriers[0].acceleration_structure.id, 60u);
+	CHECK(l1_barriers.acceleration_structure_barriers[0].src_access.has_flag(RDD::BARRIER_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT));
+	CHECK(l1_barriers.acceleration_structure_barriers[0].dst_access.has_flag(RDD::BARRIER_ACCESS_ACCELERATION_STRUCTURE_READ_BIT));
+	CHECK(l1_barriers.src_stages.has_flag(RDD::PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT));
+	CHECK(l1_barriers.dst_stages.has_flag(RDD::PIPELINE_STAGE_RAY_TRACING_SHADER_BIT));
+
+	// Frame 1: rebuild TLAS and read it only from COMPUTE in frame 1, then read from RAY_TRACING
+	// in frame 2 with no rebuild; frame 2 must still emit the AS_BUILD -> RAY_TRACING barrier,
+	// while frame 3 (both stages already visible) emits none.
+	graph.begin();
+	graph.add_tlas_build(tlas->acceleration_structure_driver_id, buffer_id(63), 0, buffer_id(64), 0, 1, tlas, VectorView<RDG::ResourceTracker *>(), RDD::ACCELERATION_STRUCTURE_BUILD_MODE_BUILD);
+	graph.add_compute_list_begin();
+	graph.add_compute_list_bind_pipeline(RDD::PipelineID(1));
+	graph.add_compute_list_usage(tlas, RDG::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ);
+	graph.add_compute_list_dispatch(1, 1, 1);
+	graph.add_compute_list_end();
+
+	// Frame 2: COMPUTE already saw frame 1's build, RAY_TRACING has not yet.
+	graph.begin();
+	graph.add_compute_list_begin();
+	graph.add_compute_list_bind_pipeline(RDD::PipelineID(1));
+	graph.add_compute_list_usage(tlas, RDG::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ);
+	graph.add_compute_list_dispatch(1, 1, 1);
+	graph.add_compute_list_end();
+
+	RDG::AsyncBarriers f2_compute_only;
+	graph.main_level_barriers_for_test(0, false, plan, f2_compute_only);
+	CHECK(f2_compute_only.acceleration_structure_barriers.is_empty());
+
+	graph.add_raytracing_list_begin();
+	graph.add_raytracing_list_bind_pipeline(RDD::RaytracingPipelineID(1));
+	graph.add_raytracing_list_usage(tlas, RDG::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ);
+	graph.add_raytracing_list_end();
+
+	RDG::AsyncBarriers f2_with_rt;
+	graph.main_level_barriers_for_test(0, false, plan, f2_with_rt);
+	REQUIRE_EQ(f2_with_rt.acceleration_structure_barriers.size(), 1u);
+	CHECK(f2_with_rt.src_stages.has_flag(RDD::PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT));
+	CHECK(f2_with_rt.dst_stages.has_flag(RDD::PIPELINE_STAGE_RAY_TRACING_SHADER_BIT));
+
+	// Frame 3: both COMPUTE and RAY_TRACING already saw frame 1's build -> 0 AS barriers.
+	graph.begin();
+	graph.add_compute_list_begin();
+	graph.add_compute_list_bind_pipeline(RDD::PipelineID(1));
+	graph.add_compute_list_usage(tlas, RDG::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ);
+	graph.add_compute_list_dispatch(1, 1, 1);
+	graph.add_compute_list_end();
+	graph.add_raytracing_list_begin();
+	graph.add_raytracing_list_bind_pipeline(RDD::RaytracingPipelineID(1));
+	graph.add_raytracing_list_usage(tlas, RDG::RESOURCE_USAGE_ACCELERATION_STRUCTURE_READ);
+	graph.add_raytracing_list_end();
+
+	RDG::AsyncBarriers f3_steady;
+	graph.main_level_barriers_for_test(0, false, plan, f3_steady);
+	CHECK(f3_steady.acceleration_structure_barriers.is_empty());
+
+	free_trackers(trackers, 3);
 }
 
 #endif // RD_ENABLED

@@ -247,6 +247,18 @@ public:
 		// with it across frames and copied with it to slices, so a barrier that waits on that access
 		// also waits on its stages.
 		BitField<RDD::PipelineStageBits> usage_stages = {};
+		// GodotNext: rdg_multi_reader_visibility. For non-layout resources (buffers and acceleration
+		// structures when !driver_buffers_require_transitions), remember the last write's access and
+		// stages and which read accesses/stages were already made visible in prior frames. Within the
+		// write's own frame, command reordering can place a later-recorded reader at an earlier level
+		// than the first reader, and readers on distinct stages (e.g. COMPUTE rayQuery vs RAY_TRACING
+		// traceRays) each need visibility from the write.
+		BitField<RDD::BarrierAccessBits> last_write_access = {};
+		BitField<RDD::PipelineStageBits> last_write_stages = {};
+		BitField<RDD::BarrierAccessBits> prev_frames_read_access = {};
+		BitField<RDD::PipelineStageBits> prev_frames_read_stages = {};
+		BitField<RDD::BarrierAccessBits> current_frame_read_access = {};
+		BitField<RDD::PipelineStageBits> current_frame_read_stages = {};
 		RDD::BufferID buffer_driver_id;
 		RDD::TextureID texture_driver_id;
 		RDD::AccelerationStructureID acceleration_structure_driver_id;
@@ -293,6 +305,12 @@ public:
 				async_slice_command_list_index = -1;
 				// GodotNext: rd_readonly_depth (#301).
 				shared_read_transition_index = -1;
+				// GodotNext: rdg_multi_reader_visibility. Barriers recorded in the previous frame
+				// happen-before every command of this frame, so their reader scopes are now visible.
+				prev_frames_read_access = prev_frames_read_access | current_frame_read_access;
+				prev_frames_read_stages = prev_frames_read_stages | current_frame_read_stages;
+				current_frame_read_access.clear();
+				current_frame_read_stages.clear();
 			}
 		}
 	};
@@ -460,6 +478,7 @@ public:
 		RDD::MemoryAccessBarrier memory_barrier;
 		LocalVector<RDD::TextureBarrier> texture_barriers;
 		LocalVector<RDD::BufferBarrier> buffer_barriers;
+		LocalVector<RDD::AccelerationStructureBarrier> acceleration_structure_barriers;
 	};
 
 	// GodotNext: async_compute (#174). Submits one command buffer: RenderingDevice passes the
@@ -471,12 +490,12 @@ public:
 		bool bound_any_draw_list_pipeline = false;
 	};
 
-	// GodotNext: rdg_cross_frame_waw (#262). A buffer's first use in a frame needs a barrier with
+	// GodotNext: rdg_cross_frame_waw (#262). A resource's first use in a frame needs a barrier with
 	// its last access when both write and the last use was in an earlier frame: the tracker keeps
-	// its usage across frames but not its write index, so the same usage written twice (two copies
-	// of a uniform buffer with no read between, as when a frame updates the canvas state and draws
-	// no canvas item) would otherwise get no barrier.
-	static bool cross_frame_write_after_write(ResourceUsage p_last_usage, ResourceUsage p_new_usage, bool p_first_use_this_frame, bool p_is_buffer);
+	// its usage across frames but not its write index, so the same usage written twice across frames
+	// with no read between (two buffer copies, two consecutive frame writes to an unread color/depth
+	// attachment, or two AS builds) would otherwise get no barrier.
+	static bool cross_frame_write_after_write(ResourceUsage p_last_usage, ResourceUsage p_new_usage, bool p_first_use_this_frame);
 
 	// GodotNext: async_compute (#174). What a compute-only queue supports in a barrier, on drivers with
 	// image layouts. async_queue_stages() drops graphics stages and, when it drops any, adds the

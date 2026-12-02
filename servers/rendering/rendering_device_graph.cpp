@@ -105,9 +105,9 @@ String RenderingDeviceGraph::_usage_to_string(ResourceUsage p_usage) {
 	}
 }
 
-// GodotNext: rdg_cross_frame_waw (#262)
-bool RenderingDeviceGraph::cross_frame_write_after_write(ResourceUsage p_last_usage, ResourceUsage p_new_usage, bool p_first_use_this_frame, bool p_is_buffer) {
-	return p_is_buffer && p_first_use_this_frame && p_last_usage != RESOURCE_USAGE_NONE && _is_write_usage(p_last_usage) && _is_write_usage(p_new_usage);
+// GodotNext: rdg_cross_frame_waw (#262). Applies to buffers, textures, and acceleration structures.
+bool RenderingDeviceGraph::cross_frame_write_after_write(ResourceUsage p_last_usage, ResourceUsage p_new_usage, bool p_first_use_this_frame) {
+	return p_first_use_this_frame && p_last_usage != RESOURCE_USAGE_NONE && _is_write_usage(p_last_usage) && _is_write_usage(p_new_usage);
 }
 
 bool RenderingDeviceGraph::_is_write_usage(ResourceUsage p_usage) {
@@ -776,36 +776,61 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 			}
 		} else {
 			bool write_usage_after_write = (write_usage && search_tracker->write_command_or_list_index >= 0);
-			// GodotNext: rdg_cross_frame_waw (#262). Or the last write was in an earlier frame.
-			write_usage_after_write = write_usage_after_write || cross_frame_write_after_write(resource_tracker->usage, new_resource_usage, !search_tracker->previous_frame_stages.is_empty(), resource_tracker->buffer_driver_id.id != 0);
+			// GodotNext: rdg_cross_frame_waw (#262). Or the last write was in an earlier frame (buffers,
+			// textures without a layout change between frames, and acceleration structures).
+			write_usage_after_write = write_usage_after_write || cross_frame_write_after_write(resource_tracker->usage, new_resource_usage, !search_tracker->previous_frame_stages.is_empty());
 			const bool accumulate_depth_read = !write_usage && is_depth_stencil && prev_is_shared_read_only_depth && prev_layout == new_layout;
 			const bool needs_shared_depth_visibility = accumulate_depth_read && !has_read_visibility;
-			if (different_usage || write_usage_after_write || needs_shared_depth_visibility) {
+			// GodotNext: rdg_multi_reader_visibility. On drivers without buffer transitions (Vulkan),
+			// multiple readers after a write to a buffer or acceleration structure do not serialize on
+			// each other, so command reordering can schedule a later-recorded reader at an earlier level
+			// than the first reader, and readers on distinct stages (e.g. COMPUTE rayQuery vs
+			// RAY_TRACING traceRays) each need visibility from the prior write. Emit the write->read
+			// barrier on every reader whose (stage, access) was not already made visible in a prior frame.
+			const bool is_non_layout_resource = resource_tracker->texture_driver_id.id == 0 && !driver_buffers_require_transitions;
+			bool needs_non_layout_raw_barrier = false;
+			BitField<RDD::BarrierAccessBits> barrier_src_access = resource_tracker->usage_access;
+			BitField<RDD::PipelineStageBits> barrier_src_stages = resource_tracker->usage_stages;
+			if (is_non_layout_resource && !write_usage && !resource_tracker->last_write_access.is_empty()) {
+				const bool read_already_visible_from_prev_frame =
+						((uint64_t(resource_tracker->prev_frames_read_access) & uint64_t(new_usage_access)) == uint64_t(new_usage_access)) &&
+						((uint64_t(resource_tracker->prev_frames_read_stages) & uint64_t(r_command->self_stages)) == uint64_t(r_command->self_stages));
+				if (!read_already_visible_from_prev_frame) {
+					needs_non_layout_raw_barrier = true;
+					barrier_src_access = resource_tracker->last_write_access;
+					barrier_src_stages = resource_tracker->last_write_stages;
+				}
+			}
+			const bool should_push_barrier = (is_non_layout_resource && !write_usage)
+					? (needs_non_layout_raw_barrier || (resource_tracker->last_write_access.is_empty() && different_usage && _is_write_usage(resource_tracker->usage)))
+					: (different_usage || write_usage_after_write || needs_shared_depth_visibility);
+			if (should_push_barrier) {
 				// A barrier must be pushed if the usage is different of it's a write usage and there was already a command that wrote to this resource previously.
 				// GodotNext: rdg_access_stages (#267). The barrier waits on the access it names. That access
 				// can be older than this frame and than the command this one depends on: a slice that is
 				// first used after the parent's first use in a frame inherits the parent's access from an
 				// earlier frame (a texture cleared in one frame and given its mips in the next).
-				r_command->previous_stages = r_command->previous_stages | resource_tracker->usage_stages;
+				r_command->previous_stages = r_command->previous_stages | barrier_src_stages;
 				if (resource_tracker->texture_driver_id.id != 0) {
-					if (resource_tracker->usage_access.is_empty()) {
+					if (barrier_src_access.is_empty()) {
 						// FIXME: If the tracker does not know the previous type of usage, assume the generic memory write one.
 						// Tracking access bits across texture slices can be tricky, so this failsafe can be removed once that's improved.
-						resource_tracker->usage_access = RDD::BARRIER_ACCESS_MEMORY_WRITE_BIT;
+						barrier_src_access = RDD::BARRIER_ACCESS_MEMORY_WRITE_BIT;
+						resource_tracker->usage_access = barrier_src_access;
 					}
 
-					_add_texture_barrier_to_command(resource_tracker->texture_driver_id, resource_tracker->usage_access, new_usage_access, resource_tracker->usage, new_resource_usage, resource_tracker->texture_subresources, command_transition_barriers, r_command->transition_barrier_index, r_command->transition_barrier_count);
+					_add_texture_barrier_to_command(resource_tracker->texture_driver_id, barrier_src_access, new_usage_access, resource_tracker->usage, new_resource_usage, resource_tracker->texture_subresources, command_transition_barriers, r_command->transition_barrier_index, r_command->transition_barrier_count);
 				} else if (resource_tracker->buffer_driver_id.id != 0) {
 #if USE_BUFFER_BARRIERS
-					_add_buffer_barrier_to_command(resource_tracker->buffer_driver_id, resource_tracker->usage_access, new_usage_access, r_command->buffer_barrier_index, r_command->buffer_barrier_count);
+					_add_buffer_barrier_to_command(resource_tracker->buffer_driver_id, barrier_src_access, new_usage_access, r_command->buffer_barrier_index, r_command->buffer_barrier_count);
 #endif
 					// Memory barriers are pushed regardless of buffer barriers being used or not.
-					r_command->memory_barrier.src_access = r_command->memory_barrier.src_access | resource_tracker->usage_access;
+					r_command->memory_barrier.src_access = r_command->memory_barrier.src_access | barrier_src_access;
 					r_command->memory_barrier.dst_access = r_command->memory_barrier.dst_access | new_usage_access;
 				} else if (resource_tracker->acceleration_structure_driver_id.id != 0) {
 					// Make sure the acceleration structure has been built before accessing it from raytracing shaders.
-					_add_acceleration_structure_barrier_to_command(resource_tracker->acceleration_structure_driver_id, resource_tracker->usage_access, new_usage_access, command_acceleration_structure_barriers, r_command->acceleration_structure_barrier_index, r_command->acceleration_structure_barrier_count);
-					r_command->memory_barrier.src_access = r_command->memory_barrier.src_access | resource_tracker->usage_access;
+					_add_acceleration_structure_barrier_to_command(resource_tracker->acceleration_structure_driver_id, barrier_src_access, new_usage_access, command_acceleration_structure_barriers, r_command->acceleration_structure_barrier_index, r_command->acceleration_structure_barrier_count);
+					r_command->memory_barrier.src_access = r_command->memory_barrier.src_access | barrier_src_access;
 					r_command->memory_barrier.dst_access = r_command->memory_barrier.dst_access | new_usage_access;
 				} else {
 					DEV_ASSERT(false && "Resource tracker does not contain a valid buffer or texture ID.");
@@ -813,7 +838,28 @@ void RenderingDeviceGraph::_add_command_to_graph(ResourceTracker **p_resource_tr
 			}
 
 			// Always update the access of the tracker according to the latest usage.
-			if (accumulate_depth_read) {
+			if (is_non_layout_resource) {
+				if (write_usage) {
+					resource_tracker->last_write_access = new_usage_access;
+					resource_tracker->last_write_stages = r_command->self_stages;
+					resource_tracker->prev_frames_read_access.clear();
+					resource_tracker->prev_frames_read_stages.clear();
+					resource_tracker->current_frame_read_access.clear();
+					resource_tracker->current_frame_read_stages.clear();
+					resource_tracker->usage_access = new_usage_access;
+					resource_tracker->usage_stages = r_command->self_stages; // GodotNext: rdg_access_stages (#267)
+				} else {
+					resource_tracker->current_frame_read_access = resource_tracker->current_frame_read_access | new_usage_access;
+					resource_tracker->current_frame_read_stages = resource_tracker->current_frame_read_stages | r_command->self_stages;
+					if (resource_tracker->usage != RESOURCE_USAGE_NONE && !_is_write_usage(resource_tracker->usage)) {
+						resource_tracker->usage_access = resource_tracker->usage_access | new_usage_access;
+						resource_tracker->usage_stages = resource_tracker->usage_stages | r_command->self_stages;
+					} else {
+						resource_tracker->usage_access = new_usage_access;
+						resource_tracker->usage_stages = r_command->self_stages;
+					}
+				}
+			} else if (accumulate_depth_read) {
 				resource_tracker->usage_access = resource_tracker->usage_access | new_usage_access;
 				resource_tracker->usage_stages = resource_tracker->usage_stages | r_command->self_stages;
 			} else {
@@ -1897,10 +1943,21 @@ bool RenderingDeviceGraph::_gather_barriers_for_render_commands(const RecordedCo
 		}
 #endif
 
-		// Gather acceleration structure barriers.
+		// Gather acceleration structure barriers, merging duplicates on the same AS within the level.
 		for (int32_t j = 0; j < command->acceleration_structure_barrier_count; j++) {
 			const RDD::AccelerationStructureBarrier &recorded_barrier = command_acceleration_structure_barriers[command->acceleration_structure_barrier_index + j];
-			barrier_group.acceleration_structure_barriers.push_back(recorded_barrier);
+			bool merged = false;
+			for (RDD::AccelerationStructureBarrier &existing : barrier_group.acceleration_structure_barriers) {
+				if (existing.acceleration_structure.id == recorded_barrier.acceleration_structure.id && existing.offset == recorded_barrier.offset && existing.size == recorded_barrier.size) {
+					existing.src_access = existing.src_access | recorded_barrier.src_access;
+					existing.dst_access = existing.dst_access | recorded_barrier.dst_access;
+					merged = true;
+					break;
+				}
+			}
+			if (!merged) {
+				barrier_group.acceleration_structure_barriers.push_back(recorded_barrier);
+			}
 		}
 	}
 
