@@ -914,7 +914,7 @@ bool NextGIHitLighting::_dispatch_mark(const ExecuteParams &p_params, uint32_t p
 			RD::TextureFormat tf;
 			tf.width = 1;
 			tf.height = 1;
-			tf.format = RD::DATA_FORMAT_R32G32B32A32_SFLOAT;
+			tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
 			tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 			dummy_probe_mean = rd->texture_create(tf, RD::TextureView());
 			if (dummy_probe_mean.is_valid()) {

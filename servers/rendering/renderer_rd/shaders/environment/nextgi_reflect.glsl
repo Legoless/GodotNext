@@ -154,8 +154,8 @@ reflect_counters;
 layout(rgba16f, set = 0, binding = 17) restrict uniform image2D reflection_image;
 layout(r16f, set = 0, binding = 18) restrict uniform image2D specular_hit_image;
 layout(rgba16f, set = 0, binding = 19) restrict uniform image2D specular_debug_image;
-// GodotNext: nextgi_rough_from_probes (#312). Denoised per-probe mean irradiance (RGBA32F).
-layout(rgba32f, set = 0, binding = 20) uniform restrict readonly image2D probe_mean_image;
+// GodotNext: nextgi_rough_from_probes (#312) / nextgi_probe_mean (#313 Part B). Denoised per-probe mean irradiance (RGBA16F).
+layout(rgba16f, set = 0, binding = 20) uniform restrict readonly image2D probe_mean_image;
 
 #define NEXTGI_SCREEN_HIZ_TEX hiz_tex
 #define NEXTGI_SCREEN_LAST_FRAME_TEX last_frame_tex

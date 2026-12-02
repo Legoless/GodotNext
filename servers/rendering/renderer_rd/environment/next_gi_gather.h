@@ -62,8 +62,11 @@ _FORCE_INLINE_ Size2i nextgi_probe_mean_size(uint32_t p_width, uint32_t p_height
 	return Size2i(int32_t(MAX(nextgi_gather_probe_count_axis(p_width), 1u)), int32_t(MAX(nextgi_gather_probe_count_axis(p_height), 1u)));
 }
 
+// GodotNext: nextgi_probe_mean (#313 Part B). Per-probe RGBA16F mean irradiance (rgb) + distance (a),
+// matching nextgi_denoise_diffuse.glsl's rgba16f image layout so probe-resolution spatial and temporal
+// denoising run directly on probe_mean_image (1/64 the work at Epic).
 _FORCE_INLINE_ RenderingDevice::DataFormat nextgi_probe_mean_format() {
-	return RenderingDevice::DATA_FORMAT_R32G32B32A32_SFLOAT;
+	return RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT;
 }
 
 // GodotNext: nextgi_reflect_divisor (#274). The specular trace has one pixel per

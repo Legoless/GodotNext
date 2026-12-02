@@ -68,11 +68,15 @@ void main() {
 
 	vec2 uv = nextgi_denoise_probe_uv(probe);
 	float depth = textureLod(depth_tex, uv, 0.0).r;
+	vec4 center = textureLod(probe_radiance, (vec2(texel) + 0.5) / vec2(params.probe_size), 0.0);
+	if (depth <= 0.0 || center.a <= 0.0) {
+		imageStore(probe_radiance_out, texel, vec4(0.0));
+		return;
+	}
 	vec3 normal = normalize(textureLod(normal_roughness_tex, uv, 0.0).xyz * 2.0 - 1.0);
 	vec3 view_pos = nextgi_denoise_view_position(uv, depth);
 	float probe_depth = max(abs(view_pos.z), 1e-4);
 
-	vec4 center = textureLod(probe_radiance, (vec2(texel) + 0.5) / vec2(params.probe_size), 0.0);
 	float hit = max(center.a, 1e-3);
 
 	vec4 sum = vec4(0.0);
@@ -86,9 +90,12 @@ void main() {
 		ivec2 q_texel = q_probe * stride + ray;
 		vec2 q_uv = nextgi_denoise_probe_uv(q_probe);
 		float q_depth = textureLod(depth_tex, q_uv, 0.0).r;
+		vec4 q_radiance = textureLod(probe_radiance, (vec2(q_texel) + 0.5) / vec2(params.probe_size), 0.0);
+		if (q_depth <= 0.0 || q_radiance.a <= 0.0) {
+			continue;
+		}
 		vec3 q_normal = normalize(textureLod(normal_roughness_tex, q_uv, 0.0).xyz * 2.0 - 1.0);
 		vec3 q_pos = nextgi_denoise_view_position(q_uv, q_depth);
-		vec4 q_radiance = textureLod(probe_radiance, (vec2(q_texel) + 0.5) / vec2(params.probe_size), 0.0);
 
 		float plane_distance = abs(dot(q_pos - view_pos, normal));
 		float w_depth = exp(-plane_distance / (params.depth_threshold * probe_depth));
@@ -165,11 +172,22 @@ void main() {
 
 	vec2 uv = nextgi_denoise_probe_uv(probe);
 	float depth = textureLod(depth_tex, uv, 0.0).r;
+	vec4 current = textureLod(probe_radiance, (vec2(texel) + 0.5) / vec2(params.probe_size), 0.0);
+	if (depth <= 0.0 || current.a <= 0.0) {
+		if (params.debug_views != 0u) {
+			imageStore(debug_variance_image, texel, vec4(0.0, 0.0, 0.0, 1.0));
+			imageStore(debug_history_image, texel, vec4(0.0, 0.0, 0.0, 1.0));
+			imageStore(debug_rejected_image, texel, vec4(0.0, 0.0, 0.0, 1.0));
+		}
+		imageStore(probe_radiance_out, texel, vec4(0.0));
+		if (ray.x == 0 && ray.y == 0) {
+			imageStore(history_length_image, probe, uvec4(0u));
+		}
+		return;
+	}
 	vec3 normal = normalize(textureLod(normal_roughness_tex, uv, 0.0).xyz * 2.0 - 1.0);
 	vec3 world = nextgi_denoise_world_position(uv, depth);
 	float distance_to_camera = length(world - temporal.camera_pos.xyz);
-
-	vec4 current = textureLod(probe_radiance, (vec2(texel) + 0.5) / vec2(params.probe_size), 0.0);
 
 	// Reproject: dynamic texels follow the prepass velocity, static ones the previous view-projection.
 	bool have_prev = false;

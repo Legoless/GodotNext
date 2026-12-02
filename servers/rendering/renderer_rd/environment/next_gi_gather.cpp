@@ -666,19 +666,13 @@ bool NextGIGather::_ensure_targets(uint32_t p_screen_w, uint32_t p_screen_h) {
 	tf.width = MAX(probes_x * ray_stride, 1u);
 	tf.height = MAX(probes_y * ray_stride, 1u);
 	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
-	// GodotNext: the diffuse denoiser reads the probe texels as a sampler and writes the scratch copy.
 	tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
 	probe_image = rd->texture_create(tf, RD::TextureView());
 	ERR_FAIL_COND_V(probe_image.is_null(), false);
 	rd->texture_clear(probe_image, Color(0, 0, 0, 0), 0, 1, 0, 1);
-	probe_scratch = rd->texture_create(tf, RD::TextureView());
-	ERR_FAIL_COND_V(probe_scratch.is_null(), false);
-	rd->texture_clear(probe_scratch, Color(0, 0, 0, 0), 0, 1, 0, 1);
-	probe_history = rd->texture_create(tf, RD::TextureView());
-	ERR_FAIL_COND_V(probe_history.is_null(), false);
-	rd->texture_clear(probe_history, Color(0, 0, 0, 0), 0, 1, 0, 1);
 
-	// GodotNext: nextgi_probe_mean (#313). One RGBA32F texel per probe: rgb = float32 mean irradiance, a = probe distance.
+	// GodotNext: nextgi_probe_mean (#313 Part B). Per-probe RGBA16F mean irradiance (rgb) + distance (a),
+	// with matching probe-resolution scratch and history buffers for 1/ray_stride^2 probe denoising.
 	const Size2i mean_size = nextgi_probe_mean_size(p_screen_w, p_screen_h);
 	RD::TextureFormat tf_mean;
 	tf_mean.width = uint32_t(mean_size.width);
@@ -688,6 +682,12 @@ bool NextGIGather::_ensure_targets(uint32_t p_screen_w, uint32_t p_screen_h) {
 	probe_mean_image = rd->texture_create(tf_mean, RD::TextureView());
 	ERR_FAIL_COND_V(probe_mean_image.is_null(), false);
 	rd->texture_clear(probe_mean_image, Color(0, 0, 0, 0), 0, 1, 0, 1);
+	probe_scratch = rd->texture_create(tf_mean, RD::TextureView());
+	ERR_FAIL_COND_V(probe_scratch.is_null(), false);
+	rd->texture_clear(probe_scratch, Color(0, 0, 0, 0), 0, 1, 0, 1);
+	probe_history = rd->texture_create(tf_mean, RD::TextureView());
+	ERR_FAIL_COND_V(probe_history.is_null(), false);
+	rd->texture_clear(probe_history, Color(0, 0, 0, 0), 0, 1, 0, 1);
 
 	RD::TextureFormat tf_length;
 	tf_length.width = MAX(probes_x, 1u);
@@ -1588,15 +1588,9 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 			rd->compute_list_end();
 		}
 	}
-	// GodotNext: nextgi_denoise
-	// Spatial denoise of the fresh probe texels, between the gather (and GI hit lighting) and the ambient integration.
-	// The temporal pass replaces the gather's own history blend when it lands (#53 step 4).
+	// GodotNext: nextgi_probe_mean (#313 Part B). Reduce raw clamped probe texels to per-probe means
+	// first, then run spatial and temporal denoising directly at probe resolution (1/ray_stride^2 work).
 	if (p_diffuse) {
-		_denoise_probes();
-		// GodotNext: nextgi_probe_mean (#313). Reduce each probe's denoised texels to its mean
-		// once per probe right after _denoise_probes() so integration reads one RGBA32F texel
-		// per probe instead of averaging ray_stride^2 texels per pixel. Skipped when integration
-		// does not run (reflections-only, front layer, Lumen Lite).
 		if (!front_layer && !NextGI::is_lumen_lite()) {
 			stamp_detail("Probe mean");
 			const RD::ComputeListID list = rd->compute_list_begin();
@@ -1605,6 +1599,7 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 			_bind_trace_set(list);
 			rd->compute_list_dispatch(list, groups_x, groups_y, 1);
 			rd->compute_list_end();
+			_denoise_probes();
 			ep.probe_mean_valid = rough_from_probes;
 		}
 	}
@@ -1669,7 +1664,7 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 }
 
 void NextGIGather::_denoise_probes() {
-	if (denoise == nullptr || probe_w == 0 || probe_h == 0 || !probe_image.is_valid() || !probe_scratch.is_valid()) {
+	if (denoise == nullptr || probe_w == 0 || probe_h == 0 || !probe_mean_image.is_valid() || !probe_scratch.is_valid()) {
 		return;
 	}
 	if (!last_depth.is_valid() || !last_normal_roughness.is_valid()) {
@@ -1687,38 +1682,42 @@ void NextGIGather::_denoise_probes() {
 	const bool history_view = debug_view == int(NextGI::DEBUG_VIEW_DENOISE_HISTORY);
 	const bool rejected_view = debug_view == int(NextGI::DEBUG_VIEW_DENOISE_REJECTED);
 	if ((raw_view || variance_view || history_view || rejected_view) && _ensure_debug_textures()) {
-		if (raw_view) {
+		if (raw_view && probe_image.is_valid()) {
+			// Keep DEBUG_VIEW_DENOISE_RAW at full per-texel directional resolution (#313 step 6).
 			const Vector3i extent(probe_w * ray_stride, probe_h * ray_stride, 1);
 			rd->texture_copy(probe_image, debug_raw, Vector3(), Vector3(), extent, 0, 0, 0, 0);
 		}
 	}
 
+	// GodotNext: nextgi_probe_mean (#313 Part B). Run spatial and temporal denoising at probe
+	// resolution (probe_w x probe_h, stride 1) directly on probe_mean_image (1/64 the work at Epic).
+	const Size2i mean_size(probe_w, probe_h);
 	NextGIDenoise::DiffuseParams params;
-	params.probe_radiance = probe_image;
+	params.probe_radiance = probe_mean_image;
 	params.probe_radiance_out = probe_scratch;
 	params.depth = last_depth;
 	params.normal_roughness = last_normal_roughness;
-	params.probe_size = Size2i(probe_w * ray_stride, probe_h * ray_stride);
+	params.probe_size = mean_size;
 	params.screen_size = Size2i(last_screen_w, last_screen_h);
-	params.probe_stride = ray_stride;
+	params.probe_stride = 1;
 	params.probe_extent = 16;
 	params.inv_projection = last_inv_projection;
 	denoise->process_diffuse(params);
 
-	// Second iteration, swapped, so the filtered result ends in probe_image for the integration.
+	// Second iteration, swapped, so the filtered result ends in probe_mean_image.
 	SWAP(params.probe_radiance, params.probe_radiance_out);
 	denoise->process_diffuse(params);
 
-	const Vector3i probe_extent(probe_w * ray_stride, probe_h * ray_stride, 1);
+	const Vector3i mean_extent(probe_w, probe_h, 1);
 	if (!history_valid) {
-		// First frame: the raw radiance seeds the history and there is nothing to reproject.
-		rd->texture_copy(probe_image, probe_history, Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(probe_extent), 0, 0, 0, 0);
+		// First frame: the spatially filtered probe means seed the history and there is nothing to reproject.
+		rd->texture_copy(probe_mean_image, probe_history, Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(mean_extent), 0, 0, 0, 0);
 		history_valid = true;
 		return;
 	}
 
 	NextGIDenoise::TemporalParams temporal;
-	temporal.probe_radiance = probe_image;
+	temporal.probe_radiance = probe_mean_image;
 	temporal.probe_radiance_out = probe_scratch;
 	temporal.probe_history = probe_history;
 	temporal.depth = last_depth;
@@ -1726,13 +1725,13 @@ void NextGIGather::_denoise_probes() {
 	temporal.velocity = last_velocity.is_valid() ? last_velocity : dummy_color;
 	temporal.history_length = history_length;
 	temporal.reset_mask = reset_mask_buffer;
-	temporal.probe_size = Size2i(probe_extent.x, probe_extent.y);
+	temporal.probe_size = mean_size;
 	temporal.screen_size = Size2i(last_screen_w, last_screen_h);
 	temporal.prev_view_proj = last_prev_view_proj;
 	temporal.inv_view_proj = last_inv_view_proj; // GodotNext: nextgi_view_math
 	temporal.camera_pos = last_camera_pos;
 	temporal.prev_camera_pos = last_prev_camera_pos;
-	temporal.probe_stride = ray_stride;
+	temporal.probe_stride = 1;
 	temporal.probe_extent = 16;
 	temporal.history_cap = rr_probe_history_cap;
 	temporal.velocity_enabled = last_velocity.is_valid();
@@ -1744,9 +1743,8 @@ void NextGIGather::_denoise_probes() {
 	}
 	denoise->process_temporal(temporal);
 
-	// The integration reads probe_image, so land the accumulated result there, then keep this
-	// frame's output as next frame's history.
-	rd->texture_copy(probe_scratch, probe_image, Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(probe_extent), 0, 0, 0, 0);
+	// Integration and rough reflections read probe_mean_image; keep this frame's output as next frame's history.
+	rd->texture_copy(probe_scratch, probe_mean_image, Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(mean_extent), 0, 0, 0, 0);
 	SWAP(probe_history, probe_scratch);
 }
 
@@ -1758,14 +1756,25 @@ bool NextGIGather::_ensure_debug_textures() {
 	if (rd == nullptr) {
 		return false;
 	}
-	RD::TextureFormat tf;
-	tf.width = MAX(probe_w * ray_stride, 1u);
-	tf.height = MAX(probe_h * ray_stride, 1u);
-	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
-	tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
-	RID *textures[4] = { &debug_raw, &debug_variance, &debug_history, &debug_rejected };
-	for (RID *texture : textures) {
-		*texture = rd->texture_create(tf, RD::TextureView());
+	RD::TextureFormat tf_raw;
+	tf_raw.width = MAX(probe_w * ray_stride, 1u);
+	tf_raw.height = MAX(probe_h * ray_stride, 1u);
+	tf_raw.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+	tf_raw.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+	debug_raw = rd->texture_create(tf_raw, RD::TextureView());
+	if (debug_raw.is_null()) {
+		return false;
+	}
+	rd->texture_clear(debug_raw, Color(0, 0, 0, 1), 0, 1, 0, 1);
+
+	RD::TextureFormat tf_probe;
+	tf_probe.width = MAX(probe_w, 1u);
+	tf_probe.height = MAX(probe_h, 1u);
+	tf_probe.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+	tf_probe.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+	RID *probe_textures[3] = { &debug_variance, &debug_history, &debug_rejected };
+	for (RID *texture : probe_textures) {
+		*texture = rd->texture_create(tf_probe, RD::TextureView());
 		if (texture->is_null()) {
 			return false;
 		}

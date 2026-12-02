@@ -6006,7 +6006,7 @@ TEST_CASE("[NextGI] Probe mean reduction texture contract, variant defines, and 
 	CHECK_EQ(RendererRD::nextgi_probe_mean_size(17u, 33u), Size2i(2, 3));
 	CHECK_EQ(RendererRD::nextgi_probe_mean_size(1920u, 1080u), Size2i(120, 68));
 	CHECK_EQ(RendererRD::nextgi_probe_mean_size(3840u, 2160u), Size2i(240, 135));
-	CHECK_EQ(RendererRD::nextgi_probe_mean_format(), RenderingDevice::DATA_FORMAT_R32G32B32A32_SFLOAT);
+	CHECK_EQ(RendererRD::nextgi_probe_mean_format(), RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT);
 
 	const Vector<String> defines = RendererRD::NextGIGather::get_shader_variant_defines();
 	REQUIRE_EQ(defines.size(), 13);
@@ -6019,7 +6019,7 @@ TEST_CASE("[NextGI] Probe mean reduction texture contract, variant defines, and 
 	for (const String &src : { hw_mean, sw_mean, hw_detail_mean }) {
 		REQUIRE_FALSE(src.is_empty());
 		CHECK(src.contains("#define MODE_PROBE_MEAN"));
-		CHECK(src.contains("layout(rgba32f, set = 0, binding = 21) uniform image2D probe_mean_image;"));
+		CHECK(src.contains("layout(rgba16f, set = 0, binding = 21) uniform image2D probe_mean_image;"));
 		CHECK(src.contains("void nextgi_probe_mean_main()"));
 		CHECK(src.contains("imageStore(probe_mean_image, id, vec4(irradiance, probe_dist));"));
 	}
@@ -6144,7 +6144,7 @@ TEST_CASE("[NextGI][Reflect] Rough reflection pixels shade from denoised screen-
 	};
 	for (const String &src : mark_sources) {
 		REQUIRE_FALSE(src.is_empty());
-		CHECK(src.contains("layout(rgba32f, set = 0, binding = 20) uniform restrict readonly image2D probe_mean_image;"));
+		CHECK(src.contains("layout(rgba16f, set = 0, binding = 20) uniform restrict readonly image2D probe_mean_image;"));
 		CHECK(src.contains("bool mark_sample_rough_probes("));
 		const int rough_pos = src.find("if (roughness > max_trace_roughness)");
 		REQUIRE_GT(rough_pos, 0);
