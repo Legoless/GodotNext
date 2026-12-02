@@ -64,9 +64,12 @@ const MATERIALS := 256
 const STANDARD_KINDS := 13
 const KINDS := 20
 const COLUMNS := 16
-const PANEL_SIZE := Vector2(1.0, 0.5)
+# 1.28 x 0.64 m keeps each panel at 128 x 64 card texels under the 1 cm SRC texel floor while
+# PANEL_UV_SIZE keeps UVs in [0, 1] x [0, 0.5] (exact quarter-texel inset on the 64x64 nearest mask).
+const PANEL_SIZE := Vector2(1.28, 0.64)
+const PANEL_UV_SIZE := Vector2(1.0, 0.5)
 const PANEL_CELLS := Vector2i(4, 2)
-const SPACING := Vector2(1.25, 0.75)
+const SPACING := Vector2(1.55, 0.90)
 const TEXTURE_SIZE := 64
 const MIN_MATCH := 0.999
 const MAX_WAIT_FRAMES := 2400
@@ -406,7 +409,7 @@ func _build_scene() -> void:
 	add_child(light)
 
 	var camera := Camera3D.new()
-	camera.position = Vector3(0, 0, 14)
+	camera.position = Vector3(0, 0, 18)
 	camera.current = true
 	add_child(camera)
 
@@ -511,8 +514,8 @@ func _multi_surface_mesh(p_compressed: bool) -> ArrayMesh:
 				normals.append(normal)
 				var tangent := Vector3.UP.cross(normal).normalized()
 				tangents.append_array(PackedFloat32Array([tangent.x, tangent.y, tangent.z, 1.0]))
-				uvs.append(Vector2(fx * PANEL_SIZE.x, (1.0 - fy) * PANEL_SIZE.y))
-				uv2s.append(Vector2(fx * PANEL_SIZE.x * 0.5 + 0.25, (1.0 - fy) * PANEL_SIZE.y * 0.5 + 0.25))
+				uvs.append(Vector2(fx * PANEL_UV_SIZE.x, (1.0 - fy) * PANEL_UV_SIZE.y))
+				uv2s.append(Vector2(fx * PANEL_UV_SIZE.x * 0.5 + 0.25, (1.0 - fy) * PANEL_UV_SIZE.y * 0.5 + 0.25))
 				colors.append(Color(0.2 + 0.6 * fx, 0.3 + 0.5 * fy, 0.8 - 0.5 * fx * fy, 1.0))
 		for y in PANEL_CELLS.y:
 			for x in 2:
@@ -549,8 +552,8 @@ func _panel_mesh(p_flags: int) -> ArrayMesh:
 			positions.append(Vector3((fx - 0.5) * PANEL_SIZE.x, (fy - 0.5) * PANEL_SIZE.y, 0.0))
 			normals.append(Vector3(0, 0, 1))
 			tangents.append_array(PackedFloat32Array([1.0, 0.0, 0.0, 1.0]))
-			uvs.append(Vector2(fx * PANEL_SIZE.x, (1.0 - fy) * PANEL_SIZE.y))
-			uv2s.append(Vector2(fx * PANEL_SIZE.x * 0.5 + 0.25, (1.0 - fy) * PANEL_SIZE.y * 0.5 + 0.25))
+			uvs.append(Vector2(fx * PANEL_UV_SIZE.x, (1.0 - fy) * PANEL_UV_SIZE.y))
+			uv2s.append(Vector2(fx * PANEL_UV_SIZE.x * 0.5 + 0.25, (1.0 - fy) * PANEL_UV_SIZE.y * 0.5 + 0.25))
 			colors.append(Color(0.2 + 0.6 * fx, 0.3 + 0.5 * fy, 0.8 - 0.5 * fx * fy, 1.0))
 	for y in PANEL_CELLS.y:
 		for x in PANEL_CELLS.x:
