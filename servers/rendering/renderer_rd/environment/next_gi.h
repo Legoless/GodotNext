@@ -850,6 +850,7 @@ public:
 	static bool run_toolchain_selftest(String &r_report);
 
 	void free_far_field();
+	void free_src_proxies();
 
 	NextGI();
 	~NextGI();

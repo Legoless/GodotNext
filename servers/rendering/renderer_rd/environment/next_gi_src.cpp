@@ -1313,10 +1313,14 @@ void NextGISRC::_release_stage2_proxy_instances(CardSetState &r_state) {
 	}
 }
 
-void NextGISRC::free() {
+void NextGISRC::free_stage2_proxy_instances() {
 	for (CardSetState &state : card_set_states) {
 		_release_stage2_proxy_instances(state);
 	}
+}
+
+void NextGISRC::free() {
+	free_stage2_proxy_instances();
 	card_set_states.clear();
 	card_sets.clear();
 	cards.clear();

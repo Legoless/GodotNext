@@ -6182,12 +6182,17 @@ TEST_CASE("[NextGI][Denoise] Specular tile classification and indirect temporal/
 	REQUIRE_FALSE(classify.is_empty());
 
 	CHECK(classify.contains("if (roughness <= push.max_trace_roughness)"));
-	CHECK(classify.contains("atomicAdd(indirect.tile_count, 1u)"));
+	CHECK(classify.contains("atomicAdd(active_tiles.tile_count, 1u)"));
 	CHECK(classify.contains("atomicMax(indirect.groups_x, min(idx + 1u, 32768u))"));
 	CHECK(classify.contains("imageStore(final_out_image, pixel, raw_val)"));
 	CHECK(temporal.contains("if (push.use_tile_list != 0u)"));
+	CHECK(temporal.contains("tile_idx >= active_tiles.tile_count"));
 	CHECK(temporal.contains("active_tiles.data[tile_idx]"));
+	CHECK_FALSE(temporal.contains("indirect.tile_count"));
+	CHECK_FALSE(temporal.contains("binding = 12, std430"));
 	CHECK(spatial.contains("if (push.use_tile_list != 0u)"));
+	CHECK(spatial.contains("tile_idx >= active_tiles.tile_count"));
 	CHECK(spatial.contains("active_tiles.data[tile_idx]"));
+	CHECK_FALSE(spatial.contains("binding = 5, std430"));
 }
 #endif // RD_ENABLED

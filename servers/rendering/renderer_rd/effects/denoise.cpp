@@ -660,7 +660,9 @@ void NextGIDenoise::_ensure_specular_tile_buffers(uint32_t p_tile_count) {
 	while (cap < needed) {
 		cap *= 2u;
 	}
-	specular_tile_list_buffer = rd->storage_buffer_create(cap * uint32_t(sizeof(uint32_t)));
+	// Reserve 1 leading uint32 for active_tiles.tile_count so specular_indirect_buffer stays
+	// exclusively in RESOURCE_USAGE_INDIRECT_BUFFER_READ during temporal and spatial passes.
+	specular_tile_list_buffer = rd->storage_buffer_create((cap + 1u) * uint32_t(sizeof(uint32_t)));
 	specular_tile_capacity = specular_tile_list_buffer.is_valid() ? cap : 0u;
 }
 
@@ -678,6 +680,8 @@ void NextGIDenoise::process_specular_classify(const SpecularClassifyParams &p_pa
 	_ensure_specular_tile_buffers(tiles_x * tiles_y);
 	ERR_FAIL_COND(!specular_tile_list_buffer.is_valid() || !specular_indirect_buffer.is_valid());
 
+	const uint32_t zero_count = 0u;
+	RD::get_singleton()->buffer_update(specular_tile_list_buffer, 0, sizeof(zero_count), &zero_count);
 	const uint32_t init_indirect[4] = { 0u, 1u, 1u, 0u };
 	RD::get_singleton()->buffer_update(specular_indirect_buffer, 0, sizeof(init_indirect), init_indirect);
 
@@ -776,8 +780,7 @@ void NextGIDenoise::process_specular_temporal(const SpecularTemporalParams &p_pa
 	RD::Uniform u_debug_variance(RD::UNIFORM_TYPE_IMAGE, 9, Vector<RID>({ p_params.debug_variance.is_valid() ? p_params.debug_variance : p_params.output }));
 	RD::Uniform u_debug_rejected(RD::UNIFORM_TYPE_IMAGE, 10, Vector<RID>({ p_params.debug_rejected.is_valid() ? p_params.debug_rejected : p_params.output }));
 	RD::Uniform u_tiles(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, specular_tile_list_buffer);
-	RD::Uniform u_indirect(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, specular_indirect_buffer);
-	RID uniform_set = uniform_set_cache->get_cache(shader_rid, 0, u_raw, u_history, u_depth, u_normal_roughness, u_velocity, u_hit_distance, u_output, u_history_length, u_params, u_debug_variance, u_debug_rejected, u_tiles, u_indirect);
+	RID uniform_set = uniform_set_cache->get_cache(shader_rid, 0, u_raw, u_history, u_depth, u_normal_roughness, u_velocity, u_hit_distance, u_output, u_history_length, u_params, u_debug_variance, u_debug_rejected, u_tiles);
 	ERR_FAIL_COND_MSG(uniform_set.is_null(), "NextGIDenoise: could not build the specular temporal uniform set.");
 
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
@@ -826,8 +829,7 @@ void NextGIDenoise::process_specular_spatial(const SpecularSpatialParams &p_para
 	RD::Uniform u_normal_roughness(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest_sampler, p_params.normal_roughness }));
 	RD::Uniform u_output(RD::UNIFORM_TYPE_IMAGE, 3, Vector<RID>({ p_params.output }));
 	RD::Uniform u_tiles(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, specular_tile_list_buffer);
-	RD::Uniform u_indirect(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, specular_indirect_buffer);
-	RID uniform_set = uniform_set_cache->get_cache(shader_rid, 0, u_source, u_depth, u_normal_roughness, u_output, u_tiles, u_indirect);
+	RID uniform_set = uniform_set_cache->get_cache(shader_rid, 0, u_source, u_depth, u_normal_roughness, u_output, u_tiles);
 	ERR_FAIL_COND_MSG(uniform_set.is_null(), "NextGIDenoise: could not build the specular spatial uniform set.");
 
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();

@@ -2421,6 +2421,12 @@ void NextGI::free_far_field() {
 	}
 }
 
+void NextGI::free_src_proxies() {
+	if (src != nullptr) {
+		src->free_stage2_proxy_instances();
+	}
+}
+
 NextGI::~NextGI() {
 	// GodotNext: df_shadows (#214).
 	RendererVirtualShadowMapStorage::set_df_nextgi_hwrt(false);

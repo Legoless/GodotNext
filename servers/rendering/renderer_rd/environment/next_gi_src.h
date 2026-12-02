@@ -444,6 +444,8 @@ public:
 	RID get_card_set_buffer() const { return card_set_buffer; }
 	// Adds the src_* counters to nextgi_get_tier_info().
 	void fill_info(Dictionary &r_info) const;
+	// Releases any Stage-2 proxy RenderGeometryInstances before the scene renderer destroys its allocator.
+	void free_stage2_proxy_instances();
 
 	NextGISRC();
 	~NextGISRC();

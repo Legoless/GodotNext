@@ -13733,6 +13733,7 @@ RenderForwardClustered::~RenderForwardClustered() {
 	_free_rt_shadow_default_resources(); // GodotNext: rt_shadows (#141)
 	vsm_cull_instances.reset();
 	next_gi.free_far_field();
+	next_gi.free_src_proxies();
 	nextgeo_cut.free_resources();
 	nextgeo_resolve.free_resources();
 	nextgeo_debug.free_resources();

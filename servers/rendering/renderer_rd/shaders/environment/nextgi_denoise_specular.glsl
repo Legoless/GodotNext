@@ -34,18 +34,15 @@ layout(set = 0, binding = 8, std430) readonly buffer NextGISpecularParams {
 	vec4 prev_camera_pos;
 }
 params;
-// GodotNext: specular_tile_classify (#314 Part B). Active traced/mixed 8x8 tile list and indirect args.
+// GodotNext: specular_tile_classify (#314 Part B). Active traced/mixed 8x8 tile list.
+// tile_count lives in the tile-list header so specular_indirect_buffer is never bound as both a
+// storage buffer and an indirect dispatch buffer in the same compute list (preserving RDG's
+// COMPUTE_SHADER_WRITE -> DRAW_INDIRECT_READ barrier).
 layout(set = 0, binding = 11, std430) restrict readonly buffer SpecularTileList {
+	uint tile_count;
 	uint data[];
 }
 active_tiles;
-layout(set = 0, binding = 12, std430) restrict readonly buffer SpecularIndirect {
-	uint groups_x;
-	uint groups_y;
-	uint groups_z;
-	uint tile_count;
-}
-indirect;
 
 layout(push_constant, std430) uniform Push {
 	ivec2 trace_size;
@@ -63,7 +60,7 @@ void main() {
 	ivec2 pixel;
 	if (push.use_tile_list != 0u) {
 		uint tile_idx = gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x;
-		if (tile_idx >= indirect.tile_count) {
+		if (tile_idx >= active_tiles.tile_count) {
 			return;
 		}
 		uint packed = active_tiles.data[tile_idx];
@@ -156,18 +153,14 @@ layout(set = 0, binding = 0) uniform sampler2D source_texture;
 layout(set = 0, binding = 1) uniform sampler2D depth_tex;
 layout(set = 0, binding = 2) uniform sampler2D normal_roughness_tex;
 layout(rgba16f, set = 0, binding = 3) uniform image2D output_image;
-// GodotNext: specular_tile_classify (#314 Part B). Active traced/mixed 8x8 tile list and indirect args.
+// GodotNext: specular_tile_classify (#314 Part B). Active traced/mixed 8x8 tile list.
+// Keep specular_indirect_buffer exclusively for compute_list_dispatch_indirect so RDG emits the
+// DRAW_INDIRECT_READ barrier cleanly.
 layout(set = 0, binding = 4, std430) restrict readonly buffer SpecularTileList {
+	uint tile_count;
 	uint data[];
 }
 active_tiles;
-layout(set = 0, binding = 5, std430) restrict readonly buffer SpecularIndirect {
-	uint groups_x;
-	uint groups_y;
-	uint groups_z;
-	uint tile_count;
-}
-indirect;
 
 layout(push_constant, std430) uniform Push {
 	ivec2 trace_size;
@@ -187,7 +180,7 @@ void main() {
 	ivec2 pixel;
 	if (push.use_tile_list != 0u) {
 		uint tile_idx = gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x;
-		if (tile_idx >= indirect.tile_count) {
+		if (tile_idx >= active_tiles.tile_count) {
 			return;
 		}
 		uint packed = active_tiles.data[tile_idx];
@@ -242,7 +235,8 @@ layout(rgba16f, set = 0, binding = 4) uniform writeonly image2D scratch_image;
 layout(rgba16f, set = 0, binding = 5) uniform writeonly image2D history_image;
 layout(rgba16f, set = 0, binding = 6) uniform writeonly image2D final_out_image;
 layout(rgba16f, set = 0, binding = 7) uniform writeonly image2D history_length_image;
-layout(set = 0, binding = 8, std430) restrict writeonly buffer SpecularTileList {
+layout(set = 0, binding = 8, std430) restrict buffer SpecularTileList {
+	uint tile_count;
 	uint data[];
 }
 active_tiles;
@@ -250,7 +244,7 @@ layout(set = 0, binding = 9, std430) restrict buffer SpecularIndirect {
 	uint groups_x;
 	uint groups_y;
 	uint groups_z;
-	uint tile_count;
+	uint pad;
 }
 indirect;
 
@@ -291,7 +285,7 @@ void main() {
 
 	if (tile_traced != 0u) {
 		if (gl_LocalInvocationIndex == 0u) {
-			uint idx = atomicAdd(indirect.tile_count, 1u);
+			uint idx = atomicAdd(active_tiles.tile_count, 1u);
 			active_tiles.data[idx] = (gl_WorkGroupID.x & 0xFFFFu) | (gl_WorkGroupID.y << 16u);
 			atomicMax(indirect.groups_x, min(idx + 1u, 32768u));
 			atomicMax(indirect.groups_y, (idx / 32768u) + 1u);
