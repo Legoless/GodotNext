@@ -37,6 +37,7 @@ const STATS_FRAME := 28
 # covered pixel's colour and specular must be within COLOR_TOLERANCE (the largest error measured on the
 # L4, Vulkan and D3D12, was 0.12 of it), so a pixel a compute bin leaves unshaded fails.
 const MAX_NORMAL_ROUGHNESS_LSB := 1
+const MAX_NORMAL_ERROR := 0.01 # Decoded unit-normal component error (~0.57 deg); raw RGB uses discontinuous best-fit scaling.
 const MAX_NORMAL_ROUGHNESS_OVER_0_FRACTION := 0.01
 const MAX_MEGALIGHTS_LSB := 1
 const MAX_MEGALIGHTS_OVER_0_FRACTION := 0.01
@@ -269,6 +270,31 @@ func _half_ulps(p_a: float, p_b: float) -> float:
 	return absf(p_a - p_b) / maxf(COLOR_TOLERANCE, maxf(absf(p_a), absf(p_b)) * COLOR_TOLERANCE)
 
 
+# Decodes best-fit-normal RGBA8 RGB into a unit normal and returns the max component delta.
+# Best-fit normal encoding scales the unit normal by a nearest-neighbor table (encode24()), so a
+# 1-ULP normal difference across a table boundary can jump raw RGB bytes by ~40 LSB while the
+# decoded unit normals consumed by lighting/GI agree to < 0.01 deg. Near-zero vectors (cleared
+# unwritten pixels) fail with error 2.0 when compared against a valid normal.
+func _decoded_normal_error(p_a: int, p_b: int) -> float:
+	var va := Vector3(
+		float(p_a & 0xFF) / 255.0 * 2.0 - 1.0,
+		float((p_a >> 8) & 0xFF) / 255.0 * 2.0 - 1.0,
+		float((p_a >> 16) & 0xFF) / 255.0 * 2.0 - 1.0
+	)
+	var vb := Vector3(
+		float(p_b & 0xFF) / 255.0 * 2.0 - 1.0,
+		float((p_b >> 8) & 0xFF) / 255.0 * 2.0 - 1.0,
+		float((p_b >> 16) & 0xFF) / 255.0 * 2.0 - 1.0
+	)
+	var la := va.length()
+	var lb := vb.length()
+	if la < 0.05 or lb < 0.05:
+		return 0.0 if (la < 0.05 and lb < 0.05) else 2.0
+	var na := va / la
+	var nb := vb / lb
+	return maxf(absf(na.x - nb.x), maxf(absf(na.y - nb.y), absf(na.z - nb.z)))
+
+
 # Per-pixel comparison of a test capture against its reference.
 func _compare(p_reference_name: String, p_test_name: String) -> Dictionary:
 	var result := { "reference": p_reference_name, "test": p_test_name }
@@ -305,6 +331,9 @@ func _compare(p_reference_name: String, p_test_name: String) -> Dictionary:
 	var identical := 0
 	var nr_max := 0
 	var nr_over_0 := 0
+	var normal_max := 0.0
+	var normal_over := 0
+	var roughness_max := 0
 	var color_max := 0.0
 	var color_over := 0
 	var velocity_max := 0.0
@@ -338,6 +367,11 @@ func _compare(p_reference_name: String, p_test_name: String) -> Dictionary:
 			nr_lsb = maxi(nr_lsb, absi(((a[base + 5] >> (8 * c)) & 0xFF) - ((b[base + 5] >> (8 * c)) & 0xFF)))
 		nr_max = maxi(nr_max, nr_lsb)
 		nr_over_0 += 1 if nr_lsb > 0 else 0
+		if nr_lsb > 0:
+			var n_err := _decoded_normal_error(a[base + 5], b[base + 5])
+			normal_max = maxf(normal_max, n_err)
+			normal_over += 1 if n_err > MAX_NORMAL_ERROR else 0
+			roughness_max = maxi(roughness_max, absi(((a[base + 5] >> 24) & 0xFF) - ((b[base + 5] >> 24) & 0xFF)))
 		var ml_lsb := 0
 		for w: int in [ProbeScript.WORD_ML_ALBEDO, ProbeScript.WORD_ML_MATERIAL]:
 			for c in 4:
@@ -363,6 +397,9 @@ func _compare(p_reference_name: String, p_test_name: String) -> Dictionary:
 	result["identical"] = identical
 	result["normal_roughness_max_lsb"] = nr_max
 	result["normal_roughness_differing"] = nr_over_0
+	result["normal_max_error"] = snappedf(normal_max, 1e-5)
+	result["normal_over_tolerance"] = normal_over
+	result["roughness_max_lsb"] = roughness_max
 	result["color_max_error"] = snappedf(color_max, 1e-4) # In units of COLOR_TOLERANCE.
 	result["color_over_tolerance"] = color_over
 	result["velocity_max_error"] = velocity_max
@@ -401,8 +438,8 @@ func _check_close(p_result: Dictionary, p_voxel_gi: bool) -> void:
 		_failures.append("%s: %d instance-ID mismatches" % [label, p_result["id_mismatch"]])
 	if int(p_result["uncovered_differing"]) != 0:
 		_failures.append("%s: %d pixels without a NextGeo surface differ" % [label, p_result["uncovered_differing"]])
-	if int(p_result["normal_roughness_max_lsb"]) > MAX_NORMAL_ROUGHNESS_LSB or float(p_result["normal_roughness_differing"]) / covered > MAX_NORMAL_ROUGHNESS_OVER_0_FRACTION:
-		_failures.append("%s: normal-roughness off by up to %d LSB on %d pixels" % [label, p_result["normal_roughness_max_lsb"], p_result["normal_roughness_differing"]])
+	if int(p_result["normal_over_tolerance"]) != 0 or int(p_result["roughness_max_lsb"]) > MAX_NORMAL_ROUGHNESS_LSB or float(p_result["normal_roughness_differing"]) / covered > MAX_NORMAL_ROUGHNESS_OVER_0_FRACTION:
+		_failures.append("%s: normal-roughness off (normal max %.5f on %d over tolerance, roughness %d LSB, %d differing pixels)" % [label, p_result["normal_max_error"], p_result["normal_over_tolerance"], p_result["roughness_max_lsb"], p_result["normal_roughness_differing"]])
 	if int(p_result["color_over_tolerance"]) != 0:
 		_failures.append("%s: %d pixels' colour off by more than %s" % [label, p_result["color_over_tolerance"], str(COLOR_TOLERANCE)])
 	if int(p_result["specular_over_tolerance"]) != 0:
