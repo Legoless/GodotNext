@@ -1,0 +1,81 @@
+{
+	"schema": 1,
+	"name": "nextgi_perf_hwrt_high_m5max",
+	"title": "NextGI Perf with its 4 skinned characters, hardware ray tracing, High, Apple M5 Max (G3-1 High)",
+	"port_issue": 230,
+	"settings_record": "docs/godotnext/ue-bar/settings-map.md",
+	"sign_off": null,
+	"device": "Apple M5 Max",
+	"resolution": [1920, 1080],
+	"runs": 5,
+	"warmup_frames": 120,
+	"frames": 600,
+	"priority": "BelowNormal",
+	"godotnext": {
+		"driver": "metal",
+		"scene": "res://scenes/nextgi_perf/nextgi_perf.tscn",
+		"camera": "CaptureCam",
+		"seed": 1,
+		"override": "res://ue_compare/nextgi_hwrt_high_m5max.override.cfg",
+		"nextgi": { "tier": "HWRT", "quality": "HIGH" },
+		"harness_args": ["--variant=p3"],
+		"timeout_minutes": 15
+	},
+	"ue": {
+		"run_mode": "editor_game",
+		"build_version": null,
+		"map": "/Game/Ports/NextGIPerf/NextGIPerf.umap",
+		"rhi": "Metal",
+		"feature_level": "SM6",
+		"warmup_frames": 300,
+		"path_frames": 600,
+		"fps": 60,
+		"args": ["-mtl"],
+		"exec_cmds": [
+			"r.ScreenPercentage 100",
+			"sg.ResolutionQuality 100",
+			"sg.ViewDistanceQuality 2",
+			"sg.AntiAliasingQuality 2",
+			"sg.ShadowQuality 2",
+			"sg.GlobalIlluminationQuality 2",
+			"sg.ReflectionQuality 2",
+			"sg.PostProcessQuality 2",
+			"sg.TextureQuality 2",
+			"sg.EffectsQuality 2",
+			"sg.FoliageQuality 2",
+			"sg.ShadingQuality 2",
+			"sg.LandscapeQuality 2",
+			"r.Lumen.HardwareRayTracing 1",
+			"r.RDG.AsyncCompute 0",
+			"r.Lumen.AsyncCompute 0",
+			"r.TSR.AsyncCompute 0"
+		],
+		"window_quiet_columns": ["PSO/PSOMisses", "PSO/PSOComputeMisses", "PSO/GraphicsPSOHitch", "PSO/ComputePSOHitch"],
+		"ok_exit_codes": [0],
+		"timeout_minutes": 15
+	},
+	"lines": [
+		{
+			"id": "g3_1_nextgi_total_high_m5max",
+			"name": "NextGI total at High, hardware ray tracing, Apple M5 Max",
+			"gates": ["G3-1"],
+			"status": "ue_bar",
+			"reason": "Apple M5 Max Metal twin of nextgi_perf_hwrt_high (plan §23.6, G3-1 High). GodotNext enables Metal HWRT via hardware_ray_tracing.macos=0; UE runs Lumen HWRT at High on Metal SM6 (-mtl, r.Lumen.HardwareRayTracing 1; project requires r.SkinCache.CompileShaders=True on macOS). The UE column group follows the settings record's observed HWRT High total.",
+			"statistic": "p95",
+			"direction": "lower",
+			"godotnext": { "prefix": "nextgi_", "exclude": ["nextgi_2_ms", "nextgi_as_builds_ms"], "include": ["skinned_refit_ms"] },
+			"ue": { "group": "Lumen total", "columns": ["GPU/RayTracingScene", "GPU/RayTracingDynamicGeometry", "GPU/LumenSceneUpdate", "GPU/UpdateLumenSceneBuffers", "GPU/LumenSceneLighting", "GPU/LumenScreenProbeGather", "GPU/LumenReflections"] }
+		},
+		{
+			"id": "gpu_pass_sum",
+			"name": "GPU pass sum (pipeline check)",
+			"gates": [],
+			"status": "report_only",
+			"reason": "No gate line; recorded to check the comparison pipeline end to end.",
+			"statistic": "p95",
+			"direction": "lower",
+			"godotnext": { "all_passes": true },
+			"ue": { "group": "Whole frame, GPU", "columns": ["GPUTime"] }
+		}
+	]
+}

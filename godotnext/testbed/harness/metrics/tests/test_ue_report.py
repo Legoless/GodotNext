@@ -15,8 +15,17 @@ from pathlib import Path
 import pytest
 from godotnext_metrics.ue_bar import DRY_RUN_NOTE, LINUX_REASON, ComparisonError
 from godotnext_metrics.ue_compare import build_plan, parse_config, write_plan
-from godotnext_metrics.ue_report import RUN_MODE_NOTE, build_report, main, render_markdown
-from test_ue_compare import UE_CSV_DIR, UE_EXE, UE_PROJECT, nextgi_config, synthetic_config
+from godotnext_metrics.ue_report import RUN_MODE_NOTE, build_report, combine_summed_line, main, render_markdown
+from test_ue_compare import (
+    UE_CSV_DIR,
+    UE_EXE,
+    UE_MAC_CSV_DIR,
+    UE_MAC_EXE,
+    UE_MAC_PROJECT,
+    UE_PROJECT,
+    nextgi_config,
+    synthetic_config,
+)
 
 UE_HEADER = ["EVENTS", "Synthetic/GameThread/Work", "Synthetic/GPU/PassA", "Synthetic/GPU/PassB", "Synthetic/Hitch"]
 GODOTNEXT_BASES = [1.10, 1.30, 1.20, 1.25, 1.15]
@@ -705,3 +714,159 @@ def test_the_command_writes_json_and_markdown(tmp_path: Path, capsys: pytest.Cap
     assert main(["--compare", str(root), "--judge"]) == 2
     assert "sign-off" in json.loads(capsys.readouterr().out)["error"]
     assert main(["--compare", str(tmp_path / "missing")]) == 2
+
+
+def test_macos_metal_runs_are_judged_without_windows_dpi_shim(tmp_path: Path) -> None:
+    config = _judged_config(device="Apple M5 Max")
+    config["godotnext"] = {**config["godotnext"], "driver": "metal"}  # type: ignore[dict-item]
+    config["ue"] = {**config["ue"], "rhi": "Metal", "feature_level": "SM6", "args": ["-mtl"]}  # type: ignore[dict-item]
+    mac_meta = {
+        **METADATA,
+        "gpu": "Apple M5 Max",
+        "rhiname": "Metal",
+        "rhifeaturelevel": "SM6",
+        "deviceprofile": "MacEditor",
+        "commandline": '"/tmp/Synthetic/Synthetic.uproject" /Game/Ports/Synthetic/Synthetic.umap -game -mtl',
+    }
+    parsed = parse_config(config)
+    root = tmp_path / "m5max"
+    plan = build_plan(
+        parsed,
+        config_label="ue_compare/synthetic_m5max.json",
+        config_sha256="0" * 64,
+        out_dir=root,
+        ue_exe=UE_MAC_EXE,
+        ue_project=UE_MAC_PROJECT,
+        ue_csv_dir=UE_MAC_CSV_DIR,
+        runs=5,
+        warmup=True,
+        kind="timing",
+    )
+    write_plan(plan, root)
+    results = []
+    plan_jobs = plan["jobs"]
+    assert isinstance(plan_jobs, list)
+    for job in plan_jobs:
+        run_dir = root / "runs" / job["name"]
+        run_dir.mkdir(parents=True)
+        results.append({"name": job["name"], "exit_code": 0})
+        if job["role"] != "timing":
+            continue
+        pos = (job["index"] - 1) % len(GODOTNEXT_BASES)
+        if job["engine"] == "godotnext":
+            (run_dir / "timing.csv").write_text(_timing_csv(GODOTNEXT_BASES[pos], parsed.frames), encoding="utf-8")
+            manifest = {
+                "schema": 1,
+                "host": "Apple M5 Max",
+                "adapter": {"name": "Apple M5 Max", "api_version": "Metal 4.0"},
+                "mode": "timing",
+                "commit": "abc123",
+                "debug": False,
+                "scaling_3d_scale": 1.0,
+                "output_size": [1920, 1080],
+                "editor_binary": False,
+                "runner": {
+                    "clock": {"locked": False, "detail": "Clock locks are not supported on Apple Silicon."},
+                    "source": {"commit": "abc123", "dirty": False},
+                },
+            }
+            (run_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        else:
+            token = f"mactok{job['name']}"
+            meta = {**mac_meta, "godotnextrun": token}
+            (run_dir / "ue_profile.csv").write_text(
+                _ue_csv(UE_BASES[pos], parsed.ue.warmup_frames, parsed.frames, meta), encoding="utf-8"
+            )
+            (run_dir / "ue.log").write_text(_ue_log(parsed.ue.checked_cvars()), encoding="utf-8")
+            runner = {
+                "engine": "ue",
+                "exe": "UnrealEditor",
+                "args": job_args(plan, job),
+                "clock": {"locked": False},
+                "priority": "BelowNormal",
+                "csv": {"token": token, "collected": True},
+                "exit": {"code": 0, "csv_exit": True, "log_exit": True, "fatal": False, "material_fallback_lines": 0},
+                "ue_editor": {"product_version": BUILD},
+                "env": {},
+            }
+            (run_dir / "runner_job.json").write_text(json.dumps(runner), encoding="utf-8")
+    (root / "results.json").write_text(json.dumps(results), encoding="utf-8")
+
+    report = build_report(root, judge=True)
+    assert report["platform"] == "macos"
+    assert report["mode"] == "judged"
+    assert _line(report, "total")["verdict"] == "pass"
+    assert report["set"]["ue_runs"][0]["rhi"] == "Metal"  # type: ignore[index]
+    assert report["set"]["ue_runs"][0]["dpi_layer"] is None  # type: ignore[index]
+
+
+def test_combine_summed_line_and_cli_for_gn13(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    dc_line = {
+        "id": "gn13_render_thread_dense_city",
+        "name": "Render-thread CPU, Dense City",
+        "gates": ["GN-13"],
+        "status": "ue_bar",
+        "statistic": "p95",
+        "direction": "lower",
+        "godotnext": {"columns": ["feature_a_ms"]},
+        "ue": {"group": "Render thread, CPU", "columns": ["Synthetic/GPU/PassA"]},
+    }
+    ff_line = {
+        "id": "gn13_render_thread_foliage",
+        "name": "Render-thread CPU, Foliage Field",
+        "gates": ["GN-13"],
+        "status": "ue_bar",
+        "statistic": "p95",
+        "direction": "lower",
+        "godotnext": {"columns": ["feature_b_ms"]},
+        "ue": {"group": "Render thread, CPU", "columns": ["Synthetic/GPU/PassB"]},
+    }
+    dc_dir = make_set(
+        tmp_path / "dc",
+        config=_judged_config(name="dense_city_hwrt_high", lines=[dc_line]),
+        godotnext_bases=[1.10, 1.15, 1.20, 1.18, 1.12],
+        kind="timing",
+        editor_binary=False,
+    )
+    ff_dir = make_set(
+        tmp_path / "ff",
+        config=_judged_config(name="foliage_field", lines=[ff_line]),
+        godotnext_bases=[1.10, 1.15, 1.20, 1.18, 1.12],
+        kind="timing",
+        editor_binary=False,
+    )
+    out = tmp_path / "gn13_out"
+    assert main(["--combine-gn13", str(dc_dir), str(ff_dir), "--judge", "--out", str(out)]) == 0
+    combined = json.loads(capsys.readouterr().out)
+    assert combined["verdict"] == "pass"
+    assert combined["ratio"] == pytest.approx(1.15 / 1.00)
+    assert (out / "gn13_combined_report.json").is_file()
+
+    # Slow Foliage Field pushes the combined sum past 1.20x -> fail.
+    ff_slow = make_set(
+        tmp_path / "ff_slow",
+        config=_judged_config(name="foliage_field", lines=[ff_line]),
+        godotnext_bases=[1.50, 1.55, 1.60, 1.58, 1.52],
+        kind="timing",
+        editor_binary=False,
+    )
+    dc_rep = build_report(dc_dir, judge=True)
+    ff_slow_rep = build_report(ff_slow, judge=True)
+    failed = combine_summed_line(
+        [(dc_rep, "gn13_render_thread_dense_city"), (ff_slow_rep, "gn13_render_thread_foliage")],
+        line_id="gn13_render_thread_total",
+        name="Render-thread CPU total",
+        gates=("GN-13",),
+        judge=True,
+    )
+    assert failed["verdict"] == "fail"
+    assert float(failed["ratio"]) > 1.20  # type: ignore[arg-type]
+
+
+def test_metal_adapter_family_suffix_matches_device() -> None:
+    from godotnext_metrics.ue_report import _adapter_matches_device
+
+    assert _adapter_matches_device("Apple M5 Max", "Apple M5 Max", "metal")
+    assert _adapter_matches_device("Apple M5 Max (Apple10)", "Apple M5 Max", "metal")
+    assert not _adapter_matches_device("Apple M4 Max (Apple9)", "Apple M5 Max", "metal")
+    assert not _adapter_matches_device("Apple M5 Max (Apple10)", "Apple M5 Max", "vulkan")

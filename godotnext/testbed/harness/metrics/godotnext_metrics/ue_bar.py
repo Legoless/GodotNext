@@ -85,7 +85,7 @@ class GodotNextSelection:
 
     def select(self, available: Sequence[str]) -> list[str]:
         """The pass columns of one run's ``timing.csv`` (in its order) this selection sums."""
-        passes = [name for name in available if name not in {"frame", "wall_ms"}]
+        passes = [name for name in available if name not in {"frame", "wall_ms", "render_thread_cpu_ms"}]
         if self.all_passes:
             return passes
         if self.prefix:

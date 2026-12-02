@@ -342,3 +342,9 @@ def test_a_prefix_selection_adds_the_included_columns_a_run_has() -> None:
     without = [name for name in with_refit if name != "skinned_refit_ms"]
     assert spec.godotnext.select(without) == ["nextgi_as_updates_ms", "nextgi_as_builds_ms"]
     assert "skinned_refit_ms" not in GodotNextSelection(prefix="nextgi_").select(with_refit)
+
+
+def test_render_thread_cpu_column_excluded_from_all_passes_but_selectable_directly() -> None:
+    header = ["frame", "wall_ms", "render_thread_cpu_ms", "opaque_ms", "nextgi_ms"]
+    assert GodotNextSelection(all_passes=True).select(header) == ["opaque_ms", "nextgi_ms"]
+    assert GodotNextSelection(columns=("render_thread_cpu_ms",)).select(header) == ["render_thread_cpu_ms"]

@@ -380,6 +380,21 @@ func _test_csv() -> void:
 	_check(is_equal_approx(float(summary["columns"]["opaque_pass_ms"]["p50"]), 0.75), "summarize sums repeated passes in one frame")
 	_check(int(summary["columns"]["opaque_pass_ms"]["n"]) == 1, "repeated pass counts once per frame")
 
+	var cpu_rows: Array = [
+		{"wall_ms": 1.5, "render_thread_cpu_ms": 0.4, "passes": [
+			{"column": "opaque_pass_ms", "ms": 0.75},
+		]},
+		{"wall_ms": 2.0, "passes": []},
+	]
+	var cpu_csv := ManifestScript.render_csv(cpu_rows)
+	var cpu_lines := cpu_csv.split("\n")
+	_check(cpu_lines[0] == "frame,wall_ms,render_thread_cpu_ms,opaque_pass_ms", "csv header includes render_thread_cpu_ms when present")
+	_check(cpu_lines[1] == "0,1.500000,0.400000,0.750000", "csv emits render_thread_cpu_ms cell")
+	_check(cpu_lines[2] == "1,2.000000,,", "csv leaves missing render_thread_cpu_ms cell blank")
+	var cpu_summary: Dictionary = ManifestScript.summarize(cpu_rows, 0)
+	_check(is_equal_approx(float(cpu_summary["columns"]["render_thread_cpu_ms"]["p50"]), 0.4), "summarize records render_thread_cpu_ms")
+	_check(int(cpu_summary["columns"]["render_thread_cpu_ms"]["n"]) == 1, "render_thread_cpu_ms counts present rows only")
+
 
 ## Keep this fixture in sync with metrics/tests/test_timing_summary.py.
 func _test_timing_fields() -> void:

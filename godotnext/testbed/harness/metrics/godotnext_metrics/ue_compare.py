@@ -49,14 +49,14 @@ import json
 import re
 import sys
 from dataclasses import dataclass
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from godotnext_metrics.jsonutil import as_dict, as_int, as_list
 from godotnext_metrics.ue_bar import ComparisonError, LineSpec, interleave_order, parse_line
 
 SCHEMA = 1
 JOB_KINDS = ("timing", "run")
-GODOTNEXT_DRIVERS = ("vulkan", "d3d12")
+GODOTNEXT_DRIVERS = ("vulkan", "d3d12", "metal")
 # The README's timing example caps a 120 + 600 frame run at --quit-after 1770.
 QUIT_AFTER_MARGIN = 1050
 # Plan v3.9.3: the installed editor in game mode is the only UE run mode.
@@ -100,6 +100,7 @@ UE_ASYNC_OFF = {"r.RDG.AsyncCompute": "0", "r.Lumen.AsyncCompute": "0", "r.TSR.A
 # The Lumen tier per launch for a set that runs NextGI (lead decision 2026-11-16).
 UE_LUMEN_TIER = "r.Lumen.HardwareRayTracing"
 UE_EDITOR_EXE = "UnrealEditor.exe"
+UE_EDITOR_EXES = ("UnrealEditor.exe", "UnrealEditor")
 NEXTGI_TIERS = ("SWRT", "HWRT")
 NEXTGI_QUALITIES = ("MEDIUM", "HIGH", "EPIC")
 PRIORITIES = ("BelowNormal", "Normal")
@@ -309,10 +310,14 @@ def godotnext_args(config: ComparisonConfig) -> list[str]:
     return args + list(job.harness_args)
 
 
-def ue_args(config: ComparisonConfig, out_marker: str = "{out}") -> list[str]:
+def ue_args(config: ComparisonConfig, out_marker: str = "{out}", *, path_sep: str | None = None) -> list[str]:
     """The editor's command line after the project (flags from Epic's command-line reference)."""
     ue = config.ue
     width, height = config.resolution
+    if path_sep is None:
+        sep = "/" if (config.godotnext.driver == "metal" or ue.rhi.lower() == "metal") else "\\"
+    else:
+        sep = path_sep
     args: list[str] = []
     if ue.map:
         args.append(ue.map)
@@ -332,13 +337,37 @@ def ue_args(config: ComparisonConfig, out_marker: str = "{out}") -> list[str]:
         "-csvGpuStats",
         f"-csvCaptureFrames={ue.warmup_frames + config.frames}",
         "-ExitAfterCsvProfiling",
-        f"-abslog={out_marker}\\ue.log",
+        f"-abslog={out_marker}{sep}ue.log",
     ]
     echoes = list(ue.checked_cvars())
     commands = list(ue.exec_cmds) + echoes
     if commands:
         args.append("-ExecCmds=" + ",".join(commands))
     return args
+
+
+def _validate_ue_exe(ue_exe: str) -> str:
+    """Validate that ``ue_exe`` is the installed UE editor binary and return its host OS."""
+    win = PureWindowsPath(ue_exe)
+    if win.name.lower() == UE_EDITOR_EXE.lower() and [part.lower() for part in win.parts[-4:-1]] == [
+        "engine",
+        "binaries",
+        "win64",
+    ]:
+        return "windows"
+    posix = PurePosixPath(ue_exe)
+    parts = [part.lower() for part in posix.parts]
+    if parts[-7:] == ["engine", "binaries", "mac", "unrealeditor.app", "contents", "macos", "unrealeditor"] or (
+        parts[-4:] == ["engine", "binaries", "mac", "unrealeditor"]
+    ):
+        return "macos"
+    if parts[-4:] == ["engine", "binaries", "linux", "unrealeditor"]:
+        return "linux"
+    raise ComparisonError(
+        f"the UE side runs the installed editor: ...\\Engine\\Binaries\\Win64\\{UE_EDITOR_EXE},"
+        " .../Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor,"
+        " or .../Engine/Binaries/Linux/UnrealEditor"
+    )
 
 
 def build_plan(
@@ -355,17 +384,13 @@ def build_plan(
     kind: str = "timing",
     warmup: bool = True,
 ) -> dict[str, object]:
-    """The job files and their order. Paths are the RTX 4080 SUPER machine's, passed in."""
+    """The job files and their order. Paths are the target machine's, passed in."""
     if kind not in JOB_KINDS:
         raise ComparisonError(f"kind must be timing or run, not {kind!r}")
-    exe = PureWindowsPath(ue_exe)
-    if exe.name.lower() != UE_EDITOR_EXE.lower() or [part.lower() for part in exe.parts[-4:-1]] != [
-        "engine",
-        "binaries",
-        "win64",
-    ]:
-        raise ComparisonError(f"the UE side runs the installed editor: ...\\Engine\\Binaries\\Win64\\{UE_EDITOR_EXE}")
-    if PureWindowsPath(ue_project).suffix.lower() != ".uproject":
+    host_os = _validate_ue_exe(ue_exe)
+    path_sep = "\\" if host_os == "windows" else "/"
+    project_path = PureWindowsPath(ue_project) if host_os == "windows" else PurePosixPath(ue_project)
+    if project_path.suffix.lower() != ".uproject":
         raise ComparisonError("--ue-project is the comparison project's .uproject file")
     if not ue_csv_dir:
         raise ComparisonError("--ue-csv-dir is the folder the editor writes CSV profiles to")
@@ -379,7 +404,7 @@ def build_plan(
         if engine == "godotnext":
             job = _godotnext_job_file(config, name, kind, run_out, godot)
         else:
-            job = _ue_job_file(config, name, kind, run_out, ue_exe, ue_project, ue_csv_dir)
+            job = _ue_job_file(config, name, kind, run_out, ue_exe, ue_project, ue_csv_dir, path_sep=path_sep)
         files[job_path] = job
         jobs.append({"name": name, "role": role, "engine": engine, "index": index, "job": job_path, "out": run_out})
     return {
@@ -494,7 +519,15 @@ def _godotnext_job_file(
 
 
 def _ue_job_file(
-    config: ComparisonConfig, name: str, kind: str, out: str, exe: str, project: str, csv_dir: str
+    config: ComparisonConfig,
+    name: str,
+    kind: str,
+    out: str,
+    exe: str,
+    project: str,
+    csv_dir: str,
+    *,
+    path_sep: str = "\\",
 ) -> dict[str, object]:
     return {
         "name": name,
@@ -504,7 +537,7 @@ def _ue_job_file(
         "exe": exe,
         "project": project,
         "csv_dir": csv_dir,
-        "args": ue_args(config),
+        "args": ue_args(config, path_sep=path_sep),
         "out": out,
         "timeout_minutes": config.ue.timeout_minutes,
         "exclusive_gpu": True,
@@ -516,7 +549,7 @@ def _ue_job_file(
 def _godotnext_job(data: dict[str, object]) -> GodotNextJob:
     driver = _string(data, "driver")
     if driver not in GODOTNEXT_DRIVERS:
-        raise ComparisonError(f"godotnext.driver must be vulkan or d3d12, not {driver!r}")
+        raise ComparisonError(f"godotnext.driver must be vulkan, d3d12 or metal, not {driver!r}")
     scene = _string(data, "scene")
     if not _RES_PATH.match(scene):
         raise ComparisonError("godotnext.scene is a res:// path")
@@ -627,7 +660,11 @@ def _check_pinned(cvars: dict[str, str]) -> None:
         if cvars.get(name) not in ("0", "1", "2", "3", "4"):
             raise ComparisonError(f"ue.exec_cmds pins every scalability group: {name} 0..4 (High is 2)")
     resolution = cvars.get(SCALABILITY_RESOLUTION, "")
-    if not resolution.isdigit() or not 10 <= int(resolution) <= 100:
+    try:
+        resolution_value = float(resolution)
+    except ValueError as exc:
+        raise ComparisonError(f"ue.exec_cmds pins {SCALABILITY_RESOLUTION} (10..100)") from exc
+    if not (10.0 <= resolution_value <= 100.0):
         raise ComparisonError(f"ue.exec_cmds pins {SCALABILITY_RESOLUTION} (10..100)")
     percentage = cvars.get("r.ScreenPercentage")
     if percentage is not None and percentage != resolution:

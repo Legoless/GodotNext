@@ -131,10 +131,13 @@ static func column_stats(values: PackedFloat64Array) -> Dictionary:
 
 static func summarize(rows: Array, warmup: int, host: String = "", adapter: String = "", counters_present: bool = false) -> Dictionary:
 	var wall := PackedFloat64Array()
+	var render_cpu := PackedFloat64Array()
 	var order: Array = []
 	var series := {}
 	for row in rows:
 		wall.append(float(row["wall_ms"]))
+		if row.has("render_thread_cpu_ms") and _is_number(row["render_thread_cpu_ms"]):
+			render_cpu.append(float(row["render_thread_cpu_ms"]))
 		var row_totals := {}
 		var row_order: Array = []
 		for sample in row["passes"]:
@@ -149,6 +152,8 @@ static func summarize(rows: Array, warmup: int, host: String = "", adapter: Stri
 				order.append(column)
 			series[column].append(float(row_totals[column]))
 	var columns := {"wall_ms": column_stats(wall)}
+	if not render_cpu.is_empty():
+		columns["render_thread_cpu_ms"] = column_stats(render_cpu)
 	for column in order:
 		columns[column] = column_stats(series[column])
 	var summary := {
@@ -425,6 +430,14 @@ static func vsm_settings_record(quality: int, rays_dir_setting: int, rays_local_
 static func csv_header(rows: Array) -> PackedStringArray:
 	var header := PackedStringArray(["frame", "wall_ms"])
 	var seen := {"frame": true, "wall_ms": true}
+	var has_render_cpu := false
+	for row in rows:
+		if row.has("render_thread_cpu_ms") and _is_number(row["render_thread_cpu_ms"]):
+			has_render_cpu = true
+			break
+	if has_render_cpu:
+		header.append("render_thread_cpu_ms")
+		seen["render_thread_cpu_ms"] = true
 	for row in rows:
 		for sample in row["passes"]:
 			var column := String(sample["column"])
@@ -449,6 +462,11 @@ static func render_csv(rows: Array) -> String:
 				cells.append(str(index))
 			elif column == "wall_ms":
 				cells.append("%.6f" % float(row["wall_ms"]))
+			elif column == "render_thread_cpu_ms":
+				if row.has("render_thread_cpu_ms") and _is_number(row["render_thread_cpu_ms"]):
+					cells.append("%.6f" % float(row["render_thread_cpu_ms"]))
+				else:
+					cells.append("")
 			elif by_column.has(column):
 				cells.append("%.6f" % float(by_column[column]))
 			else:

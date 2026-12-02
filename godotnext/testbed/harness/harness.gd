@@ -351,7 +351,10 @@ func _on_frame_post_draw() -> void:
 	if _pending_timing_row >= 0:
 		var row_index := _pending_timing_row
 		_pending_timing_row = -1
-		_rows[row_index]["passes"] = _read_passes()
+		var sample := _read_timing_sample()
+		_rows[row_index]["passes"] = sample["passes"]
+		if sample.has("render_thread_cpu_ms"):
+			_rows[row_index]["render_thread_cpu_ms"] = sample["render_thread_cpu_ms"]
 		_rows[row_index]["counters"] = _read_nextgi_counters()
 		if row_index == 0:
 			_write_manifest()
@@ -522,22 +525,25 @@ static func output_size_error(requested: Vector2i, visible: Vector2i) -> String:
 	return "output size mismatch: the viewport is %dx%d but the run asked for %dx%d (--resolution), for example because the desktop clamped the window" % [visible.x, visible.y, requested.x, requested.y]
 
 
-func _read_passes() -> Array:
+func _read_timing_sample() -> Dictionary:
 	var device := RenderingServer.get_rendering_device()
 	if device == null:
-		return []
+		return {"passes": []}
 	var count := int(device.get_captured_timestamps_count())
 	if count <= 1:
-		return []
+		return {"passes": []}
 	var stamp_frame := int(device.get_captured_timestamps_frame())
 	if _seen_stamp_frames.has(stamp_frame):
-		return []
+		return {"passes": []}
 	_seen_stamp_frames[stamp_frame] = true
 	var names := PackedStringArray()
 	var times: Array = []
 	for index in count:
 		names.append(device.get_captured_timestamp_name(index))
 		times.append(int(device.get_captured_timestamp_gpu_time(index)))
+	var cpu_start := int(device.get_captured_timestamp_cpu_time(0))
+	var cpu_end := int(device.get_captured_timestamp_cpu_time(count - 1))
+	var cpu_delta := maxi(cpu_end - cpu_start, 0)
 	var pass_names := PackedStringArray()
 	for index in count - 1:
 		pass_names.append(names[index])
@@ -551,7 +557,10 @@ func _read_passes() -> Array:
 			"column": String(columns[index]),
 			"ms": float(delta) / 1000000.0,
 		})
-	return passes
+	return {
+		"passes": passes,
+		"render_thread_cpu_ms": float(cpu_delta) / 1000.0,
+	}
 
 
 func _read_nextgi_counters() -> Dictionary:

@@ -1,0 +1,82 @@
+{
+	"schema": 1,
+	"name": "nextgi_perf_swrt_high_m5max",
+	"title": "NextGI Perf with its 4 skinned characters, software tier forced, High, Apple M5 Max (GS-4)",
+	"port_issue": 230,
+	"settings_record": "docs/godotnext/ue-bar/settings-map.md",
+	"sign_off": null,
+	"device": "Apple M5 Max",
+	"resolution": [1920, 1080],
+	"runs": 5,
+	"warmup_frames": 120,
+	"frames": 600,
+	"priority": "BelowNormal",
+	"godotnext": {
+		"driver": "metal",
+		"scene": "res://scenes/nextgi_perf/nextgi_perf.tscn",
+		"camera": "CaptureCam",
+		"seed": 1,
+		"override": "res://ue_compare/nextgi_swrt_high.override.cfg",
+		"nextgi": { "tier": "SWRT", "quality": "HIGH" },
+		"harness_args": ["--variant=p3"],
+		"timeout_minutes": 15
+	},
+	"ue": {
+		"run_mode": "editor_game",
+		"build_version": null,
+		"map": "/Game/Ports/NextGIPerf/NextGIPerf.umap",
+		"rhi": "Metal",
+		"feature_level": "SM6",
+		"warmup_frames": 300,
+		"path_frames": 600,
+		"fps": 60,
+		"args": ["-mtl"],
+		"exec_cmds": [
+			"r.ScreenPercentage 100",
+			"sg.ResolutionQuality 100",
+			"sg.ViewDistanceQuality 2",
+			"sg.AntiAliasingQuality 2",
+			"sg.ShadowQuality 2",
+			"sg.GlobalIlluminationQuality 2",
+			"sg.ReflectionQuality 2",
+			"sg.PostProcessQuality 2",
+			"sg.TextureQuality 2",
+			"sg.EffectsQuality 2",
+			"sg.FoliageQuality 2",
+			"sg.ShadingQuality 2",
+			"sg.LandscapeQuality 2",
+			"r.Lumen.HardwareRayTracing 0",
+			"r.Lumen.TraceMeshSDFs 0",
+			"r.RDG.AsyncCompute 0",
+			"r.Lumen.AsyncCompute 0",
+			"r.TSR.AsyncCompute 0"
+		],
+		"window_quiet_columns": ["PSO/PSOMisses", "PSO/PSOComputeMisses", "PSO/GraphicsPSOHitch", "PSO/ComputePSOHitch"],
+		"ok_exit_codes": [0],
+		"timeout_minutes": 15
+	},
+	"lines": [
+		{
+			"id": "gs4_swrt_total_high_m5max",
+			"name": "SWRT total at High on Apple M5 Max (GS-4)",
+			"gates": ["GS-4"],
+			"status": "ue_bar",
+			"reason": "Apple M5 Max Metal twin of nextgi_perf_swrt_high (plan §23.6, GS-4). GodotNext runs the Mac default software tier at High; UE runs Lumen SWRT at High on Metal SM6 (-mtl, r.Lumen.HardwareRayTracing 0, r.Lumen.TraceMeshSDFs 0). The UE column group follows the settings record's observed SWRT High total (GPU/GlobalDistanceFieldUpdate, GPU/LumenSceneUpdate, GPU/UpdateLumenSceneBuffers, GPU/LumenSceneLighting, GPU/LumenScreenProbeGather, GPU/LumenReflections).",
+			"statistic": "p95",
+			"direction": "lower",
+			"godotnext": { "prefix": "nextgi_", "exclude": ["nextgi_2_ms", "nextgi_as_builds_ms"] },
+			"ue": { "group": "Lumen total", "columns": ["GPU/GlobalDistanceFieldUpdate", "GPU/LumenSceneUpdate", "GPU/UpdateLumenSceneBuffers", "GPU/LumenSceneLighting", "GPU/LumenScreenProbeGather", "GPU/LumenReflections"] }
+		},
+		{
+			"id": "gpu_pass_sum",
+			"name": "GPU pass sum (pipeline check)",
+			"gates": [],
+			"status": "report_only",
+			"reason": "No gate line; recorded to check the comparison pipeline end to end.",
+			"statistic": "p95",
+			"direction": "lower",
+			"godotnext": { "all_passes": true },
+			"ue": { "group": "Whole frame, GPU", "columns": ["GPUTime"] }
+		}
+	]
+}

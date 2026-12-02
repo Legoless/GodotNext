@@ -53,6 +53,7 @@ import argparse
 import json
 import re
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
 
@@ -60,16 +61,20 @@ from godotnext_metrics.jsonutil import as_dict, as_int, as_list
 from godotnext_metrics.result import json_ready
 from godotnext_metrics.timing_metrics import read_timing_csv
 from godotnext_metrics.ue_bar import (
+    DRY_RUN_NOTE,
+    LINUX_REASON,
     MAX_MISSING_SHARE,
     UE_BAR,
     ComparisonError,
     LineSpec,
     RunRecord,
+    bar_passes,
+    bar_ratio,
     check_set,
     evaluate_line,
     run_statistic,
 )
-from godotnext_metrics.ue_compare import UE_EDITOR_EXE, ComparisonConfig, parse_config
+from godotnext_metrics.ue_compare import UE_EDITOR_EXE, UE_EDITOR_EXES, ComparisonConfig, parse_config
 from godotnext_metrics.ue_csv import (
     CsvProfile,
     CsvProfileError,
@@ -289,9 +294,112 @@ def render_markdown(report: dict[str, object]) -> str:
     return "\n".join(lines_out) + "\n"
 
 
+def combine_summed_line(
+    components: Sequence[tuple[dict[str, object], str]],
+    *,
+    line_id: str,
+    name: str,
+    gates: Sequence[str],
+    judge: bool,
+) -> dict[str, object]:
+    """Combine per-set medians across multiple comparison reports into one summed line (e.g. GN-13)."""
+    if len(components) < 2:
+        raise ComparisonError("combining a cross-set line needs at least two component reports")
+    devices = {str(report.get("device") or "") for report, _ in components}
+    if len(devices) != 1 or "" in devices:
+        raise ComparisonError(f"component reports differ in device: {sorted(devices)}")
+    platforms = {str(report.get("platform") or "") for report, _ in components}
+    if len(platforms) != 1 or "" in platforms:
+        raise ComparisonError(f"component reports differ in platform: {sorted(platforms)}")
+    platform = next(iter(platforms))
+    if judge:
+        for report, _ in components:
+            if report.get("mode") != "judged":
+                raise ComparisonError("combining a judged line requires judged component reports")
+        commits = {str(as_dict(report.get("set") or {}).get("godotnext_commit") or "") for report, _ in components}
+        if len(commits) != 1 or "" in commits:
+            raise ComparisonError(f"component reports differ in GodotNext commit: {sorted(commits)}")
+        ue_versions = {str(as_dict(report.get("set") or {}).get("ue_build_version") or "") for report, _ in components}
+        if len(ue_versions) != 1 or "" in ue_versions:
+            raise ComparisonError(f"component reports differ in UE build version: {sorted(ue_versions)}")
+    gn_parts: list[float] = []
+    ue_parts: list[float] = []
+    gn_complete = True
+    ue_complete = True
+    part_records: list[dict[str, object]] = []
+    statistics_seen: set[str] = set()
+    for report, comp_id in components:
+        lines = [as_dict(item) for item in as_list(report.get("lines"))]
+        match = next((item for item in lines if str(item.get("id")) == comp_id), None)
+        if match is None:
+            raise ComparisonError(f"report {report.get('comparison')!r} has no line {comp_id!r}")
+        statistics_seen.add(str(match.get("statistic") or ""))
+        gn_med = as_dict(match.get("godotnext") or {}).get("median")
+        ue_med = as_dict(match.get("ue") or {}).get("median")
+        if isinstance(gn_med, (int, float)) and not isinstance(gn_med, bool):
+            gn_parts.append(float(gn_med))
+        else:
+            gn_complete = False
+        if isinstance(ue_med, (int, float)) and not isinstance(ue_med, bool):
+            ue_parts.append(float(ue_med))
+        else:
+            ue_complete = False
+        part_records.append({
+            "comparison": str(report.get("comparison") or ""),
+            "line_id": comp_id,
+            "godotnext_median": gn_med,
+            "ue_median": ue_med,
+        })
+    if len(statistics_seen) != 1:
+        raise ComparisonError(f"component lines differ in statistic: {sorted(statistics_seen)}")
+    gn_sum = sum(gn_parts) if gn_complete else None
+    ue_sum = sum(ue_parts) if ue_complete else None
+    status = "report_only" if platform == "linux" else "ue_bar"
+    reason = LINUX_REASON if platform == "linux" else ""
+    ratio = bar_ratio(gn_sum, ue_sum) if (gn_sum is not None and ue_sum is not None) else None
+    verdict: str | None = None
+    notes: list[str] = []
+    if status == "ue_bar":
+        if not judge:
+            notes.append(DRY_RUN_NOTE)
+        elif gn_sum is None or ue_sum is None:
+            missing = "GodotNext" if gn_sum is None else "UE"
+            raise ComparisonError(f"combined line {line_id}: missing {missing} median in a component report")
+        else:
+            verdict = "pass" if bar_passes(gn_sum, ue_sum, "lower") else "fail"
+    return {
+        "schema": SCHEMA,
+        "kind": "ue_compare_combined_line",
+        "mode": "judged" if judge else "dry_run",
+        "id": line_id,
+        "name": name,
+        "gates": list(gates),
+        "device": next(iter(devices)),
+        "platform": platform,
+        "status": status,
+        "reason": reason,
+        "statistic": next(iter(statistics_seen)),
+        "direction": "lower",
+        "godotnext_median_sum": gn_sum,
+        "ue_median_sum": ue_sum,
+        "ratio": ratio,
+        "bar": UE_BAR if status == "ue_bar" else None,
+        "verdict": verdict,
+        "components": part_records,
+        "notes": notes,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m godotnext_metrics.ue_report")
-    parser.add_argument("--compare", required=True, help="the directory ue_compare.ps1 wrote")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--compare", help="the directory ue_compare.ps1 or ue_compare_macos.sh wrote")
+    group.add_argument(
+        "--combine-gn13",
+        nargs=2,
+        metavar=("DENSE_CITY_DIR", "FOLIAGE_FIELD_DIR"),
+        help="combine Dense City and Foliage Field compare directories for GN-13 render-thread CPU",
+    )
     parser.add_argument("--out", help="directory for ue_compare_report.json and .md")
     parser.add_argument("--judge", action="store_true", help="PQ: judge the UE-bar lines")
     try:
@@ -300,6 +408,23 @@ def main(argv: list[str] | None = None) -> int:
         code = exc.code
         return int(code) if isinstance(code, int) else 2
     try:
+        if args.combine_gn13:
+            dc = build_report(Path(args.combine_gn13[0]), judge=args.judge)
+            ff = build_report(Path(args.combine_gn13[1]), judge=args.judge)
+            combined = combine_summed_line(
+                [(dc, "gn13_render_thread_dense_city"), (ff, "gn13_render_thread_foliage")],
+                line_id="gn13_render_thread_total",
+                name="Render-thread CPU total (Dense City + Foliage Field)",
+                gates=("GN-13",),
+                judge=args.judge,
+            )
+            _emit(combined)
+            if args.out:
+                out_dir = Path(args.out)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                text = json.dumps(json_ready(combined), indent=2, sort_keys=True, allow_nan=False) + "\n"
+                (out_dir / "gn13_combined_report.json").write_text(text, encoding="utf-8")
+            return 0
         report = build_report(Path(args.compare), judge=args.judge)
     except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
         _emit({"kind": "ue_compare_report", "error": str(exc)})
@@ -371,12 +496,22 @@ def _ue_statistics(
     return values, missing
 
 
+def _adapter_matches_device(adapter: str, device: str, driver: str) -> bool:
+    """Godot's Metal driver appends the Apple GPU family suffix (e.g. 'Apple M5 Max (Apple10)'),
+    while UE Metal records 'Apple M5 Max'."""
+    if adapter == device:
+        return True
+    if driver == "metal" and re.fullmatch(re.escape(device) + r" \(Apple\d+\)", adapter):
+        return True
+    return False
+
+
 def _check_godotnext_run(
     config: ComparisonConfig, manifest: dict[str, object], name: str, *, judge: bool, notes: list[str]
 ) -> dict[str, object]:
     """The GodotNext run's device, build and source-tree facts, including the judged-run requirements."""
     adapter = str(as_dict(manifest.get("adapter") or {}).get("name") or "")
-    if adapter != config.device:
+    if not _adapter_matches_device(adapter, config.device, config.godotnext.driver):
         raise ComparisonError(f"GodotNext run {name} records adapter {adapter!r}, not {config.device!r}")
     debug = manifest.get("debug")
     if judge and debug is not False:
@@ -493,8 +628,11 @@ def _check_ue_run(
             f"run {name}: the UE log reports a material without its usage flag or the default material"
             f" in its place (material_fallback_lines {fallback}), so the capture is not of the imported content"
         )
+    exe = str(runner.get("exe") or "")
     layer = as_dict(runner.get("env") or {}).get("__COMPAT_LAYER")
-    if layer != UE_DPI_LAYER:
+    # __COMPAT_LAYER=HighDpiAware is Windows-specific (lead decision 2026-11-16); on macOS/Linux the
+    # capture's recorded systemresolution.resx/.resy still enforces exact output size below.
+    if exe.lower() == UE_EDITOR_EXE.lower() and layer != UE_DPI_LAYER:
         raise ComparisonError(
             f"run {name}: the UE launch was not DPI-aware (__COMPAT_LAYER {layer!r}, not {UE_DPI_LAYER!r}),"
             " so on a scaled desktop it may not render the requested size"
@@ -584,7 +722,8 @@ def _observed_run_mode(runner: dict[str, object], metadata: dict[str, str]) -> s
     exe = str(runner.get("exe") or "")
     command = metadata.get("commandline")
     source = command if command is not None else " ".join(str(arg) for arg in as_list(runner.get("args", [])))
-    if exe.lower() == UE_EDITOR_EXE.lower() and re.search(r"(^|\s)-game(\s|$)", source, re.IGNORECASE):
+    allowed = {name.lower() for name in UE_EDITOR_EXES}
+    if exe.lower() in allowed and re.search(r"(^|\s)-game(\s|$)", source, re.IGNORECASE):
         return "editor_game"
     return f"unknown ({exe or 'no exe recorded'})"
 

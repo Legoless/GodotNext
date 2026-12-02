@@ -88,7 +88,9 @@ def q11_pass_time(
         spread_ok = False
     passed = bool(spread_ok and summary_ok and line_ok)
     per_pass = {
-        name: _column_stats(values) for name, values in runs[0].columns.items() if name not in {"frame", "wall_ms"}
+        name: _column_stats(values)
+        for name, values in runs[0].columns.items()
+        if name not in {"frame", "wall_ms", "render_thread_cpu_ms"}
     }
     return MetricResult(
         metric="Q11",
@@ -166,7 +168,9 @@ def budgets_for_host(host: str | None) -> tuple[float, float] | None:
 
 def _frame_totals(run: TimingRun, *, include_1b: bool) -> list[float]:
     names = [
-        name for name in run.columns if name not in {"frame", "wall_ms"} and (include_1b or name not in run.line_1b)
+        name
+        for name in run.columns
+        if name not in {"frame", "wall_ms", "render_thread_cpu_ms"} and (include_1b or name not in run.line_1b)
     ]
     length = max((len(run.columns[name]) for name in names), default=0)
     if "wall_ms" in run.columns:

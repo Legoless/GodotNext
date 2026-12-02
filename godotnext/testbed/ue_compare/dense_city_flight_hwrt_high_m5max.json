@@ -1,0 +1,95 @@
+{
+	"schema": 1,
+	"name": "dense_city_flight_hwrt_high_m5max",
+	"title": "Dense City canonical flight with Nanite, NextGI High, Apple M5 Max: GN-2 and GN-11 Stage A+B",
+	"port_issue": 231,
+	"settings_record": "docs/godotnext/ue-bar/settings-map.md",
+	"sign_off": null,
+	"device": "Apple M5 Max",
+	"resolution": [1920, 1080],
+	"runs": 5,
+	"warmup_frames": 120,
+	"frames": 3600,
+	"priority": "BelowNormal",
+	"godotnext": {
+		"driver": "metal",
+		"scene": "res://generated/dense_city/dense_city_flight.tscn",
+		"camera": "FlightCam",
+		"seed": 1,
+		"override": "res://ue_compare/nextgi_hwrt_high_m5max.override.cfg",
+		"nextgi": { "tier": "HWRT", "quality": "HIGH" },
+		"harness_args": [],
+		"timeout_minutes": 60
+	},
+	"ue": {
+		"run_mode": "editor_game",
+		"build_version": null,
+		"map": "/Game/Ports/DenseCityFlight/DenseCityFlight.umap",
+		"rhi": "Metal",
+		"feature_level": "SM6",
+		"warmup_frames": 1800,
+		"path_frames": 3600,
+		"fps": 60,
+		"args": ["-mtl"],
+		"exec_cmds": [
+			"r.ScreenPercentage 100",
+			"sg.ResolutionQuality 100",
+			"sg.ViewDistanceQuality 2",
+			"sg.AntiAliasingQuality 2",
+			"sg.ShadowQuality 2",
+			"sg.GlobalIlluminationQuality 2",
+			"sg.ReflectionQuality 2",
+			"sg.PostProcessQuality 2",
+			"sg.TextureQuality 2",
+			"sg.EffectsQuality 2",
+			"sg.FoliageQuality 2",
+			"sg.ShadingQuality 2",
+			"sg.LandscapeQuality 2",
+			"r.Lumen.HardwareRayTracing 1",
+			"r.RDG.AsyncCompute 0",
+			"r.Lumen.AsyncCompute 0",
+			"r.TSR.AsyncCompute 0"
+		],
+		"expect_cvars": {
+			"r.Shadow.Virtual.Enable": "1",
+			"r.RayTracing.Nanite.Mode": "0"
+		},
+		"window_quiet_columns": ["PSO/PSOMisses", "PSO/PSOComputeMisses", "PSO/GraphicsPSOHitch", "PSO/ComputePSOHitch"],
+		"ok_exit_codes": [0],
+		"timeout_minutes": 60
+	},
+	"lines": [
+		{
+			"id": "gn2_dense_city_flight_m5max",
+			"name": "GN-2 Dense City canonical flight on Apple M5 Max: NextGeo cull + Hi-Z + visibility against Nanite raster and cull",
+			"gates": ["GN-2"],
+			"status": "ue_bar",
+			"reason": "Apple M5 Max Metal twin of dense_city_flight_hwrt_high (plan §23.6, GN-2 M5 Max). GodotNext enables Metal HWRT via hardware_ray_tracing.macos=0; UE runs Nanite, VSM and Lumen HWRT on Metal SM6 (-mtl, r.Lumen.HardwareRayTracing 1; project requires r.SkinCache.CompileShaders=True on macOS). Nanite raster and cull uses GPU/NaniteVisBuffer (observed active on M5 Max Metal on 2026-12-02); GPU/HZB inclusion remains provisional per the settings record.",
+			"statistic": "p95",
+			"direction": "lower",
+			"godotnext": {
+				"columns": [
+					"nextgeo_instance_cull_ms",
+					"nextgeo_bvh_ms",
+					"nextgeo_cluster_cull_ms",
+					"nextgeo_raster_p1_ms",
+					"nextgeo_hiz_ms",
+					"nextgeo_phase2_cull_ms",
+					"nextgeo_raster_p2_ms"
+				]
+			},
+			"ue": { "group": "Nanite raster and cull (provisional)", "columns": ["GPU/NaniteVisBuffer"] }
+		},
+		{
+			"id": "gn11_dense_city_flight_m5max",
+			"name": "GN-11 Dense City canonical flight on Apple M5 Max: Stage A + Stage B against Nanite shading",
+			"gates": ["GN-11"],
+			"status": "report_only",
+			"reason": "Apple M5 Max Metal twin of dense_city_flight_hwrt_high GN-11 resolve line (recorded alongside GN-2 M5 Max; GPU/NaniteBasePass observed active on M5 Max Metal on 2026-12-02).",
+			"statistic": "p95",
+			"direction": "lower",
+			"godotnext": { "columns": ["nextgeo_stage_a_ms", "nextgeo_stage_b_ms"] },
+			"ue": { "group": "Nanite shading (provisional)", "columns": ["GPU/NaniteBasePass"] }
+		}
+	]
+}

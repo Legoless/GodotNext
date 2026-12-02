@@ -44,7 +44,9 @@ def gpu_frame_times(path: Path) -> dict[int, float]:
         if "gpu_ms" in fields:
             pass_columns = ["gpu_ms"]
         else:
-            pass_columns = [name for name in fields if name.endswith("_ms") and name != "wall_ms"]
+            pass_columns = [
+                name for name in fields if name.endswith("_ms") and name not in {"wall_ms", "render_thread_cpu_ms"}
+            ]
         if not pass_columns:
             raise LoadStepInputError(f"{path.name} has no gpu_ms or pass columns")
         times: dict[int, float] = {}

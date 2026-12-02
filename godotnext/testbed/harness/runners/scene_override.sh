@@ -99,6 +99,50 @@ scene_override_apply() {
 	return 0
 }
 
+# scene_override_apply_file <testbed_dir> <override res://...cfg path>
+# Applies an explicit job-level override.cfg (#229) when no per-scene override was applied.
+scene_override_apply_file() {
+	local testbed_dir=$1
+	local override_res=$2
+	if [[ -z "$override_res" ]]; then
+		return 0
+	fi
+	case "$override_res" in
+	res://*.cfg) ;;
+	*)
+		echo "scene_override: override must be a res:// path to a .cfg file: $override_res" >&2
+		return 2
+		;;
+	esac
+	local relative=${override_res#res://}
+	case "/$relative/" in
+	*/../*)
+		echo "scene_override: override path escapes the testbed: $override_res" >&2
+		return 2
+		;;
+	esac
+	if [[ -n "$SCENE_OVERRIDE_SOURCE" ]]; then
+		echo "scene_override: scene folder already applied $SCENE_OVERRIDE_SOURCE; job override $override_res would replace it" >&2
+		return 2
+	fi
+	local source_path="$testbed_dir/$relative"
+	if [[ ! -f "$source_path" ]]; then
+		echo "scene_override: override not found: $override_res" >&2
+		return 2
+	fi
+	SCENE_OVERRIDE_ROOT="$testbed_dir/override.cfg"
+	if [[ -e "$SCENE_OVERRIDE_ROOT" ]]; then
+		echo "scene_override: $SCENE_OVERRIDE_ROOT already exists; not overwriting it" >&2
+		return 2
+	fi
+	cp "$source_path" "$SCENE_OVERRIDE_ROOT"
+	SCENE_OVERRIDE_APPLIED=1
+	SCENE_OVERRIDE_SOURCE="$override_res"
+	SCENE_OVERRIDE_SHA256=$(scene_override_sha256 "$source_path")
+	echo "scene_override: applied $SCENE_OVERRIDE_SOURCE for this run"
+	return 0
+}
+
 scene_override_remove() {
 	if [[ "$SCENE_OVERRIDE_APPLIED" == "1" && -n "$SCENE_OVERRIDE_ROOT" ]]; then
 		rm -f "$SCENE_OVERRIDE_ROOT"

@@ -44,11 +44,11 @@ def test_load_step_settle_skips_the_lagging_frames(tmp_path: Path) -> None:
 
 
 def test_load_step_reads_harness_timing_csv(tmp_path: Path) -> None:
-    rows = ["frame,wall_ms,scene_ms,post_ms"]
+    rows = ["frame,wall_ms,render_thread_cpu_ms,scene_ms,post_ms"]
     for frame in range(700):
         scale = 2.0 if frame >= 604 else 1.0
-        rows.append(f"{frame},16.67,{3.0 * scale:.3f},{1.0 * scale:.3f}")
-    rows.append("700,16.67,,")
+        rows.append(f"{frame},16.67,2.500,{3.0 * scale:.3f},{1.0 * scale:.3f}")
+    rows.append("700,16.67,,,")
     (tmp_path / "timing.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
     times = gpu_frame_times(tmp_path / "timing.csv")
     assert times[0] == pytest.approx(4.0)

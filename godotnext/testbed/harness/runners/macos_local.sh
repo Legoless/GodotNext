@@ -18,11 +18,17 @@ HOST_NAME="Apple M5 Max"
 usage() {
 	cat <<'EOF'
 Usage: macos_local.sh --check
-       macos_local.sh [--fail-on-validation] -- <godot arguments>
+       macos_local.sh [--fail-on-validation] [--kind timing|run] [--override res://...cfg]
+                      [--exclusive-gpu] [--timeout-minutes N] -- <godot arguments>
 
 --check prints AC power, powermode, and thermal state, then exits.
 --fail-on-validation exits 1 when Godot's output has any "ERROR:",
 "Invalid Metal usage" or "Error detected in" line, even when Godot exits 0.
+--kind timing (default) requires AC power and High Power mode (powermode 2);
+--kind run records power state without refusing for functional dry runs.
+--override applies a res://...cfg job override for this launch only.
+--exclusive-gpu exits 6 when another Godot or UnrealEditor process is running.
+--timeout-minutes stops the launched Godot process and exits 3 after N minutes.
 The godot arguments must include an absolute --out directory.
 This script only reads `pmset -g`, `pmset -g batt`, and `pmset -g therm`.
 EOF
@@ -79,13 +85,61 @@ print_state() {
 	printf 'thermal=%s\n' "$thermal"
 }
 
+check_busy_gpu() {
+	local strict=$1
+	STRICT="$strict" SELF_PID="$$" python3 - <<'PY'
+import os
+import re
+import subprocess
+import sys
+
+strict = os.environ["STRICT"] == "1"
+self_pid = int(os.environ["SELF_PID"])
+out = subprocess.check_output(["ps", "-axo", "pid=,comm=,args="], text=True, errors="replace")
+busy = []
+for line in out.splitlines():
+    parts = line.strip().split(None, 2)
+    if len(parts) < 3:
+        continue
+    try:
+        pid = int(parts[0])
+    except ValueError:
+        continue
+    if pid == self_pid:
+        continue
+    comm = os.path.basename(parts[1])
+    args = parts[2]
+    is_engine = bool(re.match(r"^(godot|UnrealEditor|UnrealGame)", comm))
+    is_tool = bool(re.match(r"^(ShaderCompileWorker|UnrealBuildTool|clang|clang\+\+|scons)$", comm))
+    if strict:
+        if not (is_engine or is_tool):
+            continue
+    else:
+        if not is_engine or re.search(r"(^|\s)(--headless|-nullrhi)(\s|$)", args):
+            continue
+    busy.append(f"{comm} (pid {pid})")
+if busy:
+    sys.stderr.write("macos_local.sh: another engine process is running: " + "; ".join(busy) + "\n")
+    sys.exit(6)
+PY
+}
+
 write_job() {
 	JOB_PATH="$out_dir/runner_job.json"
 	export GODOTNEXT_HARNESS_JOB="$JOB_PATH"
+	source_commit=$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || true)
+	source_dirty=true
+	if [[ -n "$source_commit" ]]; then
+		if [[ -z "$(git -C "$repo_root" status --porcelain 2>/dev/null)" ]]; then
+			source_dirty=false
+		fi
+	fi
 	PMSET_RAW="$pmset_raw" BATT_RAW="$batt_raw" THERM_RAW="$therm_raw" \
 		POWERMODE="$powermode" MODE_LABEL="$mode_label" THERMAL="$thermal" ON_AC="$on_ac" \
 		JOB_PATH="$JOB_PATH" HOST_NAME="$HOST_NAME" RESOLUTION="$resolution_arg" \
 		OVERRIDE_SOURCE="$SCENE_OVERRIDE_SOURCE" OVERRIDE_SHA256="$SCENE_OVERRIDE_SHA256" \
+		SOURCE_COMMIT="$source_commit" SOURCE_DIRTY="$source_dirty" \
+		JOB_KIND="$job_kind" EXCLUSIVE_GPU="$exclusive_gpu" \
 		python3 - <<'PY'
 import json
 import os
@@ -100,9 +154,15 @@ job = {
         "sha256": os.environ["OVERRIDE_SHA256"],
     },
     "host": os.environ["HOST_NAME"],
+    "engine": "godotnext",
+    "kind": os.environ["JOB_KIND"],
+    "source": {
+        "commit": os.environ["SOURCE_COMMIT"],
+        "dirty": os.environ["SOURCE_DIRTY"] == "true",
+    },
     "clock": {
         "locked": False,
-        "detail": "Clock locks belong to issue 237 and are not taken by this runner.",
+        "detail": "Clock locks are not supported on Apple Silicon (fleet.md).",
     },
     "power": {
         "on_ac": on_ac,
@@ -116,6 +176,8 @@ job = {
         },
     },
 }
+if os.environ["EXCLUSIVE_GPU"] == "1":
+    job["exclusive_gpu"] = True
 # The engine consumes --resolution, so the harness learns the requested output size from here (#270).
 size = re.fullmatch(r"(\d+)x(\d+)", os.environ["RESOLUTION"])
 if size:
@@ -186,6 +248,10 @@ find_out_dir() {
 
 check_only=0
 fail_on_validation=0
+job_kind="timing"
+job_override=""
+exclusive_gpu=0
+timeout_minutes=""
 godot_args=()
 while [[ $# -gt 0 ]]; do
 	case "$1" in
@@ -195,6 +261,46 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--fail-on-validation)
 		fail_on_validation=1
+		shift
+		;;
+	--kind)
+		if [[ $# -lt 2 ]]; then
+			echo "macos_local.sh: --kind requires timing or run" >&2
+			exit 2
+		fi
+		job_kind=$2
+		shift 2
+		;;
+	--kind=*)
+		job_kind=${1#--kind=}
+		shift
+		;;
+	--override)
+		if [[ $# -lt 2 ]]; then
+			echo "macos_local.sh: --override requires a res://...cfg path" >&2
+			exit 2
+		fi
+		job_override=$2
+		shift 2
+		;;
+	--override=*)
+		job_override=${1#--override=}
+		shift
+		;;
+	--exclusive-gpu)
+		exclusive_gpu=1
+		shift
+		;;
+	--timeout-minutes)
+		if [[ $# -lt 2 ]]; then
+			echo "macos_local.sh: --timeout-minutes requires a positive number" >&2
+			exit 2
+		fi
+		timeout_minutes=$2
+		shift 2
+		;;
+	--timeout-minutes=*)
+		timeout_minutes=${1#--timeout-minutes=}
 		shift
 		;;
 	--help|-h)
@@ -215,10 +321,15 @@ while [[ $# -gt 0 ]]; do
 	esac
 done
 
+if [[ "$job_kind" != "timing" && "$job_kind" != "run" ]]; then
+	echo "macos_local.sh: --kind must be timing or run, not '$job_kind'" >&2
+	exit 2
+fi
+
 read_power
 print_state
 
-if [[ -z "${powermode:-}" || "$powermode" != "2" || "$on_ac" != "true" ]]; then
+if [[ "$job_kind" == "timing" ]] && [[ -z "${powermode:-}" || "$powermode" != "2" || "$on_ac" != "true" ]]; then
 	echo "macos_local.sh: refusing to launch. Need AC power and High Power mode (powermode 2)." >&2
 	exit 1
 fi
@@ -230,6 +341,14 @@ fi
 if [[ ${#godot_args[@]} -eq 0 ]]; then
 	usage >&2
 	exit 2
+fi
+
+if [[ $exclusive_gpu -eq 1 ]]; then
+	strict_busy=0
+	if [[ "$job_kind" == "timing" ]]; then
+		strict_busy=1
+	fi
+	check_busy_gpu "$strict_busy"
 fi
 
 find_out_dir
@@ -261,19 +380,47 @@ fi
 if ! scene_override_apply "$testbed_dir" "$scene_arg"; then
 	exit 2
 fi
+if [[ -n "$job_override" ]]; then
+	if ! scene_override_apply_file "$testbed_dir" "$job_override"; then
+		scene_override_remove
+		exit 2
+	fi
+fi
 trap scene_override_remove EXIT
 
 write_job
+
+run_godot() {
+	if [[ -n "$timeout_minutes" ]]; then
+		TIMEOUT_MINUTES="$timeout_minutes" python3 - "$@" <<'PY'
+import os
+import subprocess
+import sys
+
+timeout = float(os.environ["TIMEOUT_MINUTES"]) * 60.0
+proc = subprocess.Popen(sys.argv[1:])
+try:
+    sys.exit(proc.wait(timeout=timeout))
+except subprocess.TimeoutExpired:
+    proc.kill()
+    proc.wait()
+    sys.stderr.write(f"macos_local.sh: the job did not finish within {os.environ['TIMEOUT_MINUTES']} minutes\n")
+    sys.exit(3)
+PY
+	else
+		"$@"
+	fi
+}
 
 set +e
 if [[ $fail_on_validation -eq 1 ]]; then
 	# Opt-in, because captures of the legacy scenes share this runner and some of them log a
 	# known intermittent validation report.
 	validation_log=$(mktemp)
-	"${godot_args[@]}" 2>&1 | tee "$validation_log"
+	run_godot "${godot_args[@]}" 2>&1 | tee "$validation_log"
 	status=${PIPESTATUS[0]}
 else
-	"${godot_args[@]}"
+	run_godot "${godot_args[@]}"
 	status=$?
 fi
 set -e
