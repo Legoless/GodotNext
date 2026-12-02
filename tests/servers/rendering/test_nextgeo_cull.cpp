@@ -32,6 +32,7 @@
 
 TEST_FORCE_LINK(test_nextgeo_cull)
 
+#include "core/io/file_access.h"
 #include "servers/rendering/renderer_rd/environment/nextgeo_cull.h"
 
 using namespace RendererRD;
@@ -277,4 +278,53 @@ TEST_CASE("[NextGeo][Cull] Adaptive overflow error backoff and recovery") {
 	scale = 30.0f;
 	scale = nextgeo_update_adaptive_error_scale(scale, calm, 1u, 1.0f);
 	CHECK(Math::is_equal_approx(scale, 32.0f));
+}
+
+TEST_CASE("[NextGeo][Cull] Conservative Hi-Z occlusion keeps near/eye-plane straddling boxes and NPOT mips") {
+	// Verify shader contracts in instance_cull.glsl, cluster_cull.glsl, and hiz_pyramid.glsl.
+	const String instance_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/nextgeo/instance_cull.glsl");
+	REQUIRE_FALSE(instance_src.is_empty());
+	CHECK(instance_src.contains("if (clip.w <= 0.0 || clip.z >= clip.w)"));
+	CHECK(instance_src.contains("float mip = ceil(log2(max(max(size.x, size.y), 1.0)));"));
+	CHECK_FALSE(instance_src.contains("floor(log2(max(max(size.x, size.y), 1.0)))"));
+
+	const String cluster_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/nextgeo/cluster_cull.glsl");
+	REQUIRE_FALSE(cluster_src.is_empty());
+	CHECK(cluster_src.contains("if (clip.w <= 0.0 || clip.z >= clip.w)"));
+	CHECK(cluster_src.contains("float mip = ceil(log2(max(max(sz.x, sz.y), 1.0)));"));
+
+	const String hiz_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/nextgeo/hiz_pyramid.glsl");
+	REQUIRE_FALSE(hiz_src.is_empty());
+	CHECK(hiz_src.contains("uvec2 src_begin = (coord * params.source_size) / params.target_size;"));
+	CHECK(hiz_src.contains("uvec2 src_end = min(((coord + uvec2(1u)) * params.source_size + params.target_size - uvec2(1u)) / params.target_size, params.source_size);"));
+
+	// Verify the conservative NPOT reduction covers every source texel on odd dimensions
+	// (e.g. 1280x720 -> 80x45 -> 40x22, 1920x1080 -> 240x135 -> 120x67 -> 60x33) and stays
+	// exact 2x2 on even dimensions.
+	const uint32_t odd_cases[][2] = { { 45u, 22u }, { 135u, 67u }, { 67u, 33u }, { 33u, 16u }, { 15u, 7u }, { 5u, 2u } };
+	for (const auto &c : odd_cases) {
+		const uint32_t s = c[0];
+		const uint32_t t = c[1];
+		Vector<bool> covered;
+		covered.resize(s);
+		covered.fill(false);
+		for (uint32_t coord = 0; coord < t; coord++) {
+			const uint32_t b = (coord * s) / t;
+			const uint32_t e = MIN(((coord + 1u) * s + t - 1u) / t, s);
+			CHECK_GT(e, b);
+			CHECK_LE(e - b, 3u);
+			for (uint32_t x = b; x < e; x++) {
+				covered.write[x] = true;
+			}
+		}
+		for (uint32_t x = 0; x < s; x++) {
+			CHECK(covered[x]);
+		}
+	}
+	for (uint32_t coord = 0; coord < 640u; coord++) {
+		const uint32_t b = (coord * 1280u) / 640u;
+		const uint32_t e = MIN(((coord + 1u) * 1280u + 639u) / 640u, 1280u);
+		CHECK_EQ(b, coord * 2u);
+		CHECK_EQ(e, coord * 2u + 2u);
+	}
 }

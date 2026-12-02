@@ -39,12 +39,16 @@ void main() {
 	if (coord.x >= params.target_size.x || coord.y >= params.target_size.y) {
 		return;
 	}
-	uvec2 source = coord * 2u;
+	// Conservative non-power-of-two reduction: include every source texel whose normalized
+	// interval [i / source_size, (i + 1) / source_size] overlaps target texel coord.
+	// For even dimensions (source_size == 2 * target_size) this is an exact 2x2 footprint;
+	// for odd dimensions it spans up to 3 texels so no edge row/column is dropped.
+	uvec2 src_begin = (coord * params.source_size) / params.target_size;
+	uvec2 src_end = min(((coord + uvec2(1u)) * params.source_size + params.target_size - uvec2(1u)) / params.target_size, params.source_size);
 	float depth = 1.0;
-	for (int y = 0; y < 2; y++) {
-		for (int x = 0; x < 2; x++) {
-			uvec2 sample_coord = min(source + uvec2(x, y), params.source_size - uvec2(1u));
-			depth = min(depth, texelFetch(source_depth, ivec2(sample_coord), 0).r);
+	for (uint y = src_begin.y; y < src_end.y; y++) {
+		for (uint x = src_begin.x; x < src_end.x; x++) {
+			depth = min(depth, texelFetch(source_depth, ivec2(x, y), 0).r);
 		}
 	}
 	imageStore(target_hiz, ivec2(coord), vec4(depth, depth, depth, depth));

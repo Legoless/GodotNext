@@ -336,22 +336,20 @@ bool hiz_occluded(vec4 world_min, vec4 world_max, mat4 proj_mat) {
 	// Reverse-Z: the nearest corner has the largest depth; the whole box is
 	// hidden only when even its nearest point is behind the stored surface.
 	float nearest_depth = 0.0;
-	bool any_front = false;
 	for (int corner = 0; corner < 8; corner++) {
 		vec3 world = vec3((corner & 1) != 0 ? hi.x : lo.x, (corner & 2) != 0 ? hi.y : lo.y, (corner & 4) != 0 ? hi.z : lo.z);
 		vec4 clip = proj_mat * vec4(world, 1.0);
-		if (clip.w <= 0.0) {
-			continue;
+		// Any corner at/behind the eye plane (clip.w <= 0) or closer than the reverse-Z near
+		// plane (clip.z >= clip.w) means the AABB straddles the camera/near plane; skipping it
+		// would project only far corners and falsely cull floors/walls extending past the camera.
+		if (clip.w <= 0.0 || clip.z >= clip.w) {
+			atomicAdd(counters.cut_lo, 1u); // hiz_behind diagnostic
+			return false;
 		}
-		any_front = true;
 		vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
 		uv_min = min(uv_min, uv);
 		uv_max = max(uv_max, uv);
 		nearest_depth = max(nearest_depth, clip.z / clip.w);
-	}
-	if (!any_front) {
-		atomicAdd(counters.cut_lo, 1u); // hiz_behind diagnostic
-		return false;
 	}
 	// Only cull when the whole projected box is on screen; an off-screen part
 	// could be visible and must keep the instance.
@@ -359,11 +357,11 @@ bool hiz_occluded(vec4 world_min, vec4 world_max, mat4 proj_mat) {
 		atomicAdd(counters.cut_hi, 1u); // hiz_oob diagnostic
 		return false;
 	}
-	// Level 0 is half the internal resolution; pick the mip whose texel spans
-	// the box and take the farthest (minimum) of four taps, which keeps the
-	// test conservative (a false miss costs clusters, a false hit drops the box).
+	// Level 0 is half the internal resolution; pick the smallest mip where the box spans <= 1
+	// texel (ceil(log2)) so the four corner taps cover every texel overlapped by the box, and
+	// take the farthest (minimum) depth across those taps.
 	vec2 size = (uv_max - uv_min) * cull.view.xy * 0.5;
-	float mip = max(floor(log2(max(max(size.x, size.y), 1.0))), 0.0);
+	float mip = ceil(log2(max(max(size.x, size.y), 1.0)));
 	float occlusion = 1.0;
 	for (int tap = 0; tap < 4; tap++) {
 		vec2 uv = vec2((tap & 1) != 0 ? uv_max.x : uv_min.x, (tap & 2) != 0 ? uv_max.y : uv_min.y);

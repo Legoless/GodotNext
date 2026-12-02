@@ -2403,7 +2403,7 @@ bool skin_aabb_hiz_occluded(NextGeoInstanceRecord p_record, vec3 p_lmin, vec3 p_
 		vec3 lp = vec3((c & 1) != 0 ? lmax.x : lmin.x, (c & 2) != 0 ? lmax.y : lmin.y, (c & 4) != 0 ? lmax.z : lmin.z);
 		vec3 wp = instance_point(p_record, lp);
 		vec4 clip = cull.view_proj * vec4(wp, 1.0);
-		if (clip.w <= 0.0) {
+		if (clip.w <= 0.0 || clip.z >= clip.w) {
 			return false;
 		}
 		vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
@@ -2415,7 +2415,7 @@ bool skin_aabb_hiz_occluded(NextGeoInstanceRecord p_record, vec3 p_lmin, vec3 p_
 		return false;
 	}
 	vec2 sz = (uv_max - uv_min) * cull.view.xy * 0.5;
-	float mip = max(floor(log2(max(max(sz.x, sz.y), 1.0))), 0.0);
+	float mip = ceil(log2(max(max(sz.x, sz.y), 1.0)));
 	float occ = 1.0;
 	for (int tap = 0; tap < 4; tap++) {
 		vec2 uv = vec2((tap & 1) != 0 ? uv_max.x : uv_min.x, (tap & 2) != 0 ? uv_max.y : uv_min.y);
