@@ -4816,7 +4816,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 		vp.camera_position[0] = float(p_inputs.camera_position.x);
 		vp.camera_position[1] = float(p_inputs.camera_position.y);
 		vp.camera_position[2] = float(p_inputs.camera_position.z);
-		vp.camera_position[3] = 1.0f;
+		vp.camera_position[3] = MAX(p_inputs.min_caster_texels, 0.0f);
 		if (use_bins) {
 			for (const NextGeoVSMBinProgram &prog : p_inputs.raster_bin_programs) {
 				if (prog.bin < RendererVirtualMeshStorage::RASTER_BIN_LIMIT) {

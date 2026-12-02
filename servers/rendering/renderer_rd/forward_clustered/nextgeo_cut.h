@@ -159,6 +159,7 @@ struct NextGeoVSMInputs {
 	float max_texel_error = RendererRD::NEXTGEO_VSM_DEFAULT_MAX_TEXEL_ERROR;
 	float lod_bias = 1.0f;
 	float sw_max_edge_texels = RendererRD::NEXTGEO_VSM_DEFAULT_SW_MAX_EDGE_TEXELS;
+	float min_caster_texels = 0.0f;
 	bool hiz_enabled = true;
 	bool dynamic_layer_hook = false;
 	bool count_sw_writes = false;

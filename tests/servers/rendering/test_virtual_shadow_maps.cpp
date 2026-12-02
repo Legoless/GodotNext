@@ -4152,9 +4152,15 @@ TEST_CASE("[VSM][NextGeo] Adaptive dirty-page slice backs off on overflow and ho
 	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(128u, 50u, 1u), 25u);
 	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(25u, 50u, 1u), 12u);
 
-	// Clean frame while still draining deferred pages holds the working slice (no sawtooth re-overflow).
+	// Clean frame while still draining deferred pages holds the working slice when busy (no sawtooth re-overflow),
+	// and doubles when queue utilization is light (<= 25% of every queue) so a transient coarse-page spike
+	// cannot trap the slice at a tiny value (e.g. 2 pages/frame) while draining sparse fine pages.
 	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(32u, 200u, 0u), 32u);
 	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(25u, 40u, 0u), 25u);
+	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(2u, 2000u, 0u, false), 2u);
+	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(2u, 2000u, 0u, true), 4u);
+	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(64u, 2000u, 0u, true), 128u);
+	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(2u, 2000u, 1u, true), 1u);
 
 	// Once all remaining dirty pages fit inside the slice cleanly, recover smoothly back to MAX.
 	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(32u, 32u, 0u), 64u);
@@ -4295,6 +4301,31 @@ TEST_CASE("[VSM][NextGeo] Compact dirty-map slice cap and dedicated deferral pas
 	seeded.sort();
 	for (uint32_t i = 0u; i < seeded.size(); i++) {
 		CHECK_EQ(seeded[i], 10u + i);
+	}
+
+	// Sub-texel caster culling in VSM_SEED (matching non-Nanite vsm_instance_cull.glsl min_caster_texels):
+	// Directional clipmap map 2 has texel_scale > 0; a box smaller than texel_scale is culled on both direct-scan
+	// and mask-walk paths, while a box between 1x and 2x texel_scale keeps mip 0 and culls coarser mips.
+	{
+		const float ts = maps[2].texel_scale;
+		const Vector3 tiny_lo(0.0f, 0.0f, 0.0f);
+		const Vector3 tiny_hi(ts * 0.5f, ts * 0.5f, ts * 0.5f);
+		nextgeo_vsm_seed_aabb_masked(tiny_lo, tiny_hi, 2u, maps[2], offsets[2], MIN(offsets[2] + counts[2], dir_slice), VSM::ENTRY_DIRTY_STATIC, dirty.ptr(), page_table.ptr(), dirty_mask.ptr(), dirty_index.ptr(), POOL_PAGES, grid_width, seeded, true, 1.0f);
+		CHECK_EQ(seeded.size(), 0u);
+		nextgeo_vsm_seed_aabb_masked(tiny_lo, tiny_hi, 2u, maps[2], offsets[2], MIN(offsets[2] + counts[2], dir_slice), VSM::ENTRY_DIRTY_STATIC, dirty.ptr(), page_table.ptr(), dirty_mask.ptr(), dirty_index.ptr(), POOL_PAGES, grid_width, seeded, false, 1.0f);
+		CHECK_EQ(seeded.size(), 0u);
+		// Huge box still passes min_caster_texels = 1.0f identically to min_caster_texels = 0.0f.
+		nextgeo_vsm_seed_aabb_masked(huge_box.position, huge_box.position + huge_box.size, 2u, maps[2], offsets[2], MIN(offsets[2] + counts[2], dir_slice), VSM::ENTRY_DIRTY_STATIC, dirty.ptr(), page_table.ptr(), dirty_mask.ptr(), dirty_index.ptr(), POOL_PAGES, grid_width, seeded, true, 1.0f);
+		CHECK_EQ(seeded.size(), 4u);
+
+		// Local perspective face (map 4, spot at y=6 looking -Y): a tiny caster at y=0 (dist=6) is culled.
+		const float local_ts = maps[4].texel_scale * 6.0f;
+		const Vector3 loc_lo(-local_ts * 0.25f, -local_ts * 0.25f, -local_ts * 0.25f);
+		const Vector3 loc_hi(local_ts * 0.25f, local_ts * 0.25f, local_ts * 0.25f);
+		nextgeo_vsm_seed_aabb_masked(loc_lo, loc_hi, 4u, maps[4], offsets[4], offsets[4] + counts[4], VSM::ENTRY_DIRTY_STATIC, dirty.ptr(), page_table.ptr(), dirty_mask.ptr(), dirty_index.ptr(), POOL_PAGES, grid_width, seeded, true, 1.0f);
+		CHECK_EQ(seeded.size(), 0u);
+		nextgeo_vsm_seed_aabb_masked(loc_lo, loc_hi, 4u, maps[4], offsets[4], offsets[4] + counts[4], VSM::ENTRY_DIRTY_STATIC, dirty.ptr(), page_table.ptr(), dirty_mask.ptr(), dirty_index.ptr(), POOL_PAGES, grid_width, seeded, false, 1.0f);
+		CHECK_EQ(seeded.size(), 0u);
 	}
 }
 

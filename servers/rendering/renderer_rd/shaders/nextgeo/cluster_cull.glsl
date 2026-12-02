@@ -756,11 +756,20 @@ void main() {
 	prev_slice = (prev_slice == 0u) ? NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX : clamp(prev_slice, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MIN, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
 	uint prev_dirty = vsm_counters.dirty_pages;
 	uint prev_overflow = vsm_counters.overflow;
+	uint prev_max_nodes = vsm_counters.seeded_pairs;
+	for (uint lvl = 0u; lvl < 8u; lvl++) {
+		prev_max_nodes = max(prev_max_nodes, vsm_counters.bvh_level_counts[lvl]);
+	}
+	uint prev_voxel_cap = vsm_params.bin_features[66];
+	bool prev_light_load = (prev_max_nodes <= (vsm_params.node_capacity >> 2u)) &&
+			(vsm_counters.group_count <= (vsm_params.group_capacity >> 2u)) &&
+			(vsm_counters.cluster_count <= (vsm_params.cluster_capacity >> 2u)) &&
+			(prev_voxel_cap == 0u || vsm_counters.voxel_bricks <= (prev_voxel_cap >> 2u));
 	uint next_slice;
 	if (prev_overflow > 0u) {
 		uint active_prev = min(prev_slice, max(prev_dirty, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MIN));
 		next_slice = max(active_prev >> 1u, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MIN);
-	} else if (prev_dirty > prev_slice) {
+	} else if (prev_dirty > prev_slice && !prev_light_load) {
 		next_slice = prev_slice;
 	} else {
 		next_slice = min(prev_slice << 1u, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
@@ -1057,8 +1066,14 @@ void main() {
 
 	uint map_mask_base = map * VSM_DIRTY_MASK_WORDS_PER_MAP;
 	uint map_entry_base = map * VSM_ENTRIES_PER_MAP;
+	float min_caster_texels = max(vsm_params.camera_position.w, 0.0);
+	vec3 box_size = bmax - bmin;
+	float box_extent = max(max(box_size.x, box_size.y), box_size.z);
 
 	if (md.kind == VSM_MAP_KIND_DIRECTIONAL) {
+		if (min_caster_texels > 0.0 && box_extent < min_caster_texels * md.texel_scale) {
+			return;
+		}
 		float min_tx = 0.0;
 		float max_tx = 0.0;
 		float min_ty = 0.0;
@@ -1091,6 +1106,14 @@ void main() {
 		uint rect_pages = 0u;
 		uint mask_words = 0u;
 		for (uint mip = 0u; mip < VSM_MIP_COUNT; mip++) {
+			float mip_texel = md.texel_scale * float(1u << mip);
+			if (min_caster_texels > 0.0 && box_extent < min_caster_texels * mip_texel) {
+				mip_p0[mip] = ivec2(1);
+				mip_p1[mip] = ivec2(0);
+				mip_xm0[mip] = 0u;
+				mip_xm1[mip] = 0u;
+				continue;
+			}
 			uint side = VSM_PAGES_PER_SIDE >> mip;
 			uint mask = side - 1u;
 			ivec2 mip_origin = md.origin >> int(mip);
@@ -1138,6 +1161,10 @@ void main() {
 				}
 				uint mip = rec.y & 0xFFu;
 				if (mip >= VSM_MIP_COUNT) {
+					continue;
+				}
+				float mip_texel = md.texel_scale * float(1u << mip);
+				if (min_caster_texels > 0.0 && box_extent < min_caster_texels * mip_texel) {
 					continue;
 				}
 				uvec2 slot = uvec2((rec.y >> 8u) & 0xFFu, (rec.y >> 16u) & 0xFFu);
@@ -1273,6 +1300,10 @@ void main() {
 	if (out_near == 8u || out_far == 8u) {
 		return;
 	}
+	float closest_w = max(min_w, md.near_w);
+	if (min_caster_texels > 0.0 && box_extent < min_caster_texels * (md.texel_scale * closest_w)) {
+		return;
+	}
 	if (min_w <= md.near_w) {
 		// Box straddles the near plane: conservatively test the map's active dirty range directly.
 		for (uint dirty_idx = d_offset; dirty_idx < map_d_end; dirty_idx++) {
@@ -1282,6 +1313,10 @@ void main() {
 			}
 			uint mip = rec.y & 0xFFu;
 			if (mip >= VSM_MIP_COUNT) {
+				continue;
+			}
+			float mip_texel = (md.texel_scale * closest_w) * float(1u << mip);
+			if (min_caster_texels > 0.0 && box_extent < min_caster_texels * mip_texel) {
 				continue;
 			}
 			uvec2 slot = uvec2((rec.y >> 8u) & 0xFFu, (rec.y >> 16u) & 0xFFu);
@@ -1324,6 +1359,14 @@ void main() {
 	uint rect_pages = 0u;
 	uint mask_words = 0u;
 	for (uint mip = 0u; mip < VSM_MIP_COUNT; mip++) {
+		float mip_texel = (md.texel_scale * closest_w) * float(1u << mip);
+		if (min_caster_texels > 0.0 && box_extent < min_caster_texels * mip_texel) {
+			mip_s0[mip] = uvec2(1u);
+			mip_s1[mip] = uvec2(0u);
+			mip_xm0[mip] = 0u;
+			mip_xm1[mip] = 0u;
+			continue;
+		}
 		uint side = VSM_PAGES_PER_SIDE >> mip;
 		float fn = float(side);
 		int max_slot = int(side) - 1;
@@ -1354,6 +1397,10 @@ void main() {
 			if (mip >= VSM_MIP_COUNT) {
 				continue;
 			}
+			float mip_texel = (md.texel_scale * closest_w) * float(1u << mip);
+			if (min_caster_texels > 0.0 && box_extent < min_caster_texels * mip_texel) {
+				continue;
+			}
 			uvec2 slot = uvec2((rec.y >> 8u) & 0xFFu, (rec.y >> 16u) & 0xFFu);
 			vec2 px_min;
 			vec2 px_max;
@@ -1373,6 +1420,9 @@ void main() {
 		uvec2 s1 = mip_s1[mip];
 		uint xm0 = mip_xm0[mip];
 		uint xm1 = mip_xm1[mip];
+		if (xm0 == 0u && xm1 == 0u) {
+			continue;
+		}
 		for (uint sy = s0.y; sy <= s1.y; sy++) {
 			uint row_base = mip_off + sy * side;
 			if (side > 32u) {

@@ -131,7 +131,7 @@ struct NextGeoVSMParams {
 	float sw_max_edge_texels = NEXTGEO_VSM_DEFAULT_SW_MAX_EDGE_TEXELS;
 	float dicing_rate = 2.0f; // GodotNext: nextgeo_tessellation (#163). Shadow texels per diced edge.
 
-	float camera_position[4] = {};
+	float camera_position[4] = {}; // xyz = camera position, w = min_caster_texels (<= 0 disables).
 	uint32_t bin_features[68] = {}; // Indexed by bin 0..64, padded to 16 bytes.
 };
 static_assert(sizeof(NextGeoVSMParams) == 352, "NextGeoVSMParams must match GLSL std430 layout (352 bytes).");
@@ -189,7 +189,7 @@ static constexpr uint32_t NEXTGEO_VSM_COUNTER_VOXEL_BRICKS = 29u;
 static constexpr uint32_t NEXTGEO_VSM_COUNTER_VOXEL_WRITES = 30u;
 
 // Matches cluster_cull.glsl VSM_SETUP adaptive dirty-page slice state machine.
-inline uint32_t nextgeo_vsm_next_dirty_page_slice(uint32_t p_prev_slice, uint32_t p_prev_dirty_pages, uint32_t p_prev_overflow) {
+inline uint32_t nextgeo_vsm_next_dirty_page_slice(uint32_t p_prev_slice, uint32_t p_prev_dirty_pages, uint32_t p_prev_overflow, bool p_prev_light_load = false) {
 	const uint32_t prev_slice = (p_prev_slice == 0u)
 			? NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX
 			: CLAMP(p_prev_slice, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MIN, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
@@ -197,7 +197,7 @@ inline uint32_t nextgeo_vsm_next_dirty_page_slice(uint32_t p_prev_slice, uint32_
 		const uint32_t active_prev = MIN(prev_slice, MAX(p_prev_dirty_pages, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MIN));
 		return MAX(active_prev >> 1u, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MIN);
 	}
-	if (p_prev_dirty_pages > prev_slice) {
+	if (p_prev_dirty_pages > prev_slice && !p_prev_light_load) {
 		return prev_slice;
 	}
 	return MIN(prev_slice << 1u, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
@@ -594,7 +594,7 @@ inline uint32_t nextgeo_vsm_defer_slice_pages(const RendererVirtualShadowMapStor
 	return redraw_marks;
 }
 
-inline void nextgeo_vsm_seed_aabb_masked(const Vector3 &p_min, const Vector3 &p_max, uint32_t p_map, const RendererVirtualShadowMapStorage::MapData &p_md, uint32_t p_d_offset, uint32_t p_map_d_end, uint32_t p_req_dirty, const RendererVirtualShadowMapStorage::DirtyPageRecord *p_dirty, const uint32_t *p_page_table, const uint32_t *p_dirty_mask, const uint32_t *p_dirty_index, uint32_t p_pool_pages, uint32_t p_grid_width, LocalVector<uint32_t> &r_dirty_indices, bool p_force_mask_walk = false) {
+inline void nextgeo_vsm_seed_aabb_masked(const Vector3 &p_min, const Vector3 &p_max, uint32_t p_map, const RendererVirtualShadowMapStorage::MapData &p_md, uint32_t p_d_offset, uint32_t p_map_d_end, uint32_t p_req_dirty, const RendererVirtualShadowMapStorage::DirtyPageRecord *p_dirty, const uint32_t *p_page_table, const uint32_t *p_dirty_mask, const uint32_t *p_dirty_index, uint32_t p_pool_pages, uint32_t p_grid_width, LocalVector<uint32_t> &r_dirty_indices, bool p_force_mask_walk = false, float p_min_caster_texels = 0.0f) {
 	using VSM = RendererVirtualShadowMapStorage;
 	r_dirty_indices.clear();
 	if (p_dirty == nullptr || p_page_table == nullptr || p_dirty_mask == nullptr || p_dirty_index == nullptr || p_grid_width == 0u || p_d_offset >= p_map_d_end || p_md.kind >= uint32_t(VSM::MAP_KIND_MAX)) {
@@ -603,6 +603,8 @@ inline void nextgeo_vsm_seed_aabb_masked(const Vector3 &p_min, const Vector3 &p_
 	if (!(p_max.x >= p_min.x && p_max.y >= p_min.y && p_max.z >= p_min.z)) {
 		return;
 	}
+	const float min_caster_texels = MAX(p_min_caster_texels, 0.0f);
+	const float box_extent = MAX(MAX(float(p_max.x - p_min.x), float(p_max.y - p_min.y)), float(p_max.z - p_min.z));
 	auto ctz32 = [](uint32_t p_bits) -> uint32_t {
 #if defined(__GNUC__) || defined(__clang__)
 		return uint32_t(__builtin_ctz(p_bits));
@@ -636,6 +638,9 @@ inline void nextgeo_vsm_seed_aabb_masked(const Vector3 &p_min, const Vector3 &p_
 	};
 
 	if (p_md.kind == uint32_t(VSM::MAP_KIND_DIRECTIONAL)) {
+		if (min_caster_texels > 0.0f && box_extent < min_caster_texels * p_md.texel_scale) {
+			return;
+		}
 		float min_tx = 0.0f;
 		float max_tx = 0.0f;
 		float min_ty = 0.0f;
@@ -676,6 +681,12 @@ inline void nextgeo_vsm_seed_aabb_masked(const Vector3 &p_min, const Vector3 &p_
 		uint32_t rect_pages = 0u;
 		uint32_t mask_words = 0u;
 		for (uint32_t mip = 0u; mip < VSM::MIP_COUNT; mip++) {
+			const float mip_texel = p_md.texel_scale * float(1u << mip);
+			if (min_caster_texels > 0.0f && box_extent < min_caster_texels * mip_texel) {
+				mip_p0[mip] = Vector2i(1, 1);
+				mip_p1[mip] = Vector2i(0, 0);
+				continue;
+			}
 			const uint32_t side = VSM::PAGES_PER_SIDE >> mip;
 			const uint32_t mask = side - 1u;
 			const Vector2i mip_origin = VSM::clipmap_mip_origin(Vector2i(p_md.origin[0], p_md.origin[1]), mip);
@@ -719,6 +730,10 @@ inline void nextgeo_vsm_seed_aabb_masked(const Vector3 &p_min, const Vector3 &p_
 				}
 				const uint32_t mip = rec.packed_page & 0xFFu;
 				if (mip >= VSM::MIP_COUNT) {
+					continue;
+				}
+				const float mip_texel = p_md.texel_scale * float(1u << mip);
+				if (min_caster_texels > 0.0f && box_extent < min_caster_texels * mip_texel) {
 					continue;
 				}
 				if (dir_confirm(mip, (rec.packed_page >> 8u) & 0xFFu, (rec.packed_page >> 16u) & 0xFFu)) {
@@ -815,6 +830,10 @@ inline void nextgeo_vsm_seed_aabb_masked(const Vector3 &p_min, const Vector3 &p_
 	if (out_near == 8u || out_far == 8u) {
 		return;
 	}
+	const float closest_w = MAX(min_w, p_md.near_w);
+	if (min_caster_texels > 0.0f && box_extent < min_caster_texels * (p_md.texel_scale * closest_w)) {
+		return;
+	}
 	auto local_confirm = [&](uint32_t p_mip, uint32_t p_sx, uint32_t p_sy) -> bool {
 		Vector2 px_min;
 		Vector2 px_max;
@@ -830,6 +849,10 @@ inline void nextgeo_vsm_seed_aabb_masked(const Vector3 &p_min, const Vector3 &p_
 			}
 			const uint32_t mip = rec.packed_page & 0xFFu;
 			if (mip >= VSM::MIP_COUNT) {
+				continue;
+			}
+			const float mip_texel = (p_md.texel_scale * closest_w) * float(1u << mip);
+			if (min_caster_texels > 0.0f && box_extent < min_caster_texels * mip_texel) {
 				continue;
 			}
 			if (local_confirm(mip, (rec.packed_page >> 8u) & 0xFFu, (rec.packed_page >> 16u) & 0xFFu)) {
@@ -865,6 +888,12 @@ inline void nextgeo_vsm_seed_aabb_masked(const Vector3 &p_min, const Vector3 &p_
 	uint32_t rect_pages = 0u;
 	uint32_t mask_words = 0u;
 	for (uint32_t mip = 0u; mip < VSM::MIP_COUNT; mip++) {
+		const float mip_texel = (p_md.texel_scale * closest_w) * float(1u << mip);
+		if (min_caster_texels > 0.0f && box_extent < min_caster_texels * mip_texel) {
+			mip_xm0[mip] = 0u;
+			mip_xm1[mip] = 0u;
+			continue;
+		}
 		const uint32_t side = VSM::PAGES_PER_SIDE >> mip;
 		const float fn = float(side);
 		const int32_t max_slot = int32_t(side) - 1;
@@ -891,6 +920,10 @@ inline void nextgeo_vsm_seed_aabb_masked(const Vector3 &p_min, const Vector3 &p_
 			if (mip >= VSM::MIP_COUNT) {
 				continue;
 			}
+			const float mip_texel = (p_md.texel_scale * closest_w) * float(1u << mip);
+			if (min_caster_texels > 0.0f && box_extent < min_caster_texels * mip_texel) {
+				continue;
+			}
 			if (local_confirm(mip, (rec.packed_page >> 8u) & 0xFFu, (rec.packed_page >> 16u) & 0xFFu)) {
 				r_dirty_indices.push_back(d);
 			}
@@ -902,6 +935,9 @@ inline void nextgeo_vsm_seed_aabb_masked(const Vector3 &p_min, const Vector3 &p_
 		const uint32_t mip_off = VSM::mip_entry_offset(mip);
 		const uint32_t xm0 = mip_xm0[mip];
 		const uint32_t xm1 = mip_xm1[mip];
+		if (xm0 == 0u && xm1 == 0u) {
+			continue;
+		}
 		for (uint32_t sy = mip_sy0[mip]; sy <= mip_sy1[mip]; sy++) {
 			const uint32_t row_base = mip_off + sy * side;
 			auto visit = [&](uint32_t p_sx) {

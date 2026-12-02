@@ -6377,6 +6377,7 @@ void RenderForwardClustered::_vsm_raster_nanite(RenderDataRD *p_render_data) {
 	inputs.max_texel_error = RendererRD::NEXTGEO_VSM_DEFAULT_MAX_TEXEL_ERROR;
 	inputs.lod_bias = 1.0f;
 	inputs.sw_max_edge_texels = float(_vsm_setting("nanite_sw_raster_max_edge_texels", double(RendererRD::NEXTGEO_VSM_DEFAULT_SW_MAX_EDGE_TEXELS)));
+	inputs.min_caster_texels = vsm->get_min_caster_texels();
 	inputs.hiz_enabled = bool(_vsm_setting("nanite_hiz", true));
 	// GodotNext: vsm_caching (#212). Enable #217's static/dynamic layer routing in production frames.
 	inputs.dynamic_layer_hook = true;
