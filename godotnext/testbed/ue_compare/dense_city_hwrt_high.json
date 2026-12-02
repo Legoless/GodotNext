@@ -116,10 +116,10 @@
 			"name": "Render-thread CPU, Dense City (GN-13 adds Foliage Field)",
 			"gates": ["GN-13"],
 			"status": "ue_bar",
-			"reason": "GN-13 judges the render-thread time of Dense City and Foliage Field together (plan §21.4.3); this set records the Dense City half (#234's foliage_field set holds the other), and the sum across the two sets is not defined in the harness yet. The GodotNext render-thread column group is not defined yet either.",
+			"reason": "GN-13 judges the render-thread time of Dense City and Foliage Field together (plan §21.4.3); this set records the Dense City half via timing.csv's render_thread_cpu_ms against UE's RenderThreadTime (#234's foliage_field set holds the other), and ue_report --combine-gn13 sums the two sets against the 1.20x UE bar.",
 			"statistic": "p95",
 			"direction": "lower",
-			"godotnext": null,
+			"godotnext": { "columns": ["render_thread_cpu_ms"] },
 			"ue": { "group": "Render thread, CPU", "columns": ["RenderThreadTime"] }
 		}
 	]

@@ -420,6 +420,8 @@ static func build_fog_hall() -> Dictionary:
 static func build_rt_shadow_yard() -> Dictionary:
 	var root := Node3D.new()
 	root.name = "RTShadowYard"
+	root.set_script(load("res://scenes/rt_shadow_yard/yard.gd"))
+	root.set_meta("skip_runtime", true)
 	root.set_meta("seed", Scaffold.stream_seed(YARD_STREAM))
 	root.set_meta("local_lights", YARD_LIGHTS)
 	root.set_meta("caster_layers", YARD_CASTER_LAYERS)
@@ -477,6 +479,7 @@ static func build_rt_shadow_yard() -> Dictionary:
 		{"name": "cam_layer", "pos": Vector3(0.0, 4.0, 6.0), "target": Vector3(0.0, 2.0, -12.0), "far": 80.0, "fov": 55.0},
 		{"name": "cam_foliage", "pos": Vector3(0.0, 2.5, 16.0), "target": Vector3(4.0, 2.0, 8.0), "far": 80.0, "fov": 60.0},
 		{"name": "cam_high", "pos": Vector3(-40.0, 30.0, 50.0), "target": Vector3(0.0, 2.0, 0.0), "far": 300.0, "fov": 50.0},
+		{"name": "FlightCam", "pos": Vector3(-40.0, 12.0, 40.0), "target": Vector3(-10.0, 4.0, 20.0), "far": 200.0, "fov": 60.0},
 	], [Vector3(-40.0, 12.0, 40.0), Vector3(-10.0, 4.0, 20.0), Vector3(20.0, 5.0, 16.0), Vector3(40.0, 12.0, 30.0)])
 	return {
 		"root": root,
@@ -590,6 +593,7 @@ static func build_mega_lights_hall() -> Dictionary:
 		{"name": "cam_lights", "pos": Vector3(0.0, 5.0, 12.0), "target": Vector3(0.0, 3.0, -16.0), "far": 100.0, "fov": 60.0},
 		{"name": "cam_side", "pos": Vector3(28.0, 2.5, 12.0), "target": Vector3(-10.0, 2.5, -8.0), "far": 120.0, "fov": 60.0},
 		{"name": "cam_high", "pos": Vector3(0.0, 7.5, 30.0), "target": Vector3(0.0, 1.0, -8.0), "far": 150.0, "fov": 55.0},
+		{"name": "FlightCam", "pos": Vector3(-26.0, 4.0, 16.0), "target": Vector3(-8.0, 2.5, 6.0), "far": 120.0, "fov": 65.0},
 	], [Vector3(-26.0, 4.0, 16.0), Vector3(-8.0, 2.5, 6.0), Vector3(10.0, 2.5, 4.0), Vector3(26.0, 4.0, 14.0)])
 	return {
 		"root": root,

@@ -15,8 +15,12 @@ extends RefCounted
 
 const Scaffold := preload("res://generators/scaffold.gd")
 const Character = preload("res://scenes/character_walk/character.gd")
+const FlightHelper := preload("res://scenes/flight_path_helper.gd")
 
 const OUT := "res://generated/pn_content"
+const NGM_DIR := OUT + "/ngm"
+const CLIFF_DISPLACEMENT_MAGNITUDE := 0.35
+const CLIFF_DISPLACEMENT_CENTER := 0.5
 
 # Streams are independent of build order and of each other.
 const FIELD_STREAM := 71
@@ -108,6 +112,8 @@ static func build_foliage_field(p_variant: String) -> Dictionary:
 	var rng := Scaffold.make_rng(FIELD_STREAM)
 	var root := Node3D.new()
 	root.name = "FoliageField"
+	root.set_script(load("res://scenes/pn_flight_runtime.gd"))
+	root.set_meta("skip_runtime", true)
 	root.set_meta("seed", Scaffold.stream_seed(FIELD_STREAM))
 	root.set_meta("variant", p_variant)
 	root.set_meta("tree_count", TREE_COUNT)
@@ -126,22 +132,29 @@ static func build_foliage_field(p_variant: String) -> Dictionary:
 	ground.mesh = ground_mesh
 	Scaffold.add_owned(root, ground, root)
 
-	var tree := _tree_mesh()
-	var trunk_surface := _surface_mesh(tree, 0, "TreeTrunk")
-	var leaf_surface := _surface_mesh(tree, 1, "TreeLeaves")
-	var grass := _grass_mesh()
-
+	var use_voxels := p_variant == "voxels"
+	var use_wind := p_variant == "voxels"
+	var tree_raw := _tree_mesh()
+	var grass_raw := _grass_mesh()
+	var tree_triangles := int(tree_raw.get_faces().size() / 3)
 	var tree_transforms := _field_transforms(FIELD_STREAM + 1, TREE_COUNT, 0.85, 1.45)
 	var grass_transforms := _field_transforms(FIELD_STREAM + 2, GRASS_COUNT, 0.7, 1.3)
 	if p_variant == "assemblies":
+		var trunk_surface := _build_virtual_mesh(_surface_mesh(tree_raw, 0, "TreeTrunk"), "TreeTrunk", NGM_DIR + "/foliage_trunk.ngm", false, false, false, false)
+		var leaf_surface := _build_virtual_mesh(_surface_mesh(tree_raw, 1, "TreeLeaves"), "TreeLeaves", NGM_DIR + "/foliage_leaves.ngm", false, true, false, false)
+		var grass := _build_virtual_mesh(grass_raw, "FoliageGrass", NGM_DIR + "/foliage_grass.ngm", false, true, false, false)
 		var assemblies := Node3D.new()
 		assemblies.name = "Assemblies"
 		Scaffold.add_owned(root, assemblies, root)
 		Scaffold.add_owned(assemblies, _multi_mesh_instance("Trunk", trunk_surface, trunk_material(), tree_transforms, OUT + "/foliage_trunk.res"), root)
 		Scaffold.add_owned(assemblies, _multi_mesh_instance("Leaves", leaf_surface, _leaf_material(), tree_transforms, OUT + "/foliage_leaves.res"), root)
+		Scaffold.add_owned(root, _multi_mesh_instance("Grass", grass, grass_material(), grass_transforms, OUT + "/foliage_grass.res"), root)
 	else:
-		Scaffold.add_owned(root, _multi_mesh_instance("Trees", tree, tree_material(), tree_transforms, OUT + "/foliage_trees.res"), root)
-	Scaffold.add_owned(root, _multi_mesh_instance("Grass", grass, grass_material(), grass_transforms, OUT + "/foliage_grass.res"), root)
+		var suffix := "_voxels" if use_voxels else ""
+		var tree := _build_virtual_mesh(tree_raw, "FoliageTree", NGM_DIR + "/foliage_tree%s.ngm" % suffix, false, true, use_wind, use_voxels)
+		var grass := _build_virtual_mesh(grass_raw, "FoliageGrass", NGM_DIR + "/foliage_grass%s.ngm" % suffix, false, true, use_wind, use_voxels)
+		Scaffold.add_owned(root, _multi_mesh_instance("Trees", tree, tree_material(), tree_transforms, OUT + "/foliage_trees%s.res" % suffix), root)
+		Scaffold.add_owned(root, _multi_mesh_instance("Grass", grass, grass_material(), grass_transforms, OUT + "/foliage_grass%s.res" % suffix), root)
 
 	# 60 s flight through the field, plus four static gate cameras.
 	var flight := Path3D.new()
@@ -157,12 +170,13 @@ static func build_foliage_field(p_variant: String) -> Dictionary:
 	Scaffold.make_camera(root, root, "cam_canopy", Vector3(-60.0, 24.0, -60.0), Vector3(40.0, 2.0, 40.0), 600.0, 60.0)
 	Scaffold.make_camera(root, root, "cam_ground", Vector3(20.0, 1.6, 20.0), Vector3(60.0, 6.0, 60.0), 400.0, 70.0)
 	Scaffold.make_camera(root, root, "cam_far", Vector3(180.0, 40.0, 180.0), Vector3(0.0, 0.0, 0.0), 900.0, 55.0)
+	_add_flight_camera(root, flight, 600.0, 70.0)
 
 	return {
 		"root": root,
 		"trees": TREE_COUNT,
 		"grass": GRASS_COUNT,
-		"tree_triangles": int(tree.get_faces().size() / 3),
+		"tree_triangles": tree_triangles,
 		"check": "foliage_field",
 	}
 
@@ -363,6 +377,8 @@ static func grass_material() -> StandardMaterial3D:
 static func build_displacement_cliff() -> Dictionary:
 	var root := Node3D.new()
 	root.name = "DisplacementCliff"
+	root.set_script(load("res://scenes/pn_flight_runtime.gd"))
+	root.set_meta("skip_runtime", true)
 	root.set_meta("seed", Scaffold.stream_seed(CLIFF_STREAM))
 	root.set_meta("length_m", CLIFF_LENGTH_M)
 	root.set_meta("height_m", CLIFF_HEIGHT_M)
@@ -375,7 +391,7 @@ static func build_displacement_cliff() -> Dictionary:
 	noise.fractal_octaves = 5
 	noise.fractal_gain = 0.55
 
-	var mesh := _cliff_mesh(noise)
+	var mesh := _build_virtual_mesh(_cliff_mesh(noise), "CliffHeightfield", NGM_DIR + "/cliff_heightfield.ngm", false, false, false, false)
 	var material := Scaffold.make_constant_material("CliffRock", Color(0.38, 0.35, 0.31), 0.92)
 	var detail := NoiseTexture2D.new()
 	detail.width = 512
@@ -384,6 +400,11 @@ static func build_displacement_cliff() -> Dictionary:
 	detail.noise = noise
 	detail.color_ramp = _rock_ramp()
 	material.albedo_texture = detail
+	material.heightmap_enabled = true
+	material.heightmap_mode = BaseMaterial3D.HEIGHTMAP_MODE_DISPLACEMENT
+	material.heightmap_texture = detail
+	material.displacement_magnitude = CLIFF_DISPLACEMENT_MAGNITUDE
+	material.displacement_center = CLIFF_DISPLACEMENT_CENTER
 	material.uv1_scale = Vector3(24.0, 24.0, 1.0)
 	var cliff := MeshInstance3D.new()
 	cliff.name = "Cliff"
@@ -412,6 +433,7 @@ static func build_displacement_cliff() -> Dictionary:
 	Scaffold.make_camera(root, root, "cam_detail", Vector3(30.0, 8.0, 26.0), Vector3(10.0, 20.0, -10.0), 300.0, 80.0)
 	Scaffold.make_camera(root, root, "cam_wide", Vector3(-120.0, 70.0, 140.0), Vector3(0.0, 10.0, 0.0), 900.0, 50.0)
 	Scaffold.make_camera(root, root, "cam_ground", Vector3(70.0, 1.7, 30.0), Vector3(-20.0, 25.0, -20.0), 400.0, 75.0)
+	_add_flight_camera(root, flight, 500.0, 65.0)
 
 	return {
 		"root": root,
@@ -477,20 +499,23 @@ static func _cliff_height(p_x: float, p_z: float, p_noise: FastNoiseLite) -> flo
 static func build_spline_road() -> Dictionary:
 	var root := Node3D.new()
 	root.name = "SplineRoad"
+	root.set_script(load("res://scenes/pn_flight_runtime.gd"))
+	root.set_meta("skip_runtime", true)
 	root.set_meta("seed", Scaffold.stream_seed(ROAD_STREAM))
 	root.set_meta("length_m", ROAD_LENGTH_M)
 	_add_world(root, Color(0.6, 0.7, 0.82), 0.85)
 	_add_sun(root, Vector3(-0.35, -0.8, -0.4), Vector3(0.0, 40.0, 0.0))
 
 	var curve := _road_curve()
-	var mesh := _road_mesh(curve)
+	var road_raw := _road_mesh(curve)
+	var road_mat := Scaffold.make_constant_material("RoadAsphalt", Color(0.12, 0.12, 0.13), 0.88)
+	road_mat.uv1_scale = Vector3(1.0, 40.0, 1.0)
+	road_raw.surface_set_material(0, road_mat)
+	road_raw.surface_set_material(1, Scaffold.make_constant_material("RoadRail", Color(0.55, 0.56, 0.58), 0.35, 0.8))
+	var mesh := _build_virtual_mesh(road_raw, "SplineRoadMesh", NGM_DIR + "/spline_road.ngm", false, false, false, false)
 	var road := MeshInstance3D.new()
 	road.name = "Road"
 	road.mesh = mesh
-	var road_mat := Scaffold.make_constant_material("RoadAsphalt", Color(0.12, 0.12, 0.13), 0.88)
-	road_mat.uv1_scale = Vector3(1.0, 40.0, 1.0)
-	mesh.surface_set_material(0, road_mat)
-	mesh.surface_set_material(1, Scaffold.make_constant_material("RoadRail", Color(0.55, 0.56, 0.58), 0.35, 0.8))
 	Scaffold.add_owned(root, road, root)
 
 	var path := Path3D.new()
@@ -517,6 +542,7 @@ static func build_spline_road() -> Dictionary:
 	Scaffold.make_camera(root, root, "cam_mid", mid + Vector3(0.0, 30.0, 0.0), end, 1500.0, 55.0)
 	Scaffold.make_camera(root, root, "cam_low", mid + Vector3(8.0, 1.6, 8.0), mid + Vector3(60.0, 1.0, 0.0), 800.0, 70.0)
 	Scaffold.make_camera(root, root, "cam_end", end + Vector3(0.0, 18.0, 0.0), start, 2500.0, 50.0)
+	_add_flight_camera(root, flight, 1200.0, 65.0)
 
 	return {
 		"root": root,
@@ -652,7 +678,8 @@ static func build_character_crowd() -> Dictionary:
 	Scaffold.add_owned(root, ground, root)
 
 	_ensure_dir(OUT)
-	var dense := Character.shared_mesh_scaled(CROWD_SEGMENT_SCALE)
+	var dense_raw := Character.shared_mesh_scaled(CROWD_SEGMENT_SCALE)
+	var dense := _build_virtual_mesh(dense_raw, "CharacterCrowdMesh", NGM_DIR + "/character_crowd.ngm", true, false, false, false)
 	var mesh_path := OUT + "/character_crowd_mesh.res"
 	var saved := ResourceSaver.save(dense, mesh_path) == OK
 	var shared_mesh: ArrayMesh = load(mesh_path) if saved else dense
@@ -687,6 +714,7 @@ static func build_character_crowd() -> Dictionary:
 	Scaffold.make_camera(root, root, "cam_side", Vector3(30.0, 1.7, 0.0), Vector3(0.0, 1.0, 0.0), 120.0, 60.0)
 	Scaffold.make_camera(root, root, "cam_high", Vector3(0.0, 22.0, 26.0), Vector3(0.0, 0.5, 0.0), 160.0, 55.0)
 	Scaffold.make_camera(root, root, "cam_close", Vector3(3.0, 1.6, 6.0), Vector3(0.0, 1.0, 0.0), 60.0, 70.0)
+	_add_flight_camera(root, flight, 120.0, 60.0)
 
 	root.set_meta("triangles_per_actor", triangles)
 	return {
@@ -701,6 +729,38 @@ static func build_character_crowd() -> Dictionary:
 
 static func _ensure_dir(p_path: String) -> void:
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(p_path))
+
+
+static func _build_virtual_mesh(p_source: ArrayMesh, p_name: String, p_ngm_path: String,
+		p_skinned: bool = false, p_preserve_area: bool = false, p_wind: bool = false, p_voxels: bool = false) -> ArrayMesh:
+	_ensure_dir(p_ngm_path.get_base_dir())
+	var importer := ImporterMesh.new()
+	importer.resource_name = p_name
+	for surface in range(p_source.get_surface_count()):
+		var arrays := p_source.surface_get_arrays(surface)
+		var material := p_source.surface_get_material(surface)
+		importer.add_surface(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, material)
+	var err := importer.build_virtual_geometry(p_ngm_path, p_skinned, p_preserve_area, p_wind, p_voxels)
+	var out: ArrayMesh = importer.get_mesh()
+	if err != OK or out == null or out.get_virtual_geometry() == null:
+		push_warning("build_pn_content: build_virtual_geometry(%s) returned err=%d; keeping source ArrayMesh." % [p_ngm_path, err])
+		p_source.resource_name = p_name
+		return p_source
+	out.resource_name = p_name
+	if p_preserve_area:
+		out.set_meta("preserve_area", true)
+	return out
+
+
+static func _add_flight_camera(p_root: Node3D, p_flight: Path3D, p_far: float, p_fov: float) -> void:
+	var tf := FlightHelper.camera_transform(p_flight, 0, FlightHelper.DEFAULT_FRAMES)
+	var camera := Camera3D.new()
+	camera.name = "FlightCam"
+	camera.far = p_far
+	camera.fov = p_fov
+	camera.current = false
+	camera.transform = tf
+	Scaffold.add_owned(p_root, camera, p_root)
 
 
 static func _add_world(p_root: Node3D, p_sky_color: Color, p_ambient: float) -> void:

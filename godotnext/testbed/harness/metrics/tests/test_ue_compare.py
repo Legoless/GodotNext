@@ -23,8 +23,12 @@ from godotnext_metrics.ue_compare import (
 _TESTBED = Path(__file__).resolve().parents[3]
 _CONFIGS = sorted((_TESTBED / "ue_compare").glob("*.json"))
 UE_EXE = "C:\\Epic\\UE_5.9\\Engine\\Binaries\\Win64\\UnrealEditor.exe"
+UE_MAC_EXE = "/Users/Shared/Epic Games/UE_5.9/Engine/Binaries/Mac/UnrealEditor.app/Contents/MacOS/UnrealEditor"
+UE_LINUX_EXE = "/opt/UE_5.9/Engine/Binaries/Linux/UnrealEditor"
 UE_PROJECT = "X:\\Synthetic\\Synthetic.uproject"
+UE_MAC_PROJECT = "/tmp/Synthetic/Synthetic.uproject"
 UE_CSV_DIR = "C:\\Users\\synthetic\\AppData\\Local\\UnrealEngine\\5.9\\Saved\\Profiling\\CSV"
+UE_MAC_CSV_DIR = "/Users/synthetic/Library/Application Support/Epic/UnrealEngine/5.9/Saved/Profiling/CSV"
 # Every set pins all scalability groups and turns UE's async compute off (lead decisions 2026-11-16).
 PINNED = [
     "r.ScreenPercentage 100",
@@ -274,14 +278,45 @@ def test_every_set_pins_scalability_first_and_echoes_every_pinned_value(path: Pa
 
 
 @pytest.mark.parametrize(
-    ("name", "line_id", "gate", "lights"),
+    ("name", "line_id", "gate", "lights", "override_name", "expected_setting"),
     [
-        ("rt_shadow_yard", "gm3_rt_shadow_total_64", "GM-3", None),
-        ("mega_lights_hall_1024", "gm2_megalights_total_1024", "GM-2", "1024"),
-        ("mega_lights_hall_4096", "gm5_render_thread_4096", "GM-5", "4096"),
+        (
+            "rt_shadow_yard",
+            "gm3_rt_shadow_total_64",
+            "GM-3",
+            None,
+            "rt_shadow_yard.override.cfg",
+            "lights_and_shadows/ray_traced_shadows=true",
+        ),
+        (
+            "rt_shadow_yard_8",
+            "gm3_rt_shadow_total_8",
+            "GM-3",
+            "8",
+            "rt_shadow_yard.override.cfg",
+            "lights_and_shadows/ray_traced_shadows=true",
+        ),
+        (
+            "mega_lights_hall_1024",
+            "gm2_megalights_total_1024",
+            "GM-2",
+            "1024",
+            "mega_lights_hall.override.cfg",
+            "megalights/enabled=true",
+        ),
+        (
+            "mega_lights_hall_4096",
+            "gm5_render_thread_4096",
+            "GM-5",
+            "4096",
+            "mega_lights_hall.override.cfg",
+            "megalights/enabled=true",
+        ),
     ],
 )
-def test_the_lights_and_shadows_configs(name: str, line_id: str, gate: str, lights: str | None) -> None:
+def test_the_lights_and_shadows_configs(
+    name: str, line_id: str, gate: str, lights: str | None, override_name: str, expected_setting: str
+) -> None:
     config = load_config(_TESTBED / "ue_compare" / f"{name}.json")
     assert config.raw["port_issue"] == 233
     # The GM sets run GI at High on both sides (lead decision 2026-11-16): NextGI forced on at High
@@ -290,19 +325,26 @@ def test_the_lights_and_shadows_configs(name: str, line_id: str, gate: str, ligh
     assert (config.godotnext.nextgi.tier, config.godotnext.nextgi.quality) == ("HWRT", "HIGH")
     assert "--nextgi=on" in godotnext_args(config)
     assert config.godotnext.camera == "cam_main"
-    override = (_TESTBED / "ue_compare" / "lights_shadows.override.cfg").read_text(encoding="utf-8")
-    assert config.godotnext.override == "res://ue_compare/lights_shadows.override.cfg"
+    override = (_TESTBED / "ue_compare" / override_name).read_text(encoding="utf-8")
+    assert config.godotnext.override == f"res://ue_compare/{override_name}"
     assert "settings/profiler/max_timestamp_query_elements=65535" in override
     for setting in ("enabled=true", "hardware_ray_tracing=0", "quality=2"):
         assert f"global_illumination/nextgi/{setting}" in override
+    assert expected_setting in override
     assert [arg for arg in godotnext_args(config) if arg.startswith("--lights")] == (
         [f"--lights={lights}"] if lights else []
     )
     line = next(line for line in config.lines if line.id == line_id)
     assert line.status == "ue_bar"
     assert line.gates == (gate,)
-    # GodotNext's ray-traced shadows and MegaLights are not built yet: no GodotNext group.
-    assert line.godotnext is None
+    assert line.godotnext is not None
+    if gate == "GM-3":
+        assert line.godotnext.columns == ("nextgi_rt_shadows_ms",)
+    elif gate == "GM-2":
+        assert line.godotnext.prefix == "megalights_"
+        assert line.godotnext.include == ("bake_packed_light_grid_ms",)
+    else:
+        assert line.godotnext.columns == ("render_thread_cpu_ms",)
     cvars = config.ue.checked_cvars()
     assert cvars["r.ScreenPercentage"] == "100"
     # Plan §21.3.3: these scenes run at the High preset: every scalability group at High, Lumen High.
@@ -470,7 +512,12 @@ def test_the_pn_scene_configs(name: str, line_id: str, gate: str, path_frames: i
     # timed with their static cam_main; their Environments leave NextGI off.
     assert config.godotnext.scene == f"res://generated/pn_content/{name}.tscn"
     assert config.godotnext.camera == "cam_main"
-    assert config.godotnext.nextgi is None and not config.godotnext.override
+    assert config.godotnext.nextgi is None
+    if name == "displacement_cliff":
+        assert config.godotnext.override == "res://ue_compare/displacement_cliff.override.cfg"
+        assert (_TESTBED / "ue_compare" / "displacement_cliff.override.cfg").is_file()
+    else:
+        assert not config.godotnext.override
     assert "--nextgi=on" not in godotnext_args(config)
     # The crowd's Level Sequence holds the walkers' 600-row clips (a whole number of walk cycles, so
     # its loop wrap continues the cycle); the field and the cliff are still.
@@ -483,30 +530,28 @@ def test_the_pn_scene_configs(name: str, line_id: str, gate: str, path_frames: i
     assert set(_LUMEN_QUIET) <= set(config.ue.window_quiet_columns)
     line = next(line for line in config.lines if line.id == line_id)
     assert (line.status, line.gates, line.statistic) == ("ue_bar", (gate,), "p95")
-    # No NextGeo virtual geometry in the generated content and the PN features not built: no
-    # GodotNext group, and the reason says why.
-    assert line.godotnext is None
-    assert "no NextGeo virtual geometry" in line.reason
+    # Generated PN scenes now carry real NextGeo virtual geometry (.ngm sidecars), timed by nextgeo_*
+    # excluding shadow cull/raster to match UE's main-view GPU/Nanite* total (shadow raster is in GPU/ShadowDepths).
+    assert line.godotnext is not None and line.godotnext.prefix == "nextgeo_"
+    assert set(line.godotnext.exclude) == {"nextgeo_shadow_cull_ms", "nextgeo_shadow_raster_ms"}
     # The columns that appear only with Nanite on, from the port's own captures; provisional, and the
     # shadow raster inside GPU/ShadowDepths (and, for the crowd, the skin cache) left open.
     assert line.ue is not None
     assert (line.ue.group, line.ue.columns) == ("Nanite total (provisional)", _NANITE_TOTAL)
     assert "Provisional" in line.reason and "GPU/ShadowDepths" in line.reason
     assert ("GPU/GPUSkinCache" in line.reason) == (gate == "GN-5")
-    # GN-6 compares against Nanite tessellation, which the UE map does not run yet: the lead accepted
-    # it as not like-for-like until #163 (2026-11-16), and forcing Nanite on the port meshes.
     assert ("tessellation" in line.reason) == (gate == "GN-6")
     assert ("#163" in line.reason) == (gate == "GN-6")
     assert "waits for the lead" not in line.reason
     assert ("Nanite Foliage" in line.reason) == (gate == "GN-7")
-    # The foliage row's Preserve Area is neither set nor read back on the UE side; it stays open.
     assert ("Preserve Area" in line.reason) == (gate == "GN-7")
-    # GN-13 judges Dense City and Foliage Field together: this set records the Foliage Field half and
-    # keeps the UE bar (§23.6); the cross-set sum and the GodotNext group are not defined yet.
+    # GN-13 judges Dense City and Foliage Field together: this set records the Foliage Field half via
+    # render_thread_cpu_ms, and ue_report --combine-gn13 sums both sets.
     render = [line for line in config.lines if line.gates == ("GN-13",)]
     assert len(render) == (1 if name == "foliage_field" else 0)
     for line in render:
-        assert line.status == "ue_bar" and line.godotnext is None and "Dense City" in line.reason
+        assert line.status == "ue_bar" and "Dense City" in line.reason
+        assert line.godotnext is not None and line.godotnext.columns == ("render_thread_cpu_ms",)
         assert line.ue is not None and line.ue.columns == ("RenderThreadTime",)
 
 
@@ -595,10 +640,10 @@ def test_the_dense_city_configs(name: str, variant: str) -> None:
             line = lines[line_id]
             assert (line.gates, line.status, line.statistic) == (gates, status, "p95")
             assert line.ue is not None and (line.ue.group, line.ue.columns) == (group, columns)
-        # GodotNext's virtual shadow maps are not built: the VSM line has no GodotNext group, the
-        # whole frame says it is not like for like, and neither is the render thread's group defined.
+        # GodotNext's virtual shadow maps group stays unset until V1-V5 timestamps are mapped; GN-13 uses render_thread_cpu_ms.
         assert lines["g5_1_vsm_total"].godotnext is None
-        assert lines["gn13_render_thread_dense_city"].godotnext is None
+        assert lines["gn13_render_thread_dense_city"].godotnext is not None
+        assert lines["gn13_render_thread_dense_city"].godotnext.columns == ("render_thread_cpu_ms",)
         assert "Foliage Field" in lines["gn13_render_thread_dense_city"].reason
         nextgi = lines["g5_1_nextgi_total"].godotnext
         assert nextgi is not None and nextgi.prefix == "nextgi_"
@@ -907,10 +952,54 @@ def test_the_plan_runs_only_the_installed_editor_on_a_project(tmp_path: Path) ->
         _plan(synthetic_config(), tmp_path, ue_exe="X:\\Builds\\Windows\\Synthetic.exe")
     with pytest.raises(ComparisonError, match="installed editor"):
         _plan(synthetic_config(), tmp_path, ue_exe="C:\\UE\\Engine\\Binaries\\Win64\\UnrealEditor-Cmd.exe")
+    with pytest.raises(ComparisonError, match="installed editor"):
+        _plan(
+            synthetic_config(), tmp_path, ue_exe="/Users/Shared/Epic Games/UE_5.9/Engine/Binaries/Mac/UnrealEditor-Cmd"
+        )
     with pytest.raises(ComparisonError, match=".uproject"):
         _plan(synthetic_config(), tmp_path, ue_project="X:\\Synthetic\\Synthetic.umap")
     with pytest.raises(ComparisonError, match="ue-csv-dir"):
         _plan(synthetic_config(), tmp_path, ue_csv_dir="")
+
+
+def test_the_plan_supports_macos_metal_and_linux_editor_paths(tmp_path: Path) -> None:
+    metal_cfg = synthetic_config(device="Apple M5 Max")
+    metal_cfg["godotnext"] = {**metal_cfg["godotnext"], "driver": "metal"}  # type: ignore[dict-item]
+    metal_cfg["ue"] = {**metal_cfg["ue"], "rhi": "Metal", "args": ["-mtl"]}  # type: ignore[dict-item]
+    parsed = parse_config(metal_cfg)
+    assert parsed.godotnext.driver == "metal"
+    assert "-abslog={out}/ue.log" in ue_args(parsed)
+    plan = build_plan(
+        parsed,
+        config_label="ue_compare/synthetic_m5max.json",
+        config_sha256="0" * 64,
+        out_dir=tmp_path,
+        ue_exe=UE_MAC_EXE,
+        ue_project=UE_MAC_PROJECT,
+        ue_csv_dir=UE_MAC_CSV_DIR,
+        runs=1,
+        kind="run",
+    )
+    job_files = plan["job_files"]
+    assert isinstance(job_files, dict)
+    ue_jobs = [job for job in job_files.values() if job["engine"] == "ue"]
+    assert ue_jobs and "-abslog={out}/ue.log" in ue_jobs[0]["args"]
+    assert ue_jobs[0]["exe"] == UE_MAC_EXE
+    linux_plan = build_plan(
+        parse_config(synthetic_config()),
+        config_label="ue_compare/synthetic_linux.json",
+        config_sha256="0" * 64,
+        out_dir=tmp_path / "linux",
+        ue_exe=UE_LINUX_EXE,
+        ue_project=UE_MAC_PROJECT,
+        ue_csv_dir="/tmp/csv",
+        runs=1,
+        kind="run",
+    )
+    linux_job_files = linux_plan["job_files"]
+    assert isinstance(linux_job_files, dict)
+    linux_ue = [job for job in linux_job_files.values() if job["engine"] == "ue"]
+    assert linux_ue and "-abslog={out}/ue.log" in linux_ue[0]["args"]
 
 
 def test_the_plan_command_writes_job_files(tmp_path: Path) -> None:
@@ -957,7 +1046,7 @@ def test_a_tracked_config_is_named_relative_to_the_repository() -> None:
         (synthetic_config(lines=[]), "at least one line"),
         (synthetic_config(name="Bad Name"), "lower-case"),
         (synthetic_config(priority="High"), "priority"),
-        (_with("godotnext", driver="metal"), "vulkan or d3d12"),
+        (_with("godotnext", driver="opengl3"), "vulkan, d3d12 or metal"),
         (_with("godotnext", harness_args=["--frames=10"]), "the plan sets it"),
         (_with("godotnext", harness_args=["--nextgi=on"]), "the plan sets it"),
         (_with("godotnext", engine_args=["--quit-after", "10"]), "the plan or the runner sets it"),
@@ -1019,3 +1108,28 @@ def test_duplicate_line_ids_are_refused() -> None:
     config["lines"] = lines + lines
     with pytest.raises(ComparisonError, match="unique"):
         parse_config(config)
+
+
+@pytest.mark.parametrize(
+    ("name", "gate", "resolution", "override_contains"),
+    [
+        ("nextgi_perf_swrt_high_m5max", "GS-4", (1920, 1080), "hardware_ray_tracing=1"),
+        ("nextgi_perf_hwrt_high_m5max", "G3-1", (1920, 1080), "hardware_ray_tracing.macos=0"),
+        ("nextgi_perf_hwrt_epic_m5max", "G3-1", (1920, 1080), "hardware_ray_tracing.macos=0"),
+        ("dense_city_flight_hwrt_high_m5max", "GN-2", (1920, 1080), "hardware_ray_tracing.macos=0"),
+        ("upscaler_torture_tsr_high_m5max", "GT-4", (2560, 1440), None),
+    ],
+)
+def test_the_m5max_configs(name: str, gate: str, resolution: tuple[int, int], override_contains: str | None) -> None:
+    config = load_config(_TESTBED / "ue_compare" / f"{name}.json")
+    assert config.device == "Apple M5 Max"
+    assert config.godotnext.driver == "metal"
+    assert config.ue.rhi == "Metal"
+    assert config.ue.feature_level == "SM6"
+    assert "-mtl" in config.ue.args
+    assert config.resolution == resolution
+    if override_contains is not None:
+        assert config.godotnext.override
+        text = (_TESTBED / config.godotnext.override.removeprefix("res://")).read_text(encoding="utf-8")
+        assert override_contains in text
+    assert any(gate in line.gates and line.status == "ue_bar" for line in config.lines)

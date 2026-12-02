@@ -2,6 +2,7 @@ import csv
 import json
 import math
 import os
+
 import unreal
 
 
@@ -21,13 +22,16 @@ def _tools_dir():
 
 TOOLS_DIR = _tools_dir()
 
+
 # Godot (+X right, +Y up, +Z back, meters) -> UE (+X right, +Y back, +Z up, cm)
 # Calibrated from axes.glb: axis_x=(100,0,0), axis_y=(0,0,100), axis_z=(0,100,0).
 def g2u_pos(x, y, z):
     return unreal.Vector(float(x) * 100.0, float(z) * 100.0, float(y) * 100.0)
 
+
 def g2u_vec(x, y, z):
     return unreal.Vector(float(x), float(z), float(y))
+
 
 def mat3x4_to_ue_transform(m):
     # m is 12 row-major floats: [m00,m01,m02,m03, m10,m11,m12,m13, m20,m21,m22,m23]
@@ -43,9 +47,12 @@ def mat3x4_to_ue_transform(m):
     sx = cx.length()
     sy = cy.length()
     sz = cz.length()
-    if sx < 1e-6: sx = 1.0
-    if sy < 1e-6: sy = 1.0
-    if sz < 1e-6: sz = 1.0
+    if sx < 1e-6:
+        sx = 1.0
+    if sy < 1e-6:
+        sy = 1.0
+    if sz < 1e-6:
+        sz = 1.0
     ux = cx / sx
     uy = cy / sy
     uz = cz / sz
@@ -59,6 +66,7 @@ def mat3x4_to_ue_transform(m):
     scale = unreal.Vector(sx, sy, sz)
     return unreal.Transform(loc, rot, scale)
 
+
 def mat3x4_to_cam_light_loc_rot(m):
     # Godot cameras and lights look down local -Z with local +Y up.
     # UE cameras and lights look down local +X with local +Z up.
@@ -69,6 +77,7 @@ def mat3x4_to_cam_light_loc_rot(m):
     rot = unreal.MathLibrary.make_rot_from_xz(f_ue, u_ue)
     loc = g2u_pos(m[3], m[7], m[11])
     return loc, rot
+
 
 def quat_to_cam_rot(qx, qy, qz, qw):
     # Rotate Godot local -Z (0,0,-1) and +Y (0,1,0) by quaternion (qx,qy,qz,qw)
@@ -82,15 +91,22 @@ def quat_to_cam_rot(qx, qy, qz, qw):
             vy + qw * ty + (qz * tx - qx * tz),
             vz + qw * tz + (qx * ty - qy * tx),
         )
+
     fg = qrot(0.0, 0.0, -1.0)
     ug = qrot(0.0, 1.0, 0.0)
     return unreal.MathLibrary.make_rot_from_xz(g2u_vec(*fg), g2u_vec(*ug))
 
-def get_or_create_master_material(blend, two_sided, has_tex):
-    name = f"M_Base_{blend}_{'2S' if two_sided else '1S'}_{'Tex' if has_tex else 'Flat'}"
+
+def get_or_create_master_material(blend, two_sided, has_tex, has_disp=False, disp_magnitude_cm=0.0, disp_center=0.5):
+    disp_tag = "_Disp" if has_disp else ""
+    name = f"M_Base_{blend}_{'2S' if two_sided else '1S'}_{'Tex' if has_tex else 'Flat'}{disp_tag}"
     pkg_path = f"/Game/Ports/_BaseMaterials/{name}"
     if unreal.EditorAssetLibrary.does_asset_exist(pkg_path):
-        return unreal.EditorAssetLibrary.load_asset(pkg_path)
+        mat = unreal.EditorAssetLibrary.load_asset(pkg_path)
+        if has_disp:
+            _configure_displacement_material_props(mat, disp_magnitude_cm, disp_center)
+            unreal.EditorAssetLibrary.save_asset(pkg_path)
+        return mat
 
     asset_tools = unreal.AssetToolsHelpers.get_asset_tools()
     mat = asset_tools.create_asset(name, "/Game/Ports/_BaseMaterials", unreal.Material, unreal.MaterialFactoryNew())
@@ -101,30 +117,42 @@ def get_or_create_master_material(blend, two_sided, has_tex):
         mat.set_editor_property("opacity_mask_clip_value", 0.5)
     elif blend == "translucent":
         mat.set_editor_property("blend_mode", unreal.BlendMode.BLEND_TRANSLUCENT)
-        tlm = getattr(unreal.TranslucencyLightingMode, "TLM_SURFACE", None) or getattr(unreal.TranslucencyLightingMode, "TLM_VOLUMETRIC_DIRECTIONAL", None)
+        tlm = getattr(unreal.TranslucencyLightingMode, "TLM_SURFACE", None) or getattr(
+            unreal.TranslucencyLightingMode, "TLM_VOLUMETRIC_DIRECTIONAL", None
+        )
         if tlm is not None:
             mat.set_editor_property("translucency_lighting_mode", tlm)
     else:
         mat.set_editor_property("blend_mode", unreal.BlendMode.BLEND_OPAQUE)
 
     mat.set_editor_property("two_sided", bool(two_sided))
+    for usage_prop in ("used_with_nanite", "used_with_skeletal_mesh", "used_with_instanced_static_meshes"):
+        try:
+            mat.set_editor_property(usage_prop, True)
+        except Exception:
+            pass
 
     base_col = mel.create_material_expression(mat, unreal.MaterialExpressionVectorParameter, -400, -200)
     base_col.set_editor_property("parameter_name", "AlbedoColor")
     base_col.set_editor_property("default_value", unreal.LinearColor(1.0, 1.0, 1.0, 1.0))
 
-    if has_tex:
+    add_uv = None
+    if has_tex or has_disp:
         uv = mel.create_material_expression(mat, unreal.MaterialExpressionTextureCoordinate, -900, 0)
         uv_scale = mel.create_material_expression(mat, unreal.MaterialExpressionVectorParameter, -900, 150)
         uv_scale.set_editor_property("parameter_name", "UVScaleOffset")
         uv_scale.set_editor_property("default_value", unreal.LinearColor(1.0, 1.0, 0.0, 0.0))
         mask_rg = mel.create_material_expression(mat, unreal.MaterialExpressionComponentMask, -700, 120)
-        mask_rg.set_editor_property("r", True); mask_rg.set_editor_property("g", True)
-        mask_rg.set_editor_property("b", False); mask_rg.set_editor_property("a", False)
+        mask_rg.set_editor_property("r", True)
+        mask_rg.set_editor_property("g", True)
+        mask_rg.set_editor_property("b", False)
+        mask_rg.set_editor_property("a", False)
         mel.connect_material_expressions(uv_scale, "", mask_rg, "")
         mask_ba = mel.create_material_expression(mat, unreal.MaterialExpressionComponentMask, -700, 220)
-        mask_ba.set_editor_property("r", False); mask_ba.set_editor_property("g", False)
-        mask_ba.set_editor_property("b", True); mask_ba.set_editor_property("a", True)
+        mask_ba.set_editor_property("r", False)
+        mask_ba.set_editor_property("g", False)
+        mask_ba.set_editor_property("b", True)
+        mask_ba.set_editor_property("a", True)
         mel.connect_material_expressions(uv_scale, "", mask_ba, "")
         mul_uv = mel.create_material_expression(mat, unreal.MaterialExpressionMultiply, -550, 50)
         mel.connect_material_expressions(uv, "", mul_uv, "A")
@@ -133,6 +161,7 @@ def get_or_create_master_material(blend, two_sided, has_tex):
         mel.connect_material_expressions(mul_uv, "", add_uv, "A")
         mel.connect_material_expressions(mask_ba, "", add_uv, "B")
 
+    if has_tex:
         tex_param = mel.create_material_expression(mat, unreal.MaterialExpressionTextureSampleParameter2D, -260, 0)
         tex_param.set_editor_property("parameter_name", "AlbedoTex")
         mel.connect_material_expressions(add_uv, "", tex_param, "UVs")
@@ -153,6 +182,15 @@ def get_or_create_master_material(blend, two_sided, has_tex):
         if blend in ("masked", "translucent"):
             prop = unreal.MaterialProperty.MP_OPACITY_MASK if blend == "masked" else unreal.MaterialProperty.MP_OPACITY
             mel.connect_material_property(base_col, "A", prop)
+
+    if has_disp:
+        _configure_displacement_material_props(mat, disp_magnitude_cm, disp_center)
+        disp_param = mel.create_material_expression(mat, unreal.MaterialExpressionTextureSampleParameter2D, -260, 560)
+        disp_param.set_editor_property("parameter_name", "DisplacementTex")
+        mel.connect_material_expressions(add_uv, "", disp_param, "UVs")
+        mp_disp = getattr(unreal.MaterialProperty, "MP_DISPLACEMENT", None)
+        if mp_disp is not None:
+            mel.connect_material_property(disp_param, "R", mp_disp)
 
     met = mel.create_material_expression(mat, unreal.MaterialExpressionScalarParameter, -200, 260)
     met.set_editor_property("parameter_name", "Metallic")
@@ -176,6 +214,16 @@ def get_or_create_master_material(blend, two_sided, has_tex):
     unreal.EditorAssetLibrary.save_asset(pkg_path)
     return mat
 
+
+def _configure_displacement_material_props(mat, magnitude_cm, center):
+    try:
+        mat.set_editor_property("enable_tessellation", True)
+        ds = unreal.DisplacementScaling(magnitude=float(magnitude_cm), center=float(center))
+        mat.set_editor_property("displacement_scaling", ds)
+    except Exception as e:
+        unreal.log_warning(f"Displacement material configuration failed: {e}")
+
+
 def import_file(src, dest_dir):
     if not os.path.isfile(src):
         return []
@@ -188,16 +236,34 @@ def import_file(src, dest_dir):
     unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
     return list(task.imported_object_paths)
 
-def set_nanite_static(sm, enabled):
+
+def set_nanite_static(sm, enabled, preserve_area=False, voxel_lod=False):
     ns = sm.get_editor_property("nanite_settings")
-    if bool(ns.enabled) != bool(enabled):
-        ns.enabled = bool(enabled)
+    changed = bool(ns.enabled) != bool(enabled)
+    ns.enabled = bool(enabled)
+    if enabled and (preserve_area or voxel_lod):
+        enum_cls = getattr(unreal, "NaniteShapePreservation", None)
+        if enum_cls is not None:
+            want_shape = enum_cls.VOXELIZE if voxel_lod else enum_cls.PRESERVE_AREA
+            try:
+                if ns.get_editor_property("shape_preservation") != want_shape:
+                    ns.set_editor_property("shape_preservation", want_shape)
+                    changed = True
+            except Exception:
+                try:
+                    if hasattr(ns, "preserve_area") and bool(ns.preserve_area) != bool(preserve_area):
+                        ns.preserve_area = bool(preserve_area)
+                        changed = True
+                except Exception:
+                    pass
+    if changed:
         sm_sub = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
         if sm_sub and hasattr(sm_sub, "set_nanite_settings"):
             sm_sub.set_nanite_settings(sm, ns, apply_changes=True)
         else:
             sm.set_editor_property("nanite_settings", ns)
         unreal.EditorAssetLibrary.save_loaded_asset(sm)
+
 
 def set_nanite_skeletal(skm, enabled):
     try:
@@ -208,6 +274,7 @@ def set_nanite_skeletal(skm, enabled):
             unreal.EditorAssetLibrary.save_loaded_asset(skm)
     except Exception as e:
         unreal.log_warning(f"Skeletal Nanite set failed: {e}")
+
 
 def add_transform_keys(binding, frames_loc_rot_scale):
     track = binding.add_track(unreal.MovieScene3DTransformTrack)
@@ -229,6 +296,7 @@ def add_transform_keys(binding, frames_loc_rot_scale):
         ch[7].add_key(fn, float(scale.y))
         ch[8].add_key(fn, float(scale.z))
 
+
 def read_camera_csv(path):
     rows = []
     with open(path, "r", newline="") as fh:
@@ -242,6 +310,7 @@ def read_camera_csv(path):
                 float(r["far"]),
             ))
     return rows
+
 
 def read_track_csv(path, is_light=False):
     rows = []
@@ -257,8 +326,13 @@ def read_track_csv(path, is_light=False):
                 rows.append((f, tf.translation, tf.rotation.rotator(), tf.scale3d))
     return rows
 
-def import_scene(export_dir, map_name, force_nanite=False, no_lumen=False, enable_megalights=False):
-    print(f"=== IMPORTING {map_name} from {export_dir} (force_nanite={force_nanite} no_lumen={no_lumen} ml={enable_megalights}) ===")
+
+def import_scene(
+    export_dir, map_name, force_nanite=False, no_lumen=False, enable_megalights=False, enable_rt_shadows=False
+):
+    print(
+        f"=== IMPORTING {map_name} from {export_dir} (force_nanite={force_nanite} no_lumen={no_lumen} ml={enable_megalights} rt_shadows={enable_rt_shadows}) ==="
+    )
     scene = json.load(open(os.path.join(export_dir, "scene.json"), "r"))
     root_pkg = f"/Game/Ports/{map_name}"
     map_pkg = f"{root_pkg}/{map_name}"
@@ -303,7 +377,12 @@ def import_scene(export_dir, map_name, force_nanite=False, no_lumen=False, enabl
                 if aname in mesh_meta:
                     sm_map[aname] = sm
                     want_nanite = force_nanite or bool(mesh_meta[aname].get("nextgeo", False))
-                    set_nanite_static(sm, want_nanite)
+                    set_nanite_static(
+                        sm,
+                        want_nanite,
+                        preserve_area=bool(mesh_meta[aname].get("preserve_area", False)),
+                        voxel_lod=bool(mesh_meta[aname].get("voxel_lod", False)),
+                    )
 
     # 4. Import skeletal meshes
     skm_map = {}
@@ -319,7 +398,7 @@ def import_scene(export_dir, map_name, force_nanite=False, no_lumen=False, enabl
             if cls == "SkeletalMesh":
                 skm = ad.get_asset()
                 skm_map[sid] = skm
-                if force_nanite:
+                if force_nanite or bool(sk.get("nextgeo", False)):
                     set_nanite_skeletal(skm, True)
             elif cls == "AnimSequence":
                 anim = ad.get_asset()
@@ -339,29 +418,49 @@ def import_scene(export_dir, map_name, force_nanite=False, no_lumen=False, enabl
         two_sided = bool(m.get("two_sided", False))
         tid = m.get("albedo_texture")
         tex_obj = tex_map.get(tid) if tid else None
-        master = get_or_create_master_material(blend, two_sided, tex_obj is not None)
+        disp = m.get("displacement") or {}
+        disp_tid = disp.get("texture") if isinstance(disp, dict) else None
+        disp_tex_obj = tex_map.get(disp_tid) if disp_tid else None
+        has_disp = disp_tex_obj is not None and float(disp.get("magnitude", 0.0)) > 0.0
+        disp_mag_cm = float(disp.get("magnitude", 0.0)) * 100.0 if has_disp else 0.0
+        disp_center = float(disp.get("center", 0.5)) if has_disp else 0.5
+        master = get_or_create_master_material(
+            blend, two_sided, tex_obj is not None, has_disp, disp_mag_cm, disp_center
+        )
 
         mi_name = f"MI_{mid}"
         mi_pkg = f"{mat_dir}/{mi_name}"
         if unreal.EditorAssetLibrary.does_asset_exist(mi_pkg):
             mi = unreal.EditorAssetLibrary.load_asset(mi_pkg)
         else:
-            mi = asset_tools.create_asset(mi_name, mat_dir, unreal.MaterialInstanceConstant, unreal.MaterialInstanceConstantFactoryNew())
+            mi = asset_tools.create_asset(
+                mi_name, mat_dir, unreal.MaterialInstanceConstant, unreal.MaterialInstanceConstantFactoryNew()
+            )
         mel.set_material_instance_parent(mi, master)
 
         alb = m.get("albedo_linear", [0.8, 0.8, 0.8, 1.0])
-        if len(alb) < 4: alb = list(alb) + [1.0] * (4 - len(alb))
-        mel.set_material_instance_vector_parameter_value(mi, "AlbedoColor", unreal.LinearColor(alb[0], alb[1], alb[2], alb[3]))
+        if len(alb) < 4:
+            alb = list(alb) + [1.0] * (4 - len(alb))
+        mel.set_material_instance_vector_parameter_value(
+            mi, "AlbedoColor", unreal.LinearColor(alb[0], alb[1], alb[2], alb[3])
+        )
         props = m.get("properties", {})
         mel.set_material_instance_scalar_parameter_value(mi, "Metallic", float(props.get("metallic", 0.0)))
         mel.set_material_instance_scalar_parameter_value(mi, "Roughness", float(props.get("roughness", 0.8)))
         em = m.get("emission_linear", [0.0, 0.0, 0.0])
-        mel.set_material_instance_vector_parameter_value(mi, "EmissiveColor", unreal.LinearColor(em[0], em[1], em[2], 1.0))
+        mel.set_material_instance_vector_parameter_value(
+            mi, "EmissiveColor", unreal.LinearColor(em[0], em[1], em[2], 1.0)
+        )
         if tex_obj is not None:
             mel.set_material_instance_texture_parameter_value(mi, "AlbedoTex", tex_obj)
+        if has_disp and disp_tex_obj is not None:
+            mel.set_material_instance_texture_parameter_value(mi, "DisplacementTex", disp_tex_obj)
+        if tex_obj is not None or has_disp:
             uvs = m.get("uv1_scale", [1.0, 1.0, 1.0])
             uvo = m.get("uv1_offset", [0.0, 0.0, 0.0])
-            mel.set_material_instance_vector_parameter_value(mi, "UVScaleOffset", unreal.LinearColor(uvs[0], uvs[1], uvo[0], uvo[1]))
+            mel.set_material_instance_vector_parameter_value(
+                mi, "UVScaleOffset", unreal.LinearColor(uvs[0], uvs[1], uvo[0], uvo[1])
+            )
         try:
             mel.update_material_instance(mi)
         except Exception:
@@ -397,7 +496,9 @@ def import_scene(export_dir, map_name, force_nanite=False, no_lumen=False, enabl
             actor.set_actor_scale3d(tf.scale3d)
             smc = actor.static_mesh_component
             is_mover = bool(inst.get("track"))
-            smc.set_editor_property("mobility", unreal.ComponentMobility.MOVABLE if is_mover else unreal.ComponentMobility.STATIC)
+            smc.set_editor_property(
+                "mobility", unreal.ComponentMobility.MOVABLE if is_mover else unreal.ComponentMobility.STATIC
+            )
             smc.set_static_mesh(sm)
             smc.set_editor_property("cast_shadow", cast_shadow)
             for si, mobj in enumerate(mats):
@@ -432,13 +533,27 @@ def import_scene(export_dir, map_name, force_nanite=False, no_lumen=False, enabl
             tfs = [mat3x4_to_ue_transform(m) for m in inst_list]
             # Bulk add in chunks of 25000
             for ci in range(0, len(tfs), 25000):
-                hism.add_instances(tfs[ci:ci+25000], False, True)
+                hism.add_instances(tfs[ci : ci + 25000], False, True)
             inst_idx += 1
         elif kind == "skeletal":
             sid = inst.get("skeletal")
             skm = skm_map.get(sid)
             if not skm:
                 continue
+            # Assign port materials directly on the SkeletalMesh asset slots too so Nanite
+            # skeletal meshes do not fall back to the importer's non-Nanite material.
+            try:
+                sk_mats = list(skm.get_editor_property("materials"))
+                updated_sk = False
+                for si, mobj in enumerate(mats):
+                    if mobj and si < len(sk_mats) and sk_mats[si].material_interface != mobj:
+                        sk_mats[si].material_interface = mobj
+                        updated_sk = True
+                if updated_sk:
+                    skm.set_editor_property("materials", sk_mats)
+                    unreal.EditorAssetLibrary.save_loaded_asset(skm)
+            except Exception as e:
+                unreal.log_warning(f"SkeletalMesh asset material slot assignment failed: {e}")
             tf = mat3x4_to_ue_transform(inst["transform"])
             actor = actor_sub.spawn_actor_from_class(unreal.SkeletalMeshActor, tf.translation, tf.rotation.rotator())
             actor.set_actor_scale3d(tf.scale3d)
@@ -488,6 +603,8 @@ def import_scene(export_dir, map_name, force_nanite=False, no_lumen=False, enabl
             lc.set_intensity(energy * 3.14159)
             lc.set_light_color(lcol)
             lc.set_cast_shadows(shadows)
+            if enable_rt_shadows and shadows:
+                _enable_rt_shadows_on_light(lc)
             if is_moving:
                 mover_actors.append((actor, os.path.join(export_dir, lt["track"]), True))
         elif ltype == "omni":
@@ -498,6 +615,8 @@ def import_scene(export_dir, map_name, force_nanite=False, no_lumen=False, enabl
             lc.set_light_color(lcol)
             lc.set_attenuation_radius(float(props.get("omni_range", 5.0)) * 100.0)
             lc.set_cast_shadows(shadows)
+            if enable_rt_shadows and shadows:
+                _enable_rt_shadows_on_light(lc)
         elif ltype == "spot":
             actor = actor_sub.spawn_actor_from_class(unreal.SpotLight, loc, rot)
             lc = actor.spot_light_component
@@ -507,6 +626,8 @@ def import_scene(export_dir, map_name, force_nanite=False, no_lumen=False, enabl
             lc.set_attenuation_radius(float(props.get("spot_range", 5.0)) * 100.0)
             lc.set_outer_cone_angle(float(props.get("spot_angle", 45.0)))
             lc.set_cast_shadows(shadows)
+            if enable_rt_shadows and shadows:
+                _enable_rt_shadows_on_light(lc)
         elif ltype == "area":
             actor = actor_sub.spawn_actor_from_class(unreal.RectLight, loc, rot)
             lc = actor.rect_light_component
@@ -521,6 +642,8 @@ def import_scene(export_dir, map_name, force_nanite=False, no_lumen=False, enabl
             if area.get("texture") and area["texture"] in tex_map:
                 lc.set_source_texture(tex_map[area["texture"]])
             lc.set_cast_shadows(shadows)
+            if enable_rt_shadows and shadows:
+                _enable_rt_shadows_on_light(lc)
 
     # 9. Environment: SkyLight, ExponentialHeightFog, PostProcessVolume
     env = scene.get("environment") or {}
@@ -535,7 +658,9 @@ def import_scene(export_dir, map_name, force_nanite=False, no_lumen=False, enabl
         slc.set_intensity(float(env_props.get("background_energy_multiplier", 1.0)))
 
     if env_props.get("volumetric_fog_enabled", False):
-        fog = actor_sub.spawn_actor_from_class(unreal.ExponentialHeightFog, unreal.Vector(0, 0, 0), unreal.Rotator(0, 0, 0))
+        fog = actor_sub.spawn_actor_from_class(
+            unreal.ExponentialHeightFog, unreal.Vector(0, 0, 0), unreal.Rotator(0, 0, 0)
+        )
         fc = fog.component
         fc.set_editor_property("fog_density", float(env_props.get("volumetric_fog_density", 0.02)))
         fc.set_editor_property("enable_volumetric_fog", True)
@@ -580,7 +705,10 @@ def import_scene(export_dir, map_name, force_nanite=False, no_lumen=False, enabl
 
     # Detect whether camera actually moves across rows
     cam_moves = any(
-        (r[1] - loc0).length() > 1e-3 or abs(r[2].pitch - rot0.pitch) > 1e-3 or abs(r[2].yaw - rot0.yaw) > 1e-3 or abs(r[2].roll - rot0.roll) > 1e-3
+        (r[1] - loc0).length() > 1e-3
+        or abs(r[2].pitch - rot0.pitch) > 1e-3
+        or abs(r[2].yaw - rot0.yaw) > 1e-3
+        or abs(r[2].roll - rot0.roll) > 1e-3
         for r in cam_rows[1:]
     )
     seq_frames = len(cam_rows) if (cam_moves or mover_actors) else 1
@@ -629,7 +757,19 @@ def import_scene(export_dir, map_name, force_nanite=False, no_lumen=False, enabl
 
     level_sub.save_current_level()
     unreal.EditorAssetLibrary.save_directory(root_pkg, only_if_is_dirty=True, recursive=True)
-    print(f"=== SAVED {map_pkg} OK (meshes={len(sm_map)} skm={len(skm_map)} mats={len(mat_map)} movers={len(mover_actors)} seq_frames={seq_frames}) ===")
+    print(
+        f"=== SAVED {map_pkg} OK (meshes={len(sm_map)} skm={len(skm_map)} mats={len(mat_map)} movers={len(mover_actors)} seq_frames={seq_frames}) ==="
+    )
+
+
+def _enable_rt_shadows_on_light(lc):
+    enum_cls = getattr(unreal, "CastRayTracedShadow", None)
+    if enum_cls is not None:
+        try:
+            lc.set_editor_property("cast_raytraced_shadow", enum_cls.ENABLED)
+        except Exception as e:
+            unreal.log_warning(f"cast_raytraced_shadow failed: {e}")
+
 
 def main():
     spec = os.environ.get("IMPORT_LIST", "")
@@ -640,7 +780,9 @@ def main():
         force_nanite = bool(int(parts[2])) if len(parts) > 2 else False
         no_lumen = bool(int(parts[3])) if len(parts) > 3 else False
         enable_ml = bool(int(parts[4])) if len(parts) > 4 else False
-        import_scene(os.path.join(exports_root, exp_name), map_name, force_nanite, no_lumen, enable_ml)
+        enable_rt = bool(int(parts[5])) if len(parts) > 5 else False
+        import_scene(os.path.join(exports_root, exp_name), map_name, force_nanite, no_lumen, enable_ml, enable_rt)
     print("IMPORT_BATCH_DONE")
+
 
 main()

@@ -16,6 +16,7 @@
 		"scene": "res://generated/pn_content/displacement_cliff.tscn",
 		"camera": "cam_main",
 		"seed": 1,
+		"override": "res://ue_compare/displacement_cliff.override.cfg",
 		"nextgi": null,
 		"harness_args": [],
 		"timeout_minutes": 15
@@ -58,10 +59,10 @@
 			"name": "Displacement Cliff NextGeo total (GN-6's parent)",
 			"gates": ["GN-6"],
 			"status": "ue_bar",
-			"reason": "Provisional UE group: the four GPU columns that appear in the capture only when the meshes are Nanite (a names-only comparison with the same map's meshes imported without Nanite, on the RTX 4080 SUPER machine in game mode); Nanite's virtual shadow map raster runs inside GPU/ShadowDepths with the rest of the shadow work and is left out. The settings record names the final columns (plan §23.5). The GodotNext group is not defined: the generated PN scene carries no NextGeo virtual geometry (its meshes are procedural ArrayMeshes, and NextGeo builds virtual geometry only at import), and the PN features this line measures are not built yet, so a GodotNext timing run of it has no NextGeo cull or raster column. The UE side is not yet the gate's equivalent either: the cliff is baked geometry with no displacement material in GodotNext (pn-displacement-material is not built), so the export carries no displacement input, and UE tessellation needs r.Nanite.AllowTessellation=1, a read-only config cvar, in the shared comparison project's config. The UE map draws the baked cliff on Nanite without tessellation; the lead accepted on 2026-11-16 that GN-6 is not like-for-like until #163 (Nanite tessellation) is built.",
+			"reason": "Provisional UE group: the four GPU columns that appear in the capture only when the meshes are Nanite (a names-only comparison with the same map's meshes imported without Nanite, on the RTX 4080 SUPER machine in game mode); Nanite's virtual shadow map raster runs inside GPU/ShadowDepths with the rest of the shadow work and is left out. The settings record names the final columns (plan §23.5). GodotNext's Displacement Cliff generator now builds NextGeo virtual geometry (.ngm sidecar) and enables HEIGHTMAP_MODE_DISPLACEMENT with the tiling noise heightmap on CliffRock, timed by the nextgeo_* prefix. The exporter and UE importer carry displacement metadata (enable_tessellation and MP_DISPLACEMENT); enabling r.Nanite.AllowTessellation=1 and re-importing the cliff map in the shared RTX comparison project completes like-for-like Nanite tessellation (#163).",
 			"statistic": "p95",
 			"direction": "lower",
-			"godotnext": null,
+			"godotnext": { "prefix": "nextgeo_", "exclude": ["nextgeo_shadow_cull_ms", "nextgeo_shadow_raster_ms"] },
 			"ue": { "group": "Nanite total (provisional)", "columns": ["GPU/NaniteStreaming", "GPU/NaniteVisBuffer", "GPU/NaniteBasePass", "GPU/NaniteReadback"] }
 		},
 		{

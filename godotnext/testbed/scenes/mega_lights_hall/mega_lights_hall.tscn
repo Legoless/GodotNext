@@ -940,5 +940,10 @@ transform = Transform3D(1, 0, 0, 0, 0.9856839, 0.16860384, 0, -0.16860384, 0.985
 fov = 55.0
 far = 150.0
 
+[node name="FlightCam" type="Camera3D" parent="."]
+transform = Transform3D(0.4856429, 0.06351095, -0.8718471, 0, 0.9973572, 0.07265392, 0.87415725, -0.03528386, 0.48435947, -26, 4, 16)
+fov = 65.0
+far = 120.0
+
 [node name="FlightPath" type="Path3D" parent="."]
 curve = SubResource("Curve3D_b3owi")

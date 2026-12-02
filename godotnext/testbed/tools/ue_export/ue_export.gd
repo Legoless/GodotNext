@@ -945,11 +945,15 @@ func _add_skeletal(p_node: MeshInstance3D, p_path: String) -> void:
 				_unsupported.append("skinned mesh %s: skin bind %d has no bone" % [p_path, bind])
 				return
 			binds.append({"bone": String(skeleton.get_bone_name(bone)), "pose": Lib.transform_rows(p_node.skin.get_bind_pose(bind))})
+		var sk_nextgeo := false
+		if mesh.has_method("get_virtual_geometry"):
+			sk_nextgeo = mesh.call("get_virtual_geometry") != null
 		_skeletal_ids[key] = _skeletal.size()
 		_skeletal.append({
 			"id": id,
 			"file": "skinned/%s.glb" % id,
 			"name": String(mesh.resource_name),
+			"nextgeo": sk_nextgeo,
 			"surfaces": surfaces,
 			"triangles": triangles,
 			"vertices": vertices,
@@ -1218,8 +1222,15 @@ func _mesh_id(p_mesh: Mesh) -> String:
 		triangles += surface_triangles
 		vertices += surface_vertices
 	var nextgeo := false
+	var preserve_area := bool(p_mesh.get_meta("preserve_area", false))
+	var voxel_lod := false
+	var foliage_wind := false
 	if p_mesh.has_method("get_virtual_geometry"):
-		nextgeo = p_mesh.call("get_virtual_geometry") != null
+		var vgd: Variant = p_mesh.call("get_virtual_geometry")
+		if vgd != null:
+			nextgeo = true
+			voxel_lod = int(vgd.voxel_brick_count) > 0
+			foliage_wind = vgd.wind != null
 	var source := p_mesh.resource_path if not p_mesh.resource_path.is_empty() and not p_mesh.resource_path.contains("::") else ""
 	_mesh_ids[p_mesh] = {"id": id, "index": _meshes.size()}
 	_meshes.append({
@@ -1233,6 +1244,9 @@ func _mesh_id(p_mesh: Mesh) -> String:
 		"vertices": vertices,
 		"aabb": Lib.json_value(p_mesh.get_aabb()),
 		"nextgeo": nextgeo,
+		"preserve_area": preserve_area,
+		"voxel_lod": voxel_lod,
+		"foliage_wind": foliage_wind,
 		"library_mesh": library_mesh,
 	})
 	return id
@@ -1270,6 +1284,16 @@ func _material_id(p_material: Material) -> String:
 	var albedo_texture: Variant = null
 	if base.albedo_texture != null:
 		albedo_texture = _texture_id(base.albedo_texture, "albedo")
+	var displacement: Variant = null
+	if base.heightmap_enabled and base.heightmap_mode == BaseMaterial3D.HEIGHTMAP_MODE_DISPLACEMENT:
+		var disp_tex: Variant = null
+		if base.heightmap_texture != null:
+			disp_tex = _texture_id(base.heightmap_texture, "displacement")
+		displacement = {
+			"texture": disp_tex,
+			"magnitude": base.displacement_magnitude,
+			"center": base.displacement_center,
+		}
 	var emission := base.emission.srgb_to_linear() * base.emission_energy_multiplier if base.emission_enabled else Color(0, 0, 0)
 	_materials.append({
 		"id": id,
@@ -1280,6 +1304,7 @@ func _material_id(p_material: Material) -> String:
 		"two_sided": base.cull_mode == BaseMaterial3D.CULL_DISABLED,
 		"albedo_linear": Lib.json_value(base.albedo_color.srgb_to_linear()),
 		"albedo_texture": albedo_texture,
+		"displacement": displacement,
 		"uv1_scale": Lib.json_value(base.uv1_scale),
 		"uv1_offset": Lib.json_value(base.uv1_offset),
 		"texture_filter": Lib.texture_filter_name(base),

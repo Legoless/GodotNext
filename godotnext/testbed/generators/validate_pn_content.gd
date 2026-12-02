@@ -84,17 +84,25 @@ func _check_foliage(p_scene: String) -> void:
 		return
 	var grass := root.get_node_or_null("Grass") as MultiMeshInstance3D
 	_check(grass != null and grass.multimesh != null, "%s has no Grass MultiMesh." % p_scene)
+	if grass != null and grass.multimesh != null and grass.multimesh.mesh is ArrayMesh:
+		_check((grass.multimesh.mesh as ArrayMesh).get_virtual_geometry() != null, "%s Grass mesh has no NextGeo virtual_geometry." % p_scene)
 	var trees := root.get_node_or_null("Trees") as MultiMeshInstance3D
 	var assemblies := root.get_node_or_null("Assemblies") as Node3D
 	var tree_count := 0
 	if trees != null and trees.multimesh != null:
 		tree_count = trees.multimesh.instance_count
+		if trees.multimesh.mesh is ArrayMesh:
+			_check((trees.multimesh.mesh as ArrayMesh).get_virtual_geometry() != null, "%s Trees mesh has no NextGeo virtual_geometry." % p_scene)
 	elif assemblies != null:
 		var trunk := assemblies.get_node_or_null("Trunk") as MultiMeshInstance3D
 		var leaves := assemblies.get_node_or_null("Leaves") as MultiMeshInstance3D
 		_check(trunk != null and leaves != null, "%s assemblies are missing trunk or leaves." % p_scene)
 		if trunk != null and trunk.multimesh != null:
 			tree_count = trunk.multimesh.instance_count
+			if trunk.multimesh.mesh is ArrayMesh:
+				_check((trunk.multimesh.mesh as ArrayMesh).get_virtual_geometry() != null, "%s Trunk mesh has no NextGeo virtual_geometry." % p_scene)
+		if leaves != null and leaves.multimesh != null and leaves.multimesh.mesh is ArrayMesh:
+			_check((leaves.multimesh.mesh as ArrayMesh).get_virtual_geometry() != null, "%s Leaves mesh has no NextGeo virtual_geometry." % p_scene)
 	var grass_count := grass.multimesh.instance_count if grass != null and grass.multimesh != null else 0
 	_check(tree_count + grass_count == TREE_GRASS_TOTAL,
 			"%s has %d trees and %d grass, expected %d in total." % [p_scene, tree_count, grass_count, TREE_GRASS_TOTAL])
@@ -115,9 +123,13 @@ func _check_cliff() -> void:
 	var triangles := cliff.mesh.get_faces().size() / 3 if cliff != null and cliff.mesh != null else 0
 	_check(triangles >= CLIFF_MIN_TRIANGLES,
 			"displacement_cliff has %d triangles, expected at least %d." % [triangles, CLIFF_MIN_TRIANGLES])
+	if cliff != null and cliff.mesh is ArrayMesh:
+		_check((cliff.mesh as ArrayMesh).get_virtual_geometry() != null, "displacement_cliff Cliff mesh has no NextGeo virtual_geometry.")
 	var material := cliff.material_override as StandardMaterial3D if cliff != null else null
 	_check(material != null and material.albedo_texture is NoiseTexture2D,
 			"displacement_cliff has no tiling noise height texture.")
+	_check(material != null and material.heightmap_enabled and material.heightmap_mode == BaseMaterial3D.HEIGHTMAP_MODE_DISPLACEMENT and material.heightmap_texture != null and material.displacement_magnitude > 0.0,
+			"displacement_cliff material does not enable HEIGHTMAP_MODE_DISPLACEMENT.")
 	_check_cameras_and_path(root, "displacement_cliff.tscn")
 	root.free()
 
@@ -150,6 +162,10 @@ func _check_crowd() -> void:
 					and actor.get_node_or_null("AnimationPlayer") is AnimationPlayer:
 				complete += 1
 		_check(complete == CROWD_COUNT, "character_crowd.tscn has %d complete actors (skeleton, skinned mesh of at least %d triangles, walk player), expected %d." % [complete, CROWD_MIN_TRIANGLES, CROWD_COUNT])
+		var first_visual := root.get_node_or_null("Crowd/Crowd000/Visual") as MeshInstance3D
+		if first_visual != null and first_visual.mesh is ArrayMesh:
+			var vgd: VirtualGeometryData = (first_visual.mesh as ArrayMesh).get_virtual_geometry()
+			_check(vgd != null and vgd.skin_influences > 0, "character_crowd.tscn mesh has no skinned NextGeo virtual_geometry.")
 	_check_cameras_and_path(root, "character_crowd.tscn")
 	root.free()
 

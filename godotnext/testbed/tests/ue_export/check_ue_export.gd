@@ -259,6 +259,16 @@ func _test_refusals() -> void:
 	var roughness_map := plain.duplicate() as StandardMaterial3D
 	roughness_map.roughness_texture = leaf
 	_check(Lib.material_refusals(roughness_map).size() == 1, "a texture in another slot is refused")
+	var parallax_mat := plain.duplicate() as StandardMaterial3D
+	parallax_mat.heightmap_enabled = true
+	parallax_mat.heightmap_texture = leaf
+	_check(Lib.material_refusals(parallax_mat).size() == 2, "parallax height mapping and its texture slot are still refused")
+	var disp_mat := plain.duplicate() as StandardMaterial3D
+	disp_mat.heightmap_enabled = true
+	disp_mat.heightmap_mode = BaseMaterial3D.HEIGHTMAP_MODE_DISPLACEMENT
+	disp_mat.heightmap_texture = leaf
+	disp_mat.displacement_magnitude = 0.35
+	_check(Lib.material_refusals(disp_mat).is_empty(), "displacement height mapping is carried")
 	# One value per Lib.REFUSED_FLAGS property that changes what Godot draws.
 	var flag_values := {
 		"depth_draw_mode": BaseMaterial3D.DEPTH_DRAW_ALWAYS,
@@ -1202,7 +1212,10 @@ func _check_cliff(p_scene: Dictionary) -> void:
 			var mesh: Dictionary = meshes.get(String(instance["mesh"]), {})
 			var quads := BuildPn.CLIFF_GRID.x * BuildPn.CLIFF_GRID.y
 			_check(int(mesh.get("triangles", 0)) == quads * 2 and String(mesh.get("name", "")) == "CliffHeightfield", "the heightfield has %d triangles (%s)" % [quads * 2, mesh.get("triangles")])
+			_check(bool(mesh.get("nextgeo", false)), "the cliff carries NextGeo virtual geometry")
 			_check(String(material.get("blend", "")) == "opaque" and String(material.get("name", "")) == "CliffRock", "the rock is opaque (%s)" % material.get("name"))
+			var disp: Variant = material.get("displacement", null)
+			_check(typeof(disp) == TYPE_DICTIONARY and float((disp as Dictionary).get("magnitude", 0.0)) > 0.0 and (disp as Dictionary).get("texture") != null, "the rock carries displacement heightmap metadata (%s)" % [disp])
 			_check(material.get("uv1_scale", []) == [24.0, 24.0, 1.0] and material.get("uv1_offset", []) == [0.0, 0.0, 0.0], "the rock texture tiles 24 times (%s)" % [material.get("uv1_scale")])
 			_check(String(material.get("texture_filter", "")) == "linear_mipmaps" and bool(material.get("texture_repeat", false)), "the rock texture repeats and filters linearly with mipmaps (%s)" % material.get("texture_filter"))
 			var texture: Dictionary = textures.get(String(material.get("albedo_texture", "")), {})
@@ -1322,6 +1335,7 @@ func _check_crowd(p_dir: String, p_scene: Dictionary) -> void:
 	_check(_int_counts(checks["light_types"]) == {"directional": 1}, "the sun (%s)" % checks["light_types"])
 	_check(_approximations(p_scene).is_empty(), "Character Crowd needs no approximation (%s)" % [_approximations(p_scene).keys()])
 	for asset: Dictionary in p_scene["skeletal_meshes"]:
+		_check(bool(asset.get("nextgeo", false)), "the walker asset carries skinned NextGeo virtual geometry")
 		_check(int(asset["triangles"]) >= BuildPn.CROWD_TARGET_TRIANGLES and (asset["clips"] as Array).size() == BuildPn.CROWD_COUNT, "the walker asset has at least %d triangles and one clip per walker (%d, %d clips)" % [BuildPn.CROWD_TARGET_TRIANGLES, int(asset["triangles"]), (asset["clips"] as Array).size()])
 	# The generator's grid and its facing stream (build_character_crowd), restated.
 	var rng := Scaffold.make_rng(BuildPn.CROWD_STREAM + 1)

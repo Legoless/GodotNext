@@ -16,7 +16,7 @@
 		"scene": "res://scenes/mega_lights_hall/mega_lights_hall.tscn",
 		"camera": "cam_main",
 		"seed": 1,
-		"override": "res://ue_compare/lights_shadows.override.cfg",
+		"override": "res://ue_compare/mega_lights_hall.override.cfg",
 		"nextgi": { "tier": "HWRT", "quality": "HIGH" },
 		"harness_args": ["--lights=4096"],
 		"timeout_minutes": 15
@@ -61,9 +61,10 @@
 			"name": "Render-thread CPU at 4,096 RT-shadowed lights (scene cull and render thread)",
 			"gates": ["GM-5"],
 			"status": "ue_bar",
+			"reason": "GodotNext runs MegaLights (rendering/megalights/enabled=true) at 4,096 lights and measures full render-thread CPU time via timing.csv's render_thread_cpu_ms (Prepare Render Frame through End Frame) against UE's RenderThreadTime.",
 			"statistic": "p95",
 			"direction": "lower",
-			"godotnext": null,
+			"godotnext": { "columns": ["render_thread_cpu_ms"] },
 			"ue": { "group": "Render thread, CPU", "columns": ["RenderThreadTime"] }
 		},
 		{

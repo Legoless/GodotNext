@@ -213,17 +213,21 @@ static func material_refusals(p_material: BaseMaterial3D) -> PackedStringArray:
 	for property: String in REFUSED_FLAGS:
 		if p_material.get(property) != REFUSED_FLAGS[property][0]:
 			found.append(String(REFUSED_FLAGS[property][1]))
+	var is_displacement := p_material.get_feature(BaseMaterial3D.FEATURE_HEIGHT_MAPPING) \
+			and p_material.heightmap_mode == BaseMaterial3D.HEIGHTMAP_MODE_DISPLACEMENT
 	for feature: int in FEATURE_NAMES:
+		if feature == BaseMaterial3D.FEATURE_HEIGHT_MAPPING and is_displacement:
+			continue
 		if p_material.get_feature(feature):
 			found.append(String(FEATURE_NAMES[feature]))
 	var textured := false
 	for slot in BaseMaterial3D.TEXTURE_MAX:
 		if p_material.get_texture(slot) == null:
 			continue
-		if slot in CARRIED_TEXTURES:
+		if slot in CARRIED_TEXTURES or (slot == BaseMaterial3D.TEXTURE_HEIGHTMAP and is_displacement):
 			textured = true
 		else:
-			found.append("a texture in slot %d (only the albedo texture is exported)" % slot)
+			found.append("a texture in slot %d (only the albedo and displacement heightmap textures are exported)" % slot)
 	if textured:
 		# UV1 scale and offset are carried (the UE import tiles and offsets the texture coordinate);
 		# triplanar mapping is not.

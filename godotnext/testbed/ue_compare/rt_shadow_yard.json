@@ -16,7 +16,7 @@
 		"scene": "res://scenes/rt_shadow_yard/rt_shadow_yard.tscn",
 		"camera": "cam_main",
 		"seed": 1,
-		"override": "res://ue_compare/lights_shadows.override.cfg",
+		"override": "res://ue_compare/rt_shadow_yard.override.cfg",
 		"nextgi": { "tier": "HWRT", "quality": "HIGH" },
 		"harness_args": [],
 		"timeout_minutes": 15
@@ -61,9 +61,10 @@
 			"name": "RT-shadow total with denoise, sun and 64 local lights",
 			"gates": ["GM-3"],
 			"status": "ue_bar",
+			"reason": "GodotNext runs standalone HWRT ray-traced shadows (rendering/lights_and_shadows/ray_traced_shadows=true) over the sun and 64 local lights, timed by nextgi_rt_shadows_ms. The UE side reports GPU/Lights and GPU/ShadowsDenoiser without an isolated RT-shadow total; UE columns stay unset until the owner mapping decision (settings-map.md).",
 			"statistic": "p95",
 			"direction": "lower",
-			"godotnext": null,
+			"godotnext": { "columns": ["nextgi_rt_shadows_ms"] },
 			"ue": { "group": "Ray-traced shadows", "columns": null }
 		},
 		{

@@ -58,10 +58,10 @@
 			"name": "Foliage Field NextGeo total: cull, raster, voxels and wind (N6)",
 			"gates": ["GN-7"],
 			"status": "ue_bar",
-			"reason": "Provisional UE group: the four GPU columns that appear in the capture only when the meshes are Nanite (a names-only comparison with the same map's meshes imported without Nanite, on the RTX 4080 SUPER machine in game mode); Nanite's virtual shadow map raster runs inside GPU/ShadowDepths with the rest of the shadow work and is left out. The settings record names the final columns (plan §23.5). The GodotNext group is not defined: the generated PN scene carries no NextGeo virtual geometry (its meshes are procedural ArrayMeshes, and NextGeo builds virtual geometry only at import), and the PN features this line measures are not built yet, so a GodotNext timing run of it has no NextGeo cull or raster column. The UE map draws the field's meshes as Nanite instanced static meshes with their masked materials: the port forces Nanite on although the export's nextgeo flags are false (the settings record maps the per-mesh opt-in, so like for like would leave Nanite off), as the lead accepted on 2026-11-16. The Nanite Foliage project setting (Assemblies, Voxels, Dynamic Wind) is off in the shared comparison project, and the scene has no wind and no voxel or assembly content that GodotNext renders, so the UE group is the Nanite passes of the plain field until the lead decides on that setting. Preserve Area, the per-mesh Nanite setting in the settings record's foliage row, is neither set nor read back by the UE import; its GodotNext counterpart is an import option in the plan (virtual_geometry/preserve_area), and the generated meshes are not imported, so it stays open until the PN content carries virtual geometry and both sides set it alike.",
+			"reason": "Provisional UE group: the four GPU columns that appear in the capture only when the meshes are Nanite (a names-only comparison with the same map's meshes imported without Nanite, on the RTX 4080 SUPER machine in game mode); Nanite's virtual shadow map raster runs inside GPU/ShadowDepths with the rest of the shadow work and is left out. The settings record names the final columns (plan §23.5). GodotNext's Foliage Field generator now builds real NextGeo virtual geometry (.ngm sidecars with preserve_area=true, plus voxels and wind on the voxels variant), timed by the nextgeo_* prefix across cull, raster and resolve. The UE import sets Nanite Shape Preservation (Preserve Area / Voxelize) from scene.json; enabling the Experimental Nanite Foliage project setting in the shared RTX comparison project remains for the port re-import.",
 			"statistic": "p95",
 			"direction": "lower",
-			"godotnext": null,
+			"godotnext": { "prefix": "nextgeo_", "exclude": ["nextgeo_shadow_cull_ms", "nextgeo_shadow_raster_ms"] },
 			"ue": { "group": "Nanite total (provisional)", "columns": ["GPU/NaniteStreaming", "GPU/NaniteVisBuffer", "GPU/NaniteBasePass", "GPU/NaniteReadback"] }
 		},
 		{
@@ -69,10 +69,10 @@
 			"name": "Render-thread CPU, Foliage Field (GN-13 adds Dense City)",
 			"gates": ["GN-13"],
 			"status": "ue_bar",
-			"reason": "GN-13 judges the render-thread time of Dense City and Foliage Field together (plan §21.4.3); this set records the Foliage Field half, and the sum across the two sets (Dense City is #231's port) is not defined in the harness yet. The GodotNext render-thread column group is not defined yet either.",
+			"reason": "GN-13 judges the render-thread time of Dense City and Foliage Field together (plan §21.4.3); this set records the Foliage Field half via timing.csv's render_thread_cpu_ms against UE's RenderThreadTime, and ue_report --combine-gn13 sums Dense City and Foliage Field against the 1.20x UE bar.",
 			"statistic": "p95",
 			"direction": "lower",
-			"godotnext": null,
+			"godotnext": { "columns": ["render_thread_cpu_ms"] },
 			"ue": { "group": "Render thread, CPU", "columns": ["RenderThreadTime"] }
 		},
 		{
