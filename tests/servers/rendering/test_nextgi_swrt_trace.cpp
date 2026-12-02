@@ -574,8 +574,8 @@ static void _check_sibling_bindings(const HashMap<String, SpirvBinding> &p_hardw
 	hardware_only.sort();
 	CHECK_MESSAGE(hardware_only == p_hardware_only, (p_what + ": hardware-only bindings differ").utf8().get_data());
 	sibling_set1.sort();
-	// GodotNext: global_sdf_coarse_bound (#257). 30: the global SDF's coarse bound.
-	const Vector<uint32_t> expected_set1 = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 21, 22, 23, 24, 25, 26, 30 };
+	// GodotNext: global_sdf_coarse_bound (#257), #329 (binding 2 is combined static+dynamic bordered atlas; binding 3 removed).
+	const Vector<uint32_t> expected_set1 = { 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 21, 22, 23, 24, 25, 26, 30 };
 	CHECK_MESSAGE(sibling_set1 == expected_set1, (p_what + ": set 1 is not the SDF trace's bindings").utf8().get_data());
 }
 
@@ -2046,14 +2046,43 @@ TEST_CASE("[NextGI][SWRT] Per-ray level slab tracking and 3D texture brick pool 
 		verify_ray(o, d, rng.randf_range(0.0f, 2.0f), 150.0f, (i % 7 == 0) ? 1u : 0u);
 	}
 
-	// Compiled SWRT shader contracts: 3D texture brick pools read via texelFetch(), and
-	// per-ray level slab tracking inside swrt_trace_global().
+	// Compiled SWRT shader contracts (#315 Part A + #329 Part B):
+	// 1-voxel-bordered combined 3D brick atlas sampled via hardware textureLod(),
+	// 4-tap tetrahedral hit normals, per-ray level slab tracking, and reflection WRC handoff cap.
 	const String software = RendererRD::NextGIGather::build_swrt_shader_source(0);
 	REQUIRE_FALSE(software.is_empty());
-	CHECK(software.contains("uniform sampler3D swrt_static_pool;"));
-	CHECK(software.contains("uniform sampler3D swrt_dynamic_pool;"));
-	CHECK(software.contains("texelFetch(swrt_static_pool, coord, 0).r"));
+	CHECK(software.contains("uniform sampler3D swrt_combined_pool;"));
+	CHECK(software.contains("textureLod(swrt_combined_pool, uvw, 0.0).r"));
+	CHECK(software.contains("vec3(1.0, -1.0, -1.0) * d0"));
 	CHECK(software.contains("vec4 swrt_level_slab("));
 	CHECK(software.contains("while (first_level < levels && t >= level_slab[first_level].w)"));
+	CHECK_FALSE(software.contains("uniform sampler3D swrt_static_pool;"));
+	CHECK_FALSE(software.contains("uniform sampler3D swrt_dynamic_pool;"));
 	CHECK_FALSE(software.contains("readonly buffer SWRTStaticPool"));
+
+	const String reflect_swrt = RendererRD::NextGIGather::build_swrt_shader_source(5);
+	REQUIRE_FALSE(reflect_swrt.is_empty());
+	CHECK(reflect_swrt.contains("float world_tmax = handoff > 0.0 ? min(handoff, params.rt_radius) : params.rt_radius;"));
+
+	// 4-tap tetrahedral gradient identity on linear (plane) and curved (sphere) SDFs.
+	const float h = 0.05f;
+	const Vector3 k[4] = {
+		Vector3(1.0f, -1.0f, -1.0f),
+		Vector3(-1.0f, -1.0f, 1.0f),
+		Vector3(-1.0f, 1.0f, -1.0f),
+		Vector3(1.0f, 1.0f, 1.0f),
+	};
+	const Vector3 plane_n = Vector3(0.3f, 0.8f, -0.5f).normalized();
+	Vector3 plane_grad;
+	for (int i = 0; i < 4; i++) {
+		plane_grad += k[i] * plane_n.dot(Vector3(1.2f, -0.4f, 2.7f) + k[i] * h);
+	}
+	CHECK(plane_grad.normalized().dot(plane_n) > 0.99999f);
+
+	const Vector3 sphere_p = Vector3(2.0f, 3.0f, -1.5f).normalized() * 1.5f;
+	Vector3 sphere_grad;
+	for (int i = 0; i < 4; i++) {
+		sphere_grad += k[i] * ((sphere_p + k[i] * h).length() - 1.5f);
+	}
+	CHECK(sphere_grad.normalized().dot(sphere_p.normalized()) > 0.9995f);
 }

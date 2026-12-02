@@ -645,4 +645,33 @@ TEST_CASE("[NextGI][GlobalSDF] 3D brick atlas dimensions, slot mapping and bound
 			}
 		}
 	}
+
+	// GodotNext: #329. Combined 1-voxel-bordered 10^3 brick atlas dimensions, slot mapping and disjointness.
+	CHECK_EQ(NextGIGlobalSDFGPU::combined_atlas_dimensions(1), Vector3i(10, 10, 10));
+	CHECK_EQ(NextGIGlobalSDFGPU::combined_atlas_dimensions(32), Vector3i(320, 10, 10));
+	CHECK_EQ(NextGIGlobalSDFGPU::combined_atlas_dimensions(33), Vector3i(320, 20, 10));
+	CHECK_EQ(NextGIGlobalSDFGPU::combined_atlas_dimensions(1024), Vector3i(320, 320, 10));
+	CHECK_EQ(NextGIGlobalSDFGPU::combined_atlas_dimensions(1025), Vector3i(320, 320, 20));
+	CHECK_EQ(NextGIGlobalSDFGPU::combined_atlas_dimensions(NextGIGlobalSDFGPU::DEFAULT_POOL_BRICKS), Vector3i(320, 320, 160));
+	const Vector3i max_combined = NextGIGlobalSDFGPU::combined_atlas_dimensions(NextGIGlobalSDFGPU::MAX_POOL_BRICKS);
+	CHECK(max_combined.x <= 2048);
+	CHECK(max_combined.y <= 2048);
+	CHECK(max_combined.z <= 2048);
+	CHECK_EQ(NextGIGlobalSDFGPU::slot_combined_origin(0), Vector3i(0, 0, 0));
+	CHECK_EQ(NextGIGlobalSDFGPU::slot_combined_origin(31), Vector3i(310, 0, 0));
+	CHECK_EQ(NextGIGlobalSDFGPU::slot_combined_origin(32), Vector3i(0, 10, 0));
+	CHECK_EQ(NextGIGlobalSDFGPU::slot_combined_origin(1023), Vector3i(310, 310, 0));
+	CHECK_EQ(NextGIGlobalSDFGPU::slot_combined_origin(1024), Vector3i(0, 0, 10));
+	CHECK_EQ(NextGIGlobalSDFGPU::slot_combined_origin(NextGIGlobalSDFGPU::DEFAULT_POOL_BRICKS - 1), Vector3i(310, 310, 150));
+	CHECK_EQ(gpu.get_combined_atlas_dimensions(), Vector3i(320, 320, 20));
+	const Vector3i cdims = NextGIGlobalSDFGPU::combined_atlas_dimensions(cap);
+	for (uint32_t slot = 0; slot < cap; slot++) {
+		const Vector3i corigin = NextGIGlobalSDFGPU::slot_combined_origin(slot);
+		REQUIRE(corigin.x >= 0);
+		REQUIRE(corigin.y >= 0);
+		REQUIRE(corigin.z >= 0);
+		REQUIRE(corigin.x + int(NextGIGlobalSDFGPU::COMBINED_BRICK_SIZE) <= cdims.x);
+		REQUIRE(corigin.y + int(NextGIGlobalSDFGPU::COMBINED_BRICK_SIZE) <= cdims.y);
+		REQUIRE(corigin.z + int(NextGIGlobalSDFGPU::COMBINED_BRICK_SIZE) <= cdims.z);
+	}
 }

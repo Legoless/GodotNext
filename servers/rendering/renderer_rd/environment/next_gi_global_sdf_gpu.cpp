@@ -80,6 +80,15 @@ struct CompositeParams {
 };
 static_assert(sizeof(CompositeParams) == 64, "CompositeParams must stay 64 bytes.");
 
+// GodotNext: #329. nextgi_global_sdf_border.glsl's Params.
+struct BorderParams {
+	float voxel_size;
+	uint32_t has_dynamic;
+	uint32_t work_count;
+	uint32_t pool_capacity;
+};
+static_assert(sizeof(BorderParams) == 16, "BorderParams must match the border shader's Params.");
+
 // GodotNext: global_sdf_coarse_bound (#257). nextgi_global_sdf_coarse.glsl's Params and modes.
 struct CoarseParams {
 	uint32_t level;
@@ -101,6 +110,7 @@ NextGIGlobalSDFGPU::NextGIGlobalSDFGPU(uint32_t p_pool_bricks) {
 	capacity = MAX(p_pool_bricks, 1u);
 	if (capacity <= MAX_POOL_BRICKS) {
 		atlas_dims = atlas_dimensions(capacity);
+		combined_atlas_dims = combined_atlas_dimensions(capacity);
 		const uint64_t bytes = uint64_t(atlas_dims.x) * uint64_t(atlas_dims.y) * uint64_t(atlas_dims.z) * sizeof(uint16_t);
 		pool_data.resize(int64_t(bytes));
 		pool_data.fill(0);
@@ -118,6 +128,7 @@ NextGIGlobalSDFGPU::NextGIGlobalSDFGPU(uint32_t p_pool_bricks) {
 		table.fill(PAGE_UNALLOCATED);
 	}
 	page_buffers.resize(NextGIGlobalSDF::MAX_LEVELS);
+	combined_uniforms.resize(NextGIGlobalSDF::MAX_LEVELS);
 	coarse_uniforms.resize(NextGIGlobalSDF::MAX_LEVELS);
 }
 
@@ -129,6 +140,12 @@ NextGIGlobalSDFGPU::~NextGIGlobalSDFGPU() {
 		}
 		if (version.is_valid()) {
 			shader.version_free(version);
+		}
+		if (border_pipeline.is_valid()) {
+			rd->free_rid(border_pipeline);
+		}
+		if (border_version.is_valid()) {
+			border_shader.version_free(border_version);
 		}
 		if (coarse_pipeline.is_valid()) {
 			rd->free_rid(coarse_pipeline);
@@ -142,11 +159,17 @@ NextGIGlobalSDFGPU::~NextGIGlobalSDFGPU() {
 		if (dynamic_pool_texture.is_valid()) {
 			rd->free_rid(dynamic_pool_texture);
 		}
+		if (combined_pool_texture.is_valid()) {
+			rd->free_rid(combined_pool_texture);
+		}
 		if (pool_sampler.is_valid()) {
 			rd->free_rid(pool_sampler);
 		}
 		if (coverage_buffer.is_valid()) {
 			rd->free_rid(coverage_buffer);
+		}
+		if (combined_work_buffer.is_valid()) {
+			rd->free_rid(combined_work_buffer);
 		}
 		for (const RID &buffer : page_buffers) {
 			if (buffer.is_valid()) {
@@ -161,9 +184,12 @@ NextGIGlobalSDFGPU::~NextGIGlobalSDFGPU() {
 	}
 	pool_texture = RID();
 	dynamic_pool_texture = RID();
+	combined_pool_texture = RID();
 	pool_sampler = RID();
 	coverage_buffer = RID();
+	combined_work_buffer = RID();
 	page_buffers.clear();
+	combined_uniforms.clear();
 	coarse_bound_buffer = RID();
 	coarse_seed_buffer = RID();
 	coarse_flood_a = RID();
@@ -180,11 +206,13 @@ void NextGIGlobalSDFGPU::ensure_buffers() {
 	if (rd == nullptr) {
 		return;
 	}
-	if (capacity > MAX_POOL_BRICKS || atlas_dims.x <= 0 || atlas_dims.y <= 0 || atlas_dims.z <= 0) {
+	if (capacity > MAX_POOL_BRICKS || atlas_dims.x <= 0 || atlas_dims.y <= 0 || atlas_dims.z <= 0 ||
+			combined_atlas_dims.x <= 0 || combined_atlas_dims.y <= 0 || combined_atlas_dims.z <= 0) {
 		return;
 	}
 	const uint64_t max_3d = rd->limit_get(RD::LIMIT_MAX_TEXTURE_SIZE_3D);
-	if (uint64_t(atlas_dims.x) > max_3d || uint64_t(atlas_dims.y) > max_3d || uint64_t(atlas_dims.z) > max_3d) {
+	if (uint64_t(atlas_dims.x) > max_3d || uint64_t(atlas_dims.y) > max_3d || uint64_t(atlas_dims.z) > max_3d ||
+			uint64_t(combined_atlas_dims.x) > max_3d || uint64_t(combined_atlas_dims.y) > max_3d || uint64_t(combined_atlas_dims.z) > max_3d) {
 		return;
 	}
 	if (!pool_sampler.is_valid()) {
@@ -220,8 +248,27 @@ void NextGIGlobalSDFGPU::ensure_buffers() {
 		}
 		dynamic_pool_texture = rd->texture_create(tf, RD::TextureView(), Vector<Vector<uint8_t>>({ dynamic_init }));
 	}
+	if (!combined_pool_texture.is_valid()) {
+		RD::TextureFormat ctf = tf;
+		ctf.width = uint32_t(combined_atlas_dims.x);
+		ctf.height = uint32_t(combined_atlas_dims.y);
+		ctf.depth = uint32_t(combined_atlas_dims.z);
+		ctf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+		const uint64_t combined_texels = uint64_t(combined_atlas_dims.x) * uint64_t(combined_atlas_dims.y) * uint64_t(combined_atlas_dims.z);
+		Vector<uint8_t> combined_init;
+		combined_init.resize(int64_t(combined_texels * sizeof(uint16_t)));
+		uint16_t *comb_half = reinterpret_cast<uint16_t *>(combined_init.ptrw());
+		const uint16_t far_half = Math::make_half_float(65504.0f);
+		for (uint64_t i = 0; i < combined_texels; i++) {
+			comb_half[i] = far_half;
+		}
+		combined_pool_texture = rd->texture_create(ctf, RD::TextureView(), Vector<Vector<uint8_t>>({ combined_init }));
+	}
 	if (!coverage_buffer.is_valid()) {
 		coverage_buffer = rd->storage_buffer_create(capacity * COVERAGE_BYTES);
+	}
+	if (!combined_work_buffer.is_valid()) {
+		combined_work_buffer = rd->storage_buffer_create(BRICKS_PER_LEVEL * sizeof(uint32_t));
 	}
 	for (uint32_t level = 0; level < NextGIGlobalSDF::MAX_LEVELS; level++) {
 		if (!page_buffers[level].is_valid()) {
@@ -268,6 +315,109 @@ bool NextGIGlobalSDFGPU::_ensure_pipeline() {
 		pipeline_failed = true;
 		return false;
 	}
+	return true;
+}
+
+bool NextGIGlobalSDFGPU::_update_combined(uint32_t p_level, const Vector3i *p_dirty_bricks, uint32_t p_dirty_count) {
+	if (p_level >= NextGIGlobalSDF::MAX_LEVELS || border_pipeline_failed) {
+		return false;
+	}
+	ensure_buffers();
+	if (!has_buffers() || !combined_work_buffer.is_valid()) {
+		return false;
+	}
+	RenderingDevice *rd = RenderingDevice::get_singleton();
+	ERR_FAIL_NULL_V(rd, false);
+	if (!border_pipeline.is_valid()) {
+		border_shader.initialize(Vector<String>({ "" }));
+		border_version = border_shader.version_create();
+		if (!border_version.is_valid()) {
+			border_pipeline_failed = true;
+			return false;
+		}
+		border_pipeline = rd->compute_pipeline_create(border_shader.version_get_shader(border_version, 0));
+		if (!border_pipeline.is_valid()) {
+			border_shader.version_free(border_version);
+			border_version = RID();
+			border_pipeline_failed = true;
+			return false;
+		}
+	}
+	const PackedInt32Array &table = page_tables[p_level];
+	LocalVector<uint32_t> work_list;
+	if (combined_full_dirty[p_level] || p_dirty_bricks == nullptr) {
+		for (uint32_t idx = 0; idx < BRICKS_PER_LEVEL; idx++) {
+			if (table[idx] >= 0) {
+				work_list.push_back(idx);
+			}
+		}
+	} else {
+		uint8_t seen[BRICKS_PER_LEVEL] = {};
+		for (uint32_t i = 0; i < p_dirty_count; i++) {
+			const Vector3i &b = p_dirty_bricks[i];
+			for (int dz = -1; dz <= 1; dz++) {
+				const int nz = b.z + dz;
+				if (nz < 0 || nz >= int(NextGIGlobalSDF::PAGE_SIZE)) {
+					continue;
+				}
+				for (int dy = -1; dy <= 1; dy++) {
+					const int ny = b.y + dy;
+					if (ny < 0 || ny >= int(NextGIGlobalSDF::PAGE_SIZE)) {
+						continue;
+					}
+					for (int dx = -1; dx <= 1; dx++) {
+						const int nx = b.x + dx;
+						if (nx < 0 || nx >= int(NextGIGlobalSDF::PAGE_SIZE)) {
+							continue;
+						}
+						const uint32_t nidx = _table_index(Vector3i(nx, ny, nz));
+						if (!seen[nidx] && table[nidx] >= 0) {
+							seen[nidx] = 1;
+							work_list.push_back(nidx);
+						}
+					}
+				}
+			}
+		}
+	}
+	combined_full_dirty[p_level] = false;
+	if (work_list.is_empty()) {
+		return true;
+	}
+	RID &set = combined_uniforms.write[p_level];
+	if (!set.is_valid()) {
+		RD::Uniform static_uniform;
+		static_uniform.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
+		static_uniform.binding = 0;
+		static_uniform.append_id(pool_sampler);
+		static_uniform.append_id(pool_texture);
+		RD::Uniform dynamic_uniform;
+		dynamic_uniform.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
+		dynamic_uniform.binding = 1;
+		dynamic_uniform.append_id(pool_sampler);
+		dynamic_uniform.append_id(dynamic_pool_texture);
+		const Vector<RD::Uniform> uniforms = {
+			static_uniform,
+			dynamic_uniform,
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, page_buffers[p_level]),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, combined_work_buffer),
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, combined_pool_texture),
+		};
+		set = rd->uniform_set_create(uniforms, border_shader.version_get_shader(border_version, 0), 0);
+		ERR_FAIL_COND_V(!set.is_valid(), false);
+	}
+	rd->buffer_update(combined_work_buffer, 0, work_list.size() * sizeof(uint32_t), work_list.ptr());
+	BorderParams push = {};
+	push.voxel_size = NextGIGlobalSDF::level_voxel_size(p_level);
+	push.has_dynamic = dynamic_written ? 1u : 0u;
+	push.work_count = work_list.size();
+	push.pool_capacity = capacity;
+	const RD::ComputeListID list = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(list, border_pipeline);
+	rd->compute_list_bind_uniform_set(list, set, 0);
+	rd->compute_list_set_push_constant(list, &push, sizeof(push));
+	rd->compute_list_dispatch(list, work_list.size(), 1, 1);
+	rd->compute_list_end();
 	return true;
 }
 
@@ -458,6 +608,7 @@ bool NextGIGlobalSDFGPU::upload_brick(uint32_t p_level, const Vector3i &p_brick,
 	RenderingDevice *rd = RenderingDevice::get_singleton();
 	if (rd != nullptr && pool_texture.is_valid()) {
 		rd->texture_update(pool_texture, 0, pool_data);
+		_update_combined(p_level, &p_brick, 1);
 	}
 	return true;
 }
@@ -468,9 +619,19 @@ bool NextGIGlobalSDFGPU::update_bricks(const Vector<NextGIGlobalSDF::Instance> &
 		return false;
 	}
 	if (p_count == 0) {
-		// GodotNext: global_sdf_coarse_bound (#257). A scroll or release with no brick to build
-		// still changed the page table the bound was built from.
-		return RenderingDevice::get_singleton() == nullptr || !coarse_dirty[p_level] || _update_coarse(p_level);
+		// GodotNext: global_sdf_coarse_bound (#257), #329. A scroll or release with no brick to build
+		// still changed the page table the combined border atlas and coarse bound were built from.
+		if (RenderingDevice::get_singleton() == nullptr) {
+			return true;
+		}
+		bool ok = true;
+		if (combined_full_dirty[p_level]) {
+			ok = _update_combined(p_level) && ok;
+		}
+		if (coarse_dirty[p_level]) {
+			ok = _update_coarse(p_level) && ok;
+		}
+		return ok;
 	}
 	ensure_buffers();
 	if (!_ensure_pipeline()) {
@@ -540,8 +701,9 @@ bool NextGIGlobalSDFGPU::update_bricks(const Vector<NextGIGlobalSDF::Instance> &
 	}
 	last_allocation_failed = allocation_failed;
 	if (work.is_empty()) {
+		const bool combined = _update_combined(p_level, p_bricks, p_count);
 		const bool coarse = _update_coarse(p_level);
-		return coarse && !allocation_failed;
+		return combined && coarse && !allocation_failed;
 	}
 
 	Vector<GPUInstance> gpu_instances;
@@ -653,8 +815,9 @@ bool NextGIGlobalSDFGPU::update_bricks(const Vector<NextGIGlobalSDF::Instance> &
 	for (RID buffer : { instance_buffer, mesh_buffer, page_buffer, brick_buffer, work_buffer, indices_buffer }) {
 		rd->free_rid(buffer);
 	}
+	const bool combined = _update_combined(p_level, p_bricks, p_count);
 	const bool coarse = _update_coarse(p_level);
-	return coarse && !allocation_failed;
+	return combined && coarse && !allocation_failed;
 }
 
 bool NextGIGlobalSDFGPU::download_pool(PoolSnapshot &r_snapshot) const {
@@ -1017,6 +1180,7 @@ void NextGIGlobalSDFGPU::scroll_level(uint32_t p_level, const Vector3i &p_delta_
 	}
 	page_tables.write[p_level] = new_table;
 	coarse_dirty[p_level] = true; // GodotNext: global_sdf_coarse_bound (#257)
+	combined_full_dirty[p_level] = true; // GodotNext: #329
 	_recount_missing(p_level); // GodotNext: ps_swrt_trace (#186)
 	RenderingDevice *rd = RenderingDevice::get_singleton();
 	if (rd != nullptr && page_buffers[p_level].is_valid()) {
@@ -1039,6 +1203,7 @@ void NextGIGlobalSDFGPU::release_level(uint32_t p_level) {
 	}
 	missing_bricks[p_level] = 0;
 	coarse_dirty[p_level] = true; // GodotNext: global_sdf_coarse_bound (#257)
+	combined_full_dirty[p_level] = true; // GodotNext: #329
 	RenderingDevice *rd = RenderingDevice::get_singleton();
 	if (rd != nullptr && page_buffers[p_level].is_valid()) {
 		rd->buffer_update(page_buffers[p_level], 0, table.size() * sizeof(int32_t), table.ptr());

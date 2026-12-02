@@ -35,6 +35,7 @@
 #include "servers/rendering/renderer_rd/environment/next_gi_global_sdf.h"
 #include "servers/rendering/renderer_rd/shader_rd.h"
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_global_sdf.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/nextgi_global_sdf_border.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_global_sdf_coarse.glsl.gen.h"
 
 // GodotNext: ps_global_sdf (#182, plan §21.2 L4), #315 Part A (3D texture brick atlas)
@@ -56,7 +57,8 @@ public:
 	static constexpr uint32_t ATLAS_BRICKS_X = 32; // 256 texels (shift 5).
 	static constexpr uint32_t ATLAS_BRICKS_Y = 32; // 256 texels (shift 5).
 	static constexpr uint32_t ATLAS_SLICE_BRICKS = ATLAS_BRICKS_X * ATLAS_BRICKS_Y; // 1024.
-	static constexpr uint32_t MAX_ATLAS_BRICKS_Z = 256; // 2048 texels (3D limit on Metal/D3D12/Vulkan).
+	static constexpr uint32_t COMBINED_BRICK_SIZE = NextGIGlobalSDF::BRICK_SIZE + 2; // 10 (8 interior + 1-voxel border, #329).
+	static constexpr uint32_t MAX_ATLAS_BRICKS_Z = 204; // 2040 texels in combined atlas (<= 2048 3D limit on Metal/D3D12/Vulkan).
 	static constexpr uint32_t MAX_POOL_BRICKS = ATLAS_SLICE_BRICKS * MAX_ATLAS_BRICKS_Z;
 	static constexpr int32_t PAGE_UNALLOCATED = -1;
 	static constexpr int32_t PAGE_MISSING = -2; // GodotNext: ps_swrt_trace (#186)
@@ -79,6 +81,19 @@ public:
 				int((p_slot & (ATLAS_BRICKS_X - 1u)) * NextGIGlobalSDF::BRICK_SIZE),
 				int(((p_slot >> 5u) & (ATLAS_BRICKS_Y - 1u)) * NextGIGlobalSDF::BRICK_SIZE),
 				int((p_slot >> 10u) * NextGIGlobalSDF::BRICK_SIZE));
+	}
+	static Vector3i combined_atlas_dimensions(uint32_t p_capacity) {
+		const uint32_t cap = MAX(p_capacity, 1u);
+		const uint32_t bx = MIN(cap, ATLAS_BRICKS_X);
+		const uint32_t by = MIN((cap + ATLAS_BRICKS_X - 1u) / ATLAS_BRICKS_X, ATLAS_BRICKS_Y);
+		const uint32_t bz = (cap + ATLAS_SLICE_BRICKS - 1u) / ATLAS_SLICE_BRICKS;
+		return Vector3i(int(bx * COMBINED_BRICK_SIZE), int(by * COMBINED_BRICK_SIZE), int(bz * COMBINED_BRICK_SIZE));
+	}
+	static Vector3i slot_combined_origin(uint32_t p_slot) {
+		return Vector3i(
+				int((p_slot & (ATLAS_BRICKS_X - 1u)) * COMBINED_BRICK_SIZE),
+				int(((p_slot >> 5u) & (ATLAS_BRICKS_Y - 1u)) * COMBINED_BRICK_SIZE),
+				int((p_slot >> 10u) * COMBINED_BRICK_SIZE));
 	}
 	static uint32_t atlas_texel_index(const Vector3i &p_dims, uint32_t p_slot, const Vector3i &p_local) {
 		const Vector3i coord = slot_atlas_origin(p_slot) + p_local;
@@ -135,13 +150,15 @@ public:
 	// The PAGE_MISSING bricks of a level: a level with any is partial.
 	uint32_t get_missing_bricks(uint32_t p_level) const { return p_level < NextGIGlobalSDF::MAX_LEVELS ? missing_bricks[p_level] : 0; }
 	// The pool textures and coverage buffer exist (ensure_buffers() succeeded on a device).
-	bool has_buffers() const { return pool_texture.is_valid() && dynamic_pool_texture.is_valid() && pool_sampler.is_valid() && coverage_buffer.is_valid(); }
+	bool has_buffers() const { return pool_texture.is_valid() && dynamic_pool_texture.is_valid() && combined_pool_texture.is_valid() && pool_sampler.is_valid() && coverage_buffer.is_valid(); }
 	bool has_dynamic_data() const { return dynamic_written; }
 	uint32_t get_capacity() const { return capacity; }
 	Vector3i get_atlas_dimensions() const { return atlas_dims; }
+	Vector3i get_combined_atlas_dimensions() const { return combined_atlas_dims; }
 	const PackedInt32Array &get_page_table(uint32_t p_level) const { return page_tables[p_level]; }
 	RID get_pool_texture() const { return pool_texture; }
 	RID get_dynamic_pool_texture() const { return dynamic_pool_texture; }
+	RID get_combined_pool_texture() const { return combined_pool_texture; }
 	RID get_coverage_buffer() const { return coverage_buffer; }
 	RID get_page_buffer(uint32_t p_level) const { return p_level < page_buffers.size() ? page_buffers[p_level] : RID(); }
 	// GodotNext: global_sdf_coarse_bound (#257). Every level's coarse bound, COARSE_VOXELS floats
@@ -155,6 +172,7 @@ private:
 	bool _allocate_slot(uint32_t &r_slot);
 	void _free_slot(uint32_t p_slot);
 	bool _ensure_pipeline();
+	bool _update_combined(uint32_t p_level, const Vector3i *p_dirty_bricks = nullptr, uint32_t p_dirty_count = 0);
 	bool _update_coarse(uint32_t p_level);
 	uint32_t _allocate_brick(uint32_t p_level, const Vector3i &p_brick);
 	void _release_brick(uint32_t p_level, const Vector3i &p_brick);
@@ -166,15 +184,19 @@ private:
 	bool dynamic_written = false;
 	uint32_t missing_bricks[NextGIGlobalSDF::MAX_LEVELS] = {}; // GodotNext: ps_swrt_trace (#186)
 	Vector3i atlas_dims;
+	Vector3i combined_atlas_dims;
 	mutable PackedByteArray pool_data;
 	Vector<PackedInt32Array> page_tables;
 	Vector<uint8_t> slot_used;
 	Vector<int32_t> free_slots;
 	RID pool_texture;
 	RID dynamic_pool_texture;
+	RID combined_pool_texture;
 	RID pool_sampler;
 	RID coverage_buffer;
+	RID combined_work_buffer;
 	Vector<RID> page_buffers;
+	Vector<RID> combined_uniforms;
 	// GodotNext: global_sdf_coarse_bound (#257). The bound of every level, and the seed and
 	// flood scratch one level's update uses.
 	RID coarse_bound_buffer;
@@ -185,11 +207,16 @@ private:
 	// A level's page table changed since its bound was built (a scroll or a release), so an
 	// update with no brick to build still rebuilds it.
 	bool coarse_dirty[NextGIGlobalSDF::MAX_LEVELS] = { true, true, true, true, true, true, true, true, true, true };
+	bool combined_full_dirty[NextGIGlobalSDF::MAX_LEVELS] = { true, true, true, true, true, true, true, true, true, true };
 
 	NextgiGlobalSdfShaderRD shader;
 	RID version;
 	RID pipeline;
 	bool pipeline_failed = false;
+	NextgiGlobalSdfBorderShaderRD border_shader;
+	RID border_version;
+	RID border_pipeline;
+	bool border_pipeline_failed = false;
 	NextgiGlobalSdfCoarseShaderRD coarse_shader;
 	RID coarse_version;
 	RID coarse_pipeline;

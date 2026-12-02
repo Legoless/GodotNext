@@ -148,60 +148,33 @@ uint df_level_at(vec3 p) {
 	return SWRT_NO_LEVEL;
 }
 
-bool df_fetch(uint level, ivec3 voxel, out float value, out bool coverage) {
-	value = SWRT_FAR;
+// GodotNext: #329. Single hardware trilinear sample from the 1-voxel-bordered combined brick atlas.
+float df_sample(uint level, vec3 p, out uint present, out bool coverage) {
+	float voxel_size = df_level_voxel(level);
+	vec3 local_v = p / voxel_size - vec3(df_level_origin(level).xyz);
+	ivec3 voxel = ivec3(floor(local_v));
+	present = 0u;
 	coverage = false;
 	if (any(lessThan(voxel, ivec3(0))) || any(greaterThanEqual(voxel, ivec3(128)))) {
-		return false;
+		return SWRT_FAR;
 	}
 	ivec3 brick = voxel >> 3;
 	int slot = df_page_slot(level, uint(brick.x + 16 * (brick.y + 16 * brick.z)));
 	if (slot < 0 || uint(slot) >= SWRT_P.counts.w) {
-		return false;
-	}
-	ivec3 local = voxel & ivec3(7);
-	uint voxel_index = uint(local.x + 8 * (local.y + 8 * local.z));
-	ivec3 coord = swrt_atlas_origin(uint(slot)) + local;
-	bool has_dynamic = SWRT_P.froxel_depth.w > 0.5;
-	float s = texelFetch(swrt_static_pool, coord, 0).r;
-	value = has_dynamic ? min(s, texelFetch(swrt_dynamic_pool, coord, 0).r) : s;
-	coverage = (swrt_coverage.data[uint(slot) * 16u + voxel_index / 32u] & (1u << (voxel_index & 31u))) != 0u;
-	return value < 60000.0;
-}
-
-float df_sample(uint level, vec3 p, out uint present, out bool coverage) {
-	float voxel_size = df_level_voxel(level);
-	vec3 f = p / voxel_size - vec3(df_level_origin(level).xyz) - vec3(0.5);
-	ivec3 base = ivec3(floor(f));
-	vec3 w = f - vec3(base);
-	float values[8];
-	bool have[8];
-	present = 0u;
-	float largest = -SWRT_FAR;
-	for (uint i = 0u; i < 8u; i++) {
-		bool unused;
-		have[i] = df_fetch(level, base + ivec3(i & 1u, (i >> 1u) & 1u, (i >> 2u) & 1u), values[i], unused);
-		if (have[i]) {
-			present++;
-			largest = max(largest, values[i]);
-		}
-	}
-	float nearest;
-	df_fetch(level, ivec3(floor(f + vec3(0.5))), nearest, coverage);
-	if (present == 0u) {
 		return SWRT_FAR;
 	}
-	float fill = max(largest, 0.0) + voxel_size;
-	for (uint i = 0u; i < 8u; i++) {
-		if (!have[i]) {
-			values[i] = fill;
-		}
+	vec3 in_brick = local_v - vec3(brick * 8);
+	vec3 inv_dims = vec3(1.0) / vec3(textureSize(swrt_combined_pool, 0));
+	vec3 uvw = (vec3(swrt_combined_origin(uint(slot))) + in_brick + vec3(1.0)) * inv_dims;
+	float value = textureLod(swrt_combined_pool, uvw, 0.0).r;
+	if (!(value < 60000.0)) {
+		return SWRT_FAR;
 	}
-	float x00 = mix(values[0], values[1], w.x);
-	float x10 = mix(values[2], values[3], w.x);
-	float x01 = mix(values[4], values[5], w.x);
-	float x11 = mix(values[6], values[7], w.x);
-	return mix(mix(x00, x10, w.y), mix(x01, x11, w.y), w.z);
+	present = 8u;
+	ivec3 near_local = voxel & ivec3(7);
+	uint near_vidx = uint(near_local.x + 8 * (near_local.y + 8 * near_local.z));
+	coverage = (swrt_coverage.data[uint(slot) * 16u + (near_vidx >> 5u)] & (1u << (near_vidx & 31u))) != 0u;
+	return value;
 }
 
 float df_brick_exit(uint level, vec3 p, vec3 direction) {

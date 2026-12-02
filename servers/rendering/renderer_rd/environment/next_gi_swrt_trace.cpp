@@ -442,6 +442,7 @@ bool NextGISWRTTrace::_ensure_gpu() {
 	linear.mip_filter = RD::SAMPLER_FILTER_NEAREST;
 	linear.repeat_u = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
 	linear.repeat_v = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
+	linear.repeat_w = RD::SAMPLER_REPEAT_MODE_CLAMP_TO_EDGE;
 	gpu->linear_sampler = rd->sampler_create(linear);
 	{
 		RD::TextureFormat format;
@@ -1024,11 +1025,11 @@ void NextGISWRTTrace::_append_core_uniforms(Vector<RD::Uniform> &r_uniforms, RID
 	auto buffer = [&](uint32_t p_binding, RID p_rid) {
 		r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, p_binding, p_rid.is_valid() ? p_rid : gpu->dummy_buffer));
 	};
-	auto texture3d = [&](uint32_t p_binding, RID p_texture) {
+	auto texture3d = [&](uint32_t p_binding, RID p_sampler, RID p_texture) {
 		RD::Uniform uniform;
 		uniform.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
 		uniform.binding = p_binding;
-		uniform.append_id(gpu->nearest_sampler);
+		uniform.append_id(p_sampler);
 		uniform.append_id(p_texture.is_valid() ? p_texture : gpu->dummy_pool_texture);
 		r_uniforms.push_back(uniform);
 	};
@@ -1036,8 +1037,8 @@ void NextGISWRTTrace::_append_core_uniforms(Vector<RD::Uniform> &r_uniforms, RID
 		buffer(0, gpu->counter_buffer);
 	}
 	buffer(1, p_params);
-	texture3d(2, field != nullptr ? field->get_pool_texture() : RID());
-	texture3d(3, field != nullptr ? field->get_dynamic_pool_texture() : RID());
+	// GodotNext: #329. Single-tap hardware trilinear on the 1-voxel-bordered combined brick atlas.
+	texture3d(2, gpu->linear_sampler, field != nullptr ? field->get_combined_pool_texture() : RID());
 	buffer(4, field != nullptr ? field->get_coverage_buffer() : RID());
 	for (uint32_t level = 0; level < 6; level++) {
 		buffer(5 + level, field != nullptr ? field->get_page_buffer(level) : RID());

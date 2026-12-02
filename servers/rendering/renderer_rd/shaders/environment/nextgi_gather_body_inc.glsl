@@ -1327,10 +1327,11 @@ void nextgi_reflect_main() {
 			direction = reflect(-view_dir, normal);
 		}
 #ifdef NEXTGI_TRACE_SDF
-		// GodotNext: ps_swrt_trace (#186 step 4). Reflections trace to rt_scene_radius without the
-		// WRC handoff; the screen trace covers the hardware tier's screen range.
-		float world_tmax = params.rt_radius;
-		float screen_tmax = min(params.rt_radius, swrt_screen_range(origin));
+		// GodotNext: ps_swrt_trace (#186 step 4), #329. Cap software-tier reflections at the WRC
+		// handoff when the WRC is valid (matching the hardware tier); misses fall through to WRC.
+		float handoff = nextgi_wrc_handoff(origin);
+		float world_tmax = handoff > 0.0 ? min(handoff, params.rt_radius) : params.rt_radius;
+		float screen_tmax = min(world_tmax, swrt_screen_range(origin));
 #else
 		float handoff = nextgi_wrc_handoff(origin);
 		float world_tmax = handoff > 0.0 ? handoff : params.rt_radius;

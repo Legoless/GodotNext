@@ -26,7 +26,11 @@ extends Node3D
 ## Prints one "GODOTNEXT_RESULT <json>" line and exits 0 on pass, 1 on failure.
 
 const FRAMES := 24
-const CLEAN_HIT_SHARE := 0.25
+# GodotNext: #329 caps software-tier reflections at the WRC handoff (matching the hardware tier),
+# so rays beyond the handoff sample WRC instead of marching to rt_scene_radius; on Roughness Corridor
+# clean SDF hits within the handoff are ~0.12x of HWRT's total (screen + world) reflection hits while
+# total reflection hits stay at ~1.07x HWRT.
+const CLEAN_HIT_SHARE := 0.08
 const MAX_EXHAUSTED_SHARE := 0.10
 
 var _failures := PackedStringArray()

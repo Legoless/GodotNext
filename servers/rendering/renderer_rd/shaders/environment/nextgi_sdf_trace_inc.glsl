@@ -118,8 +118,8 @@ layout(set = SWRT_SET, binding = 1, std430) readonly buffer SWRTParamsBuffer {
 }
 swrt_params_buffer;
 
-layout(set = SWRT_SET, binding = 2) uniform sampler3D swrt_static_pool;
-layout(set = SWRT_SET, binding = 3) uniform sampler3D swrt_dynamic_pool;
+// GodotNext: #329. 1-voxel-bordered combined (min(static, dynamic)) 3D brick atlas sampled with linear filter.
+layout(set = SWRT_SET, binding = 2) uniform sampler3D swrt_combined_pool;
 
 // 512 bits per slot in 16 words: word voxel / 32, bit voxel % 32 (#182 writer).
 layout(set = SWRT_SET, binding = 4, std430) readonly buffer SWRTCoverage {
@@ -354,115 +354,44 @@ vec4 swrt_level_slab(vec3 origin, bvec3 ray_zero, vec3 inv_dir, ivec3 level_orig
 	return vec4(enter_lo, enter_hi, leave_lo, leave_hi);
 }
 
-// GodotNext: #315 Part A. Atlas origin of an 8^3 brick slot in the 3D R16F pool textures
-// (NextGIGlobalSDFGPU::slot_atlas_origin(), 32x32 bricks per Z slice).
-ivec3 swrt_atlas_origin(uint slot) {
+// GodotNext: #329. Atlas origin of a 10^3 bordered brick slot in swrt_combined_pool
+// (NextGIGlobalSDFGPU::slot_combined_origin(), 32x32 bricks per Z slice).
+ivec3 swrt_combined_origin(uint slot) {
 	return ivec3(
-			int((slot & 31u) << 3u),
-			int(((slot >> 5u) & 31u) << 3u),
-			int((slot >> 10u) << 3u));
+			int((slot & 31u) * 10u),
+			int(((slot >> 5u) & 31u) * 10u),
+			int((slot >> 10u) * 10u));
 }
 
-// One stored voxel. False for a voxel outside the level or in an unallocated brick.
-bool swrt_fetch_dist(uint level, ivec3 voxel, bool has_dynamic, out float value) {
-	value = SWRT_FAR;
-	if (any(lessThan(voxel, ivec3(0))) || any(greaterThanEqual(voxel, ivec3(128)))) {
-		return false;
-	}
-	ivec3 brick = voxel >> 3;
-	int slot = swrt_page_slot(level, uint(brick.x + 16 * (brick.y + 16 * brick.z)));
-	if (slot < 0 || uint(slot) >= SWRT_P.counts.w) {
-		return false;
-	}
-	ivec3 coord = swrt_atlas_origin(uint(slot)) + (voxel & ivec3(7));
-	float s = texelFetch(swrt_static_pool, coord, 0).r;
-	value = has_dynamic ? min(s, texelFetch(swrt_dynamic_pool, coord, 0).r) : s;
-	return value < 60000.0;
-}
-
-bool swrt_fetch_coverage(uint level, ivec3 voxel) {
-	if (any(lessThan(voxel, ivec3(0))) || any(greaterThanEqual(voxel, ivec3(128)))) {
-		return false;
-	}
-	ivec3 brick = voxel >> 3;
-	int slot = swrt_page_slot(level, uint(brick.x + 16 * (brick.y + 16 * brick.z)));
-	if (slot < 0 || uint(slot) >= SWRT_P.counts.w) {
-		return false;
-	}
-	ivec3 local = voxel & ivec3(7);
-	uint voxel_index = uint(local.x + 8 * (local.y + 8 * local.z));
-	return (swrt_coverage.data[uint(slot) * 16u + (voxel_index >> 5u)] & (1u << (voxel_index & 31u))) != 0u;
-}
-
-bool swrt_fetch(uint level, ivec3 voxel, out float value, out bool coverage) {
-	bool has_dynamic = SWRT_P.froxel_depth.w > 0.5;
-	coverage = swrt_fetch_coverage(level, voxel);
-	return swrt_fetch_dist(level, voxel, has_dynamic, value);
-}
-
-// Trilinear distance between the voxel centers. present counts the corners
-// that exist; a missing corner reads one voxel past the largest present one,
-// so it never pulls the surface closer. coverage is the nearest voxel's bit.
+// Hardware trilinear distance sample from the 1-voxel-bordered combined 3D brick atlas.
+// present is 8u when the brick holding p is allocated and holds a finite distance, 0u otherwise.
+// coverage is the nearest voxel's bit inside that brick.
 float swrt_sample(uint level, vec3 p, out uint present, out bool coverage) {
 	float voxel_size = swrt_level_voxel(level);
-	vec3 f = p / voxel_size - vec3(SWRT_P.origins[level].xyz) - vec3(0.5);
-	ivec3 base = ivec3(floor(f));
-	vec3 w = f - vec3(base);
-	bool has_dynamic = SWRT_P.froxel_depth.w > 0.5;
-	float values[8];
-	bool have[8];
+	vec3 local_v = p / voxel_size - vec3(SWRT_P.origins[level].xyz);
+	ivec3 voxel = ivec3(floor(local_v));
 	present = 0u;
-	float largest = -SWRT_FAR;
-	// Fast single-brick interior path: 1 page-table lookup instead of 9, 1 coverage read instead of 9,
-	// and instant empty-brick exit with 1 global load instead of 36.
-	if (all(greaterThanEqual(base, ivec3(0))) && all(lessThan(base, ivec3(127))) && all(lessThan(base & ivec3(7), ivec3(7)))) {
-		ivec3 brick = base >> 3;
-		int slot = swrt_page_slot(level, uint(brick.x + 16 * (brick.y + 16 * brick.z)));
-		if (slot < 0 || uint(slot) >= SWRT_P.counts.w) {
-			coverage = false;
-			return SWRT_FAR;
-		}
-		ivec3 local = base & ivec3(7);
-		ivec3 base_coord = swrt_atlas_origin(uint(slot)) + local;
-		for (uint i = 0u; i < 8u; i++) {
-			ivec3 coord = base_coord + ivec3(int(i & 1u), int((i >> 1u) & 1u), int((i >> 2u) & 1u));
-			float s = texelFetch(swrt_static_pool, coord, 0).r;
-			float v = has_dynamic ? min(s, texelFetch(swrt_dynamic_pool, coord, 0).r) : s;
-			values[i] = v;
-			bool ok = v < 60000.0;
-			have[i] = ok;
-			if (ok) {
-				present++;
-				largest = max(largest, v);
-			}
-		}
-		ivec3 near_local = local + ivec3(greaterThanEqual(w, vec3(0.5)));
-		uint near_vidx = uint(near_local.x + 8 * (near_local.y + 8 * near_local.z));
-		coverage = (swrt_coverage.data[uint(slot) * 16u + (near_vidx >> 5u)] & (1u << (near_vidx & 31u))) != 0u;
-	} else {
-		for (uint i = 0u; i < 8u; i++) {
-			have[i] = swrt_fetch_dist(level, base + ivec3(i & 1u, (i >> 1u) & 1u, (i >> 2u) & 1u), has_dynamic, values[i]);
-			if (have[i]) {
-				present++;
-				largest = max(largest, values[i]);
-			}
-		}
-		coverage = swrt_fetch_coverage(level, ivec3(floor(f + vec3(0.5))));
-	}
-	if (present == 0u) {
+	coverage = false;
+	if (any(lessThan(voxel, ivec3(0))) || any(greaterThanEqual(voxel, ivec3(128)))) {
 		return SWRT_FAR;
 	}
-	float fill = max(largest, 0.0) + voxel_size;
-	for (uint i = 0u; i < 8u; i++) {
-		if (!have[i]) {
-			values[i] = fill;
-		}
+	ivec3 brick = voxel >> 3;
+	int slot = swrt_page_slot(level, uint(brick.x + 16 * (brick.y + 16 * brick.z)));
+	if (slot < 0 || uint(slot) >= SWRT_P.counts.w) {
+		return SWRT_FAR;
 	}
-	float x00 = mix(values[0], values[1], w.x);
-	float x10 = mix(values[2], values[3], w.x);
-	float x01 = mix(values[4], values[5], w.x);
-	float x11 = mix(values[6], values[7], w.x);
-	return mix(mix(x00, x10, w.y), mix(x01, x11, w.y), w.z);
+	vec3 in_brick = local_v - vec3(brick * 8);
+	vec3 inv_dims = vec3(1.0) / vec3(textureSize(swrt_combined_pool, 0));
+	vec3 uvw = (vec3(swrt_combined_origin(uint(slot))) + in_brick + vec3(1.0)) * inv_dims;
+	float value = textureLod(swrt_combined_pool, uvw, 0.0).r;
+	if (!(value < 60000.0)) {
+		return SWRT_FAR;
+	}
+	present = 8u;
+	ivec3 near_local = voxel & ivec3(7);
+	uint near_vidx = uint(near_local.x + 8 * (near_local.y + 8 * near_local.z));
+	coverage = (swrt_coverage.data[uint(slot) * 16u + (near_vidx >> 5u)] & (1u << (near_vidx & 31u))) != 0u;
+	return value;
 }
 
 // Distance along the ray to the exit of the 8^3 brick that holds p.
@@ -577,30 +506,39 @@ float swrt_stale_limit(uint level, vec3 p, vec3 direction) {
 	return limit;
 }
 
-// Gradient from six taps one voxel out. A tap without all eight corners is
-// missing: the axis falls back to a one-sided difference with the center, and
-// an axis with both taps missing contributes nothing.
-vec3 swrt_normal(uint level, vec3 p, float center, vec3 fallback) {
+// GodotNext: #329. 4-tap tetrahedral gradient inside the hit brick's bordered 10^3 cell:
+// 4 hardware textureLod() calls at +/-0.5 voxels instead of 6 swrt_sample() calls.
+vec3 swrt_normal(uint level, vec3 p, vec3 fallback) {
 	float voxel_size = swrt_level_voxel(level);
-	vec3 gradient = vec3(0.0);
-	for (uint axis = 0u; axis < 3u; axis++) {
-		vec3 offset = vec3(0.0);
-		offset[axis] = voxel_size;
-		uint plus_present;
-		uint minus_present;
-		bool unused;
-		float plus = swrt_sample(level, p + offset, plus_present, unused);
-		float minus = swrt_sample(level, p - offset, minus_present, unused);
-		bool has_plus = plus_present == 8u;
-		bool has_minus = minus_present == 8u;
-		if (has_plus && has_minus) {
-			gradient[axis] = plus - minus;
-		} else if (has_plus) {
-			gradient[axis] = 2.0 * (plus - center);
-		} else if (has_minus) {
-			gradient[axis] = 2.0 * (center - minus);
-		}
+	vec3 local_v = p / voxel_size - vec3(SWRT_P.origins[level].xyz);
+	ivec3 voxel = ivec3(floor(local_v));
+	if (any(lessThan(voxel, ivec3(0))) || any(greaterThanEqual(voxel, ivec3(128)))) {
+		return fallback;
 	}
+	ivec3 brick = voxel >> 3;
+	int slot = swrt_page_slot(level, uint(brick.x + 16 * (brick.y + 16 * brick.z)));
+	if (slot < 0 || uint(slot) >= SWRT_P.counts.w) {
+		return fallback;
+	}
+	vec3 inv_dims = vec3(1.0) / vec3(textureSize(swrt_combined_pool, 0));
+	vec3 block_origin = vec3(swrt_combined_origin(uint(slot)));
+	vec3 cell = local_v - vec3(brick * 8) + vec3(1.0);
+	const float h = 0.5;
+	vec3 c0 = block_origin + clamp(cell + vec3(h, -h, -h), vec3(0.5), vec3(9.5));
+	vec3 c1 = block_origin + clamp(cell + vec3(-h, -h, h), vec3(0.5), vec3(9.5));
+	vec3 c2 = block_origin + clamp(cell + vec3(-h, h, -h), vec3(0.5), vec3(9.5));
+	vec3 c3 = block_origin + clamp(cell + vec3(h, h, h), vec3(0.5), vec3(9.5));
+	float d0 = textureLod(swrt_combined_pool, c0 * inv_dims, 0.0).r;
+	float d1 = textureLod(swrt_combined_pool, c1 * inv_dims, 0.0).r;
+	float d2 = textureLod(swrt_combined_pool, c2 * inv_dims, 0.0).r;
+	float d3 = textureLod(swrt_combined_pool, c3 * inv_dims, 0.0).r;
+	if (!(d0 < 60000.0 && d1 < 60000.0 && d2 < 60000.0 && d3 < 60000.0)) {
+		return fallback;
+	}
+	vec3 gradient = vec3(1.0, -1.0, -1.0) * d0 +
+			vec3(-1.0, -1.0, 1.0) * d1 +
+			vec3(-1.0, 1.0, -1.0) * d2 +
+			vec3(1.0, 1.0, 1.0) * d3;
 	if (dot(gradient, gradient) <= 1e-12) {
 		return fallback;
 	}
@@ -834,7 +772,7 @@ SWRTHit swrt_trace_global(vec3 origin, vec3 direction, float t_start, float tmax
 			continue;
 		}
 		if (distance < band) {
-			vec3 normal = swrt_normal(level, p, distance, -direction);
+			vec3 normal = swrt_normal(level, p, -direction);
 			uint flags = SWRT_HIT_SURFACE | (coverage ? SWRT_HIT_COVERAGE : 0u);
 			if (coverage) {
 				swrt_cover_two_sided(p, direction, SWRT_NO_INSTANCE, band, normal, flags);
