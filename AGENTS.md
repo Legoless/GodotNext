@@ -19,12 +19,13 @@ GodotNext is a fork of Godot Engine (MIT) that brings full Unreal Engine 5.9 ren
 ## Rules
 
 - **Name the repository.** Pass `-R Legoless/GodotNext` to every `gh` command. This checkout's upstream remote is `godotengine/godot`.
-- **Build first, test at the end (§22).** During the build only the PR basics run: build, CI and tests, zero validation errors and a smoke render on the phase smoke scene. Every gate, spike, timing, quality and soak run happens in PQ. Leave "Measured in PQ" boxes unticked.
+- **Build first, test at the end (§22).** During the build, run the PR basics (build, CI and tests, zero validation errors and a smoke render on the phase smoke scene) and use §23.4 for visual parity reviews. Run the formal gates, spikes, timing, quality and soak tests in PQ. Leave "Measured in PQ" boxes unticked.
+- **Verify visual parity against UE 5.9 (§23.4).** For each renderer parity review, show matched GodotNext and black-box UE 5.9 frames of the scene and feature under review, with both builds and settings identified. GodotNext before/after captures establish regressions. Mark a result **UE 5.9 parity unverified** when the matching reference is missing. Pre-PQ comparisons provide review evidence.
 - **Metal first (§24).** P0 and P1 are built and smoke-tested on the M5 Max. Vulkan/NVIDIA (P2), D3D12 (PD) and DLSS need the RTX 4080 SUPER machine.
 - **The clean room (§19):**
   - Never read Unreal Engine source or shaders, UE plugin source (including NVIDIA's UE DLSS plugin), NvRTX, or the DLSS sample and Donut source.
   - Never commit NVIDIA SDK files.
-  - UE (5.9 for the comparison, §25) runs only as a black-box binary for the performance comparison. UE projects, UE sample content, scene data and renders are never tracked: they live only in the git-ignored `local/` folder, and reusable comparison scripts are tracked in `tools/` with no machine paths.
+  - UE (5.9 for the comparison, §25) runs as a black-box binary for visual and performance comparisons. UE projects, UE sample content, scene data and renders are never tracked: they live only in the git-ignored `local/` folder, and reusable comparison scripts are tracked in `tools/` with no machine paths.
 - **No upstream merges in v1 (§18.1).** The fork stays on its Godot 4.8-beta snapshot. A needed upstream fix is cherry-picked by hand as a normal commit (see `docs/godotnext/fork-maintenance.md`).
 - **Tests.** Add tests for new code, and never skip, disable or conditionally skip a test.
 - **Landing work.** The lead decided on 2026-11-03: commit finished issue work straight to master with "Closes #N" and push. This deliberately overrides the global "don't commit unless asked" rule, for finished issue work only; when the task is to investigate, review or draft, stop before committing and report. No branches or PRs unless the lead asks. No AI attribution or `Co-Authored-By` lines.

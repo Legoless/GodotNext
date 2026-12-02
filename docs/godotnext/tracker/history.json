@@ -268,5 +268,15 @@
   "blocked": 2,
   "gates_passed": 0,
   "gates_total": 18
+ },
+ {
+  "day": "2026-12-02",
+  "build_total": 260,
+  "build_done": 238,
+  "in_progress": 9,
+  "ready": 11,
+  "blocked": 2,
+  "gates_passed": 0,
+  "gates_total": 18
  }
 ]
