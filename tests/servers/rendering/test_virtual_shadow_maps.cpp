@@ -6624,6 +6624,109 @@ TEST_CASE("[VSM] Non-Nanite page-routed draw threshold and clip projection parit
 	}
 }
 
+TEST_CASE("[VSM] VSM_OVERDRAW accounts for page-routed non-Nanite draws across wrapped and local maps (#318)") {
+	using VSM = RendererVirtualShadowMapStorage;
+
+	constexpr uint32_t TABLE_MAPS = 2u;
+	constexpr uint32_t POOL_PAGES = 64u;
+	constexpr uint32_t GRID_WIDTH = 8u;
+
+	VSM::MapData maps[TABLE_MAPS];
+	// Map 0: directional clipmap with negative toroidal origin that wraps X across 0/63 at mip 0 and 0/15 at mip 2.
+	maps[0].kind = VSM::MAP_KIND_DIRECTIONAL;
+	maps[0].origin[0] = -3; // mip 0 origin = -3 (win_x=0..5 -> slots 61,62,63,0,1,2); mip 2 origin = -1 (win_x=0..2 -> slots 15,0,1)
+	maps[0].origin[1] = 62; // mip 0 origin = 62 (win_y=0..3 -> slots 62,63,0,1); mip 2 origin = 15 (win_y=0..2 -> slots 15,0,1)
+	// Map 1: local spot map (non-wrapped window == slot).
+	maps[1].kind = VSM::MAP_KIND_SPOT;
+
+	LocalVector<VSM::DirtyPageRecord> dirty;
+	auto add_dirty = [&](uint32_t p_map, uint32_t p_mip, uint32_t p_sx, uint32_t p_sy, uint32_t p_phys_page, uint32_t p_flags) {
+		VSM::DirtyPageRecord r;
+		r.map = p_map;
+		r.packed_page = p_mip | (p_sx << 8u) | (p_sy << 16u);
+		const uint32_t px = p_phys_page % GRID_WIDTH;
+		const uint32_t py = p_phys_page / GRID_WIDTH;
+		r.phys_entry = px | (py << VSM::ENTRY_PAGE_BITS);
+		r.flags = p_flags;
+		dirty.push_back(r);
+	};
+
+	// Map 0, mip 0 (side 64, origin (-3, 62)):
+	//   win (1, 0) -> slot (62, 62) [xm1], static -> phys 0 (covered by static routed draw 0)
+	//   win (4, 2) -> slot (1, 0)   [xm0], static -> phys 1 (covered by static routed draw 0)
+	//   win (2, 1) -> slot (63, 63) [xm1], dynamic only -> phys 2 (skipped by static draw 0, counted by dynamic draw 1)
+	//   win (10, 0) -> slot (7, 62), static -> phys 3 (outside [wp_min, wp_max])
+	add_dirty(0u, 0u, 62u, 62u, 0u, VSM::ENTRY_DIRTY_STATIC);
+	add_dirty(0u, 0u, 1u, 0u, 1u, VSM::ENTRY_DIRTY_STATIC);
+	add_dirty(0u, 0u, 63u, 63u, 2u, VSM::ENTRY_DIRTY_DYNAMIC);
+	add_dirty(0u, 0u, 7u, 62u, 3u, VSM::ENTRY_DIRTY_STATIC);
+
+	// Map 0, mip 2 (side 16, origin (-1, 15)):
+	//   win (0, 0) -> slot (15, 15), static|dynamic -> phys 4 (covered by draw 2)
+	//   win (2, 1) -> slot (1, 0),   static -> phys 5 (covered by draw 2)
+	add_dirty(0u, 2u, 15u, 15u, 4u, VSM::ENTRY_DIRTY_STATIC | VSM::ENTRY_DIRTY_DYNAMIC);
+	add_dirty(0u, 2u, 1u, 0u, 5u, VSM::ENTRY_DIRTY_STATIC);
+
+	// Map 1, mip 1 (side 32, spot):
+	//   slot (4, 5) static -> phys 6 (covered by draw 3)
+	//   slot (6, 7) static -> phys 7 (covered by draw 3)
+	//   slot (9, 5) static -> phys 8 (outside draw 3)
+	add_dirty(1u, 1u, 4u, 5u, 6u, VSM::ENTRY_DIRTY_STATIC);
+	add_dirty(1u, 1u, 6u, 7u, 7u, VSM::ENTRY_DIRTY_STATIC);
+	add_dirty(1u, 1u, 9u, 5u, 8u, VSM::ENTRY_DIRTY_STATIC);
+
+	LocalVector<uint32_t> page_table;
+	page_table.resize_initialized(TABLE_MAPS * VSM::ENTRIES_PER_MAP);
+	LocalVector<uint32_t> dirty_mask;
+	dirty_mask.resize_initialized(TABLE_MAPS * VSM::DIRTY_MASK_WORDS_PER_MAP);
+	LocalVector<uint32_t> dirty_index;
+	dirty_index.resize_initialized(POOL_PAGES);
+	VSM::build_dirty_mask_and_index(dirty.ptr(), dirty.size(), TABLE_MAPS, POOL_PAGES, GRID_WIDTH, page_table.ptr(), dirty_mask.ptr(), dirty_index.ptr());
+
+	LocalVector<uint32_t> routed;
+	auto push_routed = [&](uint32_t p_map, uint32_t p_mip, bool p_dynamic, uint32_t p_x0, uint32_t p_y0, uint32_t p_x1, uint32_t p_y1) {
+		const uint32_t base = routed.size();
+		routed.resize_initialized(base + 8u);
+		routed[base + 2u] = (p_map & 0xFFFFu) | ((p_mip & 0xFFu) << 16u) | (p_dynamic ? (1u << 31u) : 0u);
+		routed[base + 4u] = (p_x0 & 0xFFu) | ((p_y0 & 0xFFu) << 8u) | ((p_x1 & 0xFFu) << 16u) | ((p_y1 & 0xFFu) << 24u);
+	};
+	// Draw 0: Map 0 mip 0 static, window [0..5, 0..3] (wraps across X=0/63 and Y=0/63) -> hits phys 0, 1 (not 2 dynamic, not 3 outside).
+	push_routed(0u, 0u, false, 0u, 0u, 5u, 3u);
+	// Draw 1: Map 0 mip 0 dynamic, window [0..5, 0..3] -> hits phys 2 only.
+	push_routed(0u, 0u, true, 0u, 0u, 5u, 3u);
+	// Draw 2: Map 0 mip 2 static, full row [0..15, 0..2] -> hits phys 4, 5.
+	push_routed(0u, 2u, false, 0u, 0u, 15u, 2u);
+	// Draw 3: Map 1 mip 1 static, window [4..6, 5..7] -> hits phys 6, 7 (not 8).
+	push_routed(1u, 1u, false, 4u, 5u, 6u, 7u);
+	// Draw 4: Out-of-bounds map / invalid box -> safely ignored.
+	push_routed(99u, 0u, false, 0u, 0u, 3u, 3u);
+	push_routed(0u, 0u, false, 5u, 0u, 2u, 3u);
+
+	LocalVector<uint32_t> page_info;
+	page_info.resize_initialized(POOL_PAGES);
+	// Seed dirty-layer low bits (as MODE_DIRTY does) and ensure routed accumulation preserves them.
+	page_info[0] = 1u;
+	page_info[2] = 2u;
+	page_info[4] = 3u;
+	VSM::accumulate_routed_overdraw(routed.ptr(), routed.size() / 8u, maps, TABLE_MAPS, dirty.ptr(), dirty.size(), page_table.ptr(), dirty_mask.ptr(), dirty_index.ptr(), POOL_PAGES, GRID_WIDTH, page_info.ptr());
+
+	CHECK_EQ(page_info[0] >> 8u, 1u);
+	CHECK_EQ(page_info[0] & 0xFFu, 1u);
+	CHECK_EQ(page_info[1] >> 8u, 1u);
+	CHECK_EQ(page_info[2] >> 8u, 1u);
+	CHECK_EQ(page_info[2] & 0xFFu, 2u);
+	CHECK_EQ(page_info[3] >> 8u, 0u);
+	CHECK_EQ(page_info[4] >> 8u, 1u);
+	CHECK_EQ(page_info[4] & 0xFFu, 3u);
+	CHECK_EQ(page_info[5] >> 8u, 1u);
+	CHECK_EQ(page_info[6] >> 8u, 1u);
+	CHECK_EQ(page_info[7] >> 8u, 1u);
+	CHECK_EQ(page_info[8] >> 8u, 0u);
+	for (uint32_t p = 9u; p < POOL_PAGES; p++) {
+		CHECK_EQ(page_info[p], 0u);
+	}
+}
+
 // GodotNext: vsm_page_management (#320). Indirect request dispatch sizing, marking load-check /
 // subgroup deduplication equivalence, and empty-chain adaptive slice preservation.
 TEST_CASE("[VSM] Page management (#320): indirect request grids, marking deduplication, and empty-chain skip") {

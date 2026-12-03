@@ -488,6 +488,8 @@ bool DebugEffects::_ensure_vsm_debug() {
 	page_modes.push_back("\n#define MODE_PAIRS\n");
 	// GodotNext: vsm_nanite (#217).
 	page_modes.push_back("\n#define MODE_NANITE_PAIRS\n");
+	// GodotNext: vsm_non_nanite_page_routing (#318, step 3).
+	page_modes.push_back("\n#define MODE_ROUTED_DRAWS\n");
 	vsm_debug.pages_shader.initialize(page_modes, defines);
 	vsm_debug.pages_version = vsm_debug.pages_shader.version_create();
 	for (int mode = 0; mode < VSM_DEBUG_PAGES_MAX; mode++) {
@@ -539,6 +541,7 @@ void DebugEffects::draw_vsm(const VSMDebugInput &p_input) {
 		// A grid-stride loop: the pair list holds up to 1 << 22 pairs, more than 65,535 groups of 64.
 		const uint32_t pair_groups = RendererVirtualShadowMapStorage::grid_stride_groups(push.pair_capacity, 64u, p_input.max_dispatch_groups);
 		push.pair_stride = pair_groups * 64u;
+		push.table_maps = p_input.table_maps;
 		const RID pages_shader = vsm_debug.pages_shader.version_get_shader(vsm_debug.pages_version, VSM_DEBUG_PAGES_CLEAR);
 		RD::Uniform u_state(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, p_input.alloc_state);
 		RD::Uniform u_dirty(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, p_input.dirty);
@@ -564,6 +567,29 @@ void DebugEffects::draw_vsm(const VSMDebugInput &p_input) {
 			rd->compute_list_bind_uniform_set(list, set, 0);
 			rd->compute_list_set_push_constant(list, &push, sizeof(push));
 			rd->compute_list_dispatch(list, pair_groups, 1, 1);
+		}
+		// GodotNext: vsm_non_nanite_page_routing (#318, step 3). Add page-routed non-Nanite draws to VSM_OVERDRAW.
+		const bool has_routed = p_input.mode == 4 && p_input.routed_draws.is_valid() && p_input.cull_state.is_valid() && p_input.dirty_mask.is_valid() && p_input.dirty_index.is_valid() && p_input.routed_capacity > 0;
+		if (has_routed) {
+			const RID routed_shader = vsm_debug.pages_shader.version_get_shader(vsm_debug.pages_version, VSM_DEBUG_PAGES_ROUTED_DRAWS);
+			const uint32_t routed_groups = RendererVirtualShadowMapStorage::grid_stride_groups(p_input.routed_capacity, 64u, p_input.max_dispatch_groups);
+			VSMDebugPagesPushConstant rpush = push;
+			rpush.pair_capacity = p_input.routed_capacity;
+			rpush.pair_stride = routed_groups * 64u;
+			RD::Uniform u_routed(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, p_input.routed_draws);
+			RD::Uniform u_rcull(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, p_input.cull_state);
+			RD::Uniform u_ptable(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, p_input.page_table);
+			RD::Uniform u_maps(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, p_input.map_data);
+			RD::Uniform u_dmask(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, p_input.dirty_mask);
+			RD::Uniform u_didx(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, p_input.dirty_index);
+			const RID rset = uniform_set_cache->get_cache(routed_shader, 0, u_state, u_dirty, u_routed, u_rcull, u_info, u_ptable, u_maps, u_dmask, u_didx);
+			if (rset.is_valid()) {
+				rd->compute_list_add_barrier(list);
+				rd->compute_list_bind_compute_pipeline(list, vsm_debug.pages_pipelines[VSM_DEBUG_PAGES_ROUTED_DRAWS]);
+				rd->compute_list_bind_uniform_set(list, rset, 0);
+				rd->compute_list_set_push_constant(list, &rpush, sizeof(rpush));
+				rd->compute_list_dispatch(list, routed_groups, 1, 1);
+			}
 		}
 		// GodotNext: vsm_nanite (#217). Add NextGeo (cluster, page) pairs to VSM_OVERDRAW.
 		if (p_input.nanite_cluster_capacity > 0) {

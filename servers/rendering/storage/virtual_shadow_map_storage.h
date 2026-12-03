@@ -1237,6 +1237,9 @@ public:
 	// CPU twin of vsm_routed_clip_position() in vsm_raster_inc.glsl: projects world into the first
 	// VIRTUAL_SIZE >> mip texels of the VIRTUAL_SIZE x VIRTUAL_SIZE empty framebuffer.
 	static Vector4 routed_clip_position(const MapData &p_map, uint32_t p_mip, const Vector3 &p_world, float &r_depth);
+	// CPU twin of vsm_debug_pages.glsl MODE_ROUTED_DRAWS: adds 256 per page-routed draw into r_page_info
+	// for every covered dirty page of that draw's layer (p_routed_draws has 8 uint32 words per draw).
+	static void accumulate_routed_overdraw(const uint32_t *p_routed_draws, uint32_t p_routed_count, const MapData *p_maps, uint32_t p_table_maps, const DirtyPageRecord *p_dirty, uint32_t p_dirty_count, const uint32_t *p_page_table, const uint32_t *p_dirty_mask, const uint32_t *p_dirty_index, uint32_t p_pool_pages, uint32_t p_grid_width, uint32_t *r_page_info);
 
 private:
 	struct FreeRange {

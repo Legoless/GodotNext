@@ -1400,6 +1400,7 @@ private:
 	void _vsm_debug_draw(const RenderDataRD *p_render_data);
 	bool vsm_debug_view_marked = false;
 	bool vsm_debug_view_pairs = false;
+	bool vsm_debug_view_routed = false;
 	static void _arm_vsm_raster_check_cb(void *p_userdata);
 	static Dictionary _get_vsm_raster_check_cb(void *p_userdata);
 	Dictionary get_vsm_raster_check_result();

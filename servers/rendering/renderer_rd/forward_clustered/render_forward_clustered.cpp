@@ -4417,6 +4417,12 @@ void RenderForwardClustered::_vsm_debug_draw(const RenderDataRD *p_render_data) 
 			input.pairs = vsm_pairs_buffer;
 			input.pair_capacity = vsm_pairs_capacity;
 			input.cull_state = vsm_cull_state_buffer;
+			if (vsm_debug_view_routed) {
+				input.routed_draws = vsm_routed_draws_buffer;
+				input.routed_capacity = vsm_routed_capacity;
+				input.dirty_mask = vsm->get_dirty_mask_buffer();
+				input.dirty_index = vsm->get_dirty_index_buffer();
+			}
 		}
 		// GodotNext: vsm_nanite (#217). Include NextGeo (cluster, page) pairs in VSM_OVERDRAW.
 		if (vsm_debug_view_nanite_pairs) {
@@ -6129,6 +6135,7 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 		rd->compute_list_end();
 		// GodotNext: vsm_settings_debug (#221). vsm_pairs_buffer and its count now belong to this view.
 		vsm_debug_view_pairs = true;
+		vsm_debug_view_routed = page_routing_enabled;
 
 		const RID vsm_rp_uniform_set = _setup_vsm_render_pass_uniform_set(RendererRD::MaterialStorage::get_singleton()->samplers_rd_get_default(), uniform_buffer_index);
 		if (vsm_rp_uniform_set.is_valid()) {
@@ -8607,6 +8614,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	// GodotNext: vsm_settings_debug (#221). Set again by this view's marking and non-Nanite/Nanite cull.
 	vsm_debug_view_marked = false;
 	vsm_debug_view_pairs = false;
+	vsm_debug_view_routed = false;
 	vsm_debug_view_nanite_pairs = false;
 	// GodotNext: vsm_projection (#222) / vsm_nanite (#217). Sample VSM when this view runs page marking
 	// and rasterizes both non-Nanite and any live NextGeo virtual-mesh casters.

@@ -4449,3 +4449,95 @@ Vector4 RendererVirtualShadowMapStorage::routed_clip_position(const MapData &p_m
 	r_depth = w;
 	return Vector4(xc, yc, zc, w);
 }
+
+void RendererVirtualShadowMapStorage::accumulate_routed_overdraw(const uint32_t *p_routed_draws, uint32_t p_routed_count, const MapData *p_maps, uint32_t p_table_maps, const DirtyPageRecord *p_dirty, uint32_t p_dirty_count, const uint32_t *p_page_table, const uint32_t *p_dirty_mask, const uint32_t *p_dirty_index, uint32_t p_pool_pages, uint32_t p_grid_width, uint32_t *r_page_info) {
+	if (p_routed_draws == nullptr || p_routed_count == 0u || p_maps == nullptr || p_table_maps == 0u || p_dirty == nullptr || p_dirty_count == 0u || p_page_table == nullptr || p_dirty_mask == nullptr || p_dirty_index == nullptr || p_pool_pages == 0u || p_grid_width == 0u || r_page_info == nullptr) {
+		return;
+	}
+	const uint32_t dirty_count = MIN(p_dirty_count, p_pool_pages);
+	auto accumulate_page = [&](uint32_t p_entry, uint32_t p_req_dirty, uint32_t p_map, uint32_t p_mip) {
+		if ((p_entry & ENTRY_ALLOCATED) == 0u) {
+			return;
+		}
+		const uint32_t px = p_entry & ENTRY_PAGE_MASK;
+		const uint32_t py = (p_entry >> ENTRY_PAGE_BITS) & ENTRY_PAGE_MASK;
+		const uint32_t page = py * p_grid_width + px;
+		if (page >= p_pool_pages) {
+			return;
+		}
+		const uint32_t d = p_dirty_index[page];
+		if (d >= dirty_count) {
+			return;
+		}
+		const DirtyPageRecord &rec = p_dirty[d];
+		if (rec.map != p_map || (rec.packed_page & 0xFFu) != p_mip || (rec.flags & p_req_dirty) == 0u) {
+			return;
+		}
+		r_page_info[page] += 256u;
+	};
+	for (uint32_t i = 0u; i < p_routed_count; i++) {
+		const uint32_t *rw = p_routed_draws + i * 8u;
+		const uint32_t map = rw[2] & 0xFFFFu;
+		const uint32_t mip = (rw[2] >> 16u) & 0xFFu;
+		if (map >= p_table_maps || mip >= MIP_COUNT) {
+			continue;
+		}
+		const uint32_t side = PAGES_PER_SIDE >> mip;
+		const uint32_t bpack = rw[4];
+		const uint32_t wp_min_x = bpack & 0xFFu;
+		const uint32_t wp_min_y = (bpack >> 8u) & 0xFFu;
+		const uint32_t wp_max_x = (bpack >> 16u) & 0xFFu;
+		const uint32_t wp_max_y = (bpack >> 24u) & 0xFFu;
+		if (wp_min_x > wp_max_x || wp_min_y > wp_max_y || wp_max_x >= side || wp_max_y >= side) {
+			continue;
+		}
+		const MapData &md = p_maps[map];
+		if (md.kind >= MAP_KIND_MAX) {
+			continue;
+		}
+		const uint32_t req_dirty = (rw[2] >> 31u) != 0u ? ENTRY_DIRTY_DYNAMIC : ENTRY_DIRTY_STATIC;
+		const bool is_dir = (md.kind == MAP_KIND_DIRECTIONAL);
+		const uint32_t mask = side - 1u;
+		const int32_t mip_ox = md.origin[0] >> int32_t(mip);
+		const int32_t mip_oy = md.origin[1] >> int32_t(mip);
+		const uint32_t sx0 = is_dir ? ((uint32_t(mip_ox) + wp_min_x) & mask) : wp_min_x;
+		const uint32_t sx1 = is_dir ? ((uint32_t(mip_ox) + wp_max_x) & mask) : wp_max_x;
+		uint32_t xm0 = 0u;
+		uint32_t xm1 = 0u;
+		dirty_mask_x_masks(side, sx0, sx1, xm0, xm1);
+		const uint32_t mip_off = mip_entry_offset(mip);
+		const uint32_t map_mask_base = map * DIRTY_MASK_WORDS_PER_MAP;
+		const uint32_t map_entry_base = map * ENTRIES_PER_MAP;
+		for (uint32_t wy = wp_min_y; wy <= wp_max_y; wy++) {
+			const uint32_t sy = is_dir ? ((uint32_t(mip_oy) + wy) & mask) : wy;
+			const uint32_t row_base = mip_off + sy * side;
+			if (side > 32u) {
+				const uint32_t row_word = map_mask_base + (row_base >> 5u);
+				if (xm0 != 0u) {
+					uint32_t bits = p_dirty_mask[row_word] & xm0;
+					while (bits != 0u) {
+						const uint32_t b = _vsm_ctz32(bits);
+						bits &= bits - 1u;
+						accumulate_page(p_page_table[map_entry_base + row_base + b], req_dirty, map, mip);
+					}
+				}
+				if (xm1 != 0u) {
+					uint32_t bits = p_dirty_mask[row_word + 1u] & xm1;
+					while (bits != 0u) {
+						const uint32_t b = _vsm_ctz32(bits);
+						bits &= bits - 1u;
+						accumulate_page(p_page_table[map_entry_base + row_base + 32u + b], req_dirty, map, mip);
+					}
+				}
+			} else {
+				const uint32_t shift = row_base & 31u;
+				uint32_t bits = (p_dirty_mask[map_mask_base + (row_base >> 5u)] >> shift) & xm0;
+				while (bits != 0u) {
+					const uint32_t b = _vsm_ctz32(bits);
+					bits &= bits - 1u;
+					accumulate_page(p_page_table[map_entry_base + row_base + b], req_dirty, map, mip);
+				}
+			}
+		}
+	}
+}

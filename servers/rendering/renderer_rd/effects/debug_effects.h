@@ -107,14 +107,21 @@ private:
 		VSM_DEBUG_PAGES_PAIRS,
 		// GodotNext: vsm_nanite (#217).
 		VSM_DEBUG_PAGES_NANITE_PAIRS,
+		// GodotNext: vsm_non_nanite_page_routing (#318, step 3).
+		VSM_DEBUG_PAGES_ROUTED_DRAWS,
 		VSM_DEBUG_PAGES_MAX,
 	};
 	struct VSMDebugPagesPushConstant {
 		uint32_t pool_pages;
 		uint32_t grid_width;
 		uint32_t pair_capacity;
-		uint32_t pair_stride; // MODE_PAIRS: the dispatched threads; each thread steps by this.
+		uint32_t pair_stride; // MODE_PAIRS / MODE_NANITE_PAIRS / MODE_ROUTED_DRAWS: the dispatched threads.
+		uint32_t table_maps;
+		uint32_t pad0;
+		uint32_t pad1;
+		uint32_t pad2;
 	};
+	static_assert(sizeof(VSMDebugPagesPushConstant) == 32, "VSMDebugPagesPushConstant matches vsm_debug_pages.glsl.");
 	struct {
 		VsmDebugShaderRD shader;
 		RID shader_version;
@@ -180,6 +187,11 @@ public:
 		RID pairs;
 		uint32_t pair_capacity = 0;
 		RID cull_state;
+		// GodotNext: vsm_non_nanite_page_routing (#318, step 3). Page-routed non-Nanite draws for VSM_OVERDRAW.
+		RID routed_draws;
+		uint32_t routed_capacity = 0;
+		RID dirty_mask;
+		RID dirty_index;
 		// GodotNext: vsm_nanite (#217). NextGeo VSM cluster-page pairs for directional (0) and local (1).
 		RID nanite_clusters[2];
 		RID nanite_counters[2];
