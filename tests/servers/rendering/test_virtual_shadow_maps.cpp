@@ -2163,10 +2163,26 @@ TEST_CASE("[VSM] The CPU model of the page lookup") {
 	CHECK(VSM::light_map(7, 0, 0) == VSM::MAP_NONE); // vsm_flags 0: a light without maps.
 	CHECK(VSM::light_map(3, VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, 16), 15) == 18);
 
-	// Against a reference written with division instead of shifts, on random tables and queries.
+	// A page marked ENTRY_SCROLLED (wrapped unrendered clipmap slot or cleared dirty page whose
+	// rasterization was deferred/overflowed) is skipped so shading falls back to a coarser valid mip.
+	table[VSM::entry_index(0, 0, 0, 0)] = VSM::entry_pack(3, 7, VSM::ENTRY_ALLOCATED | VSM::ENTRY_SCROLLED);
+	VSM::LookupResult scrolled_fallback = VSM::lookup(table.ptr(), maps, 0, corner, 0);
+	CHECK(scrolled_fallback.valid);
+	CHECK(scrolled_fallback.mip == 2);
+	CHECK(scrolled_fallback.texel_x == 7 * 64 + 3);
+	CHECK(scrolled_fallback.texel_y == 8 * 64 + 6);
+	CHECK_FALSE(VSM::lookup(table.ptr(), maps, 0, corner, 0, false).valid);
+
+	// Against a reference written with division instead of shifts, on random tables and queries
+	// (including allocated entries marked ENTRY_SCROLLED).
 	RandomPCG rng(65536);
 	for (uint32_t &entry : table) {
-		entry = rng.randf() < 0.3f ? VSM::entry_pack(rng.rand(4096), rng.rand(4096), VSM::ENTRY_ALLOCATED) : (rng.randf() < 0.5f ? uint32_t(VSM::ENTRY_REQUESTED) : 0u);
+		if (rng.randf() < 0.3f) {
+			const uint32_t flags = VSM::ENTRY_ALLOCATED | (rng.randf() < 0.25f ? uint32_t(VSM::ENTRY_SCROLLED) : 0u);
+			entry = VSM::entry_pack(rng.rand(4096), rng.rand(4096), flags);
+		} else {
+			entry = rng.randf() < 0.5f ? uint32_t(VSM::ENTRY_REQUESTED) : 0u;
+		}
 	}
 	uint32_t failures = 0;
 	uint32_t fallbacks = 0;
@@ -2182,7 +2198,7 @@ TEST_CASE("[VSM] The CPU model of the page lookup") {
 			const uint32_t ty = MIN(uint32_t(CLAMP(double(uv.y), 0.0, 1.0) * size), size - 1);
 			const uint32_t pages = VSM::PAGES_PER_SIDE / (1u << m);
 			const uint32_t entry = table[map * VSM::ENTRIES_PER_MAP + VSM::mip_entry_offset(m) + (ty / VSM::PAGE_SIZE) * pages + tx / VSM::PAGE_SIZE];
-			if (entry & VSM::ENTRY_ALLOCATED) {
+			if ((entry & (VSM::ENTRY_ALLOCATED | VSM::ENTRY_SCROLLED)) == VSM::ENTRY_ALLOCATED) {
 				reference.valid = true;
 				reference.mip = m;
 				reference.entry = entry;
@@ -2238,11 +2254,41 @@ TEST_CASE("[VSM] Clipmap lookups fall back only inside each mip's window") {
 	CHECK_FALSE(VSM::lookup_clipmap(table.ptr(), maps, 1, origin63, Vector2i(64 * 64 + 7, -64 * 64), 0).valid);
 	CHECK(VSM::lookup(table.ptr(), maps, 1, Vector2((float((64 * 64 + 7) & 4095) + 0.5f) / 4096.0f, 0.0f), 0).valid);
 
+	// Deferred/scrolled mip 0 entry in clipmap level 0 is skipped, falling back to mip 1 (or the
+	// next coarser clipmap level via clipmap_sample_level() when no coarser mip in level 0 is valid).
+	const uint32_t near_mip0_idx = VSM::entry_index(0, 0, uint32_t(near_texel.x & 4095) >> VSM::PAGE_SIZE_SHIFT, uint32_t(near_texel.y & 4095) >> VSM::PAGE_SIZE_SHIFT);
+	table[near_mip0_idx] = VSM::entry_pack(12, 13, VSM::ENTRY_ALLOCATED | VSM::ENTRY_SCROLLED);
+	VSM::LookupResult clip_scrolled_mip = VSM::lookup_clipmap(table.ptr(), maps, 0, origin, near_texel, 0);
+	CHECK(clip_scrolled_mip.valid);
+	CHECK(clip_scrolled_mip.mip == 1);
+	CHECK(clip_scrolled_mip.entry == near_entry);
+	table[VSM::entry_index(0, 1, 16, 0)] = near_entry | VSM::ENTRY_SCROLLED;
+	CHECK_FALSE(VSM::lookup_clipmap(table.ptr(), maps, 0, origin, near_texel, 0).valid);
+	{
+		VSM::MapData clip_maps[2];
+		const Basis sun = Basis::from_euler(Vector3(Math::deg_to_rad(-45.0f), 0.0f, 0.0f));
+		clip_maps[0] = VSM::map_data_clipmap(sun, 0, origin, 100.0f);
+		clip_maps[1] = VSM::map_data_clipmap(sun, 1, Vector2i(-32, -32), 100.0f);
+		const Vector2i l1_texel = VSM::clipmap_level_texel(near_texel, 1);
+		const uint32_t l1_entry = VSM::entry_pack(14, 15, VSM::ENTRY_ALLOCATED);
+		table[VSM::entry_index(1, 0, uint32_t(l1_texel.x & 4095) >> VSM::PAGE_SIZE_SHIFT, uint32_t(l1_texel.y & 4095) >> VSM::PAGE_SIZE_SHIFT)] = l1_entry;
+		uint32_t found_level = 99u;
+		const VSM::LookupResult level_fallback = VSM::clipmap_sample_level(table.ptr(), maps, clip_maps, 0, 2, near_texel, 0, 0, found_level);
+		CHECK(level_fallback.valid);
+		CHECK_EQ(found_level, 1u);
+		CHECK_EQ(level_fallback.entry, l1_entry);
+	}
+
 	// Against a reference written with floor division on absolute pages, which also tries every
 	// coarser mip after one outside its window (the model stops there: none is inside again).
 	RandomPCG rng(0x220c);
 	for (uint32_t &entry : table) {
-		entry = rng.randf() < 0.3f ? VSM::entry_pack(rng.rand(4096), rng.rand(4096), VSM::ENTRY_ALLOCATED) : 0u;
+		if (rng.randf() < 0.3f) {
+			const uint32_t flags = VSM::ENTRY_ALLOCATED | (rng.randf() < 0.25f ? uint32_t(VSM::ENTRY_SCROLLED) : 0u);
+			entry = VSM::entry_pack(rng.rand(4096), rng.rand(4096), flags);
+		} else {
+			entry = 0u;
+		}
 	}
 	auto floor_div = [](int64_t p_value, int64_t p_divisor) {
 		return int64_t(Math::floor(double(p_value) / double(p_divisor)));
@@ -2272,7 +2318,7 @@ TEST_CASE("[VSM] Clipmap lookups fall back only inside each mip's window") {
 				continue;
 			}
 			const uint32_t entry = table[map * VSM::ENTRIES_PER_MAP + VSM::mip_entry_offset(m) + uint32_t(Math::posmod(page_y, pages) * pages + Math::posmod(page_x, pages))];
-			if (entry & VSM::ENTRY_ALLOCATED) {
+			if ((entry & (VSM::ENTRY_ALLOCATED | VSM::ENTRY_SCROLLED)) == VSM::ENTRY_ALLOCATED) {
 				reference.valid = true;
 				reference.mip = m;
 				reference.entry = entry;
@@ -2922,6 +2968,7 @@ TEST_CASE("[VSM] Dirty-page mask walk matches brute-force box culling over rando
 	used_entry.resize(TABLE_MAPS * VSM::ENTRIES_PER_MAP);
 	memset(used_entry.ptr(), 0, used_entry.size());
 
+	LocalVector<VSM::DirtyPageRecord> per_map_dirty[TABLE_MAPS];
 	for (uint32_t m = 0u; m < TABLE_MAPS; m++) {
 		if (m == 2u || m == 7u) {
 			continue; // Deliberately empty maps to test compact dirty-map skipping.
@@ -2946,7 +2993,7 @@ TEST_CASE("[VSM] Dirty-page mask walk matches brute-force box culling over rando
 			rec.packed_page = mip | (sx << 8u) | (sy << 16u);
 			rec.phys_entry = VSM::entry_pack(p % grid_width, p / grid_width, 0u);
 			rec.flags = dflags;
-			dirty.push_back(rec);
+			per_map_dirty[m].push_back(rec);
 			added++;
 		}
 		counts[m] = added;
@@ -2957,11 +3004,17 @@ TEST_CASE("[VSM] Dirty-page mask walk matches brute-force box culling over rando
 	uint32_t dir_maps = 0u;
 	uint32_t local_maps = 0u;
 	VSM::build_compact_dirty_maps(maps, TABLE_MAPS, counts, offsets, compact_maps, dir_pages, local_pages, dir_maps, local_maps);
-	CHECK_EQ(dir_maps, 3u); // Maps 0, 1, 3.
+	CHECK_EQ(dir_maps, 3u); // Directional maps coarsest-first: 3, 1, 0.
 	CHECK_EQ(local_maps, 11u); // Maps 4..6, 8..15.
-	CHECK_EQ(compact_maps[0], 0u);
+	CHECK_EQ(compact_maps[0], 3u);
 	CHECK_EQ(compact_maps[1], 1u);
-	CHECK_EQ(compact_maps[2], 3u);
+	CHECK_EQ(compact_maps[2], 0u);
+	dirty.resize(dir_pages + local_pages);
+	for (uint32_t m = 0u; m < TABLE_MAPS; m++) {
+		for (uint32_t i = 0u; i < per_map_dirty[m].size(); i++) {
+			dirty[offsets[m] + i] = per_map_dirty[m][i];
+		}
+	}
 	CHECK_EQ(dir_pages + local_pages, dirty.size());
 
 	LocalVector<uint32_t> page_table;
@@ -4299,13 +4352,16 @@ TEST_CASE("[VSM][NextGeo] Compact dirty-map slice cap and dedicated deferral pas
 	memset(dirty_index.ptr(), 0xFF, dirty_index.size() * sizeof(uint32_t));
 	VSM::build_dirty_mask_and_index(dirty.ptr(), dirty.size(), TABLE_MAPS, POOL_PAGES, grid_width, page_table.ptr(), dirty_mask.ptr(), dirty_index.ptr());
 
-	// VSM_SETUP binary search for directional chain (d_begin=0, d_end=30, map offsets 0, 10, 25):
+	// VSM_SETUP binary search for directional chain (coarsest-first: map 3 [0,5), map 2 [5,20), map 0 [20,30)):
+	CHECK_EQ(compact_maps[0], 3u);
+	CHECK_EQ(compact_maps[1], 2u);
+	CHECK_EQ(compact_maps[2], 0u);
 	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, 0u, dir_maps, 0u, 0u), 0u);
-	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, 0u, dir_maps, 5u, 5u), 1u); // Mid map 0.
-	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, 0u, dir_maps, 10u, 10u), 1u); // Exact end of map 0.
-	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, 0u, dir_maps, 11u, 11u), 2u); // 1 page into map 2.
-	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, 0u, dir_maps, 25u, 25u), 2u); // Exact end of map 2.
-	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, 0u, dir_maps, 26u, 26u), 3u); // Into map 3.
+	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, 0u, dir_maps, 3u, 3u), 1u); // Mid map 3.
+	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, 0u, dir_maps, 5u, 5u), 1u); // Exact end of map 3.
+	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, 0u, dir_maps, 6u, 6u), 2u); // 1 page into map 2.
+	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, 0u, dir_maps, 20u, 20u), 2u); // Exact end of map 2.
+	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, 0u, dir_maps, 21u, 21u), 3u); // Into map 0.
 	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, 0u, dir_maps, 30u, 30u), 3u); // All maps.
 
 	// Local chain (d_begin=30, d_end=50, map offsets 30, 38):
@@ -4313,7 +4369,8 @@ TEST_CASE("[VSM][NextGeo] Compact dirty-map slice cap and dedicated deferral pas
 	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, dir_maps, local_maps, 9u, 39u), 2u);
 	CHECK_EQ(nextgeo_vsm_count_active_dirty_maps(compact_maps, offsets, TABLE_MAPS, dir_maps, local_maps, 20u, 50u), 2u);
 
-	// Dedicated VSM_DEFER on directional chain with slice = 14 (splits boundary map 2 at dirty_idx = 14):
+	// Dedicated VSM_DEFER on directional chain with slice = 14 (keeps coarsest map 3 [0,5), splits
+	// boundary map 2 [5,20) at dirty_idx = 14, and defers finest map 0 [20,30)):
 	// Pages [14, 30) (16 pages) must receive ENTRY_SCROLLED; pages [0, 14) and local pages [30, 50) stay untouched.
 	const uint32_t dir_slice = 14u;
 	const uint32_t redraw_marks = nextgeo_vsm_defer_slice_pages(dirty.ptr(), 0u, dir_pages, dir_slice, TABLE_MAPS, page_table.ptr());
@@ -4330,15 +4387,15 @@ TEST_CASE("[VSM][NextGeo] Compact dirty-map slice cap and dedicated deferral pas
 		CHECK_EQ(entry & ~VSM::ENTRY_FLAGS_MASK, rec.phys_entry);
 	}
 
-	// Boundary map 2 (offsets[2]=10, count=15, map_d_end = min(25, 14) = 14) must seed ONLY dirty indices [10, 14),
-	// skipping [14, 25) even though dirty_mask has bits set for all 15 pages of map 2.
+	// Boundary map 2 (offsets[2]=5, count=15, map_d_end = min(20, 14) = 14) must seed ONLY dirty indices [5, 14),
+	// skipping [14, 20) even though dirty_mask has bits set for all 15 pages of map 2.
 	LocalVector<uint32_t> seeded;
 	const AABB huge_box(Vector3(-100.0f, -100.0f, -100.0f), Vector3(200.0f, 200.0f, 200.0f));
 	nextgeo_vsm_seed_aabb_masked(huge_box.position, huge_box.position + huge_box.size, 2u, maps[2], offsets[2], MIN(offsets[2] + counts[2], dir_slice), VSM::ENTRY_DIRTY_STATIC, dirty.ptr(), page_table.ptr(), dirty_mask.ptr(), dirty_index.ptr(), POOL_PAGES, grid_width, seeded, true);
-	CHECK_EQ(seeded.size(), 4u);
+	CHECK_EQ(seeded.size(), 9u);
 	seeded.sort();
 	for (uint32_t i = 0u; i < seeded.size(); i++) {
-		CHECK_EQ(seeded[i], 10u + i);
+		CHECK_EQ(seeded[i], 5u + i);
 	}
 
 	// Sub-texel caster culling in VSM_SEED (matching non-Nanite vsm_instance_cull.glsl min_caster_texels):
@@ -4354,7 +4411,7 @@ TEST_CASE("[VSM][NextGeo] Compact dirty-map slice cap and dedicated deferral pas
 		CHECK_EQ(seeded.size(), 0u);
 		// Huge box still passes min_caster_texels = 1.0f identically to min_caster_texels = 0.0f.
 		nextgeo_vsm_seed_aabb_masked(huge_box.position, huge_box.position + huge_box.size, 2u, maps[2], offsets[2], MIN(offsets[2] + counts[2], dir_slice), VSM::ENTRY_DIRTY_STATIC, dirty.ptr(), page_table.ptr(), dirty_mask.ptr(), dirty_index.ptr(), POOL_PAGES, grid_width, seeded, true, 1.0f);
-		CHECK_EQ(seeded.size(), 4u);
+		CHECK_EQ(seeded.size(), 9u);
 
 		// Local perspective face (map 4, spot at y=6 looking -Y): a tiny caster at y=0 (dist=6) is culled.
 		const float local_ts = maps[4].texel_scale * 6.0f;
@@ -4547,6 +4604,7 @@ TEST_CASE("[VSM][NextGeo] Footprint mask-walk seed matches brute-force per-page 
 	used.resize(TABLE_MAPS * VSM::ENTRIES_PER_MAP);
 	memset(used.ptr(), 0, used.size());
 
+	LocalVector<VSM::DirtyPageRecord> per_map_dirty[TABLE_MAPS];
 	for (uint32_t m = 0u; m < TABLE_MAPS; m++) {
 		const uint32_t target = 80u;
 		uint32_t added = 0u;
@@ -4562,7 +4620,7 @@ TEST_CASE("[VSM][NextGeo] Footprint mask-walk seed matches brute-force per-page 
 			used[idx] = 1u;
 			const uint32_t p = next_phys++;
 			const uint32_t dflags = (rng.rand(3u) == 0u) ? VSM::ENTRY_DIRTY_DYNAMIC : VSM::ENTRY_DIRTY_STATIC;
-			dirty.push_back({ m, mip | (sx << 8u) | (sy << 16u), VSM::entry_pack(p % grid_width, p / grid_width, 0u), dflags });
+			per_map_dirty[m].push_back({ m, mip | (sx << 8u) | (sy << 16u), VSM::entry_pack(p % grid_width, p / grid_width, 0u), dflags });
 			added++;
 		}
 		counts[m] = added;
@@ -4573,6 +4631,12 @@ TEST_CASE("[VSM][NextGeo] Footprint mask-walk seed matches brute-force per-page 
 	uint32_t dir_maps = 0u;
 	uint32_t local_maps = 0u;
 	VSM::build_compact_dirty_maps(maps, TABLE_MAPS, counts, offsets, compact_maps, dir_pages, local_pages, dir_maps, local_maps);
+	dirty.resize(dir_pages + local_pages);
+	for (uint32_t m = 0u; m < TABLE_MAPS; m++) {
+		for (uint32_t i = 0u; i < per_map_dirty[m].size(); i++) {
+			dirty[offsets[m] + i] = per_map_dirty[m][i];
+		}
+	}
 
 	LocalVector<uint32_t> page_table;
 	page_table.resize(TABLE_MAPS * VSM::ENTRIES_PER_MAP);

@@ -265,7 +265,9 @@ RendererVirtualShadowMapStorage::LookupResult RendererVirtualShadowMapStorage::l
 		const uint32_t mip_x = texel_x >> mip;
 		const uint32_t mip_y = texel_y >> mip;
 		const uint32_t entry = p_table[entry_index(p_map, mip, mip_x >> PAGE_SIZE_SHIFT, mip_y >> PAGE_SIZE_SHIFT)];
-		if (entry & ENTRY_ALLOCATED) {
+		// Skip pages marked ENTRY_SCROLLED (wrapped unrendered clipmap slots or cleared dirty pages
+		// whose rasterization was deferred/overflowed): fall back to a coarser valid page.
+		if ((entry & (ENTRY_ALLOCATED | ENTRY_SCROLLED)) == ENTRY_ALLOCATED) {
 			result.texel_x = (entry_page_x(entry) << PAGE_SIZE_SHIFT) | (mip_x & (PAGE_SIZE - 1));
 			result.texel_y = (entry_page_y(entry) << PAGE_SIZE_SHIFT) | (mip_y & (PAGE_SIZE - 1));
 			result.mip = mip;
@@ -308,7 +310,9 @@ RendererVirtualShadowMapStorage::LookupResult RendererVirtualShadowMapStorage::l
 		const uint32_t mip_x = texel_x >> mip;
 		const uint32_t mip_y = texel_y >> mip;
 		const uint32_t entry = p_table[entry_index(p_map, mip, mip_x >> PAGE_SIZE_SHIFT, mip_y >> PAGE_SIZE_SHIFT)];
-		if (entry & ENTRY_ALLOCATED) {
+		// Skip pages marked ENTRY_SCROLLED (wrapped unrendered clipmap slots or cleared dirty pages
+		// whose rasterization was deferred/overflowed): fall back to a coarser mip or clipmap level.
+		if ((entry & (ENTRY_ALLOCATED | ENTRY_SCROLLED)) == ENTRY_ALLOCATED) {
 			result.texel_x = (entry_page_x(entry) << PAGE_SIZE_SHIFT) | (mip_x & (PAGE_SIZE - 1));
 			result.texel_y = (entry_page_y(entry) << PAGE_SIZE_SHIFT) | (mip_y & (PAGE_SIZE - 1));
 			result.mip = mip;
@@ -2296,7 +2300,10 @@ void RendererVirtualShadowMapStorage::build_compact_dirty_maps(const MapData *p_
 	for (uint32_t pass = 0u; pass < 2u; pass++) {
 		const uint32_t pass_pages_start = page_offset;
 		const uint32_t pass_maps_start = map_offset;
-		for (uint32_t m = 0u; m < p_table_maps; m++) {
+		for (uint32_t k = 0u; k < p_table_maps; k++) {
+			// Match vsm_allocate_pages.glsl MODE_MAPS: directional maps walk coarsest clipmap level
+			// first so VSM_DEFER defers excess finest pages while keeping coarse fallback levels active.
+			const uint32_t m = (pass == 0u) ? (p_table_maps - 1u - k) : k;
 			const bool directional = p_maps[m].kind == MAP_KIND_DIRECTIONAL;
 			if (directional != (pass == 0u)) {
 				continue;

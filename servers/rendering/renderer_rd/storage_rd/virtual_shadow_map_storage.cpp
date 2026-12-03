@@ -3223,13 +3223,14 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 	{
 		LocalVector<uint32_t> expected_dir_maps;
 		LocalVector<uint32_t> expected_local_maps;
-		for (uint32_t m = 0; m < table_maps; m++) {
-			if (map_state_after[MAP_STATE_DIRTY_COUNT * table_maps + m] == 0u) {
-				continue;
-			}
-			if (maps[m].kind == MAP_KIND_DIRECTIONAL) {
+		for (uint32_t k = 0; k < table_maps; k++) {
+			const uint32_t m = table_maps - 1u - k;
+			if (map_state_after[MAP_STATE_DIRTY_COUNT * table_maps + m] != 0u && maps[m].kind == MAP_KIND_DIRECTIONAL) {
 				expected_dir_maps.push_back(m);
-			} else {
+			}
+		}
+		for (uint32_t m = 0; m < table_maps; m++) {
+			if (map_state_after[MAP_STATE_DIRTY_COUNT * table_maps + m] != 0u && maps[m].kind != MAP_KIND_DIRECTIONAL) {
 				expected_local_maps.push_back(m);
 			}
 		}

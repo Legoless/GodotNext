@@ -516,7 +516,9 @@ void main() {
 	uint biased_total = shared_values[255];
 	barrier();
 
-	// Dirty list places and compact dirty-map list: directional maps first, then the others.
+	// Dirty list places and compact dirty-map list: directional maps first (coarsest clipmap levels
+	// first so NextGeo VSM_DEFER defers excess finest pages first while keeping coarse fallback levels
+	// rasterized), then the others.
 	uint totals[2];
 	uint map_totals[2];
 	uint before = 0u;
@@ -524,7 +526,8 @@ void main() {
 	for (uint pass = 0u; pass < 2u; pass++) {
 		uint local_sum = 0u;
 		uint local_maps = 0u;
-		for (uint m = begin; m < end; m++) {
+		for (uint k = begin; k < end; k++) {
+			uint m = (pass == 0u) ? (maps - 1u - k) : k;
 			bool directional = vsm_maps.data[m].kind == VSM_MAP_KIND_DIRECTIONAL;
 			if (directional == (pass == 0u)) {
 				uint c = map_state.data[vsm_map_state(VSM_MAP_STATE_DIRTY_COUNT, m)];
@@ -538,7 +541,8 @@ void main() {
 		uint map_offset = map_before + vsm_scan(local_maps);
 		map_totals[pass] = shared_values[255];
 		barrier();
-		for (uint m = begin; m < end; m++) {
+		for (uint k = begin; k < end; k++) {
+			uint m = (pass == 0u) ? (maps - 1u - k) : k;
 			bool directional = vsm_maps.data[m].kind == VSM_MAP_KIND_DIRECTIONAL;
 			if (directional == (pass == 0u)) {
 				uint c = map_state.data[vsm_map_state(VSM_MAP_STATE_DIRTY_COUNT, m)];

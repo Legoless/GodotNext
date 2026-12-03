@@ -93,7 +93,9 @@ VSMLookup vsm_lookup(uint table_maps, uint map, vec2 uv, uint mip) {
 	for (uint m = min(mip, VSM_MIP_COUNT - 1u); m < VSM_MIP_COUNT; m++) {
 		uvec2 mip_texel = texel >> m;
 		uint entry = vsm_page_table.entries[vsm_entry_index(map, m, mip_texel >> VSM_PAGE_SIZE_SHIFT)];
-		if ((entry & VSM_ENTRY_ALLOCATED) != 0u) {
+		// Skip pages marked SCROLLED (wrapped unrendered clipmap slots or dirty pages cleared this
+		// frame whose rasterization was deferred/overflowed): fall back to a coarser valid page.
+		if ((entry & (VSM_ENTRY_ALLOCATED | VSM_ENTRY_SCROLLED)) == VSM_ENTRY_ALLOCATED) {
 			result.texel = (vsm_entry_page(entry) << VSM_PAGE_SIZE_SHIFT) | (mip_texel & uvec2(VSM_PAGE_SIZE - 1u));
 			result.mip = m;
 			result.entry = entry;
@@ -132,7 +134,9 @@ VSMLookup vsm_lookup_clipmap(uint table_maps, uint map, ivec2 level_origin, ivec
 		}
 		uvec2 mip_texel = wrapped >> m;
 		uint entry = vsm_page_table.entries[vsm_entry_index(map, m, mip_texel >> VSM_PAGE_SIZE_SHIFT)];
-		if ((entry & VSM_ENTRY_ALLOCATED) != 0u) {
+		// Skip pages marked SCROLLED (wrapped unrendered clipmap slots or dirty pages cleared this
+		// frame whose rasterization was deferred/overflowed): fall back to a coarser mip or clipmap level.
+		if ((entry & (VSM_ENTRY_ALLOCATED | VSM_ENTRY_SCROLLED)) == VSM_ENTRY_ALLOCATED) {
 			result.texel = (vsm_entry_page(entry) << VSM_PAGE_SIZE_SHIFT) | (mip_texel & uvec2(VSM_PAGE_SIZE - 1u));
 			result.mip = m;
 			result.entry = entry;
