@@ -10,6 +10,8 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 // clang-format off
 #include "nextgeo_records_inc.glsl"
+// GodotNext: d3d12_dispatch_rows (#330). The elements run as rows.
+#include "../dispatch_rows_inc.glsl"
 // clang-format on
 
 layout(set = 0, binding = 0, std430) buffer restrict Instances {
@@ -71,7 +73,7 @@ void transform_aabb(vec4 m[3], vec3 lmin, vec3 lmax, out vec3 wmin, out vec3 wma
 }
 
 void main() {
-	uint elem = gl_GlobalInvocationID.x;
+	uint elem = dispatch_rows_group() * 64u + gl_LocalInvocationID.x;
 	if (elem >= params.range_count) {
 		return;
 	}

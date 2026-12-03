@@ -56,6 +56,8 @@ vsm_page_table;
 #include "vsm_mark_inc.glsl"
 #include "vsm_page_table_inc.glsl"
 #include "vsm_raster_inc.glsl"
+// GodotNext: d3d12_dispatch_rows (#330). Every mode but MODE_SCAN runs one thread per item, as rows of 64-thread groups.
+#include "dispatch_rows_inc.glsl"
 
 #define VSM_CULL_STATE_TOTAL_PAIRS 0u
 #define VSM_CULL_STATE_DROPPED_PAIRS 1u
@@ -972,7 +974,7 @@ bool vsm_resolve_sub_batch(uint p_tid, out VSMSubCullRecord r_rec, out uint r_su
 
 #ifdef MODE_CLEAR
 void main() {
-	uint g = gl_GlobalInvocationID.x;
+	uint g = dispatch_rows_group() * 64u + gl_LocalInvocationID.x;
 	if (g < params.group_count) {
 		group_counts.data[g] = 0u;
 		group_cursors.data[g] = 0u;
@@ -995,7 +997,7 @@ void main() {
 
 #ifdef MODE_COUNT_BOXES
 void main() {
-	uint i = gl_GlobalInvocationID.x;
+	uint i = dispatch_rows_group() * 64u + gl_LocalInvocationID.x;
 	if (i >= params.box_record_count) {
 		return;
 	}
@@ -1008,7 +1010,7 @@ void main() {
 void main() {
 	VSMSubCullRecord rec;
 	uint sub;
-	if (!vsm_resolve_sub_batch(gl_GlobalInvocationID.x, rec, sub)) {
+	if (!vsm_resolve_sub_batch(dispatch_rows_group() * 64u + gl_LocalInvocationID.x, rec, sub)) {
 		return;
 	}
 	vec3 bmin;
@@ -1102,7 +1104,7 @@ void main() {
 // run the same cull in separate pipelines; if a compiler made them disagree, the draw would otherwise read
 // pairs left over from an earlier view.
 void main() {
-	uint g = gl_GlobalInvocationID.x;
+	uint g = dispatch_rows_group() * 64u + gl_LocalInvocationID.x;
 	if (g >= params.group_count) {
 		return;
 	}
@@ -1128,7 +1130,7 @@ void main() {
 
 #ifdef MODE_WRITE_BOXES
 void main() {
-	uint i = gl_GlobalInvocationID.x;
+	uint i = dispatch_rows_group() * 64u + gl_LocalInvocationID.x;
 	if (i >= params.box_record_count) {
 		return;
 	}
@@ -1141,7 +1143,7 @@ void main() {
 void main() {
 	VSMSubCullRecord rec;
 	uint sub;
-	if (!vsm_resolve_sub_batch(gl_GlobalInvocationID.x, rec, sub)) {
+	if (!vsm_resolve_sub_batch(dispatch_rows_group() * 64u + gl_LocalInvocationID.x, rec, sub)) {
 		return;
 	}
 	vec3 bmin;

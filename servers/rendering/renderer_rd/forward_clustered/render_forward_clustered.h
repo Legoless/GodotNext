@@ -1111,6 +1111,8 @@ private:
 		uint32_t pad1 = 0;
 	};
 	static_assert(sizeof(VSMCullPushConstant) == 64, "VSMCullPushConstant must match vsm_instance_cull.glsl.");
+	// GodotNext: d3d12_dispatch_rows (#330). The local size of every vsm_instance_cull.glsl mode but MODE_SCAN.
+	static constexpr uint32_t VSM_CULL_GROUP_SIZE = 64;
 
 	// GodotNext: vsm_non_nanite_cache (#318, step 2). One COUNT + WRITE dispatch per unique sub_transforms buffer.
 	struct VSMSubBatch {

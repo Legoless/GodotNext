@@ -13,6 +13,8 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 // clang-format off
 #include "nextgeo_records_inc.glsl"
+// GodotNext: d3d12_dispatch_rows (#330). The bone threads run as rows.
+#include "../dispatch_rows_inc.glsl"
 // clang-format on
 
 const uint SLOT_FLAG_ACTIVE = 1u << 0;
@@ -110,7 +112,7 @@ void build_bone_matrix(vec3 p_pivot, vec3 p_baxis, vec3 p_tan_u, vec3 p_tan_v, f
 }
 
 void main() {
-	uint tid = gl_GlobalInvocationID.x;
+	uint tid = dispatch_rows_group() * 64u + gl_LocalInvocationID.x;
 	uint total_threads = params.meta.x * NEXTGEO_WIND_MAX_BONES;
 	if (tid >= total_threads) {
 		return;

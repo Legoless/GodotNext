@@ -72,6 +72,8 @@ vsm_page_table;
 
 #include "vsm_mark_inc.glsl"
 #include "vsm_page_table_inc.glsl"
+// GodotNext: d3d12_dispatch_rows (#330). MODE_MAPS writes the dirty-page arguments as rows, and MODE_CLEAR runs as rows.
+#include "dispatch_rows_inc.glsl"
 
 layout(set = 0, binding = 1, std430) restrict readonly buffer VSMMaps {
 	VSMMapData data[];
@@ -579,14 +581,19 @@ void main() {
 		state.data[VSM_STATE_TOTAL_INVALIDATED_DYNAMIC] += state.data[VSM_STATE_INVALIDATED_DYNAMIC];
 		state.data[VSM_STATE_VIEWS] += 1u;
 		state.data[VSM_STATE_BIAS_FRAME] = params.frame + 1u;
-		indirect.data[VSM_INDIRECT_DIRECTIONAL] = totals[0];
-		indirect.data[VSM_INDIRECT_DIRECTIONAL + 1u] = 1u;
+		// One workgroup per dirty page, as rows: a full pool has 65,536 pages, one more than Direct3D 12 takes per
+		// dimension (#330).
+		uvec2 rows = dispatch_rows_args(totals[0]);
+		indirect.data[VSM_INDIRECT_DIRECTIONAL] = rows.x;
+		indirect.data[VSM_INDIRECT_DIRECTIONAL + 1u] = rows.y;
 		indirect.data[VSM_INDIRECT_DIRECTIONAL + 2u] = 1u;
-		indirect.data[VSM_INDIRECT_LOCAL] = totals[1];
-		indirect.data[VSM_INDIRECT_LOCAL + 1u] = 1u;
+		rows = dispatch_rows_args(totals[1]);
+		indirect.data[VSM_INDIRECT_LOCAL] = rows.x;
+		indirect.data[VSM_INDIRECT_LOCAL + 1u] = rows.y;
 		indirect.data[VSM_INDIRECT_LOCAL + 2u] = 1u;
-		indirect.data[VSM_INDIRECT_ALL] = total;
-		indirect.data[VSM_INDIRECT_ALL + 1u] = 1u;
+		rows = dispatch_rows_args(total);
+		indirect.data[VSM_INDIRECT_ALL] = rows.x;
+		indirect.data[VSM_INDIRECT_ALL + 1u] = rows.y;
 		indirect.data[VSM_INDIRECT_ALL + 2u] = 1u;
 	}
 }
@@ -658,7 +665,7 @@ void main() {
 #ifdef MODE_CLEAR
 
 void main() {
-	uint record = gl_WorkGroupID.x;
+	uint record = dispatch_rows_group();
 	if (record >= state.data[VSM_STATE_DIRTY]) {
 		return;
 	}

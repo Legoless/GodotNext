@@ -38,6 +38,7 @@
 #include "core/os/os.h"
 #include "core/templates/sort_array.h"
 #include "servers/rendering/renderer_geometry_instance.h"
+#include "servers/rendering/renderer_rd/dispatch_rows_rd.h"
 #include "servers/rendering/renderer_rd/effects/ss_effects.h"
 #include "servers/rendering/renderer_rd/environment/next_gi.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_gather.h"
@@ -1201,9 +1202,7 @@ void NextGISWRTTrace::_build_detail_froxels_internal(RenderDataRD *p_render_data
 		rd->compute_list_add_barrier(list);
 		rd->compute_list_bind_compute_pipeline(list, gpu->pipelines[VARIANT_FROXEL_CULL]);
 		rd->compute_list_bind_uniform_set(list, cull_set, 0);
-		const uint32_t cell_groups = (froxel_count + 7u) / 8u;
-		const uint32_t groups_z = (cell_groups + 1023u) / 1024u;
-		rd->compute_list_dispatch(list, (uint32_t(instances.size()) + 7u) / 8u, MIN(cell_groups, 1024u), groups_z);
+		_dispatch_froxel_cull(rd, list, froxel_count);
 		rd->compute_list_end();
 		rd->draw_command_end_label();
 		df_detail_froxels_ready = true;
@@ -1215,6 +1214,22 @@ void NextGISWRTTrace::_build_detail_froxels_internal(RenderDataRD *p_render_data
 	}
 	if (cull_set.is_valid()) {
 		rd->free_rid(cull_set);
+	}
+}
+
+void NextGISWRTTrace::_dispatch_froxel_cull(RenderingDevice *p_rd, RD::ComputeListID p_list, uint32_t p_froxel_count) const {
+	// 8 instances x 8 froxel cells per group. Y and Z hold the cells, so the instances (one unbounded MultiMesh
+	// feed for the standalone DF tracer) run in chunks of one dispatch row of groups, each from a pushed base:
+	// Direct3D 12 takes at most 65,535 groups per dimension (#330).
+	const uint32_t instance_count = uint32_t(instances.size());
+	const uint32_t cell_groups = (p_froxel_count + 7u) / 8u;
+	const uint32_t groups_y = MIN(cell_groups, 1024u);
+	const uint32_t groups_z = (cell_groups + 1023u) / 1024u;
+	const uint32_t chunk = RendererRD::DispatchRows::row_groups() * 8u;
+	for (uint32_t base = 0u; base < instance_count; base += MIN(chunk, instance_count - base)) {
+		const uint32_t push[4] = { base, 0u, 0u, 0u };
+		p_rd->compute_list_set_push_constant(p_list, push, sizeof(push));
+		p_rd->compute_list_dispatch(p_list, (MIN(chunk, instance_count - base) + 7u) / 8u, groups_y, groups_z);
 	}
 }
 
@@ -1467,9 +1482,7 @@ void NextGISWRTTrace::trace_view(RenderDataRD *p_render_data, NextGIVoxelLightin
 			rd->compute_list_add_barrier(list);
 			rd->compute_list_bind_compute_pipeline(list, gpu->pipelines[VARIANT_FROXEL_CULL]);
 			rd->compute_list_bind_uniform_set(list, cull_set, 0);
-			const uint32_t cell_groups = (froxel_count + 7u) / 8u;
-			const uint32_t groups_z = (cell_groups + 1023u) / 1024u;
-			rd->compute_list_dispatch(list, (uint32_t(instances.size()) + 7u) / 8u, MIN(cell_groups, 1024u), groups_z);
+			_dispatch_froxel_cull(rd, list, froxel_count);
 			rd->compute_list_end();
 		}
 	}

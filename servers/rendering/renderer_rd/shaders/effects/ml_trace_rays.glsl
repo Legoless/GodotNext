@@ -16,6 +16,9 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
+// GodotNext: d3d12_dispatch_rows (#330). The ray list runs as rows (MODE_FINALIZE in ml_screen_trace.glsl).
+#include "../dispatch_rows_inc.glsl"
+
 #define ML_LIGHT_TYPE_OMNI 0u
 #define ML_LIGHT_TYPE_SPOT 1u
 #define ML_LIGHT_TYPE_AREA 2u
@@ -149,7 +152,7 @@ uint ml_ray_policy_index(uint p_light_packed) {
 }
 
 void main() {
-	uint ray_idx = gl_GlobalInvocationID.x;
+	uint ray_idx = dispatch_rows_group() * 64u + gl_LocalInvocationID.x;
 	uint ray_count = min(ml_vis_counters.data[0], params.trace_config.z);
 	if (ray_idx >= ray_count) {
 		return;

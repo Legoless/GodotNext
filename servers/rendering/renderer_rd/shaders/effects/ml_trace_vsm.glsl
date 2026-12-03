@@ -11,6 +11,9 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
+// GodotNext: d3d12_dispatch_rows (#330). The VSM list runs as rows (MODE_FINALIZE in ml_screen_trace.glsl).
+#include "../dispatch_rows_inc.glsl"
+
 #ifndef MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS
 #define MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS 8
 #endif
@@ -173,7 +176,7 @@ vec3 ml_vsm_view_to_world_dir(vec3 p_view_dir) {
 }
 
 void main() {
-	uint vsm_idx = gl_GlobalInvocationID.x;
+	uint vsm_idx = dispatch_rows_group() * 64u + gl_LocalInvocationID.x;
 	uint vsm_count = min(ml_vis_counters.data[1], params.trace_config.w);
 	if (vsm_idx >= vsm_count) {
 		return;

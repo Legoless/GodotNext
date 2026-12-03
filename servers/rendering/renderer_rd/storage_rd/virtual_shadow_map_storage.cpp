@@ -38,6 +38,7 @@
 #include "core/templates/safe_refcount.h"
 #include "core/variant/array.h"
 #include "servers/rendering/renderer_compositor.h"
+#include "servers/rendering/renderer_rd/dispatch_rows_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_server_globals.h"
@@ -1588,7 +1589,8 @@ bool VirtualShadowMapStorage::_ensure_marking_shaders() {
 	// GodotNext: vsm_caching (#212).
 	allocate_modes.push_back("\n#define MODE_DEFER_SCAN\n");
 	allocate_modes.push_back("\n#define MODE_DEFER_APPLY\n");
-	allocate_shader.initialize(allocate_modes, defines);
+	// GodotNext: d3d12_dispatch_rows (#330). MODE_MAPS writes the dirty-page arguments as rows.
+	allocate_shader.initialize(allocate_modes, defines + RendererRD::DispatchRows::glsl_define());
 	allocate_version = allocate_shader.version_create();
 	Vector<String> invalidate_modes;
 	invalidate_modes.push_back("\n#define MODE_MAPS\n");
@@ -2336,7 +2338,7 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 		rd->compute_list_end();
 	}
 	auto clear_pages = [&]() {
-		// One workgroup per dirty page, from the arguments MODE_MAPS wrote.
+		// One workgroup per dirty page, as rows of DispatchRows::row_groups() groups, from the arguments MODE_MAPS wrote.
 		RD::ComputeListID list = rd->compute_list_begin();
 		bind(list, ALLOCATE_MODE_CLEAR);
 		rd->compute_list_dispatch_indirect(list, indirect_buffer, INDIRECT_ALL * uint32_t(sizeof(uint32_t)));
@@ -3184,7 +3186,15 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 		listed_dirty.insert(index);
 	}
 	const uint32_t dirty_missing = expected_dirty.size() - listed_dirty.size();
-	const uint32_t expected_args[INDIRECT_WORDS] = { dirty_directional, 1, 1, dirty_count - dirty_directional, 1, 1, dirty_count, 1, 1, request_dispatch_groups(state_marked[STATE_REQUESTS], check.request_capacity), 1, 1 };
+	// GodotNext: d3d12_dispatch_rows (#330). The dirty-page arguments are rows of DispatchRows::row_groups() groups.
+	const uint32_t row_groups = RendererRD::DispatchRows::row_groups();
+	const uint32_t dirty_local = dirty_count - dirty_directional;
+	const uint32_t expected_args[INDIRECT_WORDS] = {
+		RendererRD::DispatchRows::groups_x(dirty_directional, row_groups), RendererRD::DispatchRows::groups_y(dirty_directional, row_groups), 1,
+		RendererRD::DispatchRows::groups_x(dirty_local, row_groups), RendererRD::DispatchRows::groups_y(dirty_local, row_groups), 1,
+		RendererRD::DispatchRows::groups_x(dirty_count, row_groups), RendererRD::DispatchRows::groups_y(dirty_count, row_groups), 1,
+		request_dispatch_groups(state_marked[STATE_REQUESTS], check.request_capacity), 1, 1
+	};
 	uint32_t args_wrong = 0;
 	for (uint32_t i = 0; i < INDIRECT_WORDS; i++) {
 		args_wrong += (i >= indirect.size() || indirect[i] != expected_args[i]) ? 1 : 0;

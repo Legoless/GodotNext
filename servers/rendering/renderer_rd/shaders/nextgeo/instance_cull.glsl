@@ -13,6 +13,8 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #ifndef ASSEMBLY_EXPAND
 #include "nextgeo_cull_inc.glsl"
 #endif
+// GodotNext: d3d12_dispatch_rows (#330). The record lists run as rows (all variants but PHASE2).
+#include "../dispatch_rows_inc.glsl"
 // clang-format on
 
 #ifdef ASSEMBLY_EXPAND
@@ -157,7 +159,7 @@ void write_assembly_leaf(uint p_dst_slot, NextGeoInstanceRecord p_src, NextGeoIn
 }
 
 void main() {
-	uint index = gl_GlobalInvocationID.x;
+	uint index = dispatch_rows_group() * 64u + gl_LocalInvocationID.x;
 	if (index >= push.source_count) {
 		return;
 	}
@@ -267,8 +269,9 @@ bool multimesh_parent_visible_planes(vec4 frustum[6], NextGeoInstanceRecord p_re
 
 #ifdef SHADOW_VIEW
 void main() {
-	uint index = gl_GlobalInvocationID.x;
-	uint view_idx = gl_GlobalInvocationID.y;
+	// Rows of record groups, one layer of rows per view in Z.
+	uint index = dispatch_rows_group() * 64u + gl_LocalInvocationID.x;
+	uint view_idx = gl_WorkGroupID.z;
 	NextGeoCullParamsData sc = shadow_culls.data[view_idx];
 	uint count = sc.cull.y;
 	if (index >= count) {
@@ -409,7 +412,7 @@ void main() {
 }
 #else
 void main() {
-	uint index = gl_GlobalInvocationID.x;
+	uint index = dispatch_rows_group() * 64u + gl_LocalInvocationID.x;
 	uint count = cull.cull.y;
 	if (index >= count) {
 		return;

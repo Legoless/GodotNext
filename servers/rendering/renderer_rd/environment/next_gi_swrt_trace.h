@@ -331,6 +331,8 @@ private:
 	void _note_reduced(uint32_t p_levels_before);
 	void _collect_instances(RenderDataRD *p_render_data, bool p_prefer_df_feed = false);
 	void _build_detail_froxels_internal(RenderDataRD *p_render_data, NextGIVoxelLighting *p_lighting, bool p_force);
+	// GodotNext: d3d12_dispatch_rows (#330). The froxel cull over every instance, in chunks within the dispatch limits.
+	void _dispatch_froxel_cull(RenderingDevice *p_rd, RD::ComputeListID p_list, uint32_t p_froxel_count) const;
 	void _upload_instances();
 	void _upload_detail_meshes();
 	void _fill_params(RenderDataRD *p_render_data, NextGIVoxelLighting *p_lighting, RID p_normal_roughness, bool p_screen_trace, bool p_wrc, bool p_readback, RID p_target);

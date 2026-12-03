@@ -15,6 +15,10 @@
 //   - MODE_RESOLVE_VISIBILITY: scatters compacted ray_list visibility (RGBA8) and hit distance (R16F)
 //     to all leader and deduplicated follower samples.
 
+// GodotNext: d3d12_dispatch_rows (#330). MODE_FINALIZE writes the trace lists' indirect arguments as rows, and
+// MODE_RESOLVE_VISIBILITY runs as rows.
+#include "../dispatch_rows_inc.glsl"
+
 #define ML_LIGHT_TYPE_OMNI 0u
 #define ML_LIGHT_TYPE_SPOT 1u
 #define ML_LIGHT_TYPE_AREA 2u
@@ -575,8 +579,9 @@ ml_vis_indirect;
 void main() {
 	uint ray_count = min(ml_vis_counters.data[0], params.trace_config.z);
 	uint vsm_count = min(ml_vis_counters.data[1], params.trace_config.w);
-	ml_vis_indirect.data[0] = uvec4((ray_count + 63u) / 64u, 1u, 1u, 0u);
-	ml_vis_indirect.data[1] = uvec4((vsm_count + 63u) / 64u, 1u, 1u, 0u);
+	// Rows of DISPATCH_ROW_GROUPS groups: Direct3D 12 takes at most 65,535 groups per dimension.
+	ml_vis_indirect.data[0] = uvec4(dispatch_rows_args((ray_count + 63u) / 64u), 1u, 0u);
+	ml_vis_indirect.data[1] = uvec4(dispatch_rows_args((vsm_count + 63u) / 64u), 1u, 0u);
 }
 
 #endif // MODE_FINALIZE
@@ -640,7 +645,7 @@ ml_visibility_buffer;
 layout(r16f, set = 0, binding = 4) uniform restrict writeonly image2DArray ml_hit_distance_img;
 
 void main() {
-	uint s_idx = gl_GlobalInvocationID.x;
+	uint s_idx = dispatch_rows_group() * 64u + gl_LocalInvocationID.x;
 	uint spp = clamp(params.sample_config.x, 1u, ML_MAX_SAMPLES_PER_PIXEL);
 	uint sample_w = params.screen_sample_size.z;
 	uint sample_h = params.screen_sample_size.w;

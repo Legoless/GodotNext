@@ -443,9 +443,10 @@ public:
 		MAP_STATE_DIRTY_MAPS, // GodotNext: vsm_footprint_culling (#317). Compact list of maps with DIRTY_COUNT > 0 (directional first, then local).
 		MAP_STATE_REGIONS,
 	};
-	// The indirect dispatch arguments (uints): dispatch (count, 1, 1) for the directional dirty
-	// pages, the local dirty pages and all dirty pages (each one workgroup per page), plus
-	// (ceil(requests / 64), 1, 1) written by MODE_SCAN for request-list allocation passes (#320).
+	// The indirect dispatch arguments (uints): one workgroup per page for the directional dirty pages,
+	// the local dirty pages and all dirty pages, each as rows of R groups (#330): (min(count, R),
+	// ceil(count / R) and at least 1, 1), with R from RendererRD::DispatchRows (renderer_rd/dispatch_rows_rd.h).
+	// Then (ceil(requests / 64), 1, 1), written by MODE_SCAN for request-list allocation passes (#320).
 	static constexpr uint32_t INDIRECT_DIRECTIONAL = 0;
 	static constexpr uint32_t INDIRECT_LOCAL = 3;
 	static constexpr uint32_t INDIRECT_ALL = 6;

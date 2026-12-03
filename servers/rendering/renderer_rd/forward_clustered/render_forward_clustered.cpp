@@ -32,6 +32,7 @@
 
 #include "core/config/project_settings.h"
 #include "core/templates/hash_set.h"
+#include "servers/rendering/renderer_rd/dispatch_rows_rd.h"
 #include "servers/rendering/renderer_rd/effects/denoiser_bypass.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_wrc.h"
@@ -4554,7 +4555,8 @@ bool RenderForwardClustered::_ensure_vsm_cull_shader() {
 	modes.push_back("\n#define MODE_WRITE_BOXES\n");
 	modes.push_back("\n#define MODE_WRITE_INSTANCES\n");
 	modes.push_back("\n#define MODE_FIXUP\n");
-	vsm_cull_shader.initialize(modes, RendererVirtualShadowMapStorage::get_glsl_defines());
+	// GodotNext: d3d12_dispatch_rows (#330). The per-item modes run as rows.
+	vsm_cull_shader.initialize(modes, RendererVirtualShadowMapStorage::get_glsl_defines() + RendererRD::DispatchRows::glsl_define());
 	vsm_cull_version = vsm_cull_shader.version_create();
 	bool ok = vsm_cull_version.is_valid();
 	for (int m = 0; m < VSM_CULL_MODE_MAX && ok; m++) {
@@ -6103,16 +6105,23 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 			return shader_rid;
 		};
 
+		// GodotNext: d3d12_dispatch_rows (#330). One thread per item, as rows: Direct3D 12 takes at most 65,535 groups per
+		// dimension, and millions of MultiMesh instances or boxes ask for more.
+		auto dispatch_cull_threads = [&](RD::ComputeListID p_list, uint32_t p_threads) {
+			RendererRD::DispatchRows::dispatch(rd, p_list, Math::division_round_up(p_threads, VSM_CULL_GROUP_SIZE));
+		};
+
 		RD::ComputeListID clist = rd->compute_list_begin();
 		bind_cull(clist, VSM_CULL_MODE_CLEAR);
 		rd->compute_list_set_push_constant(clist, &push, sizeof(VSMCullPushConstant));
-		rd->compute_list_dispatch_threads(clist, MAX(groups.size(), 1u), 1, 1);
+		// At least one thread: thread 0 resets the cull state.
+		dispatch_cull_threads(clist, MAX(groups.size(), 1u));
 		rd->compute_list_add_barrier(clist);
 
 		if (!box_records.is_empty()) {
 			bind_cull(clist, VSM_CULL_MODE_COUNT_BOXES);
 			rd->compute_list_set_push_constant(clist, &push, sizeof(VSMCullPushConstant));
-			rd->compute_list_dispatch_threads(clist, box_records.size(), 1, 1);
+			dispatch_cull_threads(clist, box_records.size());
 		}
 		if (!sub_batches.is_empty()) {
 			const RID shader_rid = bind_cull(clist, VSM_CULL_MODE_COUNT_INSTANCES);
@@ -6126,7 +6135,7 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 				RD::Uniform u_sub(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, batch.sub_buf);
 				rd->compute_list_bind_uniform_set(clist, UniformSetCacheRD::get_singleton()->get_cache(shader_rid, 1, u_sub), 1);
 				rd->compute_list_set_push_constant(clist, &push, sizeof(VSMCullPushConstant));
-				rd->compute_list_dispatch_threads(clist, batch.total_instances, 1, 1);
+				dispatch_cull_threads(clist, batch.total_instances);
 			}
 			push.sub_batch_first = 0u;
 			push.sub_batch_count = 0u;
@@ -6142,7 +6151,7 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 		if (!box_records.is_empty()) {
 			bind_cull(clist, VSM_CULL_MODE_WRITE_BOXES);
 			rd->compute_list_set_push_constant(clist, &push, sizeof(VSMCullPushConstant));
-			rd->compute_list_dispatch_threads(clist, box_records.size(), 1, 1);
+			dispatch_cull_threads(clist, box_records.size());
 		}
 		if (!sub_batches.is_empty()) {
 			const RID shader_rid = bind_cull(clist, VSM_CULL_MODE_WRITE_INSTANCES);
@@ -6156,7 +6165,7 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 				RD::Uniform u_sub(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, batch.sub_buf);
 				rd->compute_list_bind_uniform_set(clist, UniformSetCacheRD::get_singleton()->get_cache(shader_rid, 1, u_sub), 1);
 				rd->compute_list_set_push_constant(clist, &push, sizeof(VSMCullPushConstant));
-				rd->compute_list_dispatch_threads(clist, batch.total_instances, 1, 1);
+				dispatch_cull_threads(clist, batch.total_instances);
 			}
 			push.sub_batch_first = 0u;
 			push.sub_batch_count = 0u;
@@ -6166,7 +6175,7 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 
 		bind_cull(clist, VSM_CULL_MODE_FIXUP);
 		rd->compute_list_set_push_constant(clist, &push, sizeof(VSMCullPushConstant));
-		rd->compute_list_dispatch_threads(clist, groups.size(), 1, 1);
+		dispatch_cull_threads(clist, groups.size());
 		rd->compute_list_end();
 		// GodotNext: vsm_settings_debug (#221). vsm_pairs_buffer and its count now belong to this view.
 		vsm_debug_view_pairs = true;

@@ -11,7 +11,8 @@
 //                   Directional pages interpolate linear depth directly; perspective local faces
 //                   interpolate 1/w (affine in screen space) and recover linear depth w = 1 / (1/w).
 //   MODE_HIZ_BUILD  Builds the 1-level 8x8 max-depth Hi-Z mip per cached dirty page from static
-//                   layer 0 after raster (dispatched indirectly from VSM_INDIRECT_ALL). Uncached
+//                   layer 0 after raster (dispatched indirectly from VSM_INDIRECT_ALL, as rows of
+//                   DISPATCH_ROW_GROUPS groups, #330). Uncached
 //                   pages clear their Hi-Z cells and owner entry to 0.
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -19,6 +20,7 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 // clang-format off
 #include "vsm_mark_inc.glsl"
 #include "vsm_raster_inc.glsl"
+#include "dispatch_rows_inc.glsl"
 // clang-format on
 
 #ifdef MODE_HIZ_BUILD
@@ -69,7 +71,8 @@ uint vsm_hiz_entry_index(uint map, uint mip, uvec2 page) {
 }
 
 void main() {
-	uint d = gl_WorkGroupID.x;
+	// One workgroup per dirty page: d comes from the work group alone, so the early returns stay uniform.
+	uint d = dispatch_rows_group();
 	uint dirty_count = min(vsm_alloc_state.data[VSM_STATE_DIRTY], push_params.pool_pages);
 	if (d >= dirty_count) {
 		return;

@@ -37,6 +37,7 @@
 #include "core/templates/hash_map.h"
 #include "core/templates/sort_array.h"
 #include "servers/rendering/renderer_compositor.h"
+#include "servers/rendering/renderer_rd/dispatch_rows_rd.h"
 #include "servers/rendering/renderer_rd/effects/denoise.h"
 #include "servers/rendering/renderer_rd/effects/denoiser_bypass.h"
 #include "servers/rendering/renderer_rd/effects/megalights_stbn.h"
@@ -1875,33 +1876,37 @@ Color MegaLights::unpack_visibility_rgba8(uint32_t p_packed) {
 			float((p_packed >> 24u) & 0xFFu) / 255.0f);
 }
 
+// GodotNext: d3d12_dispatch_rows (#330). The visibility chain's lists run as rows, so these four shaders include
+// dispatch_rows_inc.glsl and every variant carries its row width. The runtime and the shader bake share these getters.
 Vector<String> MegaLights::get_screen_trace_shader_variant_defines() {
+	const String rows = RendererRD::DispatchRows::glsl_define();
 	Vector<String> modes;
-	modes.push_back("\n#define MODE_SCREEN_TRACE\n");
-	modes.push_back("\n#define MODE_FINALIZE\n");
-	modes.push_back("\n#define MODE_RETRACE_RESOLVE\n");
-	modes.push_back("\n#define MODE_RESOLVE_VISIBILITY\n");
+	modes.push_back("\n#define MODE_SCREEN_TRACE\n" + rows);
+	modes.push_back("\n#define MODE_FINALIZE\n" + rows);
+	modes.push_back("\n#define MODE_RETRACE_RESOLVE\n" + rows);
+	modes.push_back("\n#define MODE_RESOLVE_VISIBILITY\n" + rows);
 	return modes;
 }
 
 Vector<String> MegaLights::get_trace_rays_shader_variant_defines() {
+	const String rows = RendererRD::DispatchRows::glsl_define();
 	Vector<String> variants;
-	variants.push_back("");
-	variants.push_back("\n#define NEXTGI_SHADOW_ALPHA_TEXTURES\n");
-	variants.push_back("\n#define ML_USE_FAR_FIELD\n");
-	variants.push_back("\n#define NEXTGI_SHADOW_ALPHA_TEXTURES\n#define ML_USE_FAR_FIELD\n");
+	variants.push_back(rows);
+	variants.push_back("\n#define NEXTGI_SHADOW_ALPHA_TEXTURES\n" + rows);
+	variants.push_back("\n#define ML_USE_FAR_FIELD\n" + rows);
+	variants.push_back("\n#define NEXTGI_SHADOW_ALPHA_TEXTURES\n#define ML_USE_FAR_FIELD\n" + rows);
 	return variants;
 }
 
 Vector<String> MegaLights::get_trace_rays_swrt_shader_variant_defines() {
 	Vector<String> variants;
-	variants.push_back("");
+	variants.push_back(RendererRD::DispatchRows::glsl_define());
 	return variants;
 }
 
 Vector<String> MegaLights::get_trace_vsm_shader_variant_defines() {
 	Vector<String> variants;
-	variants.push_back("");
+	variants.push_back(RendererRD::DispatchRows::glsl_define());
 	return variants;
 }
 
@@ -3262,7 +3267,8 @@ void MegaLights::_dispatch_visibility_chain(const FrameInputs &p_inputs, const R
 			RD::ComputeListID cl = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(cl, gpu->vis_screen_pipelines[GPUState::SCREEN_TRACE_MODE_RESOLVE]);
 			rd->compute_list_bind_uniform_set(cl, sset, 0);
-			rd->compute_list_dispatch(cl, (total_samples + 63u) / 64u, 1u, 1u);
+			// Rows: Epic asks for 259,200 groups at 1080p, and Direct3D 12 takes at most 65,535 per dimension (#330).
+			RendererRD::DispatchRows::dispatch(rd, cl, (total_samples + 63u) / 64u);
 			rd->compute_list_end();
 		}
 	}

@@ -87,9 +87,20 @@ vec3 swrt_froxel_point(uvec3 cell, vec3 offset) {
 	return nextgi_view_reconstruct(params.inv_view_proj, f.xy, nextgi_view_depth_from_linear(params.depth_coefficients, linear));
 }
 
+// GodotNext: d3d12_dispatch_rows (#330). Y and Z hold the froxel cells, so the instances run in chunks of at most one
+// dispatch row of groups (Direct3D 12 takes at most 65,535 groups per dimension), each from this base. The dispatch is
+// direct, so gl_NumWorkGroups is set on every driver.
+layout(push_constant, std430) uniform SWRTFroxelCullPush {
+	uint instance_base;
+	uint pad0;
+	uint pad1;
+	uint pad2;
+}
+froxel_cull_push;
+
 void main() {
 	SWRTParams params = swrt_params();
-	uint instance_index = gl_GlobalInvocationID.x;
+	uint instance_index = froxel_cull_push.instance_base + gl_GlobalInvocationID.x;
 	uint froxel = gl_GlobalInvocationID.y + gl_GlobalInvocationID.z * gl_NumWorkGroups.y * 8u;
 	uvec3 cells = uvec3(params.froxel.xyz);
 	uint froxel_count = cells.x * cells.y * cells.z;

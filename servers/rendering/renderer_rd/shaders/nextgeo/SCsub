@@ -11,6 +11,8 @@ if "RD_GLSL" in env["BUILDERS"]:
     # GodotNext: spline_meshes (#161). NextGeo shaders include ../spline_deform_inc.glsl.
     parent_spline_includes = [str(f) for f in Glob("../spline_deform_inc.glsl")]
     env.Depends([f + ".gen.h" for f in glsl_files], gl_include_files + parent_spline_includes + ["#glsl_builders.py"])
+    # GodotNext: d3d12_dispatch_rows (#330). The NextGeo cut shaders include ../dispatch_rows_inc.glsl.
+    env.Depends([f + ".gen.h" for f in glsl_files], ["../dispatch_rows_inc.glsl"])
     # GodotNext: nextgeo_shading_bins (#158), nextgeo_gbuffer_resolve (#322).
     # resolve_compute.glsl and resolve_gbuffer_lighting{,_compute}.glsl include the Forward+ fragment
     # stage (#include_stage), so they are rebuilt whenever that template or one of its includes changes.

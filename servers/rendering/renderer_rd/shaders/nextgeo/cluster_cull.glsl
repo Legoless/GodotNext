@@ -52,6 +52,8 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #include "nextgeo_records_inc.glsl"
 #include "raster_features_inc.glsl"
 #include "voxel_inc.glsl"
+// GodotNext: d3d12_dispatch_rows (#330). VSM_SETUP writes the VSM_SEED arguments as rows.
+#include "../dispatch_rows_inc.glsl"
 // clang-format on
 
 #if !defined(CUT_HASH) && !defined(VSM_SETUP) && !defined(VSM_DEFER)
@@ -128,7 +130,7 @@ nextgeo_cluster_skin;
 // cull for Virtual Shadow Maps. One indirect dispatch chain handles all directional dirty pages, a
 // second handles all local dirty pages.
 // Variants (with VSM_VIEW defined):
-//   VSM_SETUP:    1 thread. Builds VSM_SEED (active dirty maps) and VSM_DEFER (deferred pages)
+//   VSM_SETUP:    1 thread. Builds VSM_SEED (record rows, active dirty maps in Z) and VSM_DEFER (deferred pages)
 //                 indirect dispatch args from vsm_alloc_state and vsm_map_state (#317).
 //   VSM_DEFER:    1 thread per dirty page past the adaptive dirty-page slice; marks it scrolled (#317).
 //   VSM_SEED:     Walks each instance's per-map page footprint against the dirty-page mask (or scans
@@ -837,8 +839,10 @@ void main() {
 		active_maps = lo;
 	}
 
+	// Rows of record groups (Direct3D 12 takes at most 65,535 groups per dimension, #330), one layer of rows per active
+	// dirty map in Z (at most 4,096).
 	uint inst_groups = (vsm_params.record_count + 63u) / 64u;
-	vsm_args_out.data[0] = uvec4((active_maps > 0u && vsm_params.record_count > 0u) ? inst_groups : 0u, active_maps, 1u, 0u);
+	vsm_args_out.data[0] = (active_maps > 0u && vsm_params.record_count > 0u) ? uvec4(dispatch_rows_args(inst_groups), active_maps, 0u) : uvec4(0u, 1u, 1u, 0u);
 	vsm_args_out.data[1] = uvec4((deferred_pages > 0u && vsm_params.record_count > 0u) ? ((deferred_pages + 63u) / 64u) : 0u, 1u, 1u, 0u);
 }
 #elif defined(VSM_DEFER)
@@ -980,8 +984,8 @@ void vsm_seed_emit_page(uint record_idx, uint dirty_idx, uvec4 rec, uint map, ui
 }
 
 void main() {
-	uint record_idx = gl_GlobalInvocationID.x;
-	uint dirty_map_slot = gl_WorkGroupID.y;
+	uint record_idx = dispatch_rows_group() * 64u + gl_LocalInvocationID.x;
+	uint dirty_map_slot = gl_WorkGroupID.z;
 	if (record_idx >= vsm_params.record_count) {
 		return;
 	}

@@ -37,6 +37,7 @@
 #include "core/os/mutex.h"
 #include "core/templates/hash_map.h"
 #include "core/variant/array.h"
+#include "servers/rendering/renderer_rd/dispatch_rows_rd.h"
 #include "servers/rendering/renderer_rd/environment/nextgeo_cull.h"
 #include "servers/rendering/renderer_rd/forward_clustered/nextgeo_skinning.h"
 #include "servers/rendering/renderer_rd/forward_clustered/nextgeo_sw_raster.h"
@@ -559,23 +560,29 @@ bool NextGeoCut::_ensure() {
 #else
 	const String base_defines = "";
 #endif
+	// GodotNext: d3d12_dispatch_rows (#330). The instance cull, assembly expansion, MultiMesh expansion and VSM seed
+	// passes run as rows. instance_cull.glsl, multimesh_expand.glsl and cluster_cull.glsl include the row helper in
+	// every variant, so each of their ShaderRDs carries the row width in its general defines.
+	const String rows = RendererRD::DispatchRows::glsl_define();
 	instance_shader.initialize(Vector<String>({
-			base_defines,
-			base_defines + "\n#define PHASE2\n",
-			base_defines + "\n#define SHADOW_VIEW\n",
-			base_defines + "\n#define ASSEMBLY_EXPAND\n",
-	}));
+									   base_defines,
+									   base_defines + "\n#define PHASE2\n",
+									   base_defines + "\n#define SHADOW_VIEW\n",
+									   base_defines + "\n#define ASSEMBLY_EXPAND\n",
+							   }),
+			rows);
 	instance_version = instance_shader.version_create();
-	multimesh_expand_shader.initialize(Vector<String>({ base_defines }));
+	multimesh_expand_shader.initialize(Vector<String>({ base_defines }), rows);
 	multimesh_expand_version = multimesh_expand_shader.version_create();
 	cluster_shader.initialize(Vector<String>({
-			base_defines,
-			base_defines + "\n#define CLUSTER_CULL\n",
-			base_defines + "\n#define CUT_HASH\n",
-			base_defines + "\n#define SHADOW_VIEW\n",
-			base_defines + "\n#define SHADOW_VIEW\n#define CLUSTER_CULL\n",
-			base_defines + "\n#define SHADOW_VIEW\n#define CUT_HASH\n",
-	}));
+									  base_defines,
+									  base_defines + "\n#define CLUSTER_CULL\n",
+									  base_defines + "\n#define CUT_HASH\n",
+									  base_defines + "\n#define SHADOW_VIEW\n",
+									  base_defines + "\n#define SHADOW_VIEW\n#define CLUSTER_CULL\n",
+									  base_defines + "\n#define SHADOW_VIEW\n#define CUT_HASH\n",
+							  }),
+			rows);
 	cluster_version = cluster_shader.version_create();
 	hiz_shader.initialize(Vector<String>({ "", "\n#define CLEAR_VISIBILITY\n" }));
 	hiz_version = hiz_shader.version_create();
@@ -2535,7 +2542,7 @@ void NextGeoCut::prepare_gpu_records(RendererVirtualMeshStorage *p_storage) {
 				RD::ComputeListID list = rd->compute_list_begin();
 				rd->compute_list_bind_compute_pipeline(list, multimesh_expand_pipeline);
 				rd->compute_list_bind_uniform_set(list, set, 0);
-				rd->compute_list_dispatch(list, (ep.range_count + 63u) / 64u, 1u, 1u);
+				RendererRD::DispatchRows::dispatch(rd, list, (ep.range_count + 63u) / 64u);
 				rd->compute_list_end();
 				if (need_cur) {
 					entry.dirty = false;
@@ -2579,7 +2586,7 @@ void NextGeoCut::prepare_gpu_records(RendererVirtualMeshStorage *p_storage) {
 					rd->compute_list_bind_compute_pipeline(list, instance_assembly_expand_pipeline);
 					rd->compute_list_bind_uniform_set(list, set, 0);
 					rd->compute_list_set_push_constant(list, push, sizeof(push));
-					rd->compute_list_dispatch(list, (source_count + 63u) / 64u, 1u, 1u);
+					RendererRD::DispatchRows::dispatch(rd, list, (source_count + 63u) / 64u);
 					rd->compute_list_end();
 					last_assembly_expand_frame = cur_frame;
 				}
@@ -2620,7 +2627,8 @@ bool NextGeoCut::_ensure_dynamic_wind(RenderingDevice *p_rd, uint32_t p_slot_cou
 	}
 	if (!dynamic_wind_ready) {
 		if (dynamic_wind_shader.get_variant_count() == 0) {
-			dynamic_wind_shader.initialize(Vector<String>({ "" }));
+			// GodotNext: d3d12_dispatch_rows (#330). The wind step runs as rows.
+			dynamic_wind_shader.initialize(Vector<String>({ "" }), RendererRD::DispatchRows::glsl_define());
 		}
 		if (dynamic_wind_version.is_null()) {
 			dynamic_wind_version = dynamic_wind_shader.version_create();
@@ -2829,7 +2837,7 @@ void NextGeoCut::dispatch_dynamic_wind(RendererVirtualMeshStorage *p_storage, co
 		RD::ComputeListID list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(list, dynamic_wind_pipeline);
 		rd->compute_list_bind_uniform_set(list, set, 0);
-		rd->compute_list_dispatch(list, (total_threads + 63u) / 64u, 1u, 1u);
+		RendererRD::DispatchRows::dispatch(rd, list, (total_threads + 63u) / 64u);
 		rd->compute_list_end();
 
 		dynamic_wind_state_ping = out_idx;
@@ -3180,7 +3188,8 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 			return false;
 		}
 		rd->compute_list_bind_uniform_set(list, set, 0);
-		rd->compute_list_dispatch(list, (record_count + 63) / 64, 1, 1);
+		// Rows: Direct3D 12 takes at most 65,535 groups per dimension (#330).
+		RendererRD::DispatchRows::dispatch(rd, list, (record_count + 63u) / 64u);
 	}
 	rd->compute_list_end();
 
@@ -3574,7 +3583,8 @@ bool NextGeoCut::dispatch_shadows(RendererVirtualMeshStorage *p_storage, const N
 		RD::ComputeListID list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(list, instance_shadow_pipeline);
 		rd->compute_list_bind_uniform_set(list, set, 0);
-		rd->compute_list_dispatch(list, (record_count + 63u) / 64u, view_count, 1u);
+		// Rows of record groups, one layer of rows per view in Z (#330).
+		RendererRD::DispatchRows::dispatch(rd, list, (record_count + 63u) / 64u, view_count);
 		rd->compute_list_end();
 	}
 
@@ -3753,7 +3763,9 @@ bool NextGeoCut::_ensure_vsm() {
 	const String base_defines = "";
 #endif
 	const String vsm_defines = RendererVirtualShadowMapStorage::get_glsl_defines();
-	const String vsm_base = base_defines + "\n#define VSM_VIEW\n" + vsm_defines;
+	// GodotNext: d3d12_dispatch_rows (#330). VSM_SETUP writes the VSM_SEED arguments as rows, and cluster_cull.glsl includes
+	// the row helper in every variant.
+	const String vsm_base = base_defines + "\n#define VSM_VIEW\n" + vsm_defines + RendererRD::DispatchRows::glsl_define();
 	if (vsm_cluster_shader.get_variant_count() == 0) {
 		vsm_cluster_shader.initialize(Vector<String>({
 				vsm_base + "\n#define VSM_SETUP\n",
@@ -3767,10 +3779,13 @@ bool NextGeoCut::_ensure_vsm() {
 		vsm_hw_shader.initialize(Vector<String>({ base_defines + vsm_defines }));
 	}
 	if (vsm_sw_shader.get_variant_count() == 0) {
+		// GodotNext: d3d12_dispatch_rows (#330). MODE_HIZ_BUILD runs as rows; vsm_raster_sw.glsl includes the row helper in
+		// every variant.
+		const String rows = RendererRD::DispatchRows::glsl_define();
 		vsm_sw_shader.initialize(Vector<String>({
-				base_defines + vsm_defines,
-				base_defines + "\n#define MODE_HIZ_BUILD\n" + vsm_defines,
-				base_defines + "\n#define MODE_MARK_DYNAMIC_TEST\n" + vsm_defines,
+				base_defines + vsm_defines + rows,
+				base_defines + "\n#define MODE_HIZ_BUILD\n" + vsm_defines + rows,
+				base_defines + "\n#define MODE_MARK_DYNAMIC_TEST\n" + vsm_defines + rows,
 		}));
 	}
 	vsm_cluster_version = vsm_cluster_shader.version_create();
@@ -3985,6 +4000,7 @@ void NextGeoCut::_dispatch_vsm_hiz_build(RID p_pool_texture, RID p_dirty_buffer,
 	rd->compute_list_bind_compute_pipeline(list, vsm_hiz_build_pipeline);
 	rd->compute_list_bind_uniform_set(list, set, 0);
 	rd->compute_list_set_push_constant(list, push, sizeof(push));
+	// One workgroup per dirty page, as rows (MODE_MAPS in vsm_allocate_pages.glsl writes the arguments, #330).
 	rd->compute_list_dispatch_indirect(list, p_indirect_buffer, RendererVirtualShadowMapStorage::INDIRECT_ALL * sizeof(uint32_t));
 	rd->compute_list_end();
 }
@@ -4729,7 +4745,8 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 		cull_flags |= RendererRD::NEXTGEO_VSM_CULL_FLAG_COUNT_SW_WRITES;
 	}
 
-	// Words 0..3: VSM_SEED (inst_groups, active_dirty_maps, 1, 0); words 4..7: VSM_DEFER (defer_groups, 1, 1, 0).
+	// Words 0..3: VSM_SEED (record groups as rows of DispatchRows::row_groups(): X, Y, active_dirty_maps, 0, #330);
+	// words 4..7: VSM_DEFER (defer_groups, 1, 1, 0).
 	const uint32_t seed_init[8] = { 0u, 0u, 1u, 0u, 0u, 1u, 1u, 0u };
 	uint32_t bvh_init[8 * 4] = {};
 	for (uint32_t lvl = 0; lvl < 8; lvl++) {
