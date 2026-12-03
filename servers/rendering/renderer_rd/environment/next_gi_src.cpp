@@ -1528,7 +1528,7 @@ bool NextGISRC::_build_stage2_card_set(RID p_mesh, uint64_t p_key, uint64_t p_ma
 
 	LocalVector<Rect2i> rects;
 	bool allocated = packer.allocate_all(sizes, rects);
-	for (int attempt = 0; !allocated && attempt < 4; attempt++) {
+	for (int attempt = 0; !allocated && attempt < 8; attempt++) {
 		bool shrank = false;
 		for (uint32_t i = 0; i < built_descs.size(); i++) {
 			const uint32_t nu = MAX(built_descs[i].texels_u / 2u, uint32_t(NEXTGI_SRC_CARD_MIN_TEXELS));
@@ -2071,7 +2071,7 @@ bool NextGISRC::_build_card_set(RID p_mesh, uint64_t p_key, bool p_axis_cards, u
 	}
 	LocalVector<Rect2i> rects;
 	bool allocated = packer.allocate_all(sizes, rects);
-	for (int attempt = 0; !allocated && attempt < 4; attempt++) {
+	for (int attempt = 0; !allocated && attempt < 8; attempt++) {
 		bool shrank = false;
 		for (uint32_t i = 0; i < result.cards.size(); i++) {
 			const uint32_t nu = MAX(result.cards[i].texels_u / 2u, uint32_t(NEXTGI_SRC_CARD_MIN_TEXELS));
@@ -2278,7 +2278,7 @@ void NextGISRC::capture(RenderDataRD *p_render_data, bool p_shadow_batch_open) {
 		if (total_sets > 48u && pending_keys.size() > 0u) {
 			const uint64_t target_remaining = (remaining_texels * 3u) / 4u;
 			const uint64_t max_cap = MAX<uint64_t>(atlas_texels / 256u, 4096u);
-			per_mesh_budget = CLAMP(target_remaining / uint64_t(pending_keys.size()), uint64_t(2048u), max_cap);
+			per_mesh_budget = CLAMP(target_remaining / uint64_t(pending_keys.size()), uint64_t(512u), max_cap);
 		}
 		for (uint32_t idx : order) {
 			const RendererSceneRender::NextGIRTInstance &fed = rt_instances[idx];
@@ -2339,6 +2339,23 @@ void NextGISRC::capture(RenderDataRD *p_render_data, bool p_shadow_batch_open) {
 	if (next_gi != nullptr && next_gi->get_rt_scene() != nullptr && next_gi->get_rt_scene()->get_far_field() != nullptr) {
 		LocalVector<NextGIFarField::CaptureSource> far_sources;
 		next_gi->get_rt_scene()->get_far_field()->capture_sources(far_sources);
+		uint64_t far_pending = 0;
+		for (const NextGIFarField::CaptureSource &source : far_sources) {
+			if (source.instance != nullptr && !failed_meshes.has(source.mesh) && !atlas_full_meshes.has(source.mesh)) {
+				const uint64_t k = _nextgi_src_instance_key(source.instance);
+				if (!key_card_sets.has(k)) {
+					far_pending++;
+				}
+			}
+		}
+		uint64_t far_per_mesh_budget = 0;
+		if (far_pending > 0u && uint64_t(card_sets.size()) + far_pending > 48u) {
+			const uint64_t atlas_texels = uint64_t(packer.get_width()) * uint64_t(packer.get_height());
+			const uint64_t remaining_texels = atlas_texels > packer.get_used_texels() ? (atlas_texels - packer.get_used_texels()) : 0u;
+			const uint64_t target_remaining = (remaining_texels * 3u) / 4u;
+			const uint64_t max_cap = MAX<uint64_t>(atlas_texels / 256u, 4096u);
+			far_per_mesh_budget = CLAMP(target_remaining / far_pending, uint64_t(512u), max_cap);
+		}
 		for (const NextGIFarField::CaptureSource &source : far_sources) {
 			if (source.instance == nullptr || failed_meshes.has(source.mesh) || atlas_full_meshes.has(source.mesh)) {
 				continue;
@@ -2346,7 +2363,7 @@ void NextGISRC::capture(RenderDataRD *p_render_data, bool p_shadow_batch_open) {
 			const uint64_t key = _nextgi_src_instance_key(source.instance);
 			const uint32_t *set_index = key_card_sets.getptr(key);
 			if (set_index == nullptr) {
-				if (!_build_card_set(source.mesh, key, true)) {
+				if (!_build_card_set(source.mesh, key, true, far_per_mesh_budget)) {
 					continue;
 				}
 				set_index = key_card_sets.getptr(key);
