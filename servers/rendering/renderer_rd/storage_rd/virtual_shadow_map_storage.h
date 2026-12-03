@@ -86,6 +86,7 @@ public:
 		uint32_t lights = 0;
 		uint32_t directional_lights = 0;
 		uint32_t local_lights = 0;
+		uint32_t work_items = 0; // One per (light, 16 x 16 tile); each adds 1 to exactly one tile class.
 		RID stats_buffer;
 	};
 

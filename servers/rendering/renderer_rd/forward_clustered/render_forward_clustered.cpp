@@ -3570,6 +3570,35 @@ void RenderForwardClustered::_render_vsm_shadow_mask(const RenderDataRD *p_rende
 		vsm->record_mask_dispatch(RendererRD::VirtualShadowMapStorage::MaskDispatchInfo());
 		return;
 	}
+	// One group per work item, dispatched as an X x Y grid: D3D12 takes at most 65,535 groups per dimension, and
+	// about 30 lights at 1080p already ask for 74,000 (ShadowGallery). A list the grid cannot hold keeps inline SMRT.
+	// Debug builds can cap the row lower with GODOT_DEV_VSM_MASK_MAX_GROUPS, so devices with a large limit (Vulkan
+	// on NVIDIA, Metal) run several rows too.
+#ifdef DEBUG_ENABLED
+	if (!vsm_mask_max_groups_env_read) {
+		vsm_mask_max_groups_env_read = true;
+		const String value = OS::get_singleton() != nullptr ? OS::get_singleton()->get_environment("GODOT_DEV_VSM_MASK_MAX_GROUPS").strip_edges() : String();
+		if (!value.is_empty()) {
+			const int64_t requested = value.to_int();
+			if (value.is_valid_int() && requested >= 1 && requested <= 65535) {
+				vsm_mask_max_groups_override = uint32_t(requested);
+				print_line(vformat("VSM: GODOT_DEV_VSM_MASK_MAX_GROUPS is set: the shadow mask pass dispatches at most %d groups per row.", requested));
+			} else {
+				WARN_PRINT(vformat("GODOT_DEV_VSM_MASK_MAX_GROUPS=%s is not a whole number from 1 to 65535; it is ignored.", value));
+			}
+		}
+	}
+#endif
+	uint32_t max_groups_x = uint32_t(CLAMP(rd->limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_X), uint64_t(1), uint64_t(UINT32_MAX)));
+	if (vsm_mask_max_groups_override > 0) {
+		max_groups_x = MIN(max_groups_x, vsm_mask_max_groups_override);
+	}
+	const uint32_t groups_x = RendererVirtualShadowMapStorage::flat_groups_x(work_count, max_groups_x);
+	const uint32_t groups_y = RendererVirtualShadowMapStorage::flat_groups_y(work_count, max_groups_x);
+	if (groups_y > rd->limit_get(RD::LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_Y)) {
+		vsm->record_mask_dispatch(RendererRD::VirtualShadowMapStorage::MaskDispatchInfo());
+		ERR_FAIL_MSG(vformat("VSM Shadow Mask: %d work items exceed the compute dispatch limits; keeping inline SMRT.", work_count));
+	}
 
 	// Ensure tile-sparse local R8 atlas texture when local lights are present.
 	const uint32_t effective_budget = MIN(MAX(total_local_tiles, 256u), tile_budget);
@@ -3639,6 +3668,7 @@ void RenderForwardClustered::_render_vsm_shadow_mask(const RenderDataRD *p_rende
 	vp.screen[3] = atlas_tile_cap;
 	vp.counts[0] = work_count;
 	vp.counts[1] = gpu_lights.size();
+	vp.counts[2] = groups_x;
 	vp.frame_info[0] = float(p_render_data->scene_data->taa_frame_count);
 
 	rd->buffer_update(vsm_mask_view_buffer, 0, sizeof(vp), &vp);
@@ -3674,14 +3704,18 @@ void RenderForwardClustered::_render_vsm_shadow_mask(const RenderDataRD *p_rende
 
 	const RID shader_rid = vsm_mask_shader.version_get_shader(vsm_mask_shader_version, 0);
 	const RID uset = UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rid, 0, u);
-	ERR_FAIL_COND(uset.is_null());
+	if (uset.is_null()) {
+		// The stats buffer was cleared above: record no pass, so the debug info does not pair it with the last one.
+		vsm->record_mask_dispatch(RendererRD::VirtualShadowMapStorage::MaskDispatchInfo());
+		ERR_FAIL_MSG("VSM Shadow Mask: the uniform set could not be created; keeping inline SMRT.");
+	}
 
 	RENDER_TIMESTAMP("VSM Shadow Mask");
 	rd->draw_command_begin_label("VSM Shadow Mask");
 	const RD::ComputeListID cl = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(cl, vsm_mask_pipeline);
 	rd->compute_list_bind_uniform_set(cl, uset, 0);
-	rd->compute_list_dispatch(cl, work_count, 1, 1);
+	rd->compute_list_dispatch(cl, groups_x, groups_y, 1);
 	rd->compute_list_end();
 	rd->draw_command_end_label();
 	RENDER_TIMESTAMP("After VSM Shadow Mask");
@@ -3695,6 +3729,7 @@ void RenderForwardClustered::_render_vsm_shadow_mask(const RenderDataRD *p_rende
 	info.lights = gpu_lights.size();
 	info.directional_lights = dir_count;
 	info.local_lights = local_count;
+	info.work_items = work_count;
 	info.stats_buffer = vsm_mask_stats_buffer;
 	vsm->record_mask_dispatch(info);
 }

@@ -2,7 +2,29 @@
 
 The current state of the build and what to do next. It is written for any agent: Claude, Gemini or another. Update this file whenever work stops and after each landing, in the same change set as the landing or the tracker refresh. Machine-specific details (exact local paths, VM names and zones, private library folders, saved lane results) are in the git-ignored companion `local/handoff-private.md`.
 
-**Last updated:** 2026-12-03 (Landed four large-scene NextGI & VSM stability/visual-glitch fixes on `master` above `539e82ca`: NextGI HWRT `AS_MEMORY` admission budgeting + static shadow-part BLAS compaction, a NextGI RT arena oversized-surface guard, NextGI SRC material atlas shrink/far-field budgeting, and VSM `ENTRY_SCROLLED` fallback + coarsest-first directional dirty-map ordering. A pre-push review fixed two admission defects before landing. Also closed Apple M5 Max Metal verification for `#319` `0172181f` and `#318` `539e82ca`).
+**Last updated:** 2026-12-03 (Fixed the `#319` shadow mask pass for D3D12's 65,535-group dispatch limit, found by the Windows D3D12 check of `#318` and `#319`, and recorded that check's results. Earlier the same day: landed four large-scene NextGI & VSM stability/visual-glitch fixes on `master` above `539e82ca`: NextGI HWRT `AS_MEMORY` admission budgeting + static shadow-part BLAS compaction, a NextGI RT arena oversized-surface guard, NextGI SRC material atlas shrink/far-field budgeting, and VSM `ENTRY_SCROLLED` fallback + coarsest-first directional dirty-map ordering. A pre-push review fixed two admission defects before landing. Also closed Apple M5 Max Metal verification for `#319` `0172181f` and `#318` `539e82ca`).
+- **Windows D3D12 check of `#318` and `#319` (December 3, `d792b7d1`) and the `#319` dispatch-limit fix (`render_forward_clustered.{h,cpp}`, `vsm_shadow_mask.glsl`, `storage/virtual_shadow_map_storage.h`, `renderer_rd/storage_rd/virtual_shadow_map_storage.{h,cpp}`, `test_virtual_shadow_maps.cpp`, `non_nanite.gd`, `run_vsm_non_nanite_check.sh`):**
+  - **Headless, Windows 11 VM:** the MSVC editor build passed with warnings treated as errors. All 184 selected Windows doctests passed (2,964,330 assertions) when run from the repository root. DXIL validator 1.8 accepted 92 valid blobs and rejected the deliberately damaged negative control.
+  - **Live RTX 5090 D3D12, two runs with the debug layer and GPU-based validation:** `#318` passed. The `tests/vsm/nanite.tscn --shadows=vsm` overdraw smoke reports `vsm_overdraw_smoke: true`, and the `pairmax` pair pass stays inside the dispatch limit. `run_vsm_projection_check.sh`, `run_vsm_caching_check.sh` and `run_vsm_fog_translucency_check.sh` passed. DXIL validation checked 2,534 blobs on a cold shader cache, with 0 failures.
+  - **Defect in `#319`:** the shadow mask pass dispatched one work group per (light, 16 × 16 tile) item in a single row. The 30 VSM lights of ShadowGallery at 1080p ask for 72,067 to 74,278 groups, past D3D12's 65,535 per dimension. Debug builds dropped the dispatch and logged an `ERROR:` line (247 lines per run), which failed `run_vsm_product_surface_check.sh` and `run_vsm_non_nanite_check.sh`. Release builds would send D3D12 an invalid dispatch. Vulkan on NVIDIA and Metal allow much larger rows, so only D3D12 showed it.
+  - **The fix:**
+    - The pass now dispatches an X × Y grid (`RendererVirtualShadowMapStorage::flat_groups_x/y`), with the row stride in `VSMMaskViewParams.counts.z`. When even the grid cannot fit, it logs an error and keeps inline SMRT.
+    - A new `[VSM]` doctest checks that every work item maps to exactly one group within the limits.
+    - `virtual_shadow_maps_get_debug_info()` now reports `mask_pass_work_items`.
+    - In debug builds, `GODOT_DEV_VSM_MASK_MAX_GROUPS` caps the row length, so any device can run several rows.
+    - `run_vsm_non_nanite_check.sh` checks that the tile classes sum to the work items and requires the gallery to run the pass. It also adds a fifth run, `gallery_grid`, which uses 4,096-group rows.
+  - **Verification of the fix (Linux Vulkan RTX 5090, VVL `1.4.363` with `--gpu-validation`):**
+    - `139 / 139` `*VSM*,*MegaLights*,*DepthOffset*` doctests passed.
+    - `run_vsm_product_surface_check.sh` (`8 / 8`), `run_vsm_non_nanite_check.sh` (`5 / 5`) and `run_vsm_projection_check.sh` (`3 / 3`) passed with `0` VVL and `0` engine errors.
+    - `gallery` and `gallery_grid` each classify all 74,278 work items.
+    - Two negative controls fail as they should: a row stride of 0 (`gallery_grid` counts 74,290 tiles for 74,278 items) and `--mask-max-groups=100000`.
+  - **Still to do:**
+    - Rerun the live D3D12 suites with the fix on the RTX 5090. This needs a Windows rebuild and the lead's OK to hand over the card.
+    - Run `run_vsm_non_nanite_check.sh`, including `gallery_grid`, on the M5 Max.
+    - Three fixes for the D3D12 runner:
+      - Run the doctests from the repository root. Elsewhere, test setup fails and the RenderingServer is null.
+      - Clear the testbed's shader cache before counting DXIL blobs. A warm cache compiles, and so validates, nothing.
+      - Record the exit code of the nanite step. Run 2's nanite process wrote no output, while run 1 passed the same command.
 - **Four large-scene NextGI & VSM glitch/stability fixes (`next_gi_rt_scene.{h,cpp}`, `mesh_storage.cpp`, `next_gi_hit_materials.cpp`, `next_gi_src.cpp`, `vsm_allocate_pages.glsl`, `vsm_page_table_inc.glsl`, `virtual_shadow_map_storage.cpp`, `renderer_rd/storage_rd/virtual_shadow_map_storage.cpp`, `test_nextgi.cpp`, `test_nextgi_hit_materials.cpp`, `test_virtual_shadow_maps.cpp`):**
   - **NextGI HWRT mid-flight `AS_MEMORY` budget cliff & shadow-part BLAS compaction (`next_gi_rt_scene.{h,cpp}`, `test_nextgi.cpp`):** `build_dirty_blas()` previously built lower-priority background BLASes past `as_budget_bytes` (`1 GiB` default), tripping `_apply_as_budget()` to permanently drop HWRT + Hit Lighting to `SWRT (reason=AS_MEMORY)` mid-flight (causing severe shadowed-surface darkening/color shifts), and static `shadow_parts` BLASes were never queued for compaction. Added `nextgi_rt_estimate_blas_bytes()`, `nextgi_rt_as_build_can_admit()` (allowing the first build when `current == 0` so `_apply_as_budget()` still enforces tiny debug budgets) and `nextgi_rt_as_rebuild_can_admit()` (a whole-mesh rebuild credits back the BLAS bytes it replaces, so a visible mesh that turns dirty near the budget is not refused and left out of the TLAS), proactive absent-BLAS eviction before deferring lower-priority meshes, and `PendingCompact::is_shadow_part` compaction for static shadow BLASes. Newly built meshes enter `mesh_last_tlas_frame` only through the next frame's `rebuild_tlas()`, as before: stamping them at build time would make GPU-fed GI meshes (GPU particles, rt-dynamic MultiMesh), which `rebuild_tlas()` never re-stamps, look absent and evictable.
   - **NextGI RT arena oversized-surface guard (`mesh_storage.cpp`, `next_gi_hit_materials.cpp`, `test_nextgi_hit_materials.cpp`):** `ArrayMesh` deserializes `_surfaces` before `virtual_geometry` (property order), so huge NextGeo meshes attempted >256 MiB RT arena uploads (with `uint32_t` size arithmetic) right before `mesh_set_virtual_geometry()` freed them. Widened RT geometry & hit-attribute size calculations to `uint64_t`, and surfaces larger than one arena chunk (`get_chunk_size()`) now stay out of the RT arena (dropping their CPU copies, as the allocation-failure path does) and out of the hit-attribute stream without calling `NextGIArenaAllocator::allocate()` or logging an error. The load order is unchanged: a VGD-first branch in `ArrayMesh::_set_surfaces()` was dropped before landing because it never runs on load (`_surfaces` is set first).
@@ -621,6 +643,7 @@ The lead does not want questions. Take the recommended option, or follow UE 5.9,
 
 ## Open work
 
+- **D3D12 recheck of the `#319` dispatch-limit fix** on the RTX 5090, and the M5 Max run of the new `gallery_grid` check (see the top entry). `#318` and `#319` stay open for these, the lead's sign-off and PQ.
 - **#309** (PD, size S): the DXIL validator rejects 1 of 2,436 blobs (`PathTracerHitShaderRD:0` raygen, flag 0x2000), so every validated D3D12 run logs an `ERROR:` line.
 - **Performance and timing attribution (PQ, #310 to #323):** 14 read-only-review tasks under #224 covering timing attribution (#310), NextGI (#311 to #316), VSM (#317 to #320) and NextGeo resolve (#321 to #323). No-pixel-change work can start now alongside quality work; pixel-changing parts wait for the lead's quality sign-off (#319 step 2 also needs an S6 plan revision, and #322 needs a D7 plan revision with the lead's OK).
 - **Test prep (MQ):**
@@ -657,6 +680,15 @@ The lead does not want questions. Take the recommended option, or follow UE 5.9,
 - **Decisions taken without the lead (v3.9.25).** The plan records the UE-Only use of Epic's samples under the lead's standing rule. It also reads "renders are never tracked" as still allowing signed-off fairness screenshots to be committed as gate-report data (§23.4). The lead can overrule either.
 
 ## Known issues and risks
+
+- **Other compute dispatches can exceed D3D12's 65,535 groups per dimension.** A code audit during the `#319` D3D12 check found these; none has been seen on hardware yet:
+  - the MegaLights visibility resolve in `mega_lights.cpp`: at Epic from about 720p, and at High at native 4K;
+  - the MegaLights indirect trace dispatches;
+  - the VSM instance cull;
+  - several NextGeo cut dispatches;
+  - the VSM indirect dispatches, which reach 65,536 at the largest page pool.
+
+  `RenderingDevice` checks this limit only in debug builds.
 
 - **The 4K timings conflict, and neither set is controlled.**
   - The `662643dc` and `0c49dcd9` entries above report GodotNext at 17.54 to 36.25 ms against UE 5.9's 25.64 to 103.71 ms. Those came from an earlier capture.

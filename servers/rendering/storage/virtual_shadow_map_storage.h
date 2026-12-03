@@ -962,6 +962,22 @@ public:
 		const uint64_t cap = p_max_groups > 0 ? uint64_t(p_max_groups) : 1u;
 		return uint32_t(wanted < 1u ? 1u : (wanted > cap ? cap : wanted));
 	}
+	// A flat list of p_items work groups laid out as an X x Y grid within p_max_groups per dimension
+	// (LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_X, 65,535 on D3D12): Y = ceil(p_items / p_max_groups) rows of
+	// X = ceil(p_items / Y) groups, at least 1 x 1. Group (x, y) takes item y * X + x and skips it at p_items or
+	// more, so a non-empty list leaves fewer than Y groups idle. Y passes p_max_groups only beyond p_max_groups^2
+	// items. The VSM shadow mask pass (#319) takes one group per (light, 16 x 16 tile) item: 8,160 per
+	// full-screen light at 1080p.
+	static constexpr uint32_t flat_groups_y(uint32_t p_items, uint32_t p_max_groups) {
+		const uint64_t cap = p_max_groups > 0 ? uint64_t(p_max_groups) : 1u;
+		const uint64_t rows = (uint64_t(p_items) + cap - 1u) / cap;
+		return uint32_t(rows < 1u ? 1u : rows);
+	}
+	static constexpr uint32_t flat_groups_x(uint32_t p_items, uint32_t p_max_groups) {
+		const uint64_t rows = flat_groups_y(p_items, p_max_groups);
+		const uint64_t columns = (uint64_t(p_items) + rows - 1u) / rows;
+		return uint32_t(columns < 1u ? 1u : columns);
+	}
 
 	/* PROJECTION AND SMRT SOFT SHADOWS (#222, plan §21.3 contract S6) */
 

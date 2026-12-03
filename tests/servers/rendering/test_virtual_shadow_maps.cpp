@@ -1863,6 +1863,74 @@ TEST_CASE("[VSM] The VSM_OVERDRAW pair pass stays within the dispatch limit at e
 	}
 }
 
+TEST_CASE("[VSM] The shadow mask pass stays within the dispatch limit at every work count (#319)") {
+	// vsm_shadow_mask.glsl takes one work group per (light, 16 x 16 tile) item: 8,160 per full-screen light at
+	// 1920 x 1080. The 30 VSM lights in ShadowGallery's main view asked D3D12 for 74,278 groups in one row, past
+	// its 65,535 (LIMIT_MAX_COMPUTE_WORKGROUP_COUNT_X), so the pass dispatches an X x Y grid instead.
+	static_assert(VSM::flat_groups_x(74278, 65535) == 37139 && VSM::flat_groups_y(74278, 65535) == 2);
+	CHECK(VSM::flat_groups_x(73784, 65535) == 36892);
+	CHECK(VSM::flat_groups_y(73784, 65535) == 2);
+	CHECK(VSM::flat_groups_x(72067, 65535) == 36034);
+	CHECK(VSM::flat_groups_y(72067, 65535) == 2);
+	// Three full-screen lights at 3840 x 2160: 3 x 240 x 135 tiles.
+	CHECK(VSM::flat_groups_x(97200, 65535) == 48600);
+	CHECK(VSM::flat_groups_y(97200, 65535) == 2);
+	// A device with a large X limit (Vulkan on NVIDIA, Metal) keeps one row.
+	CHECK(VSM::flat_groups_x(74278, 0x7FFFFFFF) == 74278);
+	CHECK(VSM::flat_groups_y(74278, 0x7FFFFFFF) == 1);
+	// An empty list still dispatches 1 x 1, and a zero limit counts as 1.
+	CHECK(VSM::flat_groups_x(0, 65535) == 1);
+	CHECK(VSM::flat_groups_y(0, 65535) == 1);
+	CHECK(VSM::flat_groups_x(5, 0) == 1);
+	CHECK(VSM::flat_groups_y(5, 0) == 5);
+	// Beyond limit^2 items the rows pass the limit, which the pass refuses (it keeps inline SMRT).
+	CHECK(VSM::flat_groups_y(50, 7) == 8);
+	// The shader's CPU model: group (x, y) takes item y * X + x and skips it at the item count or more. Every item
+	// is taken exactly once, X and Y stay within the limit, and a non-empty list leaves fewer than Y groups idle.
+	const uint32_t item_counts[] = { 0u, 1u, 7u, 8u, 48u, 49u, 65535u, 65536u, 72067u, 73784u, 74278u, 1u << 22 };
+	const uint32_t limits[] = { 7u, 256u, 65535u, 0x7FFFFFFFu };
+	for (uint32_t items : item_counts) {
+		for (uint32_t limit : limits) {
+			if (uint64_t(items) > uint64_t(limit) * limit) {
+				continue;
+			}
+			const uint32_t groups_x = VSM::flat_groups_x(items, limit);
+			const uint32_t groups_y = VSM::flat_groups_y(items, limit);
+			CHECK(groups_x >= 1);
+			CHECK(groups_y >= 1);
+			CHECK(groups_x <= limit);
+			CHECK(groups_y <= limit);
+			const uint64_t groups = uint64_t(groups_x) * groups_y;
+			CHECK(groups >= items);
+			if (items > 0) {
+				CHECK(groups - items < groups_y);
+			} else {
+				CHECK(groups == 1);
+			}
+			LocalVector<uint8_t> taken;
+			taken.resize_initialized(items);
+			uint64_t skipped = 0;
+			bool once = true;
+			for (uint32_t gy = 0; gy < groups_y; gy++) {
+				for (uint32_t gx = 0; gx < groups_x; gx++) {
+					const uint64_t index = uint64_t(gy) * groups_x + gx;
+					if (index >= items) {
+						skipped++;
+						continue;
+					}
+					once = once && taken[index] == 0;
+					taken[index] = 1;
+				}
+			}
+			for (uint32_t i = 0; i < items; i++) {
+				once = once && taken[i] == 1;
+			}
+			CHECK_MESSAGE(once, vformat("items %d, limit %d", items, limit));
+			CHECK(skipped == groups - items);
+		}
+	}
+}
+
 } // namespace TestVirtualShadowMaps
 
 using namespace TestVirtualShadowMaps;

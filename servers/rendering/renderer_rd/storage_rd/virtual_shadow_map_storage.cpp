@@ -826,6 +826,7 @@ Dictionary VirtualShadowMapStorage::get_debug_info() const {
 		projection["mask_pass_lights"] = int64_t(last_mask_dispatch.lights);
 		projection["mask_pass_directional_lights"] = int64_t(last_mask_dispatch.directional_lights);
 		projection["mask_pass_local_lights"] = int64_t(last_mask_dispatch.local_lights);
+		projection["mask_pass_work_items"] = int64_t(last_mask_dispatch.work_items);
 		uint32_t mask_stats[10] = {};
 		if (last_mask_dispatch.lights > 0 && last_mask_dispatch.stats_buffer.is_valid() && RD::get_singleton() != nullptr) {
 			const Vector<uint8_t> stats_bytes = RD::get_singleton()->buffer_get_data(last_mask_dispatch.stats_buffer, 0, sizeof(mask_stats));

@@ -79,7 +79,7 @@ struct VSMMaskViewParams {
 	vec4 inv_projection[4]; // NextGIView::inv_projection(*scene_data) rows 0..3.
 	vec4 cam_to_world[3]; // cam_transform rows 0..2 (view -> world).
 	uvec4 screen; // x: width, y: height, z: has_normal_roughness, w: local_tile_budget.
-	uvec4 counts; // x: work_count, y: light_count, z: unused, w: unused.
+	uvec4 counts; // x: work_count, y: light_count, z: groups per dispatch row (X), w: unused.
 	vec4 frame_info; // x: taa_frame_count, yzw: unused.
 };
 
@@ -220,7 +220,8 @@ shared uint s_atlas_tile;
 shared uint s_tile_rays;
 
 void main() {
-	uint work_idx = gl_WorkGroupID.x;
+	// One group per work item, dispatched as an X x Y grid (D3D12 takes at most 65,535 groups per dimension).
+	uint work_idx = gl_WorkGroupID.y * mask_view.data.counts.z + gl_WorkGroupID.x;
 	if (work_idx >= mask_view.data.counts.x) {
 		return;
 	}

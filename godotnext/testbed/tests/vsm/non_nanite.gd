@@ -44,6 +44,9 @@ extends Node3D
 ## first frames, turns them on and captures every frame from then until a capture drops no pair: the first
 ## must overflow, each must mark the pages of the pairs it dropped, each next frame must draw those pages
 ## again, and the last must match the CPU model.
+## Every run checks that the last shadow mask pass (#319) adds each of its work items to exactly one tile
+## class. The gallery must run the pass. With --mask-max-groups=<n> (run with GODOT_DEV_VSM_MASK_MAX_GROUPS=<n>),
+## the pass must have more than n work items, so its X x Y dispatch took more than one row.
 ##
 ## Prints one "GODOTNEXT_RESULT <json>" line and exits 0 on pass, 1 on failure.
 
@@ -60,6 +63,7 @@ const MAX_OVERFLOW_CAPTURES := 30
 var _expect_active := false
 var _gallery_mode := false
 var _overflow_mode := false
+var _mask_max_groups := 0
 var _overflow_captures: Array = []
 var _frame := 0
 var _stage := 0
@@ -91,6 +95,7 @@ func _ready() -> void:
 	_expect_active = SceneArgs.value("--expect-active", "true" if OS.get_environment("GODOT_DEV_VSM") != "" else "false") == "true"
 	_gallery_mode = SceneArgs.value("--gallery", "false") == "true"
 	_overflow_mode = SceneArgs.value("--overflow", "false") == "true"
+	_mask_max_groups = int(SceneArgs.value("--mask-max-groups", "0"))
 	_result["expect_active"] = _expect_active
 	_result["gallery"] = _gallery_mode
 	_result["overflow"] = _overflow_mode
@@ -1145,7 +1150,28 @@ func _evaluate_capture(p_name: String, p_res: Dictionary) -> void:
 	_captures.append(summary)
 
 
+# The shadow mask pass (#319) adds each work item (one light's 16 x 16 tile) to exactly one tile class, so the
+# classes of the last pass sum to its work items. A dispatch the device rejected (D3D12 takes at most 65,535
+# groups per dimension) leaves them at 0, and a wrong row stride in its X x Y grid miscounts them.
+func _check_mask_tiles(p_info: Dictionary) -> void:
+	var projection: Dictionary = p_info.get("projection", {})
+	var items := int(projection.get("mask_pass_work_items", 0))
+	if _gallery_mode and items <= 0:
+		_failures.append("the shadow mask pass did not run in the last frame")
+	if _mask_max_groups > 0 and items <= _mask_max_groups:
+		_failures.append("the shadow mask pass had %d work items, which fit in one row of %d groups" % [items, _mask_max_groups])
+	if int(projection.get("mask_pass_lights", 0)) <= 0:
+		return
+	var classified := 0
+	var tiles: Dictionary = projection.get("tiles", {})
+	for key in tiles:
+		classified += int(tiles[key])
+	if classified != items:
+		_failures.append("the shadow mask pass classified %d tiles for %d work items" % [classified, items])
+
+
 func _finish() -> void:
+	_check_mask_tiles(_result.get("info", {}))
 	_result["failures"] = _failures
 	_result["pass"] = _failures.is_empty()
 	print("GODOTNEXT_RESULT " + JSON.stringify(_result))

@@ -1370,6 +1370,8 @@ private:
 	uint32_t vsm_pair_capacity_floor = 0;
 	uint32_t vsm_pair_capacity_override = 0; // GODOT_DEV_VSM_PAIR_CAPACITY (builds with DEBUG_ENABLED).
 	bool vsm_pair_capacity_env_read = false;
+	uint32_t vsm_mask_max_groups_override = 0; // GODOT_DEV_VSM_MASK_MAX_GROUPS (builds with DEBUG_ENABLED).
+	bool vsm_mask_max_groups_env_read = false;
 	bool vsm_cull_state_pending = false;
 	bool vsm_overflow_warned = false;
 	bool vsm_overflow_cap_warned = false;
@@ -1432,7 +1434,7 @@ private:
 		float inv_projection[4][4] = {};
 		float cam_to_world[3][4] = {};
 		uint32_t screen[4] = {}; // width, height, has_normal_roughness, local_tile_budget.
-		uint32_t counts[4] = {}; // work_count, light_count, unused, unused.
+		uint32_t counts[4] = {}; // work_count, light_count, groups per dispatch row (X), unused.
 		float frame_info[4] = {}; // taa_frame_count, unused.
 	};
 	static_assert(sizeof(VSMMaskViewParamsGPU) == 160, "VSMMaskViewParamsGPU must match VSMMaskViewParams in vsm_shadow_mask.glsl.");
