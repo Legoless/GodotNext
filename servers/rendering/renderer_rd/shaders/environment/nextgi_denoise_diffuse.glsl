@@ -4,12 +4,14 @@
 
 #VERSION_DEFINES
 
-// NextGI diffuse denoiser (#53, D8). One 8x8 workgroup over the gather's probe-texel grid.
+// NextGI diffuse denoiser (#53, D8). One 8x8 workgroup over a grid of probe_stride texels per probe axis,
+// one probe per 16x16 screen tile.
 //
-// The gather stores 16 rays per 16x16 screen tile, four texels per axis, and the probe image's
-// alpha carries the anchor's distance from the camera. The spatial and temporal modes walk the
-// probe grid (one step per tile), keeping the ray index inside the tile, so a texel only ever
-// mixes the same ray direction of neighboring probes.
+// Since #313 Part B, NextGIGather runs the spatial and temporal modes on the per-probe means
+// (probe_mean_image) with probe_stride 1, so each texel is one probe. With a larger stride the modes
+// keep the ray index inside the probe, so a texel only mixes the same ray direction of neighboring
+// probes. Alpha carries the probe's distance from the camera; a probe with no depth or a
+// non-positive alpha (sky, background) writes 0, and the temporal mode resets its history.
 //
 // MODE_PROBE_SPATIAL: 3x3 probe-space filter with depth, normal and hit-distance weights.
 // MODE_PROBE_TEMPORAL: per-probe reprojection with the prepass velocity, history rejection and a
@@ -30,11 +32,11 @@ layout(set = 0, binding = 3) uniform sampler2D normal_roughness_tex;
 
 layout(push_constant, std430) uniform Params {
 	mat4 inv_projection;
-	ivec2 probe_size; // Ray-texel grid, four texels per axis per probe.
+	ivec2 probe_size; // Texel grid: probe_stride texels per axis per probe.
 	ivec2 screen_size;
 	float depth_threshold;
 	float normal_power;
-	uint probe_stride; // Ray texels per probe axis (4).
+	uint probe_stride; // Texels per probe axis (1 for NextGIGather's probe means, #313 Part B).
 	uint probe_extent; // Screen pixels per probe axis (16).
 }
 params;

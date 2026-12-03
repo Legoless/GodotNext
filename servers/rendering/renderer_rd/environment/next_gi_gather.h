@@ -56,8 +56,9 @@ _FORCE_INLINE_ uint32_t nextgi_gather_ray_count(uint32_t p_width, uint32_t p_hei
 	return nextgi_gather_probe_count_axis(p_width) * nextgi_gather_probe_count_axis(p_height) * 16u;
 }
 
-// GodotNext: nextgi_probe_mean (#313). Per-probe reduced mean irradiance (rgb) and probe distance (a).
-// Stored at probe resolution in full 32-bit float so integration is bit-identical to summing texels inline.
+// GodotNext: nextgi_probe_mean (#313). Per-probe reduced mean irradiance (rgb) and probe distance (a), at probe
+// resolution. Part A stored it as 32-bit float, so the integration matched the inline texel sums bit for bit; since
+// Part B it is RGBA16F (nextgi_probe_mean_format()), and the probe denoiser runs on it.
 _FORCE_INLINE_ Size2i nextgi_probe_mean_size(uint32_t p_width, uint32_t p_height) {
 	return Size2i(int32_t(MAX(nextgi_gather_probe_count_axis(p_width), 1u)), int32_t(MAX(nextgi_gather_probe_count_axis(p_height), 1u)));
 }

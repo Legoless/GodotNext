@@ -75,6 +75,7 @@ TEST_FORCE_LINK(test_nextgi)
 #include "servers/rendering/renderer_rd/shaders/effects/ml_trace_rays.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/ml_trace_rays_swrt.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/ml_trace_vsm.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/nextgi_denoise_diffuse.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_gather.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_reference.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_rq_selftest.glsl.gen.h"
@@ -6180,6 +6181,45 @@ TEST_CASE("[NextGI] Probe mean reduction texture contract, variant defines, and 
 		CHECK(integrate_body.contains("imageLoad(probe_mean_image, id)"));
 		CHECK_FALSE(integrate_body.contains("imageLoad(probe_image"));
 	}
+}
+
+TEST_CASE("[NextGI][Denoise] The diffuse probe denoiser runs on probe means and zeroes background probes (#313 Part B)") {
+	// NextGIGather::_denoise_probes() runs the spatial and temporal modes on probe_mean_image at probe resolution, in
+	// the mean's format, with probe_stride 1.
+	CHECK_EQ(RendererRD::nextgi_probe_mean_format(), RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT);
+
+	NextgiDenoiseDiffuseShaderRD shader;
+	shader.initialize(Vector<String>({ "\n#define MODE_PROBE_SPATIAL\n", "\n#define MODE_PROBE_TEMPORAL\n", "\n#define MODE_STABILIZE\n" }));
+	const RID version = shader.version_create(false);
+	REQUIRE(version.is_valid());
+	const String spatial = shader.version_build_variant_stage_sources(version, 0)[RenderingDevice::SHADER_STAGE_COMPUTE];
+	const String temporal = shader.version_build_variant_stage_sources(version, 1)[RenderingDevice::SHADER_STAGE_COMPUTE];
+	shader.version_free(version);
+
+	for (const String &src : { spatial, temporal }) {
+		// The probe means' format.
+		CHECK(src.contains("layout(rgba16f, set = 0, binding = 1) uniform image2D probe_radiance_out;"));
+		// probe_stride 1 makes every texel its own probe.
+		CHECK(src.contains("const ivec2 probe = texel / stride;"));
+	}
+
+	// A probe with no depth or a non-positive mean alpha (sky, background) writes 0 ...
+	const int spatial_guard = spatial.find("if (depth <= 0.0 || center.a <= 0.0) {");
+	REQUIRE_GE(spatial_guard, 0);
+	const int spatial_end = spatial.find("return;", spatial_guard);
+	REQUIRE_GT(spatial_end, spatial_guard);
+	CHECK(spatial.substr(spatial_guard, spatial_end - spatial_guard).contains("imageStore(probe_radiance_out, texel, vec4(0.0));"));
+	// ... and spatial neighbours like it are skipped, so they add no weight.
+	CHECK(spatial.contains("if (q_depth <= 0.0 || q_radiance.a <= 0.0) {\n\t\t\tcontinue;"));
+
+	// The temporal mode also resets the probe's history there.
+	const int temporal_guard = temporal.find("if (depth <= 0.0 || current.a <= 0.0) {");
+	REQUIRE_GE(temporal_guard, 0);
+	const int temporal_end = temporal.find("return;", temporal_guard);
+	REQUIRE_GT(temporal_end, temporal_guard);
+	const String guard_body = temporal.substr(temporal_guard, temporal_end - temporal_guard);
+	CHECK(guard_body.contains("imageStore(probe_radiance_out, texel, vec4(0.0));"));
+	CHECK(guard_body.contains("imageStore(history_length_image, probe, uvec4(0u));"));
 }
 
 TEST_CASE("[NextGI][Denoise] Specular denoise 3-texture ring rotates history without overwriting temporal output (#314)") {
