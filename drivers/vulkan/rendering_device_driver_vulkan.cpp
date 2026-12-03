@@ -6365,8 +6365,8 @@ bool RenderingDeviceDriverVulkan::pipeline_cache_create(const Vector<uint8_t> &p
 	{
 		if (p_data.is_empty()) {
 			// No pre-existing cache, just create it.
-		} else if (p_data.size() <= (int)sizeof(PipelineCacheHeader)) {
-			print_verbose("Invalid/corrupt Vulkan pipelines cache. Existing shader pipeline cache will be ignored, which may result in stuttering during gameplay.");
+		} else if (p_data.size() <= (int64_t)sizeof(PipelineCacheHeader) || uint64_t(p_data.size()) - sizeof(PipelineCacheHeader) > uint64_t(INT32_MAX)) {
+			print_verbose("Invalid/corrupt or oversized (>2 GiB) Vulkan pipelines cache. Existing shader pipeline cache will be ignored, which may result in stuttering during gameplay.");
 		} else {
 			const PipelineCacheHeader *loaded_header = reinterpret_cast<const PipelineCacheHeader *>(p_data.ptr());
 			if (loaded_header->magic != 868 + VK_PIPELINE_CACHE_HEADER_VERSION_ONE) {
@@ -6435,18 +6435,28 @@ size_t RenderingDeviceDriverVulkan::pipeline_cache_query_size() {
 Vector<uint8_t> RenderingDeviceDriverVulkan::pipeline_cache_serialize() {
 	DEV_ASSERT(pipelines_cache.vk_cache);
 
+	if (pipelines_cache.current_size > size_t(INT32_MAX) - sizeof(PipelineCacheHeader)) {
+		print_verbose("Vulkan pipelines cache exceeds 2 GiB; skipping save to avoid int32 hash overflow.");
+		return Vector<uint8_t>();
+	}
+
 	pipelines_cache.buffer.resize(pipelines_cache.current_size + sizeof(PipelineCacheHeader));
 
 	VkResult err = vkGetPipelineCacheData(vk_device, pipelines_cache.vk_cache, &pipelines_cache.current_size, pipelines_cache.buffer.ptrw() + sizeof(PipelineCacheHeader));
 	// Incomplete is OK because the cache may have grown since the size was queried (unless when exiting).
 	ERR_FAIL_COND_V_MSG(err != VK_SUCCESS && err != VK_INCOMPLETE, Vector<uint8_t>(), vformat("Couldn't get Vulkan pipeline cache data (VkResult error %d).", err));
 
+	if (pipelines_cache.current_size > size_t(INT32_MAX) - sizeof(PipelineCacheHeader)) {
+		print_verbose("Vulkan pipelines cache grew past 2 GiB during serialize; skipping save.");
+		return Vector<uint8_t>();
+	}
+
 	// The real buffer size may now be bigger than the updated current_size.
 	// We take into account the new size but keep the buffer resized in a worst-case fashion.
 
 	PipelineCacheHeader *header = (PipelineCacheHeader *)pipelines_cache.buffer.ptrw();
 	header->data_size = pipelines_cache.current_size;
-	header->data_hash = hash_murmur3_buffer(pipelines_cache.buffer.ptr() + sizeof(PipelineCacheHeader), pipelines_cache.current_size);
+	header->data_hash = hash_murmur3_buffer(pipelines_cache.buffer.ptr() + sizeof(PipelineCacheHeader), int(pipelines_cache.current_size));
 
 	return pipelines_cache.buffer;
 }
