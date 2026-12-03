@@ -1936,8 +1936,11 @@ void NextGIRTScene::_build_dirty_mesh_parts(RID p_mesh) {
 		return;
 	}
 	const bool dynamic = mesh_storage->mesh_nextgi_rt_is_dynamic(p_mesh);
-	const LocalVector<MeshStorage::NextGIRTPart> *old_parts = mesh_storage->mesh_nextgi_rt_get_parts(p_mesh);
-	if (old_parts != nullptr) {
+	const LocalVector<MeshStorage::NextGIRTPart> *old_part_lists[2] = { mesh_storage->mesh_nextgi_rt_get_parts(p_mesh), mesh_storage->mesh_nextgi_rt_get_shadow_parts(p_mesh) };
+	for (const LocalVector<MeshStorage::NextGIRTPart> *old_parts : old_part_lists) {
+		if (old_parts == nullptr) {
+			continue;
+		}
 		for (const MeshStorage::NextGIRTPart &old_part : *old_parts) {
 			for (uint32_t i = 0; i < pending_compactions.size();) {
 				if (pending_compactions[i].blas == old_part.blas) {
@@ -2131,7 +2134,8 @@ void NextGIRTScene::_build_dirty_mesh_parts(RID p_mesh) {
 	}
 
 	// GodotNext: nextgi_shadow_policy (#145). Shadow parts: the same geometry layout, opaque geometry (the TLAS
-	// instance flags decide what is a candidate), not compacted.
+	// instance flags decide what is a candidate); static shadow parts compact alongside GI parts to stay within
+	// as_budget_bytes on foliage-heavy open worlds.
 	LocalVector<NextGIRTPartPlan> shadow_plans;
 	nextgi_rt_split_parts(shadow_triangle_counts.ptr(), shadow_chunks.ptr(), surface_count, NEXTGI_RT_MAX_TRIANGLES_PER_BLAS, shadow_plans);
 	LocalVector<MeshStorage::NextGIRTPart> *shadow_parts = mesh_storage->mesh_nextgi_rt_get_shadow_parts(p_mesh);
@@ -2164,6 +2168,8 @@ void NextGIRTScene::_build_dirty_mesh_parts(RID p_mesh) {
 		BitField<RD::AccelerationStructureFlagBits> flags = RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT;
 		if (dynamic) {
 			flags = flags | RD::ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT;
+		} else {
+			flags = flags | RD::ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT;
 		}
 		part.blas = RD::get_singleton()->blas_create(Span<RD::AccelerationStructureGeometry>(geometries.ptr(), geometries.size()), flags);
 		if (part.blas.is_valid()) {
@@ -2171,6 +2177,15 @@ void NextGIRTScene::_build_dirty_mesh_parts(RID p_mesh) {
 			part.uncompacted_bytes = RD::get_singleton()->acceleration_structure_get_size_bytes(part.blas);
 			stats.blas_build_count++;
 			stats.blas_build_triangles += plan.triangle_count;
+			if (!dynamic) {
+				PendingCompact pending;
+				pending.blas = part.blas;
+				pending.mesh = p_mesh;
+				pending.part_index = uint32_t(shadow_parts->size());
+				pending.triangles = plan.triangle_count;
+				pending.is_shadow_part = true;
+				pending_compactions.push_back(pending);
+			}
 		}
 		shadow_parts->push_back(part);
 	}
@@ -2211,10 +2226,7 @@ void NextGIRTScene::_build_proxy_part(RID p_mesh, uint32_t p_part_index, bool p_
 		geometries.push_back(geometry);
 	}
 
-	BitField<RD::AccelerationStructureFlagBits> flags = RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT;
-	if (!p_is_shadow_part) {
-		flags = flags | RD::ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT;
-	}
+	BitField<RD::AccelerationStructureFlagBits> flags = RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT | RD::ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT;
 	part.blas = RD::get_singleton()->blas_create(Span<RD::AccelerationStructureGeometry>(geometries.ptr(), geometries.size()), flags);
 	if (part.blas.is_valid()) {
 		RD::get_singleton()->blas_build(part.blas);
@@ -2222,14 +2234,13 @@ void NextGIRTScene::_build_proxy_part(RID p_mesh, uint32_t p_part_index, bool p_
 		part.compacted = false;
 		stats.blas_build_count++;
 		stats.blas_build_triangles += part.triangle_count;
-		if (!p_is_shadow_part) {
-			PendingCompact pending;
-			pending.blas = part.blas;
-			pending.mesh = p_mesh;
-			pending.part_index = p_part_index;
-			pending.triangles = part.triangle_count;
-			pending_compactions.push_back(pending);
-		}
+		PendingCompact pending;
+		pending.blas = part.blas;
+		pending.mesh = p_mesh;
+		pending.part_index = p_part_index;
+		pending.triangles = part.triangle_count;
+		pending.is_shadow_part = p_is_shadow_part;
+		pending_compactions.push_back(pending);
 	}
 
 	bool all_built = true;
@@ -4433,13 +4444,109 @@ void NextGIRTScene::build_dirty_blas(const ::RenderDataRD *p_render_data) {
 		items.push_back(item);
 	}
 
+	uint64_t frame = 0;
+	if (RSG::rasterizer != nullptr) {
+		frame = RSG::rasterizer->get_frame_number();
+	}
+
+	// Measure live proxy+legacy BLAS bytes before admitting new builds so large scenes stay inside
+	// as_budget_bytes (keeping nearest/largest hero meshes on HWRT) instead of building distant
+	// lower-priority BLASes past the budget and triggering a mid-flight SWRT (AS_MEMORY) fallback.
+	auto mesh_blas_bytes = [&](RID p_mesh_rid) -> uint64_t {
+		if (!mesh_storage->owns_mesh(p_mesh_rid) || RD::get_singleton() == nullptr) {
+			return 0u;
+		}
+		uint64_t bytes = 0;
+		const LocalVector<MeshStorage::NextGIRTPart> *part_lists[2] = {
+			mesh_storage->mesh_nextgi_rt_get_parts(p_mesh_rid),
+			mesh_storage->mesh_nextgi_rt_get_shadow_parts(p_mesh_rid),
+		};
+		for (const LocalVector<MeshStorage::NextGIRTPart> *parts : part_lists) {
+			if (parts == nullptr) {
+				continue;
+			}
+			for (const MeshStorage::NextGIRTPart &part : *parts) {
+				if (part.blas.is_valid()) {
+					bytes += RD::get_singleton()->acceleration_structure_get_size_bytes(part.blas);
+				}
+			}
+		}
+		return bytes;
+	};
+
+	uint64_t current_blas_bytes = 0;
+	HashSet<RID> counted_meshes;
+	for (const KeyValue<RID, uint64_t> &entry : mesh_last_tlas_frame) {
+		if (mesh_storage->owns_mesh(entry.key)) {
+			current_blas_bytes += mesh_blas_bytes(entry.key);
+			counted_meshes.insert(entry.key);
+		}
+	}
+	for (const RID &mesh : dirty_meshes) {
+		if (!counted_meshes.has(mesh)) {
+			current_blas_bytes += mesh_blas_bytes(mesh);
+			counted_meshes.insert(mesh);
+		}
+	}
+
+	bool tried_proactive_eviction = false;
+	auto try_proactive_eviction = [&](uint64_t p_needed_bytes) {
+		if (tried_proactive_eviction || p_needed_bytes >= as_budget_bytes) {
+			return;
+		}
+		tried_proactive_eviction = true;
+		const uint64_t target_budget = as_budget_bytes - p_needed_bytes;
+		LocalVector<RID> evict_ids;
+		LocalVector<NextGIASMesh> evict_meshes;
+		for (const KeyValue<RID, uint64_t> &entry : mesh_last_tlas_frame) {
+			if (!mesh_storage->owns_mesh(entry.key)) {
+				continue;
+			}
+			NextGIASMesh m;
+			m.id = evict_ids.size();
+			evict_ids.push_back(entry.key);
+			m.bytes = mesh_blas_bytes(entry.key);
+			m.frames_absent = frame > entry.value ? uint32_t(frame - entry.value) : 0;
+			evict_meshes.push_back(m);
+		}
+		if (evict_meshes.is_empty()) {
+			return;
+		}
+		LocalVector<uint32_t> evict_out;
+		evict_out.resize(evict_meshes.size());
+		uint32_t evict_count = 0;
+		nextgi_rt_evict_as_memory(evict_meshes.ptr(), evict_meshes.size(), target_budget, NEXTGI_RT_ABSENT_FRAMES, evict_out.ptr(), evict_count);
+		for (uint32_t e = 0; e < evict_count; e++) {
+			const uint32_t idx = evict_out[e];
+			const uint64_t freed = evict_meshes[idx].bytes;
+			mesh_storage->mesh_nextgi_rt_clear_parts(evict_ids[idx]);
+			mesh_last_tlas_frame.erase(evict_ids[idx]);
+			current_blas_bytes = current_blas_bytes >= freed ? (current_blas_bytes - freed) : 0u;
+			tlas_traceable = false;
+		}
+	};
+
 	LocalVector<uint32_t> accepted_ids;
 	accepted_ids.resize(items.size());
 	uint32_t scheduled_triangles = 0;
 	const uint32_t triangle_budget = spent_triangles >= uint32_t(NEXTGI_RT_BUILD_TRIANGLE_CAP) ? 0 : uint32_t(NEXTGI_RT_BUILD_TRIANGLE_CAP) - spent_triangles;
 	const uint32_t accepted_count = nextgi_rt_schedule_builds(items.ptr(), items.size(), triangle_budget, accepted_ids.ptr(), accepted_ids.size(), scheduled_triangles);
 	for (uint32_t i = 0; i < accepted_count; i++) {
-		const BuildTarget &target = targets[accepted_ids[i]];
+		const uint32_t item_idx = accepted_ids[i];
+		const BuildTarget &target = targets[item_idx];
+		const uint64_t est_bytes = nextgi_rt_estimate_blas_bytes(items[item_idx].triangles);
+		// A whole-mesh rebuild replaces the mesh's current BLASes (credited back); a proxy-part build adds to them.
+		// Re-read after a proactive eviction, which may have cleared this mesh's parts.
+		const bool replaces_mesh_parts = target.part_index == UINT32_MAX;
+		if (!nextgi_rt_as_rebuild_can_admit(current_blas_bytes, replaces_mesh_parts ? mesh_blas_bytes(target.mesh) : 0u, est_bytes, as_budget_bytes)) {
+			try_proactive_eviction(est_bytes);
+			if (!nextgi_rt_as_rebuild_can_admit(current_blas_bytes, replaces_mesh_parts ? mesh_blas_bytes(target.mesh) : 0u, est_bytes, as_budget_bytes)) {
+				// Leave remaining lower-priority meshes dirty; they will build once compaction
+				// or absent-BLAS eviction frees headroom within as_budget_bytes.
+				continue;
+			}
+		}
+		const uint64_t before_bytes = mesh_blas_bytes(target.mesh);
 		if (target.part_index != UINT32_MAX) {
 			_build_proxy_part(target.mesh, target.part_index, target.is_shadow_part);
 		} else {
@@ -4447,6 +4554,10 @@ void NextGIRTScene::build_dirty_blas(const ::RenderDataRD *p_render_data) {
 			// Rebuilding a BLAS that this frame's TLAS already references invalidates that TLAS.
 			tlas_traceable = false;
 		}
+		const uint64_t after_bytes = mesh_blas_bytes(target.mesh);
+		// The new parts enter mesh_last_tlas_frame through the next frame's rebuild_tlas(), as before. Stamping them
+		// here would make GPU-fed GI meshes, which rebuild_tlas() never re-stamps, look absent and evictable.
+		current_blas_bytes = (current_blas_bytes >= before_bytes ? (current_blas_bytes - before_bytes) : 0u) + after_bytes;
 	}
 	// GodotNext: nextgeo_rt_native (#156). Native sets spend what line 1b left, at most the N7 cap.
 	// They are new BLASes, so the TLAS built this frame stays traceable.
@@ -4459,10 +4570,6 @@ void NextGIRTScene::build_dirty_blas(const ::RenderDataRD *p_render_data) {
 		RSG::virtual_mesh_storage->nextgeo_record_native_rt_rebuilds(0);
 	}
 
-	uint64_t frame = 0;
-	if (RSG::rasterizer != nullptr) {
-		frame = RSG::rasterizer->get_frame_number();
-	}
 	_apply_as_budget(frame);
 	if (OS::get_singleton() != nullptr) {
 		stats.scene_update_ms = double(OS::get_singleton()->get_ticks_usec() - ticks_start) / 1000.0;
@@ -4479,7 +4586,7 @@ void NextGIRTScene::compact_after_traces() {
 	for (const PendingCompact &pending : pending_compactions) {
 		LocalVector<MeshStorage::NextGIRTPart> *parts = nullptr;
 		if (pending.mesh.is_valid()) {
-			parts = (mesh_storage != nullptr && mesh_storage->owns_mesh(pending.mesh)) ? mesh_storage->mesh_nextgi_rt_get_parts(pending.mesh) : nullptr;
+			parts = (mesh_storage != nullptr && mesh_storage->owns_mesh(pending.mesh)) ? (pending.is_shadow_part ? mesh_storage->mesh_nextgi_rt_get_shadow_parts(pending.mesh) : mesh_storage->mesh_nextgi_rt_get_parts(pending.mesh)) : nullptr;
 			if (parts == nullptr || pending.part_index >= parts->size() || (*parts)[pending.part_index].blas != pending.blas) {
 				continue;
 			}

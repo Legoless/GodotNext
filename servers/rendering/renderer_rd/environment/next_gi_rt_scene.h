@@ -500,6 +500,34 @@ struct NextGIASMesh {
 // remainder still exceeds the budget: the tier falls back with AS_MEMORY.
 bool nextgi_rt_evict_as_memory(const NextGIASMesh *p_meshes, uint32_t p_count, uint64_t p_budget, uint32_t p_absent_frames, uint32_t *r_evict, uint32_t &r_evict_count);
 
+// Conservative uncompacted BLAS byte estimate used to pace new BLAS admissions inside as_budget_bytes
+// so large open worlds keep their nearest/largest meshes on HWRT instead of building low-priority
+// background BLASes past the budget and triggering a mid-flight SWRT (AS_MEMORY) fallback.
+_FORCE_INLINE_ uint64_t nextgi_rt_estimate_blas_bytes(uint32_t p_triangles) {
+	return uint64_t(p_triangles) * 160ull + 16384ull;
+}
+
+// Allows the first BLAS build when p_current_bytes == 0 (so _apply_as_budget() still enforces tiny
+// budgets with AS_MEMORY), then caps further new admissions once current + estimate would exceed budget.
+_FORCE_INLINE_ bool nextgi_rt_as_build_can_admit(uint64_t p_current_bytes, uint64_t p_estimate_bytes, uint64_t p_budget_bytes) {
+	if (p_current_bytes == 0u) {
+		return true;
+	}
+	if (p_current_bytes >= p_budget_bytes) {
+		return false;
+	}
+	return p_estimate_bytes <= (p_budget_bytes - p_current_bytes);
+}
+
+// A whole-mesh rebuild (_build_dirty_mesh_parts) frees the mesh's current GI and shadow BLASes before it builds
+// the new ones, so their bytes are credited back before the admission check; a proxy-part build adds to the
+// mesh and passes p_replaced_bytes = 0. Without the credit, a visible mesh that turns dirty near the budget is
+// refused every frame and stays out of the TLAS while it is dirty.
+_FORCE_INLINE_ bool nextgi_rt_as_rebuild_can_admit(uint64_t p_current_bytes, uint64_t p_replaced_bytes, uint64_t p_estimate_bytes, uint64_t p_budget_bytes) {
+	const uint64_t base = p_current_bytes >= p_replaced_bytes ? p_current_bytes - p_replaced_bytes : 0u;
+	return nextgi_rt_as_build_can_admit(base, p_estimate_bytes, p_budget_bytes);
+}
+
 // Patches the CPU-decoded position copy. A range past the positions is ignored.
 void nextgi_rt_patch_positions(Vector<float> &r_positions, uint32_t p_byte_offset, const uint8_t *p_data, uint32_t p_size);
 
@@ -683,6 +711,7 @@ private:
 		RID mesh;
 		uint32_t part_index = UINT32_MAX;
 		uint32_t triangles = 0;
+		bool is_shadow_part = false;
 	};
 
 	RID tlas;

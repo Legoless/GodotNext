@@ -1893,6 +1893,36 @@ TEST_CASE("[NextGI] RT scene: the TLAS and BLAS phases split across the AS slots
 	memdelete(render_data);
 }
 
+TEST_CASE("[NextGI] RT scene: BLAS admission budgeting prevents background builds from crossing as_budget_bytes") {
+	// Zero-current builds are always admitted (the first BLAS cannot be starved, and _apply_as_budget()
+	// still enforces tiny debug budgets with AS_MEMORY).
+	CHECK(RendererRD::nextgi_rt_as_build_can_admit(0, 1024, 0));
+	CHECK(RendererRD::nextgi_rt_as_build_can_admit(0, 2048, 1024));
+
+	// Once BLAS memory is non-zero, builds that stay within budget fit and builds that cross it wait.
+	CHECK_FALSE(RendererRD::nextgi_rt_as_build_can_admit(1024, 512, 0));
+	CHECK(RendererRD::nextgi_rt_as_build_can_admit(500, 524, 1024));
+	CHECK_FALSE(RendererRD::nextgi_rt_as_build_can_admit(500, 525, 1024));
+	CHECK_FALSE(RendererRD::nextgi_rt_as_build_can_admit(1024, 1, 1024));
+
+	// A whole-mesh rebuild credits back the BLAS bytes it replaces: near the budget it is admitted, while the same
+	// estimate with nothing replaced (a new mesh or a proxy part) waits.
+	CHECK(RendererRD::nextgi_rt_as_rebuild_can_admit(1000, 100, 120, 1024));
+	CHECK_FALSE(RendererRD::nextgi_rt_as_rebuild_can_admit(1000, 0, 120, 1024));
+	CHECK_FALSE(RendererRD::nextgi_rt_as_rebuild_can_admit(1000, 100, 125, 1024));
+	// Replacing every live byte behaves like a first build, and a replaced count above the total clamps to zero.
+	CHECK(RendererRD::nextgi_rt_as_rebuild_can_admit(1000, 1000, 4096, 1024));
+	CHECK(RendererRD::nextgi_rt_as_rebuild_can_admit(100, 200, 4096, 1024));
+
+	// BLAS byte estimator includes fixed header overhead and scales monotonically with triangle count.
+	const uint64_t est_zero = RendererRD::nextgi_rt_estimate_blas_bytes(0);
+	const uint64_t est_small = RendererRD::nextgi_rt_estimate_blas_bytes(100);
+	const uint64_t est_large = RendererRD::nextgi_rt_estimate_blas_bytes(10000);
+	CHECK(est_zero > 0u);
+	CHECK(est_small > est_zero);
+	CHECK(est_large > est_small);
+}
+
 TEST_CASE("[NextGI] RT scene: a mocked device without ray query enables no arena and no BLAS") {
 	RenderingDevice *rd = memnew(RenderingDevice);
 	rd->set_feature_mock(true, 0);
