@@ -61,6 +61,7 @@ TEST_FORCE_LINK(test_nextgi)
 #include "servers/rendering/renderer_rd/environment/next_gi_bake_shaders.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_gather.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_hit_lighting.h"
+#include "servers/rendering/renderer_rd/environment/next_gi_hit_materials.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_relight.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_wrc.h"
 // GodotNext: megalights_visibility (#146) / megalights_denoiser (#135) / megalights_fog_translucency (#137)
@@ -6309,6 +6310,31 @@ TEST_CASE("[NextGI][WRC] HWRT WRC lookups test the highest-weight probe first an
 		CHECK(src.contains("} else if (primary_clear) {"));
 		CHECK(src.contains("nextgi_trace_occluded(p, 0.0, -to_p / dist_to_p, dist_to_p - 0.01)"));
 	}
+}
+
+TEST_CASE("[NextGI][WRC] Hit lighting's WRC lookups test the highest-weight probe first and fall back on occlusion (#311 Part B)") {
+	// hl_wrc_sample() in nextgi_hit_lighting.glsl has its own copy of nextgi_wrc_sample()'s Part B logic.
+	const String src = RendererRD::NextGIHitMaterials::build_hit_lighting_shader_source();
+	REQUIRE_FALSE(src.is_empty());
+	const int fn = src.find("vec3 hl_wrc_sample(vec3 p_world, vec3 p_dir, out bool r_hit_cache) {");
+	REQUIRE_GE(fn, 0);
+	const int best = src.find("ivec3 best_offset = ivec3(greaterThanEqual(frac, vec3(0.5)));", fn);
+	CHECK_GT(best, fn);
+	// One first-hit ray toward the highest-weight probe.
+	const int primary = src.find("rayQueryInitializeEXT(primary_rq, hit_tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, NEXTGI_HL_MASK_GI, p_world, 0.0, -best_to_p / best_dist, best_dist - 0.01);", best);
+	CHECK_GT(primary, best);
+	// That probe takes the ray's answer, the other 7 the visibility moments when it was clear...
+	const int best_branch = src.find("if (i == best_i && primary_tested) {", primary);
+	CHECK_GT(best_branch, primary);
+	const int moments_branch = src.find("} else if (primary_clear) {", best_branch);
+	CHECK_GT(moments_branch, best_branch);
+	const int moments = src.find("texelFetch(sampler2D(hit_light_wrc_visibility, SAMPLER_LINEAR_CLAMP)", moments_branch);
+	CHECK_GT(moments, moments_branch);
+	// ...and exact first-hit rays when it was blocked.
+	const int fallback = src.find("rayQueryInitializeEXT(vis_rq, hit_tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, NEXTGI_HL_MASK_GI, p_world, 0.0, -to_p / dist_to_p, dist_to_p - 0.01);", moments);
+	CHECK_GT(fallback, moments);
+	const int fn_end = src.find("\n}\n", fn);
+	CHECK_GT(fn_end, fallback);
 }
 
 TEST_CASE("[NextGI][Denoise] Specular tile classification and indirect temporal/spatial variants compile cleanly (#314 Part B)") {

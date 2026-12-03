@@ -653,6 +653,8 @@ public:
 	void finish_records(uint32_t p_surface_record_count);
 	// The CPU-fed TLAS instances of the last TLAS phase: HitParams.record_count.
 	uint32_t get_record_count() const;
+	// The hit lighting ray generation shader's source (variant 0), for the shader-source doctests.
+	static String build_hit_lighting_shader_source();
 	// Whether this frame's TLAS phase wrote the records (traces need them, see the header comment).
 	bool has_current_records() const;
 

@@ -2070,6 +2070,19 @@ void NextGIHitMaterials::finish_records(uint32_t p_surface_record_count) {
 	in.records_frame = in.frame;
 }
 
+String NextGIHitMaterials::build_hit_lighting_shader_source() {
+	NextgiHitLightingShaderRD shader;
+	shader.initialize(Vector<String>({ "" }));
+	const RID version = shader.version_create(false);
+	ERR_FAIL_COND_V(!version.is_valid(), String());
+	const Vector<String> sources = shader.version_build_variant_stage_sources(version, 0);
+	shader.version_free(version);
+	if (sources.size() <= RenderingDevice::SHADER_STAGE_RAYGEN) {
+		return String();
+	}
+	return sources[RenderingDevice::SHADER_STAGE_RAYGEN];
+}
+
 uint32_t NextGIHitMaterials::get_record_count() const {
 	return internal->record_count;
 }

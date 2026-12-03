@@ -2,7 +2,12 @@
 
 The current state of the build and what to do next. It is written for any agent: Claude, Gemini or another. Update this file whenever work stops and after each landing, in the same change set as the landing or the tracker refresh. Machine-specific details (exact local paths, VM names and zones, private library folders, saved lane results) are in the git-ignored companion `local/handoff-private.md`.
 
-**Last updated:** 2026-12-03 (Fixed the `#319` shadow mask pass for D3D12's 65,535-group dispatch limit, found by the Windows D3D12 check of `#318` and `#319`, and recorded that check's results. Earlier the same day: landed four large-scene NextGI & VSM stability/visual-glitch fixes on `master` above `539e82ca`: NextGI HWRT `AS_MEMORY` admission budgeting + static shadow-part BLAS compaction, a NextGI RT arena oversized-surface guard, NextGI SRC material atlas shrink/far-field budgeting, and VSM `ENTRY_SCROLLED` fallback + coarsest-first directional dirty-map ordering. A pre-push review fixed two admission defects before landing. Also closed Apple M5 Max Metal verification for `#319` `0172181f` and `#318` `539e82ca`).
+**Last updated:** 2026-12-03 (Checked master `86f6711b` headless on Windows D3D12, added a doctest for the hit-lighting copy of `#311` Part B, and brought the live sections up to date: nine pixel-changing performance commits of 2026-12-02 landed ahead of the lead's rendering-quality sign-off and wait for it. Before that: fixed the `#319` shadow mask pass for D3D12's 65,535-group dispatch limit, found by the Windows D3D12 check of `#318` and `#319`, and recorded that check's results. Earlier the same day: landed four large-scene NextGI & VSM stability/visual-glitch fixes on `master` above `539e82ca`: NextGI HWRT `AS_MEMORY` admission budgeting + static shadow-part BLAS compaction, a NextGI RT arena oversized-surface guard, NextGI SRC material atlas shrink/far-field budgeting, and VSM `ENTRY_SCROLLED` fallback + coarsest-first directional dirty-map ordering. A pre-push review fixed two admission defects before landing. Also closed Apple M5 Max Metal verification for `#319` `0172181f` and `#318` `539e82ca`).
+- **Windows D3D12 headless check of master `86f6711b`, and a `#311` Part B test (December 3):**
+  - **Windows 11 VM, no GPU:** the MSVC editor build passed with warnings treated as errors. All 2,491 Windows doctests passed (76,981,582 assertions) with `GODOT_D3D12_DXIL_VALIDATE=1`. DXIL validator 1.8 checked 119 blobs, and its only rejection is the deliberately damaged negative control.
+  - **Coverage:** this covers the headless D3D12 PR basics of every commit up to `86f6711b`, including the 2026-12-02 performance commits. Live D3D12 runs still need the card handover.
+  - **New test:** a doctest now checks the hit-lighting copy of `#311` Part B (`hl_wrc_sample()` in `nextgi_hit_lighting.glsl`), which no test covered. `NextGIHitMaterials::build_hit_lighting_shader_source()` exposes the shader source for it. Breaking the moments branch makes it fail.
+  - **Linux:** `381 / 381` `[NextGI]` doctests passed.
 - **Windows D3D12 check of `#318` and `#319` (December 3, `d792b7d1`) and the `#319` dispatch-limit fix (`render_forward_clustered.{h,cpp}`, `vsm_shadow_mask.glsl`, `storage/virtual_shadow_map_storage.h`, `renderer_rd/storage_rd/virtual_shadow_map_storage.{h,cpp}`, `test_virtual_shadow_maps.cpp`, `non_nanite.gd`, `run_vsm_non_nanite_check.sh`):**
   - **Headless, Windows 11 VM:** the MSVC editor build passed with warnings treated as errors. All 184 selected Windows doctests passed (2,964,330 assertions) when run from the repository root. DXIL validator 1.8 accepted 92 valid blobs and rejected the deliberately damaged negative control.
   - **Live RTX 5090 D3D12, two runs with the debug layer and GPU-based validation:** `#318` passed. The `tests/vsm/nanite.tscn --shadows=vsm` overdraw smoke reports `vsm_overdraw_smoke: true`, and the `pairmax` pair pass stays inside the dispatch limit. `run_vsm_projection_check.sh`, `run_vsm_caching_check.sh` and `run_vsm_fog_translucency_check.sh` passed. DXIL validation checked 2,534 blobs on a cold shader cache, with 0 failures.
@@ -634,43 +639,59 @@ The lead does not want questions. Take the recommended option, or follow UE 5.9,
 
 ## State at the handover
 
-- **Master:** see `git log`; today's tracker and handoff update follows `fe3a309ca7`. Plan v3.9.25.
-- **CI:** none. The "GHA" and "Static Checks" workflows are disabled (manually), and the last runs on master, on 2026-11-03, were cancelled. No commit since then has a CI run.
-- **Tracker:** 227 of 254 build tasks done. That is 224 of 226 outside PQ/test prep (#273 and #309 are open) and 3 of 28 PQ/test-prep tasks (including the 14 performance/attribution tasks #310 to #323). 0 of 18 gates have passed, and 64 issues are open.
-- **Phase epics:** all are closed except PD #107 (held by #273 and #309), PQ #224 and the post-v1 PX #117.
+- **Master:** see `git log`; this update follows `86f6711b` (2026-12-03), the last commit to refresh the tracker and this file. Plan v3.9.28 (`38771de1`).
+- **CI:** none. The "GHA" and "Static Checks" workflows are disabled (manually), and the last runs on master, on 2026-11-03, were cancelled. No commit since then has a CI run. "Linux Builds" and "Windows Builds" show as active, but they run only when GHA calls them or on a manual dispatch, and neither has a recorded run.
+- **Tracker** (`tracker-data.js` generated 2026-12-03 and committed in `86f6711b`): 238 of 260 build tasks done (9 in progress, 11 ready, 2 blocked). That is 225 of 226 outside PQ/test prep (#273 is open) and 13 of 34 PQ/test-prep tasks. The 34 include the 15 performance/attribution tasks #310 to #323 and #329, of which #310, #315, #317, #320 and #323 are closed. 0 of 18 gates have passed, and 59 issues are open.
+- **Phase epics:** all are closed except PD #107 (held by #273; #309 closed on 2026-12-01), PQ #224 and the post-v1 PX #117.
 - **PQ entry #225** waits on #107, #227 and #228 to #236. It also needs a code-complete master SHA with a green CI run.
-- **Pre-PQ evidence on the RTX 5090:** these are not gate results (§22.4, v3.9.25). Over the 1.20× bar are the SWRT gather (5.86 to 8.05×), the NextGeo resolve Stage A+B (7.86 to 10.20×), NextGI HWRT (G3-1: Epic 2.106×, High 1.404×) and GM-2 (1.303×, #144). G1a's courtyard Q1 is 31.33% against a bar of 20% or less.
+- **Pre-PQ evidence on the RTX 5090:** these are not gate results (§22.4, v3.9.25). Over the 1.20× bar are the SWRT gather (5.86 to 8.05×), the NextGeo resolve Stage A+B (7.86 to 10.20×), NextGI HWRT (G3-1: Epic 2.106×, High 1.404×) and GM-2 (1.303×, #144). G1a's courtyard Q1 is 31.33% against a bar of 20% or less. These figures predate the performance commits of 2026-12-01 and 2026-12-02 (#310 to #323 and #329), and no rerun is recorded, so they are not measurements of current master.
 
 ## Open work
 
-- **D3D12 recheck of the `#319` dispatch-limit fix** on the RTX 5090, and the M5 Max run of the new `gallery_grid` check (see the top entry). `#318` and `#319` stay open for these, the lead's sign-off and PQ.
-- **#309** (PD, size S): the DXIL validator rejects 1 of 2,436 blobs (`PathTracerHitShaderRD:0` raygen, flag 0x2000), so every validated D3D12 run logs an `ERROR:` line.
-- **Performance and timing attribution (PQ, #310 to #323):** 14 read-only-review tasks under #224 covering timing attribution (#310), NextGI (#311 to #316), VSM (#317 to #320) and NextGeo resolve (#321 to #323). No-pixel-change work can start now alongside quality work; pixel-changing parts wait for the lead's quality sign-off (#319 step 2 also needs an S6 plan revision, and #322 needs a D7 plan revision with the lead's OK).
+- **Pixel-changing performance commits landed ahead of the lead's rendering-quality sign-off.** The bodies of #311 to #314, #316, #318, #319, #321, #322 and #329 say their pixel-changing parts start after the lead signs off the rendering quality; #311 to #314, #316 and #329 quote the lead: "We'll finish the quality first" (2026-11-29). No sign-off is recorded, yet these landed on master on 2026-12-02:
+  - `ac66ed5a` (#311 Part B)
+  - `74923d05` (#312)
+  - `21faf92d` (#313 Part B)
+  - `a3e19857` and its barrier fix `253fd691` (#314 Part B)
+  - `df39a81a` (#316 item 8)
+  - `c5b95340` (#321 Part 2)
+  - `957260b7` (#318 Step 3)
+  - `541e4166` (#319, the tile-classified shadow-mask pass)
+  - `567a5cb8` (#329)
+
+  Each waits for that sign-off, which is still outstanding; keeping or reverting each is the lead's call. Later commits build on some of them: `539e82ca` (#318 overdraw accounting for the page-routed draw), `0172181f` and `86f6711b` (#319 fixes), and `b1d26a99` (#322), which reads #319's shadow masks per its commit message. No dated entry in this file and no issue comment records `ac66ed5a`, `74923d05`, `21faf92d`, `a3e19857`, `df39a81a` or `c5b95340`; their commit messages are the only record (`c5b95340` has a subject line only). The 2026-12-01 and early 2026-12-02 entries that list these parts as still waiting to start are superseded by this item.
+- **#319's S6 plan revision is missing.** #319's body says the shadow-mask pass changes contract S6 and the stated "no One Pass Projection pass" deviation (§21.3.1, §21.3.5), and that step 2 lands with its plan revision. `541e4166` landed without one: plan v3.9.28 still carries the old S6 text and the deviation. Whether the revision is needed depends on the lead's keep-or-revert call on `541e4166`.
+- **D3D12 recheck of the `#319` dispatch-limit fix** (`86f6711b`) on the RTX 5090, which needs a Windows rebuild and the lead's OK to hand over the card; the M5 Max run of `run_vsm_non_nanite_check.sh` with the new `gallery_grid` run; and the three D3D12 runner fixes (see the top entry). `#318` and `#319` stay open for these, the lead's sign-off and PQ.
+- **Other checks the 2026-12-03 entries list as remaining:** Linux Vulkan and Windows D3D12 checks of the four large-scene NextGI and VSM fixes (`47cc4691`, `6d658935`, `50b0b67f`, `3836e9a2`; checked on the M5 Max), Windows D3D12 checks of `fc3abafe` to `579e11e6`, `23839606`, `4db0a668` and #322, and new recordings of the large-scene flythroughs on the RTX 5090 machine, whose current recordings predate those fixes. The same entry lists the minor review follow-ups it left unfixed.
+- **Performance and timing attribution (PQ, #310 to #323 and #329):** 15 tasks under #224. #310, #315, #317, #320 and #323 are closed. Every no-pixel-change part has landed (the 2026-12-02 entries record them verified on all three drivers), and the pixel-changing parts are the commits in the first item. #322 has the lead's OK for the D7 revision (plan v3.9.27, `f1ae9c58`) and landed in `b1d26a99`; its rendering-quality sign-off, Windows D3D12 check and matched UE 5.9 references are open. "Measured in PQ" boxes stay unticked.
 - **Test prep (MQ):**
   - #227: UE 5.9 in the Windows VM, and PresentMon.
-  - #228 to #232 and #235 have landed progress. Their fairness captures, strict #229 reports and sign-offs wait for the RTX 4080 SUPER.
-  - #233 and #234 are not started.
+  - #228 to #232 and #235 have landed progress, and #229 gained the M5 Max Metal comparison runner (`139cc93f`). Their fairness captures, strict #229 reports and sign-offs wait for the RTX 4080 SUPER.
+  - #233 and #234: `0c65ef55` wired RT Shadow Yard, MegaLights Hall, Foliage Field, Character Crowd and Displacement Cliff into the exporter and the comparison configs, checked on the M5 Max. The UE 5.9 levels, dry runs and the lead's visual sign-off are open, and UE 5.9 parity is unverified until matching UE 5.9 levels render on the RTX 4080 SUPER.
   - #236 waits on #231.
   - #280 waits on cloud spending.
-- **Rendering quality and speed:** the lead's "still not good enough" stands. The 4K recapture (16 camera pairs, FLIP 0.21 to 0.48) is unreviewed. The pre-PQ ratios above are tracked in #310 to #323.
+- **Rendering quality and speed:** the lead's "still not good enough" (2026-11-27) stands. The 4K recapture (16 camera pairs, FLIP 0.21 to 0.48) is unreviewed; the 2026-11-28 entry already lists it as unreviewed, so it predates the 2026-12-02 commits. The pre-PQ ratios under "State at the handover" are tracked in #310 to #323 and #329. The 2026-12-02 parity checkpoint leaves three items open: investigate why the 4° sun's penumbra transition is wider than UE 5.9's before changing the shadow kernel; correct the Dense City comparison port's materials, visible sky and exposure before judging speed at equal quality; and get matched UE 5.9 references for Shadow Gallery and the six back-lit material cases.
 - **4K viewer script:** `tools/ue59-real-scenes/build_comparison_viewer_4k.py` does not generate the UE-only gallery tabs (Electric Dreams and Valley of the Ancient) yet, so rebuilding the comparison page with it would drop them. Add the gallery mode before the next rebuild.
-- **Stale `gn4` text:** `docs/godotnext/clean-room.md` and the help text of `misc/scripts/install_d3d12_sdk_windows.py` still name `25.3.1-gn4` as the current library.
+- **Stale `gn4` text:** the help text of `misc/scripts/install_d3d12_sdk_windows.py` still names `25.3.1-gn4` as the current library. `docs/godotnext/clean-room.md` names `25.3.1-gn6` since `aece2894`.
 
 ## Ready to start (phase order)
 
-- **#309** is the only open pre-PQ build task that can start now. It runs on D3D12 in the Windows 11 VM.
-- **No-pixel-change performance and attribution tasks (PQ):** `#310` (timing attribution, land first in this set), `#317`, `#320`, `#321` Part 1, `#323`, and the no-pixel-change parts of `#311`, `#313`, `#314`, `#315`, `#316`, `#318` (steps 1–2; full issue blocked by `#317`) and `#319` (step 1). Pixel-changing items (`#312`, `#322` — also blocked by `#321` and D7 revision — and Part B / later steps of the mixed issues) wait for the lead's quality sign-off.
+- **No build or performance task can start without the lead.** #309 closed on 2026-12-01. Every no-pixel-change part of #310 to #323 has landed, and the pixel-changing parts landed on 2026-12-02 ahead of the lead's sign-off (see "Open work"). Start no further pixel-changing work until the lead signs off the rendering quality.
+- **Checks that can run now:** the M5 Max run of `run_vsm_non_nanite_check.sh` with `gallery_grid`, the Linux Vulkan checks of the four large-scene fixes, and the three D3D12 runner fixes. The D3D12 rerun waits on the lead's OK to hand over the card.
 - **Check the master build** on the RTX 5090 machine, because no CI covers it: build with `dev_mode=yes`, then run the full doctests and the phase smoke scene.
-- The tracker also shows #233, #234, #273 and #280 as ready, but none of them can start:
+- The tracker shows 11 tasks as ready, but none of them can start:
+  - #312, #313, #316, #318, #319, #321 and #329: their remaining parts landed on 2026-12-02 and wait on the lead's sign-off (see "Open work"); #318 and #319 also wait on the D3D12 recheck. The tracker counts them as ready because they are open and unassigned. It counts #322 as blocked by #321, and #311 and #314 as in progress because they are assigned.
   - #273 waits on the lead's go-ahead to publish.
   - #280 is cloud spending.
   - #233 and #234 need the RTX 4080 SUPER, where §23.7 builds the comparison projects and their captures.
 
 ## Waiting on the lead
 
+- **Rendering-quality sign-off on the 2026-12-02 performance commits.** `ac66ed5a` (#311 Part B), `74923d05` (#312), `21faf92d` (#313 Part B), `a3e19857` + `253fd691` (#314 Part B), `df39a81a` (#316 item 8), `c5b95340` (#321 Part 2), `957260b7` (#318 Step 3), `541e4166` (#319) and `567a5cb8` (#329) landed ahead of the sign-off and wait for it. Keeping or reverting each is the lead's call. #322 (`b1d26a99`) has the lead's v3.9.27 OK for the D7 revision, but its quality sign-off is still open.
+- **The RTX 5090 for the D3D12 recheck.** Rerunning the D3D12 suites with `86f6711b` needs the lead's OK to hand the card to the Windows 11 VM.
 - **#229 GM-3 comparison group.** The RT Shadow Yard capture has `GPU/Lights` and `GPU/ShadowsDenoiser`, but no isolated RT-shadow total, and `GPU/Lights` also includes direct lighting. The owner must choose the like-for-like group. GM-3 keeps its UE bar and is not silently report-only.
 - **Cloud machines and #280.** No GodotNext cloud instances, disks, snapshots, images or reserved addresses exist. Recreating any cloud VM (Linux L4, Windows L4, or the T4 and V710 for #280) is spending: it needs the owner's go-ahead with the exact cost, and often a fresh cloud sign-in.
-- **#273 publish.** Publishing `Legoless/godot-nir-static` at `25.3.1-gn5` waits on the lead's "no publishing yet", which keeps PD #107 open.
+- **#273 publish.** Publishing `Legoless/godot-nir-static` at `25.3.1-gn6` (which supersedes `25.3.1-gn5`, per #273) waits on the lead's "no publishing yet", which keeps PD #107 open.
 - **The RTX 4080 SUPER restore.** The UE-bar machine waits on the owner's check and restore after the 2026-11-22 incident.
 - **Re-enabling CI.** The "GHA" and "Static Checks" workflows are disabled, and #225 needs a green run on the code-complete SHA.
 - **The DLSS license wording.** `docs/godotnext/dlss-license.md` says the pinned SDK tag was "cloned outside any git work tree under explicit lead authorization" and that its pins were "recorded under lead sign-off" (2026-11-24). An agent wrote this, so the lead should confirm it.
