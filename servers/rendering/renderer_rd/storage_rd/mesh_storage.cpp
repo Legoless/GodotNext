@@ -830,10 +830,21 @@ void MeshStorage::_mesh_nextgi_rt_add_surface(RID p_mesh_rid, uint32_t p_surface
 		return;
 	}
 
-	const uint32_t vertex_bytes = p_surface_data.vertex_count * sizeof(float) * 3;
-	const uint32_t index_offset_in_allocation = (vertex_bytes + NEXTGI_RT_ALIGNMENT - 1) & ~uint32_t(NEXTGI_RT_ALIGNMENT - 1);
-	const uint32_t index_bytes = uint32_t(p_surface->rt_cpu_indices.size()) * sizeof(uint32_t);
-	const NextGIArenaAllocator::Allocation allocation = nextgi_rt_allocator.allocate(index_offset_in_allocation + index_bytes);
+	const uint64_t vertex_bytes = uint64_t(p_surface_data.vertex_count) * sizeof(float) * 3u;
+	const uint64_t index_offset_in_allocation = (vertex_bytes + NEXTGI_RT_ALIGNMENT - 1u) & ~uint64_t(NEXTGI_RT_ALIGNMENT - 1u);
+	const uint64_t index_bytes = uint64_t(p_surface->rt_cpu_indices.size()) * sizeof(uint32_t);
+	const uint64_t total_bytes = index_offset_in_allocation + index_bytes;
+	if (total_bytes > uint64_t(nextgi_rt_allocator.get_chunk_size())) {
+		// Authored surfaces exceeding one RT arena chunk (for example multi-million-triangle NextGeo
+		// meshes deserialized before set_virtual_geometry() attaches their compact VGD proxy) stay
+		// out of the static RT arena without logging a chunk-overflow error. Drop the CPU copies as the
+		// allocation-failure path below does.
+		p_surface->rt_cpu_positions.clear();
+		p_surface->rt_cpu_indices.clear();
+		p_surface->rt_eligible = false;
+		return;
+	}
+	const NextGIArenaAllocator::Allocation allocation = nextgi_rt_allocator.allocate(uint32_t(total_bytes));
 	if (!allocation.is_valid()) {
 		p_surface->rt_cpu_positions.clear();
 		p_surface->rt_cpu_indices.clear();
@@ -846,13 +857,13 @@ void MeshStorage::_mesh_nextgi_rt_add_surface(RID p_mesh_rid, uint32_t p_surface
 		p_surface->rt_cpu_indices.clear();
 		return;
 	}
-	RD::get_singleton()->buffer_update(chunk_buffer, allocation.offset, vertex_bytes, p_surface->rt_cpu_positions.ptr());
-	RD::get_singleton()->buffer_update(chunk_buffer, allocation.offset + index_offset_in_allocation, index_bytes, p_surface->rt_cpu_indices.ptr());
+	RD::get_singleton()->buffer_update(chunk_buffer, allocation.offset, uint32_t(vertex_bytes), p_surface->rt_cpu_positions.ptr());
+	RD::get_singleton()->buffer_update(chunk_buffer, allocation.offset + uint32_t(index_offset_in_allocation), uint32_t(index_bytes), p_surface->rt_cpu_indices.ptr());
 
 	p_surface->rt_chunk = allocation.chunk;
 	p_surface->rt_vertex_offset = allocation.offset;
 	p_surface->rt_vertex_count = p_surface_data.vertex_count;
-	p_surface->rt_index_offset = allocation.offset + index_offset_in_allocation;
+	p_surface->rt_index_offset = allocation.offset + uint32_t(index_offset_in_allocation);
 	p_surface->rt_index_count = uint32_t(p_surface->rt_cpu_indices.size());
 	p_surface->rt_allocation_size = allocation.size;
 	p_surface->rt_eligible = true;
@@ -867,6 +878,10 @@ void MeshStorage::_mesh_nextgi_rt_add_surface(RID p_mesh_rid, uint32_t p_surface
 // uncompressed surfaces give the same attributes, and placed in its own arena range.
 void MeshStorage::_mesh_nextgi_hit_add_attributes(Mesh::Surface *p_surface, const RenderingServerTypes::SurfaceData &p_surface_data) {
 	if (!nextgi_rt_surface_wants_hit_attributes(p_surface->rt_eligible, p_surface->rt_skinned) || p_surface->rt_attr_chunk != UINT32_MAX || p_surface->rt_vertex_count == 0 || RenderingServer::get_singleton() == nullptr) {
+		return;
+	}
+	const uint64_t stream_bytes = uint64_t(NEXTGI_HIT_ATTRIBUTE_HEADER) + uint64_t(p_surface->rt_vertex_count) * uint64_t(NEXTGI_HIT_ATTRIBUTE_STRIDE);
+	if (stream_bytes > uint64_t(nextgi_rt_allocator.get_chunk_size())) {
 		return;
 	}
 	RenderingServerTypes::SurfaceData data;

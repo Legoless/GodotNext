@@ -554,6 +554,10 @@ bool nextgi_hit_allocate_surface_stream(const Array &p_arrays, uint32_t p_vertex
 	if (r_chunk != UINT32_MAX || p_vertex_count == 0) {
 		return false;
 	}
+	const uint64_t required_bytes = uint64_t(NEXTGI_HIT_ATTRIBUTE_HEADER) + uint64_t(p_vertex_count) * uint64_t(NEXTGI_HIT_ATTRIBUTE_STRIDE);
+	if (required_bytes > uint64_t(r_allocator.get_chunk_size())) {
+		return false;
+	}
 	Vector<uint8_t> stream;
 	if (!nextgi_hit_pack_arrays(p_arrays, p_vertex_count, stream)) {
 		return false;

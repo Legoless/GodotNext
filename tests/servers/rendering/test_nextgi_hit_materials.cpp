@@ -133,6 +133,20 @@ TEST_CASE("[NextGIHit] The attribute stream exists only while the hit groups run
 	CHECK_EQ(attribute_bytes, 0u);
 	CHECK(attr_cpu.is_empty());
 	CHECK_EQ(allocator.get_allocated_bytes(), geometry_bytes);
+
+	// Oversized surface stream (> one arena chunk) is rejected cleanly without logging an arena error or opening a chunk.
+	NextGIArenaAllocator small_allocator(64);
+	uint64_t small_attr_bytes = 0;
+	uint32_t small_chunk = UINT32_MAX;
+	uint32_t small_offset = 0;
+	uint32_t small_size = 0;
+	Vector<uint8_t> small_cpu;
+	REQUIRE(nextgi_hit_stream_size(4) > small_allocator.get_chunk_size());
+	CHECK_FALSE(nextgi_hit_allocate_surface_stream(arrays, 4, small_allocator, small_attr_bytes, small_chunk, small_offset, small_size, small_cpu));
+	CHECK_EQ(small_chunk, UINT32_MAX);
+	CHECK_EQ(small_attr_bytes, 0u);
+	CHECK_EQ(small_allocator.get_chunk_count(), 0u);
+	CHECK(small_cpu.is_empty());
 }
 
 TEST_CASE("[NextGIHit] Availability names the first missing requirement") {
