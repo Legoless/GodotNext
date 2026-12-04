@@ -1332,6 +1332,12 @@ bool NextGIWRC::benchmark_swrt_update(const NextGISWRTTrace &p_tracer, const Vec
 		return false;
 	}
 	NextGIWRC wrc;
+	// GodotNext: a WRC's destructor does not free its textures and buffers; its owner calls
+	// free_resources(), as ~NextGIWRCView() does. This temporary frees them on every return.
+	struct FreeOnReturn {
+		NextGIWRC &wrc;
+		~FreeOnReturn() { wrc.free_resources(); }
+	} free_on_return{ wrc };
 	if (!wrc._ensure_textures() || !wrc._ensure_swrt_shader()) {
 		r_failure = "the WRC update's software sibling is unavailable";
 		return false;
