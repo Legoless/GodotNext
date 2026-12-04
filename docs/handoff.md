@@ -13,7 +13,7 @@ The current state of the build and what to do next. It is written for any agent:
     - `#321`: `shading_rejected_buckets` goes from 1 to 0 (checks only).
     - `#329`: software-tier changes above noise in three scenes; the verification trace's steps go from 89,096 to 88,714.
   - **Changed path not shown to run:**
-    - `#316` item 8: identical captures and identical relight counters, so the budget reservation is not reached in Color Box Room A, B, `cbr_single_40m` or NextGI Perf.
+    - `#316` item 8 in Color Box Room A, B, `cbr_single_40m` and NextGI Perf: identical captures and identical relight counters, so the budget reservation is not reached there. In MegaLights Hall (1,024 lights, MegaLights on, HWRT High) it binds: wall rays drop from 219,136 to 108,315 per frame. The image difference there stays at the level of the scene's run-to-run variation.
     - `#312` with hit lighting for GI, and on Color Box Room A and B.
     - `#314` on NextGI Perf.
   - **Not covered:** each comment lists the uncovered scenes and settings. No D3D12 or Metal captures were made.
