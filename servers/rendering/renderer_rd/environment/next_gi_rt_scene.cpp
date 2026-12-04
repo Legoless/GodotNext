@@ -889,6 +889,68 @@ bool nextgi_rt_evict_as_memory(const NextGIASMesh *p_meshes, uint32_t p_count, u
 	return total > p_budget;
 }
 
+// GodotNext: nextgi_as_admission
+uint32_t NextGIASAdmission::admit(const NextGIBuildItem *p_items, const Target *p_targets, uint32_t p_count, uint32_t p_triangle_budget, const Resident *p_residents, uint32_t p_resident_count, uint32_t p_mesh_count, uint64_t p_budget_bytes) {
+	uint64_t current_bytes = 0;
+	for (uint32_t m = 0; m < p_mesh_count; m++) {
+		current_bytes += _mesh_bytes(m);
+	}
+
+	// One absent-BLAS eviction per call, at the first build that does not fit. A build larger than the whole
+	// budget does not spend it.
+	bool tried_eviction = false;
+	auto try_eviction = [&](uint64_t p_needed_bytes) {
+		if (tried_eviction || p_needed_bytes >= p_budget_bytes) {
+			return;
+		}
+		tried_eviction = true;
+		if (p_resident_count == 0) {
+			return;
+		}
+		LocalVector<NextGIASMesh> candidates;
+		candidates.resize(p_resident_count);
+		for (uint32_t r = 0; r < p_resident_count; r++) {
+			candidates[r].id = r;
+			candidates[r].bytes = _mesh_bytes(p_residents[r].mesh);
+			candidates[r].frames_absent = p_residents[r].frames_absent;
+		}
+		LocalVector<uint32_t> evicted;
+		evicted.resize(p_resident_count);
+		uint32_t evicted_count = 0;
+		nextgi_rt_evict_as_memory(candidates.ptr(), candidates.size(), p_budget_bytes - p_needed_bytes, NEXTGI_RT_ABSENT_FRAMES, evicted.ptr(), evicted_count);
+		for (uint32_t e = 0; e < evicted_count; e++) {
+			const uint64_t freed = candidates[evicted[e]].bytes;
+			_evict(p_residents[evicted[e]].mesh);
+			current_bytes = current_bytes >= freed ? (current_bytes - freed) : 0u;
+		}
+	};
+
+	LocalVector<uint32_t> accepted;
+	accepted.resize(p_count);
+	uint32_t scheduled_triangles = 0;
+	const uint32_t accepted_count = nextgi_rt_schedule_builds(p_items, p_count, p_triangle_budget, accepted.ptr(), accepted.size(), scheduled_triangles);
+	for (uint32_t i = 0; i < accepted_count; i++) {
+		const uint32_t item_index = accepted[i];
+		const Target &target = p_targets[item_index];
+		const uint64_t est_bytes = nextgi_rt_estimate_blas_bytes(p_items[item_index].triangles);
+		// A whole-mesh rebuild replaces the mesh's current BLASes (credited back); a proxy-part build adds to them.
+		// Re-read after a proactive eviction, which may have cleared this mesh's parts.
+		if (!nextgi_rt_as_rebuild_can_admit(current_bytes, target.replaces_mesh_parts ? _mesh_bytes(target.mesh) : 0u, est_bytes, p_budget_bytes)) {
+			try_eviction(est_bytes);
+			if (!nextgi_rt_as_rebuild_can_admit(current_bytes, target.replaces_mesh_parts ? _mesh_bytes(target.mesh) : 0u, est_bytes, p_budget_bytes)) {
+				// Leave remaining lower-priority meshes dirty; they will build once compaction
+				// or absent-BLAS eviction frees headroom within as_budget_bytes.
+				continue;
+			}
+		}
+		const uint64_t before_bytes = _mesh_bytes(target.mesh);
+		_build(item_index);
+		const uint64_t after_bytes = _mesh_bytes(target.mesh);
+		current_bytes = (current_bytes >= before_bytes ? (current_bytes - before_bytes) : 0u) + after_bytes;
+	}
+	return scheduled_triangles;
+}
+
 void nextgi_rt_patch_positions(Vector<float> &r_positions, uint32_t p_byte_offset, const uint8_t *p_data, uint32_t p_size) {
 	const uint32_t pos_bytes = uint32_t(r_positions.size()) * sizeof(float);
 	if (p_data == nullptr || p_size == 0 || p_byte_offset >= pos_bytes) {
@@ -4452,113 +4514,92 @@ void NextGIRTScene::build_dirty_blas(const ::RenderDataRD *p_render_data) {
 	// Measure live proxy+legacy BLAS bytes before admitting new builds so large scenes stay inside
 	// as_budget_bytes (keeping nearest/largest hero meshes on HWRT) instead of building distant
 	// lower-priority BLASes past the budget and triggering a mid-flight SWRT (AS_MEMORY) fallback.
-	auto mesh_blas_bytes = [&](RID p_mesh_rid) -> uint64_t {
-		if (!mesh_storage->owns_mesh(p_mesh_rid) || RD::get_singleton() == nullptr) {
-			return 0u;
-		}
-		uint64_t bytes = 0;
-		const LocalVector<MeshStorage::NextGIRTPart> *part_lists[2] = {
-			mesh_storage->mesh_nextgi_rt_get_parts(p_mesh_rid),
-			mesh_storage->mesh_nextgi_rt_get_shadow_parts(p_mesh_rid),
-		};
-		for (const LocalVector<MeshStorage::NextGIRTPart> *parts : part_lists) {
-			if (parts == nullptr) {
-				continue;
+	// GodotNext: nextgi_as_admission. NextGIASAdmission::admit() runs the walk; these hooks do its mesh storage and
+	// device work. The mesh table holds the meshes in the TLAS stamps (the eviction candidates, in stamp order), then
+	// the dirty meshes not among them.
+	class Admission : public NextGIASAdmission {
+	public:
+		NextGIRTScene *scene = nullptr;
+		MeshStorage *storage = nullptr;
+		const LocalVector<RID> *table = nullptr;
+		const LocalVector<BuildTarget> *build_targets = nullptr;
+
+	protected:
+		virtual uint64_t _mesh_bytes(uint32_t p_mesh) override {
+			const RID mesh_rid = (*table)[p_mesh];
+			if (!storage->owns_mesh(mesh_rid) || RD::get_singleton() == nullptr) {
+				return 0u;
 			}
-			for (const MeshStorage::NextGIRTPart &part : *parts) {
-				if (part.blas.is_valid()) {
-					bytes += RD::get_singleton()->acceleration_structure_get_size_bytes(part.blas);
+			uint64_t bytes = 0;
+			const LocalVector<MeshStorage::NextGIRTPart> *part_lists[2] = {
+				storage->mesh_nextgi_rt_get_parts(mesh_rid),
+				storage->mesh_nextgi_rt_get_shadow_parts(mesh_rid),
+			};
+			for (const LocalVector<MeshStorage::NextGIRTPart> *part_list : part_lists) {
+				if (part_list == nullptr) {
+					continue;
+				}
+				for (const MeshStorage::NextGIRTPart &part : *part_list) {
+					if (part.blas.is_valid()) {
+						bytes += RD::get_singleton()->acceleration_structure_get_size_bytes(part.blas);
+					}
 				}
 			}
+			return bytes;
 		}
-		return bytes;
+		virtual void _evict(uint32_t p_mesh) override {
+			storage->mesh_nextgi_rt_clear_parts((*table)[p_mesh]);
+			scene->mesh_last_tlas_frame.erase((*table)[p_mesh]);
+			scene->tlas_traceable = false;
+		}
+		virtual void _build(uint32_t p_target) override {
+			const BuildTarget &build_target = (*build_targets)[p_target];
+			if (build_target.part_index != UINT32_MAX) {
+				scene->_build_proxy_part(build_target.mesh, build_target.part_index, build_target.is_shadow_part);
+			} else {
+				scene->_build_dirty_mesh_parts(build_target.mesh);
+				// Rebuilding a BLAS that this frame's TLAS already references invalidates that TLAS.
+				scene->tlas_traceable = false;
+			}
+			// The new parts enter mesh_last_tlas_frame through the next frame's rebuild_tlas(), as before. Stamping them
+			// here would make GPU-fed GI meshes, which rebuild_tlas() never re-stamps, look absent and evictable.
+		}
 	};
 
-	uint64_t current_blas_bytes = 0;
-	HashSet<RID> counted_meshes;
+	LocalVector<RID> admission_meshes;
+	HashMap<RID, uint32_t> admission_index;
+	LocalVector<NextGIASAdmission::Resident> residents;
 	for (const KeyValue<RID, uint64_t> &entry : mesh_last_tlas_frame) {
-		if (mesh_storage->owns_mesh(entry.key)) {
-			current_blas_bytes += mesh_blas_bytes(entry.key);
-			counted_meshes.insert(entry.key);
+		if (!mesh_storage->owns_mesh(entry.key)) {
+			continue;
 		}
+		NextGIASAdmission::Resident resident;
+		resident.mesh = admission_meshes.size();
+		resident.frames_absent = frame > entry.value ? uint32_t(frame - entry.value) : 0;
+		residents.push_back(resident);
+		admission_index.insert(entry.key, admission_meshes.size());
+		admission_meshes.push_back(entry.key);
 	}
 	for (const RID &mesh : dirty_meshes) {
-		if (!counted_meshes.has(mesh)) {
-			current_blas_bytes += mesh_blas_bytes(mesh);
-			counted_meshes.insert(mesh);
+		if (!admission_index.has(mesh)) {
+			admission_index.insert(mesh, admission_meshes.size());
+			admission_meshes.push_back(mesh);
 		}
 	}
+	LocalVector<NextGIASAdmission::Target> admission_targets;
+	admission_targets.resize(targets.size());
+	for (uint32_t t = 0; t < targets.size(); t++) {
+		admission_targets[t].mesh = admission_index[targets[t].mesh];
+		admission_targets[t].replaces_mesh_parts = targets[t].part_index == UINT32_MAX;
+	}
 
-	bool tried_proactive_eviction = false;
-	auto try_proactive_eviction = [&](uint64_t p_needed_bytes) {
-		if (tried_proactive_eviction || p_needed_bytes >= as_budget_bytes) {
-			return;
-		}
-		tried_proactive_eviction = true;
-		const uint64_t target_budget = as_budget_bytes - p_needed_bytes;
-		LocalVector<RID> evict_ids;
-		LocalVector<NextGIASMesh> evict_meshes;
-		for (const KeyValue<RID, uint64_t> &entry : mesh_last_tlas_frame) {
-			if (!mesh_storage->owns_mesh(entry.key)) {
-				continue;
-			}
-			NextGIASMesh m;
-			m.id = evict_ids.size();
-			evict_ids.push_back(entry.key);
-			m.bytes = mesh_blas_bytes(entry.key);
-			m.frames_absent = frame > entry.value ? uint32_t(frame - entry.value) : 0;
-			evict_meshes.push_back(m);
-		}
-		if (evict_meshes.is_empty()) {
-			return;
-		}
-		LocalVector<uint32_t> evict_out;
-		evict_out.resize(evict_meshes.size());
-		uint32_t evict_count = 0;
-		nextgi_rt_evict_as_memory(evict_meshes.ptr(), evict_meshes.size(), target_budget, NEXTGI_RT_ABSENT_FRAMES, evict_out.ptr(), evict_count);
-		for (uint32_t e = 0; e < evict_count; e++) {
-			const uint32_t idx = evict_out[e];
-			const uint64_t freed = evict_meshes[idx].bytes;
-			mesh_storage->mesh_nextgi_rt_clear_parts(evict_ids[idx]);
-			mesh_last_tlas_frame.erase(evict_ids[idx]);
-			current_blas_bytes = current_blas_bytes >= freed ? (current_blas_bytes - freed) : 0u;
-			tlas_traceable = false;
-		}
-	};
-
-	LocalVector<uint32_t> accepted_ids;
-	accepted_ids.resize(items.size());
-	uint32_t scheduled_triangles = 0;
+	Admission admission;
+	admission.scene = this;
+	admission.storage = mesh_storage;
+	admission.table = &admission_meshes;
+	admission.build_targets = &targets;
 	const uint32_t triangle_budget = spent_triangles >= uint32_t(NEXTGI_RT_BUILD_TRIANGLE_CAP) ? 0 : uint32_t(NEXTGI_RT_BUILD_TRIANGLE_CAP) - spent_triangles;
-	const uint32_t accepted_count = nextgi_rt_schedule_builds(items.ptr(), items.size(), triangle_budget, accepted_ids.ptr(), accepted_ids.size(), scheduled_triangles);
-	for (uint32_t i = 0; i < accepted_count; i++) {
-		const uint32_t item_idx = accepted_ids[i];
-		const BuildTarget &target = targets[item_idx];
-		const uint64_t est_bytes = nextgi_rt_estimate_blas_bytes(items[item_idx].triangles);
-		// A whole-mesh rebuild replaces the mesh's current BLASes (credited back); a proxy-part build adds to them.
-		// Re-read after a proactive eviction, which may have cleared this mesh's parts.
-		const bool replaces_mesh_parts = target.part_index == UINT32_MAX;
-		if (!nextgi_rt_as_rebuild_can_admit(current_blas_bytes, replaces_mesh_parts ? mesh_blas_bytes(target.mesh) : 0u, est_bytes, as_budget_bytes)) {
-			try_proactive_eviction(est_bytes);
-			if (!nextgi_rt_as_rebuild_can_admit(current_blas_bytes, replaces_mesh_parts ? mesh_blas_bytes(target.mesh) : 0u, est_bytes, as_budget_bytes)) {
-				// Leave remaining lower-priority meshes dirty; they will build once compaction
-				// or absent-BLAS eviction frees headroom within as_budget_bytes.
-				continue;
-			}
-		}
-		const uint64_t before_bytes = mesh_blas_bytes(target.mesh);
-		if (target.part_index != UINT32_MAX) {
-			_build_proxy_part(target.mesh, target.part_index, target.is_shadow_part);
-		} else {
-			_build_dirty_mesh_parts(target.mesh);
-			// Rebuilding a BLAS that this frame's TLAS already references invalidates that TLAS.
-			tlas_traceable = false;
-		}
-		const uint64_t after_bytes = mesh_blas_bytes(target.mesh);
-		// The new parts enter mesh_last_tlas_frame through the next frame's rebuild_tlas(), as before. Stamping them
-		// here would make GPU-fed GI meshes, which rebuild_tlas() never re-stamps, look absent and evictable.
-		current_blas_bytes = (current_blas_bytes >= before_bytes ? (current_blas_bytes - before_bytes) : 0u) + after_bytes;
-	}
+	const uint32_t scheduled_triangles = admission.admit(items.ptr(), admission_targets.ptr(), items.size(), triangle_budget, residents.ptr(), residents.size(), admission_meshes.size(), as_budget_bytes);
 	// GodotNext: nextgeo_rt_native (#156). Native sets spend what line 1b left, at most the N7 cap.
 	// They are new BLASes, so the TLAS built this frame stays traceable.
 	if (native != nullptr) {

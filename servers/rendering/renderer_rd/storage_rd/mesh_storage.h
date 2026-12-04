@@ -624,6 +624,9 @@ public:
 	void mesh_nextgi_sync_vgd_proxy(RID p_mesh);
 	uint32_t mesh_nextgi_get_proxy_alpha_excluded(RID p_mesh) const;
 	NextGIRTStats mesh_nextgi_get_rt_stats() const;
+	// GodotNext: nextgi_rt_arena. Adds one GI or shadow part to r_stats; p_current_bytes is the size of its BLAS now (0
+	// without one). A compacted part counts its current size in the compacted bytes, a shadow part included.
+	static void nextgi_rt_stats_add_part(NextGIRTStats &r_stats, const NextGIRTPart &p_part, uint64_t p_current_bytes, bool p_shadow_part);
 	virtual void mesh_on_virtual_geometry_changed(RID p_mesh) override;
 	uint32_t mesh_nextgi_rt_get_chunk_count() const { return nextgi_rt_chunks.size(); }
 	RID mesh_nextgi_rt_get_chunk_buffer(uint32_t p_chunk) const;

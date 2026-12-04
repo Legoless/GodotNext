@@ -528,6 +528,39 @@ _FORCE_INLINE_ bool nextgi_rt_as_rebuild_can_admit(uint64_t p_current_bytes, uin
 	return nextgi_rt_as_build_can_admit(base, p_estimate_bytes, p_budget_bytes);
 }
 
+// GodotNext: nextgi_as_admission. The AS-budget admission walk of NextGIRTScene::build_dirty_blas(), with the mesh
+// storage and device work behind hooks so the doctests can drive it end to end on plain data. Meshes are indices
+// into the caller's mesh table.
+class NextGIASAdmission {
+public:
+	// One build. A whole-mesh rebuild frees the mesh's GI and shadow BLASes first; a proxy part adds to them.
+	struct Target {
+		uint32_t mesh = 0;
+		bool replaces_mesh_parts = false;
+	};
+	// A mesh in the TLAS stamps, in stamp order. Absent for NEXTGI_RT_ABSENT_FRAMES or more, it can be evicted.
+	struct Resident {
+		uint32_t mesh = 0;
+		uint32_t frames_absent = 0;
+	};
+
+	// Schedules p_items (p_items[i].id == i, built by p_targets[i]) inside p_triangle_budget, then admits each
+	// scheduled build while its estimate fits p_budget_bytes over the live BLAS bytes of meshes [0, p_mesh_count).
+	// A build that does not fit first tries one absent-BLAS eviction per call, then stays dirty. Returns the
+	// triangles the scheduler accepted.
+	uint32_t admit(const NextGIBuildItem *p_items, const Target *p_targets, uint32_t p_count, uint32_t p_triangle_budget, const Resident *p_residents, uint32_t p_resident_count, uint32_t p_mesh_count, uint64_t p_budget_bytes);
+
+	virtual ~NextGIASAdmission() {}
+
+protected:
+	// The live GI and shadow BLAS bytes of mesh p_mesh.
+	virtual uint64_t _mesh_bytes(uint32_t p_mesh) = 0;
+	// Clears mesh p_mesh's BLASes and drops its TLAS stamp.
+	virtual void _evict(uint32_t p_mesh) = 0;
+	// Builds p_targets[p_target].
+	virtual void _build(uint32_t p_target) = 0;
+};
+
 // Patches the CPU-decoded position copy. A range past the positions is ignored.
 void nextgi_rt_patch_positions(Vector<float> &r_positions, uint32_t p_byte_offset, const uint8_t *p_data, uint32_t p_size);
 

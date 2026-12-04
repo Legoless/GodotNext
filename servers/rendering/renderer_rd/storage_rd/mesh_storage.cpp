@@ -2040,38 +2040,48 @@ MeshStorage::NextGIRTStats MeshStorage::mesh_nextgi_get_rt_stats() const {
 				out.rt_attribute_surfaces++;
 			}
 		}
-		// GodotNext: nextgi_shadow_policy (#145). The shadow parts (never compacted) count as uncompacted BLAS bytes.
+		// GodotNext: nextgi_shadow_policy (#145). The shadow parts count only with a live BLAS. Static shadow parts compact
+		// like GI parts, so they count in the compacted bytes too.
 		for (const NextGIRTPart &part : mesh->nextgi_shadow_parts) {
 			if (part.attr_chunk != UINT32_MAX) {
 				out.rt_attribute_surfaces++;
 			}
 			if (rd != nullptr && part.blas.is_valid()) {
-				out.blas_bytes_uncompacted += part.uncompacted_bytes > 0 ? part.uncompacted_bytes : rd->acceleration_structure_get_size_bytes(part.blas);
+				nextgi_rt_stats_add_part(out, part, rd->acceleration_structure_get_size_bytes(part.blas), true);
 			}
 		}
 		for (const NextGIRTPart &part : mesh->nextgi_parts) {
 			if (part.attr_chunk != UINT32_MAX) {
 				out.rt_attribute_surfaces++;
 			}
-			const uint64_t current_bytes = (rd != nullptr && part.blas.is_valid()) ? rd->acceleration_structure_get_size_bytes(part.blas) : 0;
-			const uint64_t uncompacted = part.uncompacted_bytes > 0 ? part.uncompacted_bytes : current_bytes;
-			out.blas_bytes_uncompacted += uncompacted;
-			if (part.compacted && part.blas.is_valid()) {
-				out.blas_bytes_compacted += current_bytes;
-			}
-			if (part.is_proxy) {
-				out.proxy_triangles += part.triangle_count;
-				if (part.blas.is_valid()) {
-					out.proxy_blas_parts++;
-					out.proxy_blas_bytes_uncompacted += uncompacted;
-					if (part.compacted) {
-						out.proxy_blas_bytes_compacted += current_bytes;
-					}
-				}
-			}
+			nextgi_rt_stats_add_part(out, part, (rd != nullptr && part.blas.is_valid()) ? rd->acceleration_structure_get_size_bytes(part.blas) : 0, false);
 		}
 	}
 	return out;
+}
+
+// GodotNext: nextgi_rt_arena
+void MeshStorage::nextgi_rt_stats_add_part(NextGIRTStats &r_stats, const NextGIRTPart &p_part, uint64_t p_current_bytes, bool p_shadow_part) {
+	const uint64_t uncompacted = p_part.uncompacted_bytes > 0 ? p_part.uncompacted_bytes : p_current_bytes;
+	r_stats.blas_bytes_uncompacted += uncompacted;
+	if (p_part.compacted && p_part.blas.is_valid()) {
+		r_stats.blas_bytes_compacted += p_current_bytes;
+	}
+	if (!p_part.is_proxy) {
+		return;
+	}
+	// The proxy's triangles are its GI parts'. Its shadow parts (the surfaces #61 keeps out of them) count in the proxy
+	// BLAS parts and bytes.
+	if (!p_shadow_part) {
+		r_stats.proxy_triangles += p_part.triangle_count;
+	}
+	if (p_part.blas.is_valid()) {
+		r_stats.proxy_blas_parts++;
+		r_stats.proxy_blas_bytes_uncompacted += uncompacted;
+		if (p_part.compacted) {
+			r_stats.proxy_blas_bytes_compacted += p_current_bytes;
+		}
+	}
 }
 
 void MeshStorage::mesh_nextgi_release_cpu_geometry(RID p_mesh) {

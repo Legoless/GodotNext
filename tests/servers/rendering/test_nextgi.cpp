@@ -620,6 +620,8 @@ TEST_CASE("[NextGI] WorldEnvironment warns when NextGI is enabled off the HWRT t
 #include "servers/rendering/renderer_rd/environment/next_gi_sdf.h"
 // GodotNext: nextgi_as_slots
 #include "servers/rendering/renderer_rd/storage_rd/render_data_rd.h"
+// GodotNext: nextgi_rt_arena
+#include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 // GodotNext: nextgi_src_cards
 #include "core/config/project_settings.h"
 #include "core/object/class_db.h"
@@ -1923,6 +1925,315 @@ TEST_CASE("[NextGI] RT scene: BLAS admission budgeting prevents background build
 	CHECK(est_zero > 0u);
 	CHECK(est_small > est_zero);
 	CHECK(est_large > est_small);
+}
+
+// GodotNext: nextgi_as_admission. A scripted scene for the AS admission walk of build_dirty_blas(): each mesh's live
+// BLAS bytes, what each build leaves, and the order of the builds and evictions.
+class FakeASAdmission : public RendererRD::NextGIASAdmission {
+public:
+	LocalVector<uint64_t> bytes; // Live GI and shadow BLAS bytes per mesh.
+	LocalVector<Resident> residents;
+	LocalVector<RendererRD::NextGIBuildItem> items;
+	LocalVector<Target> targets;
+	LocalVector<uint64_t> built_bytes; // Per build: the mesh's bytes after a whole-mesh rebuild, or what a proxy part adds.
+	LocalVector<uint32_t> built; // Builds of the last run, in order.
+	LocalVector<uint32_t> evicted; // Meshes evicted in the last run, in order.
+
+	uint32_t add_mesh(uint64_t p_bytes) {
+		bytes.push_back(p_bytes);
+		return bytes.size() - 1;
+	}
+	void add_resident(uint32_t p_mesh, uint32_t p_frames_absent) {
+		Resident resident;
+		resident.mesh = p_mesh;
+		resident.frames_absent = p_frames_absent;
+		residents.push_back(resident);
+	}
+	// A new mesh or a proxy part adds p_built_bytes to its mesh; a whole-mesh rebuild (p_replaces) leaves it at p_built_bytes.
+	uint32_t add_build(uint32_t p_mesh, uint32_t p_triangles, bool p_is_new, float p_angular_radius, bool p_replaces, uint64_t p_built_bytes) {
+		RendererRD::NextGIBuildItem item;
+		item.id = items.size();
+		item.triangles = p_triangles;
+		item.is_new = p_is_new;
+		item.angular_radius = p_angular_radius;
+		items.push_back(item);
+		Target target;
+		target.mesh = p_mesh;
+		target.replaces_mesh_parts = p_replaces;
+		targets.push_back(target);
+		built_bytes.push_back(p_built_bytes);
+		return item.id;
+	}
+	void clear_builds() {
+		items.clear();
+		targets.clear();
+		built_bytes.clear();
+	}
+	// One build_dirty_blas() call. Returns the triangles the scheduler accepted.
+	uint32_t run(uint64_t p_budget_bytes, uint32_t p_triangle_budget = uint32_t(RendererRD::NEXTGI_RT_BUILD_TRIANGLE_CAP)) {
+		built.clear();
+		evicted.clear();
+		return admit(items.ptr(), targets.ptr(), items.size(), p_triangle_budget, residents.ptr(), residents.size(), bytes.size(), p_budget_bytes);
+	}
+	uint64_t total_bytes() const {
+		uint64_t total = 0;
+		for (uint64_t mesh_total : bytes) {
+			total += mesh_total;
+		}
+		return total;
+	}
+
+protected:
+	uint64_t _mesh_bytes(uint32_t p_mesh) override {
+		return bytes[p_mesh];
+	}
+	void _evict(uint32_t p_mesh) override {
+		evicted.push_back(p_mesh);
+		bytes[p_mesh] = 0;
+	}
+	void _build(uint32_t p_target) override {
+		built.push_back(p_target);
+		const uint32_t mesh = targets[p_target].mesh;
+		bytes[mesh] = targets[p_target].replaces_mesh_parts ? built_bytes[p_target] : bytes[mesh] + built_bytes[p_target];
+	}
+};
+
+TEST_CASE("[NextGI] RT scene: AS admission admits the first build, defers a build that does not fit and keeps walking") {
+	using namespace RendererRD;
+	const uint64_t small_bytes = nextgi_rt_estimate_blas_bytes(100);
+	const uint64_t large_bytes = nextgi_rt_estimate_blas_bytes(1000);
+	const uint64_t budget = 3 * small_bytes;
+	REQUIRE(large_bytes >= budget);
+
+	// Three new meshes without BLASes, scheduled by angular radius. Each builds to a small BLAS.
+	FakeASAdmission scene;
+	const uint32_t near_mesh = scene.add_mesh(0);
+	const uint32_t middle_mesh = scene.add_mesh(0);
+	const uint32_t far_mesh = scene.add_mesh(0);
+	const uint32_t near_build = scene.add_build(near_mesh, 1000, true, 0.9f, false, small_bytes);
+	const uint32_t middle_build = scene.add_build(middle_mesh, 1000, true, 0.5f, false, small_bytes);
+	const uint32_t far_build = scene.add_build(far_mesh, 100, true, 0.1f, false, small_bytes);
+	scene.run(budget);
+
+	// With no live BLAS bytes, the first build is admitted although its estimate is over the budget. Its real size, not
+	// its estimate, is what the next builds see: the middle mesh's large estimate does not fit and stays dirty, while the
+	// far mesh's small one, lower in priority, still fits.
+	REQUIRE_EQ(scene.built.size(), 2u);
+	CHECK_EQ(scene.built[0], near_build);
+	CHECK_EQ(scene.built[1], far_build);
+	CHECK_FALSE(scene.built.has(middle_build));
+	CHECK_EQ(scene.bytes[middle_mesh], 0u);
+	CHECK(scene.evicted.is_empty());
+	CHECK_EQ(scene.total_bytes(), 2 * small_bytes);
+}
+
+TEST_CASE("[NextGI] RT scene: AS admission walks the scheduler's order inside the triangle budget") {
+	using namespace RendererRD;
+	const uint64_t small_bytes = nextgi_rt_estimate_blas_bytes(100);
+	FakeASAdmission scene;
+	const uint32_t far_mesh = scene.add_mesh(0);
+	const uint32_t rebuilt_mesh = scene.add_mesh(small_bytes);
+	const uint32_t near_mesh = scene.add_mesh(0);
+	scene.add_resident(rebuilt_mesh, 0);
+	const uint32_t far_build = scene.add_build(far_mesh, 100, true, 0.2f, false, small_bytes);
+	const uint32_t rebuild = scene.add_build(rebuilt_mesh, 100, false, 0.9f, true, small_bytes);
+	const uint32_t near_build = scene.add_build(near_mesh, 100, true, 0.8f, false, small_bytes);
+
+	// New BLASes go first, the larger angular radius first; the rebuild, over the 200-triangle budget, waits.
+	CHECK_EQ(scene.run(NEXTGI_RT_AS_BUDGET_BYTES, 200), 200u);
+	REQUIRE_EQ(scene.built.size(), 2u);
+	CHECK_EQ(scene.built[0], near_build);
+	CHECK_EQ(scene.built[1], far_build);
+	CHECK_FALSE(scene.built.has(rebuild));
+
+	// With no triangle budget left (compaction copies spent it), nothing is scheduled.
+	CHECK_EQ(scene.run(NEXTGI_RT_AS_BUDGET_BYTES, 0), 0u);
+	CHECK(scene.built.is_empty());
+}
+
+TEST_CASE("[NextGI] RT scene: AS admission credits a whole-mesh rebuild's bytes but not a proxy part's") {
+	using namespace RendererRD;
+	const uint64_t small_bytes = nextgi_rt_estimate_blas_bytes(100);
+	const uint64_t budget = 4 * small_bytes;
+
+	// Two meshes in this frame's TLAS hold 3.5 small_bytes of the 4 small_bytes budget.
+	FakeASAdmission scene;
+	const uint32_t rebuilt_mesh = scene.add_mesh(3 * small_bytes);
+	const uint32_t proxy_mesh = scene.add_mesh(small_bytes / 2);
+	scene.add_resident(rebuilt_mesh, 0);
+	scene.add_resident(proxy_mesh, 0);
+	// The proxy part is new and goes first. The rebuild has the same estimate.
+	const uint32_t part_build = scene.add_build(proxy_mesh, 100, true, 0.1f, false, small_bytes / 2);
+	const uint32_t rebuild = scene.add_build(rebuilt_mesh, 100, false, 0.9f, true, small_bytes);
+	scene.run(budget);
+
+	// The part adds to its mesh and does not fit, and no mesh is absent long enough to evict. The rebuild frees its
+	// mesh's 3 small_bytes first, so it fits.
+	REQUIRE_EQ(scene.built.size(), 1u);
+	CHECK_EQ(scene.built[0], rebuild);
+	CHECK_FALSE(scene.built.has(part_build));
+	CHECK(scene.evicted.is_empty());
+	CHECK_EQ(scene.bytes[rebuilt_mesh], small_bytes);
+	CHECK_EQ(scene.bytes[proxy_mesh], small_bytes / 2);
+
+	// The next frame, the deferred part fits beside the smaller rebuilt mesh.
+	scene.clear_builds();
+	const uint32_t part_again = scene.add_build(proxy_mesh, 100, true, 0.1f, false, small_bytes / 2);
+	scene.run(budget);
+	REQUIRE_EQ(scene.built.size(), 1u);
+	CHECK_EQ(scene.built[0], part_again);
+	CHECK_EQ(scene.bytes[proxy_mesh], small_bytes);
+	CHECK(scene.total_bytes() <= budget);
+}
+
+TEST_CASE("[NextGI] RT scene: AS admission evicts absent BLASes oldest first, once per call") {
+	using namespace RendererRD;
+	const uint64_t small_bytes = nextgi_rt_estimate_blas_bytes(100);
+	const uint32_t absent = uint32_t(NEXTGI_RT_ABSENT_FRAMES);
+
+	// The budget is full. Two meshes have been out of the TLAS long enough to evict; one is a frame short.
+	FakeASAdmission scene;
+	const uint32_t older = scene.add_mesh(small_bytes);
+	const uint32_t oldest = scene.add_mesh(small_bytes);
+	const uint32_t recent = scene.add_mesh(small_bytes);
+	scene.add_resident(older, absent + 100);
+	scene.add_resident(oldest, absent + 200);
+	scene.add_resident(recent, absent - 1);
+	const uint32_t first_mesh = scene.add_mesh(0);
+	const uint32_t second_mesh = scene.add_mesh(0);
+	const uint32_t first_build = scene.add_build(first_mesh, 100, true, 0.9f, false, small_bytes);
+	const uint32_t second_build = scene.add_build(second_mesh, 100, true, 0.5f, false, small_bytes);
+	scene.run(3 * small_bytes);
+
+	// The first new mesh does not fit: evicting the oldest absent mesh frees just enough. The second does not fit
+	// either, and the walk does not evict again, so the other absent mesh keeps its BLAS and the second mesh waits.
+	REQUIRE_EQ(scene.evicted.size(), 1u);
+	CHECK_EQ(scene.evicted[0], oldest);
+	REQUIRE_EQ(scene.built.size(), 1u);
+	CHECK_EQ(scene.built[0], first_build);
+	CHECK_FALSE(scene.built.has(second_build));
+	CHECK_EQ(scene.bytes[older], small_bytes);
+	CHECK_EQ(scene.bytes[recent], small_bytes);
+	CHECK_EQ(scene.total_bytes(), 3 * small_bytes);
+
+	// A mesh absent for exactly NEXTGI_RT_ABSENT_FRAMES is evicted; one a frame short is not, even when the build
+	// still does not fit without it.
+	FakeASAdmission edge;
+	const uint32_t at_limit = edge.add_mesh(small_bytes);
+	const uint32_t short_of_limit = edge.add_mesh(small_bytes);
+	edge.add_resident(at_limit, absent);
+	edge.add_resident(short_of_limit, absent - 1);
+	const uint32_t new_mesh = edge.add_mesh(0);
+	edge.add_build(new_mesh, 200, true, 0.9f, false, small_bytes);
+	REQUIRE(nextgi_rt_estimate_blas_bytes(200) > small_bytes);
+	REQUIRE(nextgi_rt_estimate_blas_bytes(200) < 2 * small_bytes);
+	edge.run(2 * small_bytes);
+	REQUIRE_EQ(edge.evicted.size(), 1u);
+	CHECK_EQ(edge.evicted[0], at_limit);
+	CHECK_EQ(edge.bytes[short_of_limit], small_bytes);
+	CHECK(edge.built.is_empty());
+}
+
+TEST_CASE("[NextGI] RT scene: AS admission keeps its one eviction for a build that can fit, and re-reads an evicted rebuild's bytes") {
+	using namespace RendererRD;
+	const uint64_t small_bytes = nextgi_rt_estimate_blas_bytes(100);
+	const uint32_t absent = uint32_t(NEXTGI_RT_ABSENT_FRAMES);
+
+	// A build whose estimate is the whole budget or more never fits after an eviction, so it evicts nothing and leaves
+	// the call's one eviction to the next build.
+	FakeASAdmission scene;
+	const uint32_t absent_mesh = scene.add_mesh(2 * small_bytes);
+	const uint32_t visible_mesh = scene.add_mesh(small_bytes);
+	scene.add_resident(absent_mesh, absent + 300);
+	scene.add_resident(visible_mesh, 0);
+	const uint32_t huge_mesh = scene.add_mesh(0);
+	const uint32_t small_mesh = scene.add_mesh(0);
+	REQUIRE(nextgi_rt_estimate_blas_bytes(1000) >= 3 * small_bytes);
+	const uint32_t huge_build = scene.add_build(huge_mesh, 1000, true, 0.9f, false, small_bytes);
+	const uint32_t small_build = scene.add_build(small_mesh, 100, true, 0.5f, false, small_bytes);
+	scene.run(3 * small_bytes);
+	REQUIRE_EQ(scene.evicted.size(), 1u);
+	CHECK_EQ(scene.evicted[0], absent_mesh);
+	REQUIRE_EQ(scene.built.size(), 1u);
+	CHECK_EQ(scene.built[0], small_build);
+	CHECK_FALSE(scene.built.has(huge_build));
+	CHECK_EQ(scene.bytes[huge_mesh], 0u);
+	CHECK_EQ(scene.total_bytes(), 2 * small_bytes);
+
+	// A dirty mesh is out of the TLAS, so its stamp ages and the eviction its own rebuild asks for can clear it. Its
+	// replaced bytes are then read again as 0, not credited twice: the rebuild still does not fit and waits.
+	const uint64_t rebuild_estimate = nextgi_rt_estimate_blas_bytes(500);
+	const uint64_t tight_budget = rebuild_estimate + small_bytes - 1;
+	FakeASAdmission dirty;
+	const uint32_t old_mesh = dirty.add_mesh(small_bytes);
+	const uint32_t dirty_mesh = dirty.add_mesh(2 * small_bytes);
+	const uint32_t seen_mesh = dirty.add_mesh(small_bytes);
+	dirty.add_resident(old_mesh, absent + 300);
+	dirty.add_resident(dirty_mesh, absent + 30);
+	dirty.add_resident(seen_mesh, 0);
+	dirty.add_build(dirty_mesh, 500, false, 0.9f, true, small_bytes);
+	dirty.run(tight_budget);
+	REQUIRE_EQ(dirty.evicted.size(), 2u);
+	CHECK_EQ(dirty.evicted[0], old_mesh);
+	CHECK_EQ(dirty.evicted[1], dirty_mesh);
+	CHECK(dirty.built.is_empty());
+	CHECK_EQ(dirty.bytes[seen_mesh], small_bytes);
+	CHECK_EQ(dirty.total_bytes(), small_bytes);
+}
+
+// GodotNext: nextgi_rt_arena. The BLAS stats, part by part.
+TEST_CASE("[NextGI] RT scene: BLAS stats count compacted shadow parts like GI parts") {
+	using RendererRD::MeshStorage;
+	MeshStorage::NextGIRTStats stats;
+	MeshStorage::NextGIRTPart gi_part;
+	gi_part.blas = RID::from_uint64(1);
+	gi_part.uncompacted_bytes = 1000;
+	gi_part.compacted = true;
+	MeshStorage::nextgi_rt_stats_add_part(stats, gi_part, 400, false);
+	// A compacted static shadow part counts its compacted size, as a GI part does.
+	MeshStorage::NextGIRTPart shadow_part;
+	shadow_part.blas = RID::from_uint64(2);
+	shadow_part.uncompacted_bytes = 800;
+	shadow_part.compacted = true;
+	MeshStorage::nextgi_rt_stats_add_part(stats, shadow_part, 300, true);
+	CHECK_EQ(stats.blas_bytes_uncompacted, 1800u);
+	CHECK_EQ(stats.blas_bytes_compacted, 700u);
+	// Before its compaction, a shadow part counts only as uncompacted (its current size when none was recorded).
+	MeshStorage::NextGIRTPart pending_shadow;
+	pending_shadow.blas = RID::from_uint64(3);
+	MeshStorage::nextgi_rt_stats_add_part(stats, pending_shadow, 500, true);
+	CHECK_EQ(stats.blas_bytes_uncompacted, 2300u);
+	CHECK_EQ(stats.blas_bytes_compacted, 700u);
+	CHECK_EQ(stats.proxy_blas_parts, 0u);
+	CHECK_EQ(stats.proxy_triangles, 0u);
+
+	// A proxy's GI and shadow parts both count as proxy BLAS parts and bytes; the proxy's triangles are its GI parts',
+	// built or not.
+	MeshStorage::NextGIRTStats proxy_stats;
+	MeshStorage::NextGIRTPart proxy_gi;
+	proxy_gi.is_proxy = true;
+	proxy_gi.blas = RID::from_uint64(4);
+	proxy_gi.triangle_count = 100;
+	proxy_gi.uncompacted_bytes = 600;
+	proxy_gi.compacted = true;
+	MeshStorage::nextgi_rt_stats_add_part(proxy_stats, proxy_gi, 200, false);
+	MeshStorage::NextGIRTPart proxy_shadow;
+	proxy_shadow.is_proxy = true;
+	proxy_shadow.blas = RID::from_uint64(5);
+	proxy_shadow.triangle_count = 50;
+	proxy_shadow.uncompacted_bytes = 300;
+	proxy_shadow.compacted = true;
+	MeshStorage::nextgi_rt_stats_add_part(proxy_stats, proxy_shadow, 100, true);
+	MeshStorage::NextGIRTPart proxy_unbuilt;
+	proxy_unbuilt.is_proxy = true;
+	proxy_unbuilt.triangle_count = 70;
+	MeshStorage::nextgi_rt_stats_add_part(proxy_stats, proxy_unbuilt, 0, false);
+	CHECK_EQ(proxy_stats.proxy_triangles, 170u);
+	CHECK_EQ(proxy_stats.proxy_blas_parts, 2u);
+	CHECK_EQ(proxy_stats.proxy_blas_bytes_uncompacted, 900u);
+	CHECK_EQ(proxy_stats.proxy_blas_bytes_compacted, 300u);
+	CHECK_EQ(proxy_stats.blas_bytes_uncompacted, 900u);
+	CHECK_EQ(proxy_stats.blas_bytes_compacted, 300u);
 }
 
 TEST_CASE("[NextGI] RT scene: a mocked device without ray query enables no arena and no BLAS") {
