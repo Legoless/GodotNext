@@ -1,6 +1,7 @@
 extends Node
 
-## Static MultiMesh and GridMap octants enter the TLAS. A rewritten MultiMesh and particles do not (#43).
+## Static MultiMesh and GridMap octants enter the TLAS from the CPU (#43). A MultiMesh rewritten every frame
+## enters it too, as a GPU-written source (#57), so nothing is counted as RT_DYNAMIC_EXCLUDED.
 
 
 func _ready() -> void:
@@ -79,8 +80,10 @@ func run() -> Dictionary:
 		max_tlas = maxi(max_tlas, int(counters.get("tlas_instances", 0)))
 		dynamic_excluded = maxi(dynamic_excluded, int(counters.get("rt_dynamic_excluded", 0)))
 	var failures := PackedStringArray()
-	if max_tlas < 1006:
+	# 1,000 static MultiMesh elements, 6 GridMap cells and the 4 rewritten MultiMesh elements. The particles have no
+	# draw pass mesh, so they add no instances.
+	if max_tlas < 1010:
 		failures.append("tlas %d" % max_tlas)
-	if dynamic_excluded < 4:
-		failures.append("dynamic %d" % dynamic_excluded)
+	if dynamic_excluded != 0:
+		failures.append("dynamic_excluded %d" % dynamic_excluded)
 	return {"pass": failures.is_empty(), "failures": " | ".join(failures), "tlas": max_tlas, "dynamic_excluded": dynamic_excluded}
