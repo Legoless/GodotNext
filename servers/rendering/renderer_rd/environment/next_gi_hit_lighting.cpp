@@ -714,6 +714,11 @@ bool NextGIHitLighting::_ensure_buffers(uint32_t p_max_rays, uint32_t p_light_co
 			hl_params_buffer.is_valid();
 }
 
+// GodotNext: sun_angular_size (#337).
+float nextgi_hit_light_source_radius(bool p_directional, float p_size) {
+	return p_directional ? Math::sin(Math::deg_to_rad(CLAMP(p_size, 0.0f, 30.0f))) : MAX(p_size, 0.0f);
+}
+
 void nextgi_collect_direct_lights(RenderDataRD *p_render_data, NextGIRTScene *p_rt_scene, LocalVector<NextGIHitLightGPU> &r_lights) {
 	r_lights.clear();
 	LightStorage *light_storage = LightStorage::get_singleton();
@@ -757,7 +762,7 @@ void nextgi_collect_direct_lights(RenderDataRD *p_render_data, NextGIRTScene *p_
 		const float range = RSG::light_storage->light_get_param(light, RSE::LIGHT_PARAM_RANGE);
 		const float spot_atten = RSG::light_storage->light_get_param(light, RSE::LIGHT_PARAM_SPOT_ATTENUATION);
 		const float size_param = RSG::light_storage->light_get_param(light, RSE::LIGHT_PARAM_SIZE);
-		const float source_radius = p_directional ? Math::sin(Math::deg_to_rad(CLAMP(size_param, 0.0f, 30.0f))) : MAX(size_param, 0.0f);
+		const float source_radius = nextgi_hit_light_source_radius(p_directional, size_param);
 		const bool has_shadow = RSG::light_storage->light_has_shadow(light);
 		const uint32_t caster_mask = RSG::light_storage->light_get_shadow_caster_mask(light);
 

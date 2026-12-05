@@ -632,4 +632,24 @@ TEST_CASE("[NextGI][HitLighting][GI] Hit lighting uses RIS shadowed light select
 	CHECK(gather_source.contains("confidence = 1.0;\n\t\treturn vec3(0.0);"));
 }
 
+// GodotNext: sun_angular_size (#337).
+TEST_CASE("[NextGI][HitLighting] A light's source radius reads a sun's LIGHT_PARAM_SIZE as its angular radius") {
+	// nextgi_collect_direct_lights() reads a sun's LIGHT_PARAM_SIZE, clamped to [0, 30] degrees, as its angular radius,
+	// and its source radius is the sine of that angle, bit for bit, past both ends of the clamp too.
+	const float angles[] = { -5.0f, 0.0f, 0.25f, 0.5f, 2.0f, 4.0f, 12.0f, 30.0f, 45.0f, 120.0f };
+	for (const float d : angles) {
+		CHECK_EQ(nextgi_hit_light_source_radius(true, d), Math::sin(Math::deg_to_rad(CLAMP(d, 0.0f, 30.0f))));
+	}
+	// d = 0 gives a zero radius, which nextgi_hl_area_shadow_ray() traces as a hard shadow.
+	CHECK_EQ(nextgi_hit_light_source_radius(true, 0.0f), 0.0f);
+	CHECK_EQ(nextgi_hit_light_source_radius(true, -5.0f), 0.0f);
+	// The other light types pass their size in meters through, at least 0.
+	const float sizes[] = { -1.0f, 0.0f, 0.05f, 0.25f, 2.5f, 45.0f };
+	for (const float s : sizes) {
+		CHECK_EQ(nextgi_hit_light_source_radius(false, s), MAX(s, 0.0f));
+	}
+	CHECK_EQ(nextgi_hit_light_source_radius(false, -1.0f), 0.0f);
+	CHECK_EQ(nextgi_hit_light_source_radius(false, 45.0f), 45.0f);
+}
+
 } // namespace TestNextGIHitLighting

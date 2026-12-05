@@ -231,6 +231,10 @@ uint32_t nextgi_light_grid_world_to_cell(const Vector3 &p_world, const Vector3 &
 uint32_t nextgi_light_grid_fill_cell_cpu(const NextGIHitLightGPU *p_lights, uint32_t p_light_count, const Vector3 &p_box_min, const Vector3 &p_box_max, uint16_t r_indices[NEXTGI_LIGHT_GRID_CELL_CAP], uint32_t &r_overflow);
 // Shared D14 scenario light collector used by both Hit Lighting (#129) and World Cache (#294).
 void nextgi_collect_direct_lights(RenderDataRD *p_render_data, NextGIRTScene *p_rt_scene, LocalVector<NextGIHitLightGPU> &r_lights);
+// GodotNext: sun_angular_size (#337). A light's source_radius (NextGIHitLightGPU::spot_atten_radius[3]) from its
+// LIGHT_PARAM_SIZE: for a directional light, the sine of the angle in degrees clamped to [0, 30], read as the angular
+// radius; for the other types, the size in meters, at least 0.
+float nextgi_hit_light_source_radius(bool p_directional, float p_size);
 
 // Multi-bounce mirror decision and translucent skip accumulation math.
 bool nextgi_hit_light_should_bounce(float p_roughness, uint32_t p_bounce_index, uint32_t p_max_bounces);

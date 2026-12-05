@@ -1053,4 +1053,92 @@ TEST_CASE("[PathTracer] D16 reference light stride carries SpotLight3D cone para
 	CHECK(cos_45 < 0.72f);
 }
 
+// GodotNext: sun_angular_size (#337).
+TEST_CASE("[PathTracer] A directional light's packed cone reads light_angular_distance as its half-angle") {
+	// _path_tracer_build_product_lights() packs a sun's light_angular_distance, clamped to [0, 89] degrees, as its
+	// cone's half-angle: its cosine, the angle in radians and its sine, bit for bit, past both ends of the clamp too.
+	const float angles[] = { -5.0f, 0.0f, 0.25f, 0.5f, 2.0f, 4.0f, 12.0f, 45.0f, 89.0f, 120.0f };
+	for (const float d : angles) {
+		PathTracerGPULight light;
+		path_tracer_pack_directional_cone(d, light);
+		const float ang_deg = CLAMP(d, 0.0f, 89.0f);
+		const float ang_rad = Math::deg_to_rad(ang_deg);
+		CHECK_EQ(light.pos_dir_range[3], Math::cos(ang_rad));
+		CHECK_EQ(light.right_size[3], ang_rad);
+		CHECK_EQ(light.shadow_extra[1], Math::sin(ang_rad));
+	}
+
+	// d = 0 packs a zero half-angle, which path_tracer_inc.glsl traces as a hard (delta) sun.
+	PathTracerGPULight hard;
+	path_tracer_pack_directional_cone(0.0f, hard);
+	CHECK_EQ(hard.right_size[3], 0.0f);
+	CHECK_EQ(hard.pos_dir_range[3], 1.0f);
+	CHECK_EQ(hard.shadow_extra[1], 0.0f);
+
+	// It writes the three cone fields and nothing else: every other word keeps its own non-zero sentinel, so a
+	// helper that writes zeros, resets the light or moves a field fails here.
+	constexpr uint32_t LIGHT_WORDS = sizeof(PathTracerGPULight) / sizeof(uint32_t);
+	uint32_t sentinels[LIGHT_WORDS];
+	for (uint32_t i = 0; i < LIGHT_WORDS; i++) {
+		sentinels[i] = 0x5A5A0000u + i;
+	}
+	PathTracerGPULight packed;
+	memcpy(static_cast<void *>(&packed), sentinels, sizeof(PathTracerGPULight));
+	const PathTracerGPULight before = packed;
+	path_tracer_pack_directional_cone(12.0f, packed);
+	CHECK_EQ(packed.right_size[3], Math::deg_to_rad(12.0f));
+	packed.pos_dir_range[3] = before.pos_dir_range[3];
+	packed.right_size[3] = before.right_size[3];
+	packed.shadow_extra[1] = before.shadow_extra[1];
+	CHECK_EQ(memcmp(&packed, &before, sizeof(PathTracerGPULight)), 0);
+}
+
+TEST_CASE("[PathTracer] The info reports the first directional light's packed cone half-angle in degrees") {
+	// A product light table: an omni light (its right_size.w is a radius, not an angle), then two suns.
+	PathTracerGPULight lights[3];
+	lights[0].type = PATH_TRACER_LIGHT_OMNI;
+	lights[0].right_size[3] = 0.5f;
+	lights[1].type = PATH_TRACER_LIGHT_DIRECTIONAL;
+	path_tracer_pack_directional_cone(2.0f, lights[1]);
+	lights[2].type = PATH_TRACER_LIGHT_DIRECTIONAL;
+	path_tracer_pack_directional_cone(12.0f, lights[2]);
+	LocalVector<float> table;
+	table.resize(3 * PATH_TRACER_PRODUCT_LIGHT_FLOATS);
+	memcpy(table.ptr(), lights, sizeof(lights));
+	CHECK(Math::is_equal_approx(path_tracer_first_directional_half_angle_degrees(table.ptr(), 3), 2.0f));
+	CHECK_EQ(path_tracer_first_directional_half_angle_degrees(table.ptr(), 3), Math::rad_to_deg(lights[1].right_size[3]));
+	// No directional light reports -1, apart from a hard sun's 0.
+	CHECK_EQ(path_tracer_first_directional_half_angle_degrees(table.ptr(), 1), -1.0f);
+	CHECK_EQ(path_tracer_first_directional_half_angle_degrees(table.ptr(), 0), -1.0f);
+	CHECK_EQ(path_tracer_first_directional_half_angle_degrees(nullptr, 3), -1.0f);
+	PathTracerGPULight hard;
+	hard.type = PATH_TRACER_LIGHT_DIRECTIONAL;
+	path_tracer_pack_directional_cone(0.0f, hard);
+	CHECK_EQ(path_tracer_first_directional_half_angle_degrees(reinterpret_cast<const float *>(&hard), 1), 0.0f);
+	// Past the clamp it reports what was packed: 89 degrees.
+	PathTracerGPULight wide;
+	wide.type = PATH_TRACER_LIGHT_DIRECTIONAL;
+	path_tracer_pack_directional_cone(120.0f, wide);
+	CHECK(Math::is_equal_approx(path_tracer_first_directional_half_angle_degrees(reinterpret_cast<const float *>(&wide), 1), 89.0f));
+
+	// The info reports it from the product table, and -1 under the reference match, whose D16 table packs no cone.
+	CHECK(Math::is_equal_approx(path_tracer_info_directional_half_angle_degrees(false, table.ptr(), 3), 2.0f));
+	CHECK_EQ(path_tracer_info_directional_half_angle_degrees(false, table.ptr(), 3), path_tracer_first_directional_half_angle_degrees(table.ptr(), 3));
+	CHECK_EQ(path_tracer_info_directional_half_angle_degrees(true, table.ptr(), 3), -1.0f);
+	CHECK_EQ(path_tracer_info_directional_half_angle_degrees(false, table.ptr(), 1), -1.0f);
+
+	// The view reports it next to light_count: -1 before a traced frame.
+	Ref<PathTracerView> view;
+	view.instantiate();
+	Dictionary info;
+	view->fill_info(info);
+	REQUIRE(info.has("directional_half_angle_degrees"));
+	CHECK_EQ(float(info["directional_half_angle_degrees"]), -1.0f);
+	view->light_count = 3;
+	view->directional_half_angle_degrees = path_tracer_info_directional_half_angle_degrees(false, table.ptr(), 3);
+	view->fill_info(info);
+	CHECK_EQ(int(info["light_count"]), 3);
+	CHECK(Math::is_equal_approx(float(info["directional_half_angle_degrees"]), 2.0f));
+}
+
 } // namespace TestPathTracer

@@ -333,6 +333,18 @@ struct PathTracerGPULight {
 };
 static_assert(sizeof(PathTracerGPULight) == 144, "PathTracerGPULight must be 9 vec4s (144 bytes).");
 
+// GodotNext: sun_angular_size (#337). Packs a directional light's cone from its light_angular_distance
+// (LIGHT_PARAM_SIZE) in degrees, clamped to [0, 89] and read as the cone's half-angle: pos_dir_range[3] = its
+// cosine, right_size[3] = the half-angle in radians, shadow_extra[1] = its sine. Writes no other field.
+void path_tracer_pack_directional_cone(float p_angular_distance_degrees, PathTracerGPULight &r_light);
+// The packed cone half-angle in degrees of the first directional light in a product light table (p_light_count
+// entries of PATH_TRACER_PRODUCT_LIGHT_FLOATS), or -1 when the table has none: get_path_tracing_info()'s
+// directional_half_angle_degrees.
+float path_tracer_first_directional_half_angle_degrees(const float *p_lights, uint32_t p_light_count);
+// What get_path_tracing_info() reports as directional_half_angle_degrees for this frame's light table: -1 under the
+// reference match, whose D16 table packs no cone, else path_tracer_first_directional_half_angle_degrees().
+float path_tracer_info_directional_half_angle_degrees(bool p_reference_match, const float *p_lights, uint32_t p_light_count);
+
 // One active FogVolume entry (8 vec4s = 128 bytes, packed into pt_fog_volumes.data[] in std430).
 struct PathTracerGPUFogVolume {
 	float inv_xform_row0[4] = {};
@@ -467,6 +479,9 @@ public:
 	uint64_t read_denoised_hash = 0;
 	// GodotNext: path_tracer_lights_camera (#169). Per-view diagnostics for #169 features.
 	uint32_t light_count = 0;
+	// GodotNext: sun_angular_size (#337). The first directional light's packed cone half-angle in degrees, -1 with
+	// none or under the reference match (path_tracer_info_directional_half_angle_degrees()).
+	float directional_half_angle_degrees = -1.0f;
 	uint32_t fog_volume_count = 0;
 	bool sky_importance_active = false;
 	bool volumetric_fog_active = false;

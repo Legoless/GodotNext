@@ -530,6 +530,37 @@ float path_tracer_area_light_pdf_omega(float p_dist_sq, float p_clipped_area, fl
 	return p_dist_sq / (p_clipped_area * p_cos_light);
 }
 
+// GodotNext: sun_angular_size (#337).
+void path_tracer_pack_directional_cone(float p_angular_distance_degrees, PathTracerGPULight &r_light) {
+	const float ang_deg = CLAMP(p_angular_distance_degrees, 0.0f, 89.0f);
+	const float ang_rad = Math::deg_to_rad(ang_deg);
+	r_light.pos_dir_range[3] = Math::cos(ang_rad);
+	r_light.right_size[3] = ang_rad;
+	r_light.shadow_extra[1] = Math::sin(ang_rad);
+}
+
+float path_tracer_first_directional_half_angle_degrees(const float *p_lights, uint32_t p_light_count) {
+	if (p_lights == nullptr) {
+		return -1.0f;
+	}
+	for (uint32_t i = 0; i < p_light_count; i++) {
+		PathTracerGPULight light;
+		memcpy(static_cast<void *>(&light), p_lights + i * PATH_TRACER_PRODUCT_LIGHT_FLOATS, sizeof(PathTracerGPULight));
+		if (light.type == PATH_TRACER_LIGHT_DIRECTIONAL) {
+			return Math::rad_to_deg(light.right_size[3]);
+		}
+	}
+	return -1.0f;
+}
+
+float path_tracer_info_directional_half_angle_degrees(bool p_reference_match, const float *p_lights, uint32_t p_light_count) {
+	// The reference match traces the D16 light table (PATH_TRACER_LIGHT_FLOATS per light), which packs no cone.
+	if (p_reference_match) {
+		return -1.0f;
+	}
+	return path_tracer_first_directional_half_angle_degrees(p_lights, p_light_count);
+}
+
 Vector3 path_tracer_sky_oct_to_dir(const Vector2 &p_uv) {
 	const Vector2 e = p_uv * 2.0f - Vector2(1.0f, 1.0f);
 	Vector3 v(e.x, e.y, 1.0f - Math::abs(e.x) - Math::abs(e.y));
@@ -947,6 +978,7 @@ void PathTracerView::fill_info(Dictionary &r_info) const {
 	r_info["oidn_backend"] = String(PathTracer::get_oidn_backend_name());
 	// GodotNext: path_tracer_lights_camera (#169).
 	r_info["light_count"] = int64_t(light_count);
+	r_info["directional_half_angle_degrees"] = directional_half_angle_degrees; // GodotNext: sun_angular_size (#337).
 	r_info["fog_volume_count"] = int64_t(fog_volume_count);
 	r_info["sky_importance_active"] = sky_importance_active;
 	r_info["volumetric_fog_active"] = volumetric_fog_active;
@@ -1204,14 +1236,10 @@ static uint32_t _path_tracer_build_product_lights(const RenderDataRD *p_render_d
 			gl.color_spec[1] = linear_col.g * energy;
 			gl.color_spec[2] = linear_col.b * energy;
 
-			const float ang_deg = CLAMP(light_storage->light_get_param(light, RSE::LIGHT_PARAM_SIZE), 0.0f, 89.0f);
-			const float ang_rad = Math::deg_to_rad(ang_deg);
 			gl.pos_dir_range[0] = back_z.x;
 			gl.pos_dir_range[1] = back_z.y;
 			gl.pos_dir_range[2] = back_z.z;
-			gl.pos_dir_range[3] = Math::cos(ang_rad);
-			gl.right_size[3] = ang_rad;
-			gl.shadow_extra[1] = Math::sin(ang_rad);
+			path_tracer_pack_directional_cone(light_storage->light_get_param(light, RSE::LIGHT_PARAM_SIZE), gl);
 		} else {
 			// Resolve #140 IES profile through the shared LightStorage atlas.
 			const RID ies_profile = light_storage->light_get_ies_profile(light);
@@ -2656,6 +2684,7 @@ void PathTracer::render(const RenderDataRD *p_render_data, NextGIRTScene *p_rt_s
 	rd->buffer_update(shader->params_buffer, 0, sizeof(params), &params);
 
 	view->light_count = tables.light_count;
+	view->directional_half_angle_degrees = path_tracer_info_directional_half_angle_degrees(settings.reference_match, tables.lights.ptr(), tables.light_count); // GodotNext: sun_angular_size (#337).
 	view->fog_volume_count = params.fog_volume_count;
 	view->sky_importance_active = sky_cdf_ready;
 	view->volumetric_fog_active = fog_mode == 1u;
