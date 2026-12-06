@@ -549,8 +549,16 @@ public:
 	// A build that does not fit first tries one absent-BLAS eviction per call, then stays dirty. Returns the
 	// triangles the scheduler accepted.
 	uint32_t admit(const NextGIBuildItem *p_items, const Target *p_targets, uint32_t p_count, uint32_t p_triangle_budget, const Resident *p_residents, uint32_t p_resident_count, uint32_t p_mesh_count, uint64_t p_budget_bytes);
+	// GodotNext: nextgi_as_admission (#334). The scheduled builds the last admit() call refused because their estimate did
+	// not fit p_budget_bytes. The call tries at most one absent-BLAS eviction, at its first build that does not fit and is
+	// smaller than p_budget_bytes, so a refused build may have had none. Builds the scheduler left past p_triangle_budget
+	// are not counted.
+	uint32_t get_refusals() const { return refusals; }
 
 	virtual ~NextGIASAdmission() {}
+
+private:
+	uint32_t refusals = 0;
 
 protected:
 	// The live GI and shadow BLAS bytes of mesh p_mesh.
@@ -688,6 +696,12 @@ public:
 		uint32_t vertex_offset_refit_triangles = 0;
 		uint32_t vertex_offset_build_triangles = 0;
 		uint64_t as_bytes = 0;
+		// GodotNext: nextgi_as_admission (#334). The last builds phase's AS admission: the builds it refused, the bytes it
+		// reserved for proxy meshes still being built (always 0: nothing reserves them yet) and, at its end, the live BLAS
+		// bytes of fed meshes still dirty, which keeps them out of the TLAS.
+		uint32_t as_admission_refusals = 0;
+		uint64_t as_admission_reserved_bytes = 0;
+		uint64_t as_held_dirty_bytes = 0;
 		double tlas_fill_ms = 0.0;
 		double scene_update_ms = 0.0;
 		uint64_t tlas_build_count = 0; // Cumulative full TLAS builds.

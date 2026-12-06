@@ -2181,6 +2181,96 @@ TEST_CASE("[NextGI] RT scene: AS admission keeps its one eviction for a build th
 	CHECK_EQ(dirty.total_bytes(), small_bytes);
 }
 
+TEST_CASE("[NextGI] RT scene: AS admission counts the builds it refuses, not those an eviction lets in or the triangle budget leaves out") {
+	using namespace RendererRD;
+	const uint64_t small_bytes = nextgi_rt_estimate_blas_bytes(100);
+	const uint32_t absent = uint32_t(NEXTGI_RT_ABSENT_FRAMES);
+	const uint64_t budget = 4 * small_bytes;
+
+	// A visible mesh holds half the budget and an absent one a quarter. Four new meshes, by angular radius: the first
+	// fits once the absent mesh is evicted and builds smaller than its estimate, the second's estimate is larger than
+	// what is left, the third fits and the fourth no longer does.
+	FakeASAdmission scene;
+	CHECK_EQ(scene.get_refusals(), 0u);
+	const uint32_t visible_mesh = scene.add_mesh(2 * small_bytes);
+	const uint32_t absent_mesh = scene.add_mesh(small_bytes);
+	scene.add_resident(visible_mesh, 0);
+	scene.add_resident(absent_mesh, absent + 50);
+	const uint32_t evicting_mesh = scene.add_mesh(0);
+	const uint32_t large_mesh = scene.add_mesh(0);
+	const uint32_t fitting_mesh = scene.add_mesh(0);
+	const uint32_t late_mesh = scene.add_mesh(0);
+	REQUIRE(nextgi_rt_estimate_blas_bytes(200) > small_bytes);
+	REQUIRE(nextgi_rt_estimate_blas_bytes(200) <= 2 * small_bytes);
+	const uint32_t evicting_build = scene.add_build(evicting_mesh, 200, true, 0.9f, false, small_bytes / 2);
+	const uint32_t large_build = scene.add_build(large_mesh, 1000, true, 0.7f, false, small_bytes);
+	const uint32_t fitting_build = scene.add_build(fitting_mesh, 100, true, 0.5f, false, small_bytes);
+	const uint32_t late_build = scene.add_build(late_mesh, 100, true, 0.3f, false, small_bytes);
+	CHECK_EQ(scene.run(budget), 1400u);
+	REQUIRE_EQ(scene.evicted.size(), 1u);
+	CHECK_EQ(scene.evicted[0], absent_mesh);
+	REQUIRE_EQ(scene.built.size(), 2u);
+	CHECK_EQ(scene.built[0], evicting_build);
+	CHECK_EQ(scene.built[1], fitting_build);
+	CHECK_FALSE(scene.built.has(large_build));
+	CHECK_FALSE(scene.built.has(late_build));
+	CHECK_EQ(scene.get_refusals(), 2u);
+
+	// Each call counts its own refusals: with room for it, the large mesh builds and nothing is refused.
+	scene.clear_builds();
+	scene.add_build(large_mesh, 1000, true, 0.7f, false, small_bytes);
+	scene.run(NEXTGI_RT_AS_BUDGET_BYTES);
+	CHECK_EQ(scene.built.size(), 1u);
+	CHECK_EQ(scene.get_refusals(), 0u);
+
+	// The first build over the budget is admitted with no live BLAS bytes and is not refused; the next one is.
+	FakeASAdmission first;
+	const uint32_t first_mesh = first.add_mesh(0);
+	const uint32_t second_mesh = first.add_mesh(0);
+	const uint32_t first_build = first.add_build(first_mesh, 1000, true, 0.9f, false, small_bytes);
+	first.add_build(second_mesh, 1000, true, 0.5f, false, small_bytes);
+	first.run(small_bytes);
+	REQUIRE_EQ(first.built.size(), 1u);
+	CHECK_EQ(first.built[0], first_build);
+	CHECK_EQ(first.get_refusals(), 1u);
+
+	// A build the scheduler leaves past the triangle budget is not refused: it waits for the cap, not for memory.
+	FakeASAdmission capped;
+	const uint32_t near_mesh = capped.add_mesh(0);
+	const uint32_t far_mesh = capped.add_mesh(0);
+	const uint32_t near_build = capped.add_build(near_mesh, 200, true, 0.9f, false, small_bytes);
+	capped.add_build(far_mesh, 200, true, 0.5f, false, small_bytes);
+	CHECK_EQ(capped.run(NEXTGI_RT_AS_BUDGET_BYTES, 300), 200u);
+	REQUIRE_EQ(capped.built.size(), 1u);
+	CHECK_EQ(capped.built[0], near_build);
+	CHECK_EQ(capped.get_refusals(), 0u);
+}
+
+// GodotNext: nextgi_as_admission (#334). Without an RT scene, get_tier_info() still reports the AS admission counters, as 0.
+TEST_CASE("[NextGI] RT scene: AS admission counters are reported as 0 while NextGI has no RT scene") {
+	using namespace RendererRD;
+	const char *keys[] = { "rt_as_admission_refusals", "rt_as_admission_reserved_bytes", "rt_as_held_dirty_bytes" };
+	auto check_zero = [&keys](const Dictionary &p_info) {
+		for (const char *key : keys) {
+			INFO(key);
+			REQUIRE(p_info.has(key));
+			CHECK_EQ(int64_t(p_info[key]), 0);
+		}
+	};
+
+	// Before a tier is selected, on the software tier, and on a mocked HWRT tier, which creates no RT scene without a
+	// live ray-query device.
+	NextGI next_gi;
+	String line;
+	check_zero(next_gi.get_tier_info());
+	next_gi.update_tier(no_ray_query_inputs(NextGI::NO_RAY_QUERY), NextGI::QUALITY_AUTO, line);
+	REQUIRE_EQ(String(next_gi.get_tier_info()["tier"]), "SWRT");
+	check_zero(next_gi.get_tier_info());
+	next_gi.update_tier(hwrt_inputs(), NextGI::QUALITY_AUTO, line);
+	REQUIRE_EQ(String(next_gi.get_tier_info()["tier"]), "HWRT");
+	check_zero(next_gi.get_tier_info());
+}
+
 // GodotNext: nextgi_rt_arena. The BLAS stats, part by part.
 TEST_CASE("[NextGI] RT scene: BLAS stats count compacted shadow parts like GI parts") {
 	using RendererRD::MeshStorage;

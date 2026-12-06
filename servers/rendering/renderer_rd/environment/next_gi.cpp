@@ -1512,6 +1512,10 @@ Dictionary NextGI::get_tier_info() const {
 		info["rt_vertex_offset_refit_triangles"] = int64_t(rt_stats.vertex_offset_refit_triangles);
 		info["rt_vertex_offset_build_triangles"] = int64_t(rt_stats.vertex_offset_build_triangles);
 		info["rt_as_bytes"] = int64_t(rt_stats.as_bytes);
+		// GodotNext: nextgi_as_admission (#334).
+		info["rt_as_admission_refusals"] = int64_t(rt_stats.as_admission_refusals);
+		info["rt_as_admission_reserved_bytes"] = int64_t(rt_stats.as_admission_reserved_bytes);
+		info["rt_as_held_dirty_bytes"] = int64_t(rt_stats.as_held_dirty_bytes);
 		info["rt_tlas_fill_ms"] = rt_stats.tlas_fill_ms;
 		info["rt_scene_update_ms"] = rt_stats.scene_update_ms;
 		info["rt_tlas_build_count"] = int64_t(rt_stats.tlas_build_count);
@@ -1598,6 +1602,11 @@ Dictionary NextGI::get_tier_info() const {
 				info["sdf_no_field"] = int64_t(sdf_instances.get_reason_count(NEXTGI_SDF_NO_FIELD));
 			}
 		}
+	} else {
+		// GodotNext: nextgi_as_admission (#334). Without an RT scene nothing is admitted.
+		info["rt_as_admission_refusals"] = int64_t(0);
+		info["rt_as_admission_reserved_bytes"] = int64_t(0);
+		info["rt_as_held_dirty_bytes"] = int64_t(0);
 	}
 	// GodotNext: p6f_nv_rt (#90). Vendor-optional NVIDIA cluster AS + partitioned TLAS and 2-state OMM state.
 	{

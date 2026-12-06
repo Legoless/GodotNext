@@ -891,6 +891,7 @@ bool nextgi_rt_evict_as_memory(const NextGIASMesh *p_meshes, uint32_t p_count, u
 
 // GodotNext: nextgi_as_admission
 uint32_t NextGIASAdmission::admit(const NextGIBuildItem *p_items, const Target *p_targets, uint32_t p_count, uint32_t p_triangle_budget, const Resident *p_residents, uint32_t p_resident_count, uint32_t p_mesh_count, uint64_t p_budget_bytes) {
+	refusals = 0;
 	uint64_t current_bytes = 0;
 	for (uint32_t m = 0; m < p_mesh_count; m++) {
 		current_bytes += _mesh_bytes(m);
@@ -940,6 +941,7 @@ uint32_t NextGIASAdmission::admit(const NextGIBuildItem *p_items, const Target *
 			if (!nextgi_rt_as_rebuild_can_admit(current_bytes, target.replaces_mesh_parts ? _mesh_bytes(target.mesh) : 0u, est_bytes, p_budget_bytes)) {
 				// Leave remaining lower-priority meshes dirty; they will build once compaction
 				// or absent-BLAS eviction frees headroom within as_budget_bytes.
+				refusals++;
 				continue;
 			}
 		}
@@ -2552,6 +2554,10 @@ void NextGIRTScene::rebuild_tlas(const ::RenderDataRD *p_render_data) {
 	stats.blas_build_triangles = 0;
 	stats.compaction_copies = 0;
 	stats.refit_triangles = 0;
+	// GodotNext: nextgi_as_admission (#334). Per-frame AS admission counters.
+	stats.as_admission_refusals = 0;
+	stats.as_admission_reserved_bytes = 0;
+	stats.as_held_dirty_bytes = 0;
 	// GodotNext: nextgi_skinned_actors (#59). Per-frame skinned counters.
 	stats.skinned_instances = 0;
 	stats.skinned_refit_triangles = 0;
@@ -4524,6 +4530,8 @@ void NextGIRTScene::build_dirty_blas(const ::RenderDataRD *p_render_data) {
 		const LocalVector<RID> *table = nullptr;
 		const LocalVector<BuildTarget> *build_targets = nullptr;
 
+		uint64_t mesh_bytes(uint32_t p_mesh) { return _mesh_bytes(p_mesh); }
+
 	protected:
 		virtual uint64_t _mesh_bytes(uint32_t p_mesh) override {
 			const RID mesh_rid = (*table)[p_mesh];
@@ -4600,6 +4608,7 @@ void NextGIRTScene::build_dirty_blas(const ::RenderDataRD *p_render_data) {
 	admission.build_targets = &targets;
 	const uint32_t triangle_budget = spent_triangles >= uint32_t(NEXTGI_RT_BUILD_TRIANGLE_CAP) ? 0 : uint32_t(NEXTGI_RT_BUILD_TRIANGLE_CAP) - spent_triangles;
 	const uint32_t scheduled_triangles = admission.admit(items.ptr(), admission_targets.ptr(), items.size(), triangle_budget, residents.ptr(), residents.size(), admission_meshes.size(), as_budget_bytes);
+	stats.as_admission_refusals = admission.get_refusals();
 	// GodotNext: nextgeo_rt_native (#156). Native sets spend what line 1b left, at most the N7 cap.
 	// They are new BLASes, so the TLAS built this frame stays traceable.
 	if (native != nullptr) {
@@ -4612,6 +4621,17 @@ void NextGIRTScene::build_dirty_blas(const ::RenderDataRD *p_render_data) {
 	}
 
 	_apply_as_budget(frame);
+	// GodotNext: nextgi_as_admission (#334). What the walk left out of the TLAS, after _apply_as_budget()'s evictions:
+	// the live BLAS bytes of the fed meshes still dirty. A refused rebuild keeps its old BLASes, and a proxy mesh keeps
+	// the parts built so far until its last part is built. Nothing reserves bytes for a proxy yet, so none is left out.
+	uint64_t held_dirty_bytes = 0;
+	for (const RID &mesh : dirty_meshes) {
+		const uint32_t *index = admission_index.getptr(mesh);
+		if (index != nullptr && mesh_storage->owns_mesh(mesh) && mesh_storage->mesh_nextgi_rt_is_blas_dirty(mesh)) {
+			held_dirty_bytes += admission.mesh_bytes(*index);
+		}
+	}
+	stats.as_held_dirty_bytes = held_dirty_bytes;
 	if (OS::get_singleton() != nullptr) {
 		stats.scene_update_ms = double(OS::get_singleton()->get_ticks_usec() - ticks_start) / 1000.0;
 	}
