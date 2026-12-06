@@ -9,6 +9,20 @@ extends Node3D
 
 const SAMPLES_PER_CASE := 16
 const MAX_WAIT_FRAMES := 80
+# GodotNext: sun_angular_size (#337). directional_penumbra: a thin plate whose straight +x edge is PENUMBRA_PLATE_TOP
+# over the floor, lit by a sun of angular diameter PENUMBRA_SUN_DIAMETER (light_angular_distance) at
+# PENUMBRA_SUN_ELEVATION, seen straight down by an orthogonal camera. Report-only.
+const PENUMBRA_SUN_DIAMETER := 8.0
+const PENUMBRA_SUN_ELEVATION := 45.0
+const PENUMBRA_PLATE_EDGE_X := -0.5
+const PENUMBRA_PLATE_TOP := 1.0
+const PENUMBRA_PLATE_THICKNESS := 0.02
+const PENUMBRA_CAMERA_HEIGHT := 4.0
+const PENUMBRA_CAMERA_SIZE := 2.4 # The orthogonal camera's vertical extent in meters (KEEP_HEIGHT).
+const PENUMBRA_ROWS := 0.5 # The rows within this distance of z = 0, the middle of the plate's shadow, are averaged.
+const PENUMBRA_MARGIN := 0.05 # Between the widest possible penumbra and the umbra and lit plateaus, in meters.
+const PENUMBRA_PLATEAU := 0.4 # The width of the lit plateau, in meters.
+const PENUMBRA_SAMPLES := 64
 
 var _vp: Viewport
 var _cam: Camera3D
@@ -281,6 +295,7 @@ func _run_suite() -> void:
 		await get_tree().process_frame
 
 	await _check_directional()
+	await _check_directional_penumbra()
 	await _check_omni_r14_and_many_lights()
 	await _check_spot_and_projector()
 	await _check_area_barndoor_and_texture()
@@ -323,6 +338,198 @@ func _check_directional() -> void:
 		"soft_mean": soft_mean,
 		"light_count": int(soft.get("light_count", 0)),
 		"nonfinite": nonfinite,
+	})
+
+
+# GodotNext: sun_angular_size (#337). The floor's luminance per column of the accumulation, read as _region_contrast()
+# reads it and averaged over the rows within PENUMBRA_ROWS of z = 0, with each column's world x. The orthogonal camera
+# looks straight down from above p_camera_x with +x to the right, and its pixels are square.
+func _floor_columns(info: Dictionary, p_camera_x: float) -> Dictionary:
+	var data: PackedByteArray = info.get("accumulation", PackedByteArray())
+	var w := int(info.get("width", 0))
+	var h := int(info.get("height", 0))
+	if w <= 0 or h <= 0 or data.size() < w * h * 16:
+		return {}
+	var floats := data.to_float32_array()
+	var meters_per_pixel := PENUMBRA_CAMERA_SIZE / float(h)
+	var y0 := clampi(int(floor(float(h) * 0.5 - PENUMBRA_ROWS / meters_per_pixel)), 0, h - 1)
+	var y1 := clampi(int(ceil(float(h) * 0.5 + PENUMBRA_ROWS / meters_per_pixel)), y0 + 1, h)
+	var xs := PackedFloat32Array()
+	var values := PackedFloat32Array()
+	xs.resize(w)
+	values.resize(w)
+	for x in range(w):
+		var sum := 0.0
+		for y in range(y0, y1):
+			var i := (y * w + x) * 4
+			var a := maxf(floats[i + 3], 1e-6)
+			sum += (floats[i] + floats[i + 1] + floats[i + 2]) / (3.0 * a)
+		xs[x] = p_camera_x + (float(x) + 0.5 - float(w) * 0.5) * meters_per_pixel
+		values[x] = sum / float(y1 - y0)
+	return {"x": xs, "value": values, "meters_per_pixel": meters_per_pixel, "rows": y1 - y0}
+
+
+func _columns_mean(p_columns: Dictionary, p_x0: float, p_x1: float) -> float:
+	var xs: PackedFloat32Array = p_columns["x"]
+	var values: PackedFloat32Array = p_columns["value"]
+	var sum := 0.0
+	var count := 0
+	for i in range(xs.size()):
+		if xs[i] >= p_x0 and xs[i] <= p_x1:
+			sum += values[i]
+			count += 1
+	return sum / float(count) if count > 0 else -1.0
+
+
+# The 5-95% width in meters across the edge, normalized between the umbra plateau (from the plate's edge to
+# p_umbra_end) and the lit plateau (from p_lit_start), at _penumbra_profile()'s thresholds (projection.gd), each
+# crossing interpolated between two columns. width is -1 when the profile never gets there.
+func _measure_penumbra(p_columns: Dictionary, p_umbra_end: float, p_lit_start: float) -> Dictionary:
+	if p_columns.is_empty():
+		return {"width": -1.0, "umbra": -1.0, "lit": -1.0}
+	var umbra := _columns_mean(p_columns, PENUMBRA_PLATE_EDGE_X + PENUMBRA_MARGIN, p_umbra_end)
+	var lit := _columns_mean(p_columns, p_lit_start, p_lit_start + PENUMBRA_PLATEAU)
+	if lit - umbra <= 1e-4:
+		return {"width": -1.0, "umbra": umbra, "lit": lit}
+	var xs: PackedFloat32Array = p_columns["x"]
+	var values: PackedFloat32Array = p_columns["value"]
+	var low := 0.0
+	var high := 0.0
+	var has_low := false
+	var has_high := false
+	var prev_x := 0.0
+	var prev_f := 0.0
+	var has_prev := false
+	for i in range(xs.size()):
+		if xs[i] < p_umbra_end:
+			continue
+		var f := (values[i] - umbra) / (lit - umbra)
+		if not has_low and f > 0.05:
+			low = _crossing(has_prev, prev_x, prev_f, xs[i], f, 0.05)
+			has_low = true
+		if has_low and f > 0.95:
+			high = _crossing(has_prev, prev_x, prev_f, xs[i], f, 0.95)
+			has_high = true
+			break
+		prev_x = xs[i]
+		prev_f = f
+		has_prev = true
+	var width := high - low if has_low and has_high else -1.0
+	return {"width": width, "umbra": umbra, "lit": lit, "low": low, "high": high}
+
+
+# Where the normalized profile crosses p_threshold between the previous column (p_x0, p_f0) and this one.
+func _crossing(p_has_prev: bool, p_x0: float, p_f0: float, p_x1: float, p_f1: float, p_threshold: float) -> float:
+	if not p_has_prev or p_f1 <= p_f0:
+		return p_x1
+	return p_x0 + (p_threshold - p_f0) / (p_f1 - p_f0) * (p_x1 - p_x0)
+
+
+# Where the visible fraction of a disk reaches p_fraction, as its elevation offset v in [-1, 1] (in units of the
+# disk's angular radius), given the weights of its strips from the top (v = 1) down.
+func _disk_visible_edge(p_weights: PackedFloat64Array, p_total: float, p_fraction: float) -> float:
+	var steps := p_weights.size()
+	var accumulated := 0.0
+	for i in range(steps):
+		var w := p_weights[i]
+		if w > 0.0 and accumulated + w >= p_fraction * p_total:
+			var t := (p_fraction * p_total - accumulated) / w
+			return 1.0 - (float(i) + t) * 2.0 / float(steps)
+		accumulated += w
+	return -1.0
+
+
+# The analytic 5-95% width on the floor of the penumbra a uniform disk of angular radius p_half_angle (radians), at
+# elevation p_elevation (radians), casts across a straight edge p_top meters over the floor, from the disk's visible
+# fraction: pt_sample_cone() (path_tracer_inc.glsl) samples the disk uniformly in solid angle, and the floor weighs
+# each direction by its cosine. The disk's part above the edge seen from the floor is visible.
+func _disk_penumbra_width(p_half_angle: float, p_elevation: float, p_top: float) -> float:
+	if p_half_angle <= 0.0:
+		return 0.0
+	const STEPS := 2048
+	var weights := PackedFloat64Array()
+	weights.resize(STEPS)
+	var total := 0.0
+	for i in range(STEPS):
+		var v := 1.0 - (float(i) + 0.5) * 2.0 / float(STEPS)
+		var w := sqrt(maxf(1.0 - v * v, 0.0)) * maxf(sin(p_elevation + p_half_angle * v), 0.0)
+		weights[i] = w
+		total += w
+	# 5% visible: only the disk's top shows over the edge, which is close to the plate.
+	var v_low := _disk_visible_edge(weights, total, 0.05)
+	var v_high := _disk_visible_edge(weights, total, 0.95)
+	return p_top / tan(p_elevation + p_half_angle * v_high) - p_top / tan(p_elevation + p_half_angle * v_low)
+
+
+# GodotNext: sun_angular_size (#337). Report-only: measures the sun's penumbra across a straight edge and prints it
+# with get_path_tracing_info()'s directional_half_angle_degrees and the analytic width of a uniform disk of the
+# light's angular diameter. It never adds a failure.
+func _check_directional_penumbra() -> void:
+	_clear_lights()
+	_blocker.visible = false
+	var elevation := deg_to_rad(PENUMBRA_SUN_ELEVATION)
+	var diameter := deg_to_rad(PENUMBRA_SUN_DIAMETER)
+
+	var plate_box := BoxMesh.new()
+	plate_box.size = Vector3(3.0, PENUMBRA_PLATE_THICKNESS, 4.0)
+	var plate := MeshInstance3D.new()
+	plate.mesh = plate_box
+	plate.position = Vector3(PENUMBRA_PLATE_EDGE_X - 1.5, PENUMBRA_PLATE_TOP - PENUMBRA_PLATE_THICKNESS * 0.5, 0.0)
+	plate.material_override = _make_mat(Color(0.7, 0.7, 0.7))
+	add_child(plate)
+
+	# The light travels toward +x and down, so the plate's top +x edge casts the shadow's edge across x on the floor.
+	var sun := DirectionalLight3D.new()
+	sun.light_energy = 1.5
+	sun.light_angular_distance = PENUMBRA_SUN_DIAMETER
+	sun.shadow_enabled = true
+	sun.basis = Basis.looking_at(Vector3(cos(elevation), -sin(elevation), 0.0), Vector3.UP)
+	_light_root.add_child(sun)
+
+	var shadow_edge := PENUMBRA_PLATE_EDGE_X + PENUMBRA_PLATE_TOP / tan(elevation)
+	var cam_transform := _cam.global_transform
+	_cam.projection = Camera3D.PROJECTION_ORTHOGONAL
+	_cam.size = PENUMBRA_CAMERA_SIZE
+	_cam.global_transform = Transform3D(Basis.looking_at(Vector3.DOWN, Vector3.FORWARD), Vector3(shadow_edge, PENUMBRA_CAMERA_HEIGHT, 0.0))
+
+	var info := await _wait_samples(PENUMBRA_SAMPLES)
+	var half_angle_degrees := float(info.get("directional_half_angle_degrees", -1.0))
+	var columns := _floor_columns(info, shadow_edge)
+	# The plateaus stay clear of the widest penumbra either reading gives: the diameter read as the half-angle.
+	var umbra_end := PENUMBRA_PLATE_EDGE_X + PENUMBRA_PLATE_TOP / tan(elevation + diameter) - PENUMBRA_MARGIN
+	var lit_start := PENUMBRA_PLATE_EDGE_X + PENUMBRA_PLATE_TOP / tan(elevation - diameter) + PENUMBRA_MARGIN
+	var measured := _measure_penumbra(columns, umbra_end, lit_start)
+	var width := float(measured["width"])
+	var analytic := _disk_penumbra_width(diameter * 0.5, elevation, PENUMBRA_PLATE_TOP)
+	var analytic_packed := _disk_penumbra_width(deg_to_rad(half_angle_degrees), elevation, PENUMBRA_PLATE_TOP) if half_angle_degrees >= 0.0 else -1.0
+	# The full (0 to 100%) width of the diameter reading, as _geometric_width() in projection.gd computes it.
+	var full_width := PENUMBRA_PLATE_TOP * (1.0 / tan(elevation - diameter * 0.5) - 1.0 / tan(elevation + diameter * 0.5))
+
+	_cam.projection = Camera3D.PROJECTION_PERSPECTIVE
+	_cam.global_transform = cam_transform
+	remove_child(plate)
+	plate.queue_free()
+
+	# Report-only, but it fails, never passes silently, when the measurement could not be taken.
+	var measured_ok := width > 0.0 and analytic > 0.0 and half_angle_degrees >= 0.0 and int(info.get("light_count", 0)) > 0 and int(info.get("nonfinite", 0)) == 0
+	_record("directional_penumbra", measured_ok, {
+		"report_only": true,
+		"diameter_degrees": PENUMBRA_SUN_DIAMETER,
+		"elevation_degrees": PENUMBRA_SUN_ELEVATION,
+		"plate_top": PENUMBRA_PLATE_TOP,
+		"directional_half_angle_degrees": half_angle_degrees,
+		"width_5_95": width,
+		"analytic_width_5_95": analytic,
+		"analytic_width_5_95_packed": analytic_packed,
+		"full_width": full_width,
+		"width_to_analytic": width / analytic if width >= 0.0 and analytic > 0.0 else -1.0,
+		"umbra": float(measured["umbra"]),
+		"lit": float(measured["lit"]),
+		"meters_per_pixel": float(columns.get("meters_per_pixel", -1.0)),
+		"rows": int(columns.get("rows", 0)),
+		"samples": int(info.get("samples", 0)),
+		"light_count": int(info.get("light_count", 0)),
+		"nonfinite": int(info.get("nonfinite", 0)),
 	})
 
 
