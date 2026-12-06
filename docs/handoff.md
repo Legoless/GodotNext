@@ -26,7 +26,7 @@ The current state of the build and what to do next. It is written for any agent:
   - **Landed (test files only, no pixel change):**
     - **`#334` step 8 (`def72fb0`):** the AS-admission stress check. On hardware it confirms all five defects A to E as master behaves today.
     - **`#337` step 3 (`d0d226ae`):** the `directional_penumbra` report. It measures a 0.4498 m width, 1.995 times the diameter reading and within 1% of the half-angle reading, which confirms `#337`'s bug on hardware.
-  - **Still to do:** Metal for all of it, which waits for the Mac's Remote Login.
+  - **Still to do:** Metal for all of it, run on the M5 Max itself (this lane covers Linux and Windows only).
 - **The lead's decisions of 2026-12-05 and the no-pixel steps of `#334` to `#337` (December 5 and 6, while the Windows VM was busy and the RTX 5090 machine waited for a restart):**
   - **Decisions:**
     1. No-pixel steps may land before the rendering-quality sign-off. Pixel-changing work still waits for it.
@@ -784,7 +784,7 @@ The lead does not want questions. Take the recommended option, or follow UE 5.9,
 ## Ready to start (phase order)
 
 - **No pixel-changing task can start without the lead.** No-pixel steps may land before the rendering-quality sign-off (the lead's decision of 2026-12-05). #309 closed on 2026-12-01. Every no-pixel-change part of #310 to #323 has landed, and the pixel-changing parts landed on 2026-12-02 ahead of the lead's sign-off (see "Open work"). Start no further pixel-changing work until the lead signs off the rendering quality.
-- **Checks that can run now:** these M5 Max runs wait for its Remote Login to be turned on (see "Waiting on the lead"): `run_vsm_non_nanite_check.sh` with `gallery_grid`, `#330`'s suites under Metal validation, `#331`'s and `#333`'s macOS builds and doctests, `run_multimesh_gridmap.sh` for `#332`, and the macOS builds, doctests and Metal runs for `#334` to `#337` (`5aa95b6b`, `2198f783`, `e1633398`, `463e01f0`, `def72fb0`, `d0d226ae`). The D3D12 rechecks ran on 2026-12-06 (see the top entry); a new card handover needs the lead's OK again.
+- **Checks that can run now:** on the M5 Max, run there by a Mac session (the Linux and Windows lane does not run them): `run_vsm_non_nanite_check.sh` with `gallery_grid`, `#330`'s suites under Metal validation, `#331`'s and `#333`'s macOS builds and doctests, `run_multimesh_gridmap.sh` for `#332`, and the macOS builds, doctests and Metal runs for `#334` to `#337` (`5aa95b6b`, `2198f783`, `e1633398`, `463e01f0`, `def72fb0`, `d0d226ae`). The D3D12 rechecks ran on 2026-12-06 (see the top entry); a new card handover needs the lead's OK again.
 - **Check the master build** on the RTX 5090 machine, because no CI covers it: build with `dev_mode=yes`, then run the full doctests and the phase smoke scene.
 - The tracker shows 16 tasks as ready, but none of them can start:
   - #312, #313, #316, #318, #319, #321 and #329: their remaining parts landed on 2026-12-02 and wait on the lead's sign-off (see "Open work"); #318 and #319 also wait on the M5 Max run. The tracker counts them as ready because they are open and unassigned. It counts #322 as blocked by #321, and #311 and #314 as in progress because they are assigned.
@@ -796,7 +796,6 @@ The lead does not want questions. Take the recommended option, or follow UE 5.9,
 
 ## Waiting on the lead
 
-- **The M5 Max.** It is on the network but refuses SSH connections, so Remote Login (System Settings → General → Sharing) needs turning on. Every Metal and macOS check in "Checks that can run now" waits for it.
 - **Rendering-quality sign-off on the 2026-12-02 performance commits.** `ac66ed5a` (#311 Part B), `74923d05` (#312), `21faf92d` (#313 Part B), `a3e19857` + `253fd691` (#314 Part B), `df39a81a` (#316 item 8), `c5b95340` (#321 Part 2), `957260b7` (#318 Step 3), `541e4166` (#319) and `567a5cb8` (#329) landed ahead of the sign-off and wait for it. Keeping or reverting each is the lead's call. Before/after evidence for each, from Linux Vulkan, is in its issue comments of 2026-12-04 (see the top entry). #322 (`b1d26a99`) has the lead's v3.9.27 OK for the D7 revision, but its quality sign-off is still open.
 - **#229 GM-3 comparison group.** The RT Shadow Yard capture has `GPU/Lights` and `GPU/ShadowsDenoiser`, but no isolated RT-shadow total, and `GPU/Lights` also includes direct lighting. The owner must choose the like-for-like group. GM-3 keeps its UE bar and is not silently report-only.
 - **Cloud machines and #280.** No GodotNext cloud instances, disks, snapshots, images or reserved addresses exist. Recreating any cloud VM (Linux L4, Windows L4, or the T4 and V710 for #280) is spending: it needs the owner's go-ahead with the exact cost, and often a fresh cloud sign-in.
