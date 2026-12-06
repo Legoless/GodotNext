@@ -35,6 +35,7 @@
 #include "core/math/vector2i.h"
 #include "core/math/vector3.h"
 #include "core/math/vector4.h"
+#include "core/string/ustring.h"
 #include "core/templates/local_vector.h"
 #include "servers/rendering/renderer_rd/forward_clustered/nextgeo_sw_raster.h"
 #include "servers/rendering/storage/virtual_mesh_storage.h"
@@ -133,8 +134,17 @@ struct NextGeoVSMParams {
 
 	float camera_position[4] = {}; // xyz = camera position, w = min_caster_texels (<= 0 disables).
 	uint32_t bin_features[68] = {}; // Indexed by bin 0..64, padded to 16 bytes.
+
+	// GodotNext: vsm_dirty_slice_order (#335). GODOT_DEV_VSM_DIRTY_PAGE_SLICE (debug builds): VSM_SETUP caps each
+	// chain's dirty-page slice to it; 0 leaves the slice as it adapts. Appended, so no earlier offset moves.
+	uint32_t dirty_page_slice_cap = 0u;
+	uint32_t pad0 = 0u;
+	uint32_t pad1 = 0u;
+	uint32_t pad2 = 0u;
 };
-static_assert(sizeof(NextGeoVSMParams) == 352, "NextGeoVSMParams must match GLSL std430 layout (352 bytes).");
+static_assert(sizeof(NextGeoVSMParams) == 368, "NextGeoVSMParams must match GLSL std430 layout (368 bytes).");
+static_assert(offsetof(NextGeoVSMParams, bin_features) == 80, "bin_features must stay at byte 80.");
+static_assert(offsetof(NextGeoVSMParams, dirty_page_slice_cap) == 352, "dirty_page_slice_cap must follow bin_features at byte 352.");
 
 struct NextGeoVSMCounters {
 	uint32_t dirty_pages = 0u; // 0
@@ -167,8 +177,16 @@ struct NextGeoVSMCounters {
 	uint32_t voxel_writes = 0u; // 30
 	// Persistent adaptive dirty-page slice for this chain (updated in VSM_SETUP across frames).
 	uint32_t dirty_page_slice = 0u; // 31
+	// GodotNext: vsm_dirty_slice_order (#335). Written by VSM_SETUP only (nextgeo_vsm_setup_run_totals()): the dirty
+	// pages it launched VSM_DEFER with in the view, and run totals that nothing clears, so the readbacks that
+	// _request_vsm_stats() skips while a ring slot is pending lose no deferral or overflow. overflow_total holds every
+	// earlier view's overflow: overflow_total + overflow counts them all.
+	uint32_t deferred_pages = 0u; // 32
+	uint32_t deferred_pages_total = 0u; // 33
+	uint32_t overflow_total = 0u; // 34
+	uint32_t pad0 = 0u; // 35
 };
-static_assert(sizeof(NextGeoVSMCounters) == 128, "NextGeoVSMCounters must match GLSL layout (128 bytes).");
+static_assert(sizeof(NextGeoVSMCounters) == 144, "NextGeoVSMCounters must match GLSL layout (144 bytes).");
 static_assert(offsetof(NextGeoVSMCounters, cluster_count) == 11 * sizeof(uint32_t), "cluster_count word index must stay 11.");
 static_assert(offsetof(NextGeoVSMCounters, sw_clusters) == 12 * sizeof(uint32_t), "sw_clusters word index must stay 12.");
 static_assert(offsetof(NextGeoVSMCounters, sw_writes) == 20 * sizeof(uint32_t), "sw_writes word index must stay 20.");
@@ -179,6 +197,9 @@ static_assert(offsetof(NextGeoVSMCounters, vertex_offset_clamped) == 28 * sizeof
 static_assert(offsetof(NextGeoVSMCounters, voxel_bricks) == 29 * sizeof(uint32_t), "voxel_bricks word index must stay 29.");
 static_assert(offsetof(NextGeoVSMCounters, voxel_writes) == 30 * sizeof(uint32_t), "voxel_writes word index must stay 30.");
 static_assert(offsetof(NextGeoVSMCounters, dirty_page_slice) == 31 * sizeof(uint32_t), "dirty_page_slice word index must stay 31.");
+static_assert(offsetof(NextGeoVSMCounters, deferred_pages) == 32 * sizeof(uint32_t), "deferred_pages word index must stay 32.");
+static_assert(offsetof(NextGeoVSMCounters, deferred_pages_total) == 33 * sizeof(uint32_t), "deferred_pages_total word index must stay 33.");
+static_assert(offsetof(NextGeoVSMCounters, overflow_total) == 34 * sizeof(uint32_t), "overflow_total word index must stay 34.");
 
 static constexpr uint32_t NEXTGEO_VSM_COUNTER_CLUSTER_COUNT = 11u;
 static constexpr uint32_t NEXTGEO_VSM_COUNTER_SW_CLUSTERS = 12u;
@@ -189,34 +210,115 @@ static constexpr uint32_t NEXTGEO_VSM_COUNTER_VOXEL_BRICKS = 29u;
 static constexpr uint32_t NEXTGEO_VSM_COUNTER_VOXEL_WRITES = 30u;
 
 // Matches cluster_cull.glsl VSM_SETUP adaptive dirty-page slice state machine.
-inline uint32_t nextgeo_vsm_next_dirty_page_slice(uint32_t p_prev_slice, uint32_t p_prev_dirty_pages, uint32_t p_prev_overflow, bool p_prev_light_load = false) {
+// GodotNext: vsm_dirty_slice_order (#335). p_cap > 0 caps the result, as vsm_params.dirty_page_slice_cap does after
+// the state machine; 0 leaves it unchanged.
+inline uint32_t nextgeo_vsm_next_dirty_page_slice(uint32_t p_prev_slice, uint32_t p_prev_dirty_pages, uint32_t p_prev_overflow, bool p_prev_light_load = false, uint32_t p_cap = 0u) {
 	const uint32_t prev_slice = (p_prev_slice == 0u)
 			? NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX
 			: CLAMP(p_prev_slice, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MIN, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
+	uint32_t next_slice;
 	if (p_prev_overflow > 0u) {
 		const uint32_t active_prev = MIN(prev_slice, MAX(p_prev_dirty_pages, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MIN));
-		return MAX(active_prev >> 1u, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MIN);
+		next_slice = MAX(active_prev >> 1u, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MIN);
+	} else if (p_prev_dirty_pages > prev_slice && !p_prev_light_load) {
+		next_slice = prev_slice;
+	} else {
+		next_slice = MIN(prev_slice << 1u, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
 	}
-	if (p_prev_dirty_pages > prev_slice && !p_prev_light_load) {
-		return prev_slice;
+	return p_cap > 0u ? MIN(next_slice, p_cap) : next_slice;
+}
+
+// GodotNext: vsm_dirty_slice_order (#335). GODOT_DEV_VSM_DIRTY_PAGE_SLICE: a whole number from
+// NEXTGEO_VSM_DIRTY_PAGE_SLICE_MIN to NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX caps every chain's slice. Anything else
+// returns 0 (no cap); the caller warns when the variable is set but not valid.
+inline uint32_t nextgeo_vsm_parse_dirty_page_slice_cap(const String &p_value) {
+	const String value = p_value.strip_edges();
+	if (value.is_empty() || value.length() > 10 || !value.is_valid_int()) {
+		return 0u;
 	}
-	return MIN(prev_slice << 1u, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
+	const int64_t requested = value.to_int();
+	if (requested < int64_t(NEXTGEO_VSM_DIRTY_PAGE_SLICE_MIN) || requested > int64_t(NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX)) {
+		return 0u;
+	}
+	return uint32_t(requested);
+}
+
+// GodotNext: vsm_dirty_slice_order (#335). Matches VSM_SETUP's deferred_pages: the chain's dirty pages
+// [p_d_begin, p_d_end) past its slice, which VSM_DEFER is launched with (none without records, as its dispatch).
+inline uint32_t nextgeo_vsm_launched_deferred_pages(uint32_t p_d_begin, uint32_t p_d_end, uint32_t p_slice, uint32_t p_record_count) {
+	if (p_record_count == 0u || p_d_end <= p_d_begin) {
+		return 0u;
+	}
+	const uint32_t slice_end = MIN(p_d_begin + p_slice, p_d_end);
+	return p_d_end - slice_end;
+}
+
+// GodotNext: vsm_dirty_slice_order (#335). Matches VSM_SETUP's counter words 32 to 34, before it zeroes the
+// per-view counters: the previous view's overflow joins overflow_total, and the deferred pages it launches join
+// deferred_pages_total. Unsigned wraparound, as on the GPU.
+inline void nextgeo_vsm_setup_run_totals(NextGeoVSMCounters &r_counters, uint32_t p_launched_deferred_pages) {
+	r_counters.overflow_total += r_counters.overflow;
+	r_counters.deferred_pages = p_launched_deferred_pages;
+	r_counters.deferred_pages_total += p_launched_deferred_pages;
+}
+
+// GodotNext: vsm_dirty_slice_order (#335). A map with dirty pages in the view whose counters were read back. A
+// light's maps are consecutive from its first map (map_allocate()), and MapData::index is the clipmap level or the
+// face, so light (the light's first map) is map - level.
+struct NextGeoVSMDirtyMap {
+	uint32_t map = 0u;
+	uint32_t kind = RendererVirtualShadowMapStorage::MAP_KIND_MAX;
+	uint32_t light = 0u;
+	uint32_t level = 0u;
+	uint32_t dirty_pages = 0u;
+};
+
+// The part of a map's MapData that nextgeo_vsm_collect_dirty_maps() needs, packed when the view's counters are
+// copied, because the map can belong to another light by the time the readback arrives.
+inline uint32_t nextgeo_vsm_pack_map_identity(const RendererVirtualShadowMapStorage::MapData &p_md) {
+	return MIN(p_md.kind, uint32_t(RendererVirtualShadowMapStorage::MAP_KIND_MAX)) | (MIN(p_md.index, 0xFFFFFFu) << 8u);
+}
+
+// Joins a view's MAP_STATE_DIRTY_COUNT row with the identities packed when it was copied, in map order. Maps without
+// dirty pages or without a light are left out.
+inline void nextgeo_vsm_collect_dirty_maps(const uint32_t *p_dirty_counts, const uint32_t *p_identities, uint32_t p_map_count, LocalVector<NextGeoVSMDirtyMap> &r_maps) {
+	r_maps.clear();
+	if (p_dirty_counts == nullptr || p_identities == nullptr) {
+		return;
+	}
+	for (uint32_t map = 0u; map < p_map_count; map++) {
+		const uint32_t kind = p_identities[map] & 0xFFu;
+		if (p_dirty_counts[map] == 0u || kind >= uint32_t(RendererVirtualShadowMapStorage::MAP_KIND_MAX)) {
+			continue;
+		}
+		NextGeoVSMDirtyMap entry;
+		entry.map = map;
+		entry.kind = kind;
+		entry.level = p_identities[map] >> 8u;
+		entry.light = entry.level <= map ? map - entry.level : map;
+		entry.dirty_pages = p_dirty_counts[map];
+		r_maps.push_back(entry);
+	}
 }
 
 // Tracks the learned safe directional dirty-page slice for dense Nanite scenes so kept
 // DIRTY_STATIC invalidations are budgeted before MODE_CLEAR (preserving cached layer-0 depth)
 // instead of clearing thousands of pages to unshadowed 0u and deferring them post-clear.
 // Returns 0 (unlimited) when the scene has never overflowed VSM Nanite queues.
-inline uint32_t nextgeo_vsm_update_learned_static_slice(uint32_t p_learned_slice, const NextGeoVSMCounters &p_counters, uint32_t p_node_cap, uint32_t p_group_cap, uint32_t p_cluster_cap, uint32_t p_voxel_cap = 0u) {
+// GodotNext: vsm_dirty_slice_order (#335). p_slice_cap > 0 (GODOT_DEV_VSM_DIRTY_PAGE_SLICE) stands for
+// NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX: a slice held at the cap is not learned, so the cap alone never enables the #212
+// static budget.
+inline uint32_t nextgeo_vsm_update_learned_static_slice(uint32_t p_learned_slice, const NextGeoVSMCounters &p_counters, uint32_t p_node_cap, uint32_t p_group_cap, uint32_t p_cluster_cap, uint32_t p_voxel_cap = 0u, uint32_t p_slice_cap = 0u) {
+	const uint32_t slice_max = p_slice_cap > 0u ? MIN(p_slice_cap, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX) : NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX;
 	const uint32_t slice = p_counters.dirty_page_slice;
 	if (slice == 0u) {
 		return p_learned_slice;
 	}
 	if (p_counters.overflow > 0u) {
-		const uint32_t next_safe = nextgeo_vsm_next_dirty_page_slice(slice, p_counters.dirty_pages, p_counters.overflow, false);
+		const uint32_t next_safe = nextgeo_vsm_next_dirty_page_slice(slice, p_counters.dirty_pages, p_counters.overflow, false, p_slice_cap);
 		return p_learned_slice == 0u ? next_safe : MIN(p_learned_slice, next_safe);
 	}
-	if (slice < NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX && (p_learned_slice == 0u || (p_counters.redraw_marks > 0u && slice < p_learned_slice))) {
+	if (slice < slice_max && (p_learned_slice == 0u || (p_counters.redraw_marks > 0u && slice < p_learned_slice))) {
 		return slice;
 	}
 	if (p_learned_slice == 0u) {
@@ -231,8 +333,8 @@ inline uint32_t nextgeo_vsm_update_learned_static_slice(uint32_t p_learned_slice
 			(p_counters.cluster_count <= (p_cluster_cap >> 2u)) &&
 			(p_voxel_cap == 0u || p_counters.voxel_bricks <= (p_voxel_cap >> 2u));
 	if (light_load && p_counters.redraw_marks == 0u && slice >= p_learned_slice && p_counters.dirty_pages >= MAX(p_learned_slice >> 1u, 1u)) {
-		const uint32_t grown = MIN(p_learned_slice << 1u, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
-		return grown >= NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX ? 0u : grown;
+		const uint32_t grown = MIN(p_learned_slice << 1u, slice_max);
+		return grown >= slice_max ? 0u : grown;
 	}
 	return p_learned_slice;
 }

@@ -40,6 +40,7 @@
 #include "core/templates/hash_map.h"
 #include "core/templates/local_vector.h"
 #include "core/templates/rid.h"
+#include "core/variant/array.h"
 #include "core/variant/dictionary.h"
 #include "servers/rendering/renderer_rd/forward_clustered/nextgeo_mesh_raster.h"
 #include "servers/rendering/renderer_rd/forward_clustered/nextgeo_raster_bins.h"
@@ -175,6 +176,9 @@ struct NextGeoVSMInputs {
 	bool voxels_enabled = false;
 	// GodotNext: vsm_page_management (#320). Per-chain map presence so chains with zero active lights skip cull/raster.
 	bool has_chain_maps[RendererRD::NEXTGEO_VSM_CHAIN_COUNT] = { true, true };
+	// GodotNext: vsm_dirty_slice_order (#335). The VSM storage's per-map data (kind and level or face), packed with the
+	// view's counters so the debug info can name each dirty map's light and level.
+	const LocalVector<RendererVirtualShadowMapStorage::MapData> *map_data = nullptr;
 	LocalVector<RendererRD::NextGeoVSMMapMeta> map_meta;
 	const uint32_t *raster_bin_table = nullptr;
 	uint32_t raster_bin_table_words = 0;
@@ -345,7 +349,7 @@ private:
 	void _request_vsm_tess_stats(uint32_t p_ring_slot);
 	void _publish_vsm_tess_stats(const PackedByteArray &p_data, uint32_t p_ring_slot);
 	static void _readback_vsm_tess_stats_static(const PackedByteArray &p_data, uint64_t p_token, uint32_t p_ring_slot);
-	void _request_vsm_stats(uint32_t p_ring_slot);
+	void _request_vsm_stats(uint32_t p_ring_slot, RID p_map_state_buffer, uint32_t p_table_maps, const LocalVector<RendererVirtualShadowMapStorage::MapData> *p_map_data);
 	void _publish_vsm_stats(const PackedByteArray &p_data, uint32_t p_ring_slot);
 	static void _readback_vsm_stats_static(const PackedByteArray &p_data, uint64_t p_token, uint32_t p_ring_slot);
 	void _swap_hiz();
@@ -549,9 +553,12 @@ private:
 	RID vsm_map_meta_buffer;
 	uint32_t vsm_map_meta_capacity = 0;
 	RID vsm_counters[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
-	RID vsm_counters_ring[3]; // 2 * sizeof(NextGeoVSMCounters) per ring slot for async telemetry.
+	RID vsm_counters_ring[3]; // 2 * sizeof(NextGeoVSMCounters) per ring slot for async telemetry, then the dirty-count row below (#335).
 	uint32_t vsm_counters_ring_cursor = 0;
 	bool vsm_counters_ring_pending[3] = { false, false, false };
+	// GodotNext: vsm_dirty_slice_order (#335). After the counters, each ring slot holds the view's MAP_STATE_DIRTY_COUNT
+	// row (up to TABLE_MAX_MAPS words); these are its maps' packed identities (nextgeo_vsm_pack_map_identity()).
+	LocalVector<uint32_t> vsm_counters_ring_identities[3];
 	RID vsm_seed_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
 	RID vsm_bvh_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT][2]; // Ping-pong across BVH levels (zero render-graph dual-usage hazards).
 	RID vsm_group_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
@@ -583,6 +590,10 @@ private:
 	// Last asynchronous GPU counters read back from vsm_counters_ring.
 	RendererRD::NextGeoVSMCounters vsm_last_gpu_counters[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
 	bool vsm_have_gpu_counters = false;
+	// GodotNext: vsm_dirty_slice_order (#335). The dirty maps of the view the counters came from, and the debug slice cap.
+	Array vsm_last_dirty_maps;
+	uint32_t vsm_dirty_page_slice_cap = 0; // GODOT_DEV_VSM_DIRTY_PAGE_SLICE (builds with DEBUG_ENABLED).
+	bool vsm_dirty_page_slice_cap_env_read = false;
 	uint32_t vsm_learned_dir_slice = 0;
 	uint32_t vsm_last_dir_redraw_marks = 0;
 	uint64_t vsm_dispatched_views = 0;

@@ -6418,6 +6418,7 @@ void RenderForwardClustered::_vsm_raster_nanite(RenderDataRD *p_render_data) {
 	inputs.page_table_buffer = vsm->get_page_table_buffer();
 	inputs.map_data_buffer = vsm->get_map_data_buffer();
 	inputs.map_state_buffer = vsm->get_map_state_buffer();
+	inputs.map_data = &vsm->get_map_data(); // GodotNext: vsm_dirty_slice_order (#335).
 	inputs.dirty_buffer = vsm->get_dirty_buffer();
 	inputs.dirty_mask_buffer = vsm->get_dirty_mask_buffer();
 	inputs.dirty_index_buffer = vsm->get_dirty_index_buffer();

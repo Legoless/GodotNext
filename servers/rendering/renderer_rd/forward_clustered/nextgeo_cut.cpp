@@ -35,6 +35,7 @@
 #include "core/math/math_funcs_binary.h"
 #include "core/object/callable_mp.h"
 #include "core/os/mutex.h"
+#include "core/os/os.h"
 #include "core/templates/hash_map.h"
 #include "core/variant/array.h"
 #include "servers/rendering/renderer_rd/dispatch_rows_rd.h"
@@ -3838,8 +3839,10 @@ bool NextGeoCut::_ensure_vsm() {
 		vsm_raster_counts[chain] = rd->storage_buffer_create(4u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 	}
 	for (int ring = 0; ring < 3; ring++) {
-		vsm_counters_ring[ring] = _storage(RendererRD::NEXTGEO_VSM_CHAIN_COUNT * sizeof(RendererRD::NextGeoVSMCounters));
+		// GodotNext: vsm_dirty_slice_order (#335). Then the view's MAP_STATE_DIRTY_COUNT row, up to TABLE_MAX_MAPS words.
+		vsm_counters_ring[ring] = _storage(RendererRD::NEXTGEO_VSM_CHAIN_COUNT * sizeof(RendererRD::NextGeoVSMCounters) + RendererVirtualShadowMapStorage::TABLE_MAX_MAPS * sizeof(uint32_t));
 		vsm_counters_ring_pending[ring] = false;
+		vsm_counters_ring_identities[ring].clear();
 	}
 	vsm_counters_ring_cursor = 0;
 	vsm_nodes_a = _storage(RendererRD::NEXTGEO_VSM_NODE_CAPACITY * 4u * sizeof(uint32_t));
@@ -4583,6 +4586,29 @@ void NextGeoCut::_publish_vsm_stats(const PackedByteArray &p_data, uint32_t p_ri
 	}
 	memcpy(vsm_last_gpu_counters, p_data.ptr(), expected);
 	vsm_have_gpu_counters = true;
+	// GodotNext: vsm_dirty_slice_order (#335). The same view's per-map dirty-page counts, after the counters.
+	Array dirty_maps;
+	if (p_ring_slot < 3u) {
+		const LocalVector<uint32_t> &identities = vsm_counters_ring_identities[p_ring_slot];
+		if (!identities.is_empty() && uint32_t(p_data.size()) >= expected + identities.size() * uint32_t(sizeof(uint32_t))) {
+			LocalVector<uint32_t> dirty_counts;
+			dirty_counts.resize(identities.size());
+			memcpy(dirty_counts.ptr(), p_data.ptr() + expected, identities.size() * sizeof(uint32_t));
+			LocalVector<RendererRD::NextGeoVSMDirtyMap> maps;
+			RendererRD::nextgeo_vsm_collect_dirty_maps(dirty_counts.ptr(), identities.ptr(), identities.size(), maps);
+			for (const RendererRD::NextGeoVSMDirtyMap &entry : maps) {
+				Dictionary map;
+				map["map"] = int64_t(entry.map);
+				map["kind"] = int64_t(entry.kind);
+				map["chain"] = int64_t(entry.kind == RendererVirtualShadowMapStorage::MAP_KIND_DIRECTIONAL ? RendererRD::NEXTGEO_VSM_CHAIN_DIRECTIONAL : RendererRD::NEXTGEO_VSM_CHAIN_LOCAL);
+				map["light"] = int64_t(entry.light);
+				map["level"] = int64_t(entry.level);
+				map["dirty_pages"] = int64_t(entry.dirty_pages);
+				dirty_maps.push_back(map);
+			}
+		}
+	}
+	vsm_last_dirty_maps = dirty_maps;
 	const RendererRD::NextGeoVSMCounters &dc = vsm_last_gpu_counters[RendererRD::NEXTGEO_VSM_CHAIN_DIRECTIONAL];
 	vsm_learned_dir_slice = RendererRD::nextgeo_vsm_update_learned_static_slice(
 			vsm_learned_dir_slice,
@@ -4590,11 +4616,12 @@ void NextGeoCut::_publish_vsm_stats(const PackedByteArray &p_data, uint32_t p_ri
 			RendererRD::NEXTGEO_VSM_NODE_CAPACITY,
 			RendererRD::NEXTGEO_VSM_GROUP_CAPACITY,
 			RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY,
-			vsm_voxels_ready ? RendererRD::NEXTGEO_VSM_VOXEL_BRICK_CAPACITY : 0u);
+			vsm_voxels_ready ? RendererRD::NEXTGEO_VSM_VOXEL_BRICK_CAPACITY : 0u,
+			vsm_dirty_page_slice_cap);
 	vsm_last_dir_redraw_marks = dc.redraw_marks;
 }
 
-void NextGeoCut::_request_vsm_stats(uint32_t p_ring_slot) {
+void NextGeoCut::_request_vsm_stats(uint32_t p_ring_slot, RID p_map_state_buffer, uint32_t p_table_maps, const LocalVector<RendererVirtualShadowMapStorage::MapData> *p_map_data) {
 	RenderingDevice *rd = RD::get_singleton();
 	if (rd == nullptr || p_ring_slot >= 3u || vsm_counters_ring_pending[p_ring_slot] || vsm_counters_ring[p_ring_slot].is_null()) {
 		return;
@@ -4602,6 +4629,17 @@ void NextGeoCut::_request_vsm_stats(uint32_t p_ring_slot) {
 	const uint32_t one = uint32_t(sizeof(RendererRD::NextGeoVSMCounters));
 	rd->buffer_copy(vsm_counters[0], vsm_counters_ring[p_ring_slot], 0, 0, one);
 	rd->buffer_copy(vsm_counters[1], vsm_counters_ring[p_ring_slot], 0, one, one);
+	// GodotNext: vsm_dirty_slice_order (#335). The view's MAP_STATE_DIRTY_COUNT row (a transfer read after every pass
+	// of the view that reads the map state), with its maps' identities packed now: the readback names the same maps.
+	const uint32_t maps = (p_map_state_buffer.is_valid() && p_map_data != nullptr) ? MIN(p_table_maps, RendererVirtualShadowMapStorage::TABLE_MAX_MAPS) : 0u;
+	LocalVector<uint32_t> &identities = vsm_counters_ring_identities[p_ring_slot];
+	identities.resize(maps);
+	for (uint32_t map = 0; map < maps; map++) {
+		identities[map] = RendererRD::nextgeo_vsm_pack_map_identity(map < p_map_data->size() ? (*p_map_data)[map] : RendererVirtualShadowMapStorage::MapData());
+	}
+	if (maps > 0u) {
+		rd->buffer_copy(p_map_state_buffer, vsm_counters_ring[p_ring_slot], RendererVirtualShadowMapStorage::MAP_STATE_DIRTY_COUNT * p_table_maps * uint32_t(sizeof(uint32_t)), one * RendererRD::NEXTGEO_VSM_CHAIN_COUNT, maps * uint32_t(sizeof(uint32_t)));
+	}
 	uint64_t token = 0;
 	{
 		MutexLock lock(s_page_req_registry_mutex);
@@ -4610,7 +4648,7 @@ void NextGeoCut::_request_vsm_stats(uint32_t p_ring_slot) {
 	}
 	pending_readback_tokens.push_back(token);
 	vsm_counters_ring_pending[p_ring_slot] = true;
-	const Error err = rd->buffer_get_data_async(vsm_counters_ring[p_ring_slot], callable_mp_static(&NextGeoCut::_readback_vsm_stats_static).bind(token, p_ring_slot), 0, one * RendererRD::NEXTGEO_VSM_CHAIN_COUNT);
+	const Error err = rd->buffer_get_data_async(vsm_counters_ring[p_ring_slot], callable_mp_static(&NextGeoCut::_readback_vsm_stats_static).bind(token, p_ring_slot), 0, one * RendererRD::NEXTGEO_VSM_CHAIN_COUNT + maps * uint32_t(sizeof(uint32_t)));
 	if (err != OK) {
 		vsm_counters_ring_pending[p_ring_slot] = false;
 		pending_readback_tokens.erase(token);
@@ -4813,6 +4851,23 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 
 	rd->draw_command_begin_label("VSM NextGeo Cull and Raster");
 
+#ifdef DEBUG_ENABLED
+	// GodotNext: vsm_dirty_slice_order (#335). Debug builds can cap every chain's dirty-page slice with
+	// GODOT_DEV_VSM_DIRTY_PAGE_SLICE, read once per process, to defer pages on any device.
+	if (!vsm_dirty_page_slice_cap_env_read) {
+		vsm_dirty_page_slice_cap_env_read = true;
+		const String value = OS::get_singleton() != nullptr ? OS::get_singleton()->get_environment("GODOT_DEV_VSM_DIRTY_PAGE_SLICE").strip_edges() : String();
+		if (!value.is_empty()) {
+			vsm_dirty_page_slice_cap = RendererRD::nextgeo_vsm_parse_dirty_page_slice_cap(value);
+			if (vsm_dirty_page_slice_cap > 0u) {
+				print_line(vformat("VSM: GODOT_DEV_VSM_DIRTY_PAGE_SLICE is set: each NextGeo shadow chain rasterizes at most %d dirty pages per view and defers the rest.", vsm_dirty_page_slice_cap));
+			} else {
+				WARN_PRINT(vformat("GODOT_DEV_VSM_DIRTY_PAGE_SLICE=%s is not a whole number from %d to %d; it is ignored.", value, RendererRD::NEXTGEO_VSM_DIRTY_PAGE_SLICE_MIN, RendererRD::NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX));
+			}
+		}
+	}
+#endif
+
 	// GodotNext: vsm_page_management (#320). Upload per-chain params and initialize per-chain
 	// indirect/state buffers ONCE before the chain loop so no CPU buffer updates/clears split the
 	// directional and local GPU chains.
@@ -4855,6 +4910,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 			memcpy(&vp.bin_features[65], &vthresh, sizeof(uint32_t));
 			vp.bin_features[66] = RendererRD::NEXTGEO_VSM_VOXEL_BRICK_CAPACITY;
 		}
+		vp.dirty_page_slice_cap = vsm_dirty_page_slice_cap; // GodotNext: vsm_dirty_slice_order (#335). 0: no cap.
 		rd->buffer_update(vsm_params_buffer[chain], 0, sizeof(vp), &vp);
 		rd->buffer_update(vsm_seed_args[chain], 0, sizeof(seed_init), seed_init);
 		if (vsm_tess_ready && vsm_tess_state[chain].is_valid()) {
@@ -4892,7 +4948,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 		RENDER_TIMESTAMP_DETAIL(chain == 0u ? "VSM Nanite Raster: Dir Seed" : "VSM Nanite Raster: Local Seed");
 
 		// 1. VSM_SETUP: always runs (1 thread) to update adaptive dirty_page_slice and zero per-frame counters
-		// (0..30), then builds indirect dispatch grids for VSM_SEED and VSM_DEFER.
+		// (0..30), adds to the #335 run totals (32..34), then builds indirect dispatch grids for VSM_SEED and VSM_DEFER.
 		{
 			LocalVector<RD::Uniform> u;
 			push_common_vsm_uniforms(u, chain, vsm_nodes_b);
@@ -5172,7 +5228,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 	rd->draw_command_end_label();
 
 	vsm_dispatched_views++;
-	_request_vsm_stats(vsm_counters_ring_cursor++ % 3u);
+	_request_vsm_stats(vsm_counters_ring_cursor++ % 3u, p_inputs.map_state_buffer, p_inputs.table_maps, p_inputs.map_data);
 	if (vsm_tess_active) {
 		_request_vsm_tess_stats(vsm_tess_stats_ring_cursor++ % 3u);
 	}
@@ -5211,6 +5267,8 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 		stats["voxels_enabled"] = p_inputs.voxels_enabled;
 		stats["voxels_buffers_allocated"] = vsm_voxels_ready;
 		stats["vsm_voxel_dispatches"] = int64_t(vsm_voxel_dispatches_last_frame);
+		// GodotNext: vsm_dirty_slice_order (#335). 0 without GODOT_DEV_VSM_DIRTY_PAGE_SLICE.
+		stats["dirty_page_slice_cap"] = int64_t(vsm_dirty_page_slice_cap);
 		stats["gpu_counters_valid"] = vsm_have_gpu_counters;
 		if (vsm_have_gpu_counters) {
 			const RendererRD::NextGeoVSMCounters &dc = vsm_last_gpu_counters[0];
@@ -5245,6 +5303,18 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 			stats["vsm_directional_voxel_bricks"] = int64_t(dc.voxel_bricks);
 			stats["vsm_local_voxel_bricks"] = int64_t(lc.voxel_bricks);
 			stats["vsm_voxel_writes"] = int64_t(dc.voxel_writes + lc.voxel_writes);
+			// GodotNext: vsm_dirty_slice_order (#335). Deferral and overflow per chain and summed (overflow_total +
+			// overflow counts every overflow since start), and the dirty maps of the counters' view.
+			stats["directional_deferred_pages"] = int64_t(dc.deferred_pages);
+			stats["local_deferred_pages"] = int64_t(lc.deferred_pages);
+			stats["deferred_pages"] = int64_t(dc.deferred_pages) + int64_t(lc.deferred_pages);
+			stats["directional_deferred_pages_total"] = int64_t(dc.deferred_pages_total);
+			stats["local_deferred_pages_total"] = int64_t(lc.deferred_pages_total);
+			stats["deferred_pages_total"] = int64_t(dc.deferred_pages_total) + int64_t(lc.deferred_pages_total);
+			stats["directional_overflow_total"] = int64_t(dc.overflow_total);
+			stats["local_overflow_total"] = int64_t(lc.overflow_total);
+			stats["overflow_total"] = int64_t(dc.overflow_total) + int64_t(lc.overflow_total);
+			stats["dirty_maps"] = vsm_last_dirty_maps;
 		}
 		*r_stats = stats;
 	}

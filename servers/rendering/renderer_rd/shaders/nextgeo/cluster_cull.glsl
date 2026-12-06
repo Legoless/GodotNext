@@ -187,6 +187,10 @@ layout(set = 0, binding = 3, std430) buffer restrict readonly VSMParams {
 	float dicing_rate; // #163: shadow texels per diced edge
 	vec4 camera_position;
 	uint bin_features[68];
+	uint dirty_page_slice_cap; // #335: GODOT_DEV_VSM_DIRTY_PAGE_SLICE (debug builds); 0: no cap
+	uint params_pad0;
+	uint params_pad1;
+	uint params_pad2;
 }
 vsm_params;
 
@@ -222,6 +226,11 @@ layout(set = 0, binding = 5, std430) buffer restrict VSMCounters {
 	uint voxel_bricks; // #165: visible VSM (voxel brick, page) pairs
 	uint voxel_writes; // #165: VSM voxel SW texel writes
 	uint dirty_page_slice; // Persistent adaptive per-chain dirty-page slice (1..4096) updated in VSM_SETUP.
+	// GodotNext: vsm_dirty_slice_order (#335). Only VSM_SETUP reads and writes them (to add to them); no pass that draws reads them.
+	uint deferred_pages; // The dirty pages VSM_DEFER is launched with in this view.
+	uint deferred_pages_total; // Never cleared.
+	uint overflow_total; // Never cleared: every earlier view's overflow.
+	uint counters_pad0;
 }
 vsm_counters;
 
@@ -776,6 +785,10 @@ void main() {
 	} else {
 		next_slice = min(prev_slice << 1u, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
 	}
+	// GodotNext: vsm_dirty_slice_order (#335). Debug builds cap the slice with GODOT_DEV_VSM_DIRTY_PAGE_SLICE; 0 leaves it.
+	if (vsm_params.dirty_page_slice_cap > 0u) {
+		next_slice = min(next_slice, vsm_params.dirty_page_slice_cap);
+	}
 
 	uint total_dirty = min(vsm_alloc_state.data[VSM_STATE_DIRTY], vsm_params.pool_pages);
 	uint dir_dirty = min(vsm_alloc_state.data[VSM_STATE_DIRTY_DIRECTIONAL], total_dirty);
@@ -785,6 +798,13 @@ void main() {
 	uint slice_end = min(d_begin + next_slice, d_end);
 	uint active_pages = slice_end > d_begin ? (slice_end - d_begin) : 0u;
 	uint deferred_pages = d_end > slice_end ? (d_end - slice_end) : 0u;
+
+	// GodotNext: vsm_dirty_slice_order (#335). The pages VSM_DEFER is launched with (its dispatch below) and run totals
+	// that nothing clears, so readbacks the CPU skips lose nothing (nextgeo_vsm_setup_run_totals()).
+	uint launched_deferred_pages = (vsm_params.record_count > 0u) ? deferred_pages : 0u;
+	vsm_counters.overflow_total += prev_overflow;
+	vsm_counters.deferred_pages = launched_deferred_pages;
+	vsm_counters.deferred_pages_total += launched_deferred_pages;
 
 	vsm_counters.dirty_pages = d_count;
 	vsm_counters.seeded_pairs = 0u;

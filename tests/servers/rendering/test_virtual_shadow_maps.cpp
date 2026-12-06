@@ -33,6 +33,7 @@
 TEST_FORCE_LINK(test_virtual_shadow_maps)
 
 #include "core/config/project_settings.h"
+#include "core/io/file_access.h"
 #include "core/math/math_funcs.h"
 #include "core/math/random_pcg.h"
 #include "core/object/class_db.h"
@@ -4209,8 +4210,8 @@ TEST_CASE("[VSM][NextGeo] Layout, capacities, provisional settings and shared RA
 	using namespace TestVSMNanite;
 
 	CHECK_EQ(sizeof(NextGeoVSMMapMeta), size_t(16));
-	CHECK_EQ(sizeof(NextGeoVSMParams), size_t(352));
-	CHECK_EQ(sizeof(NextGeoVSMCounters), size_t(128));
+	CHECK_EQ(sizeof(NextGeoVSMParams), size_t(368));
+	CHECK_EQ(sizeof(NextGeoVSMCounters), size_t(144));
 	CHECK_EQ(NEXTGEO_VSM_HIZ_PAGE_SIZE, 8u);
 	CHECK_EQ(NEXTGEO_VSM_HIZ_BLOCK_SIZE, 8u);
 	CHECK(NEXTGEO_VSM_CLUSTER_CAPACITY <= (1u << 21));
@@ -4489,6 +4490,228 @@ TEST_CASE("[VSM][NextGeo] Compact dirty-map slice cap and dedicated deferral pas
 		CHECK_EQ(seeded.size(), 0u);
 		nextgeo_vsm_seed_aabb_masked(loc_lo, loc_hi, 4u, maps[4], offsets[4], offsets[4] + counts[4], VSM::ENTRY_DIRTY_STATIC, dirty.ptr(), page_table.ptr(), dirty_mask.ptr(), dirty_index.ptr(), POOL_PAGES, grid_width, seeded, false, 1.0f);
 		CHECK_EQ(seeded.size(), 0u);
+	}
+}
+
+TEST_CASE("[VSM][NextGeo] Debug dirty-page slice cap, deferral counters and per-map dirty counts (#335)") {
+	using namespace RendererRD;
+
+	// The counter words and the cap are appended: no earlier word or byte moves.
+	CHECK_EQ(sizeof(NextGeoVSMCounters), size_t(144));
+	CHECK_EQ(offsetof(NextGeoVSMCounters, dirty_page_slice), size_t(31u * sizeof(uint32_t)));
+	CHECK_EQ(offsetof(NextGeoVSMCounters, deferred_pages), size_t(32u * sizeof(uint32_t)));
+	CHECK_EQ(offsetof(NextGeoVSMCounters, deferred_pages_total), size_t(33u * sizeof(uint32_t)));
+	CHECK_EQ(offsetof(NextGeoVSMCounters, overflow_total), size_t(34u * sizeof(uint32_t)));
+	CHECK_EQ(sizeof(NextGeoVSMParams), size_t(368));
+	CHECK_EQ(offsetof(NextGeoVSMParams, bin_features), size_t(80));
+	CHECK_EQ(offsetof(NextGeoVSMParams, dirty_page_slice_cap), size_t(352));
+
+	// GODOT_DEV_VSM_DIRTY_PAGE_SLICE takes a whole number from 1 to 4096; anything else is no cap (0).
+	CHECK_EQ(nextgeo_vsm_parse_dirty_page_slice_cap("48"), 48u);
+	CHECK_EQ(nextgeo_vsm_parse_dirty_page_slice_cap(" 8 "), 8u);
+	CHECK_EQ(nextgeo_vsm_parse_dirty_page_slice_cap("1"), NEXTGEO_VSM_DIRTY_PAGE_SLICE_MIN);
+	CHECK_EQ(nextgeo_vsm_parse_dirty_page_slice_cap("4096"), NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
+	CHECK_EQ(nextgeo_vsm_parse_dirty_page_slice_cap(""), 0u);
+	CHECK_EQ(nextgeo_vsm_parse_dirty_page_slice_cap("0"), 0u);
+	CHECK_EQ(nextgeo_vsm_parse_dirty_page_slice_cap("-4"), 0u);
+	CHECK_EQ(nextgeo_vsm_parse_dirty_page_slice_cap("4097"), 0u);
+	CHECK_EQ(nextgeo_vsm_parse_dirty_page_slice_cap("12.5"), 0u);
+	CHECK_EQ(nextgeo_vsm_parse_dirty_page_slice_cap("abc"), 0u);
+	CHECK_EQ(nextgeo_vsm_parse_dirty_page_slice_cap("99999999999999999999"), 0u);
+
+	// Cap 0 is the uncapped state machine; a cap bounds its result, from the cold start on.
+	const uint32_t prev_slices[] = { 0u, 1u, 2u, 25u, 48u, 128u, 3000u, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX };
+	const uint32_t prev_dirty_pages[] = { 0u, 10u, 50u, 400u, 4000u };
+	const uint32_t prev_overflows[] = { 0u, 1u, 12u };
+	const uint32_t caps[] = { 1u, 8u, 48u, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX };
+	for (const uint32_t prev_slice : prev_slices) {
+		for (const uint32_t prev_dirty : prev_dirty_pages) {
+			for (const uint32_t prev_overflow : prev_overflows) {
+				for (const bool light_load : { false, true }) {
+					const uint32_t uncapped = nextgeo_vsm_next_dirty_page_slice(prev_slice, prev_dirty, prev_overflow, light_load);
+					CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(prev_slice, prev_dirty, prev_overflow, light_load, 0u), uncapped);
+					for (const uint32_t cap : caps) {
+						CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(prev_slice, prev_dirty, prev_overflow, light_load, cap), MIN(uncapped, cap));
+					}
+				}
+			}
+		}
+	}
+	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(0u, 0u, 0u, false, 48u), 48u);
+	// A clean capped chain stays at the cap; an overflow still halves below it, and light load climbs back to it.
+	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(48u, 400u, 0u, false, 48u), 48u);
+	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(48u, 400u, 1u, false, 48u), 24u);
+	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(24u, 400u, 0u, true, 48u), 48u);
+
+	// Views of a capped chain never pass the cap and launch VSM_DEFER with every dirty page past it.
+	{
+		NextGeoVSMCounters c = {};
+		uint32_t launched_sum = 0u;
+		for (uint32_t view = 0u; view < 12u; view++) {
+			const uint32_t dirty = 100u + view;
+			const uint32_t slice = nextgeo_vsm_next_dirty_page_slice(c.dirty_page_slice, c.dirty_pages, c.overflow, false, 48u);
+			CHECK_EQ(slice, 48u);
+			const uint32_t launched = nextgeo_vsm_launched_deferred_pages(0u, dirty, slice, 1u);
+			nextgeo_vsm_setup_run_totals(c, launched);
+			c.dirty_pages = dirty;
+			c.overflow = 0u;
+			c.dirty_page_slice = slice;
+			launched_sum += launched;
+			CHECK_EQ(c.deferred_pages, dirty - 48u);
+		}
+		CHECK_EQ(c.deferred_pages_total, launched_sum);
+		CHECK_EQ(c.overflow_total, 0u);
+	}
+
+	// VSM_SETUP adds the previous view's overflow to overflow_total before zeroing it, so a reader that skips views
+	// (a pending readback slot) still finds every overflow in overflow_total + overflow and every deferral in the total.
+	{
+		NextGeoVSMCounters c = {};
+		const uint32_t overflows[6] = { 0u, 3u, 0u, 5u, 0u, 2u };
+		const uint32_t launched[6] = { 10u, 0u, 7u, 7u, 0u, 1u };
+		uint32_t overflow_sum = 0u;
+		uint32_t launched_sum = 0u;
+		for (uint32_t view = 0u; view < 6u; view++) {
+			nextgeo_vsm_setup_run_totals(c, launched[view]);
+			// The view's passes count overflows after VSM_SETUP zeroed the per-view counter.
+			c.overflow = overflows[view];
+			overflow_sum += overflows[view];
+			launched_sum += launched[view];
+			CHECK_EQ(c.overflow_total + c.overflow, overflow_sum);
+			CHECK_EQ(c.deferred_pages, launched[view]);
+			CHECK_EQ(c.deferred_pages_total, launched_sum);
+		}
+	}
+
+	// VSM_SETUP in the shader adds to both run totals, before it zeroes the view's overflow, as
+	// nextgeo_vsm_setup_run_totals() does.
+	{
+		const String cluster_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/nextgeo/cluster_cull.glsl");
+		REQUIRE_FALSE(cluster_src.is_empty());
+		const int overflow_total_add = cluster_src.find("vsm_counters.overflow_total += prev_overflow;");
+		const int deferred_total_add = cluster_src.find("vsm_counters.deferred_pages_total += launched_deferred_pages;");
+		const int overflow_zero = cluster_src.find("vsm_counters.overflow = 0u;");
+		CHECK_GE(overflow_total_add, 0);
+		CHECK_GE(deferred_total_add, 0);
+		CHECK_GT(overflow_zero, overflow_total_add);
+		CHECK_GT(overflow_zero, deferred_total_add);
+		CHECK_FALSE(cluster_src.contains("vsm_counters.overflow_total = "));
+		CHECK_FALSE(cluster_src.contains("vsm_counters.deferred_pages_total = "));
+	}
+
+	// deferred_pages is what VSM_DEFER marks: nextgeo_vsm_defer_slice_pages() over the same chain and slice.
+	{
+		constexpr uint32_t TABLE_MAPS = 2u;
+		constexpr uint32_t DIRTY_PAGES = 30u;
+		LocalVector<VSM::DirtyPageRecord> dirty;
+		dirty.resize(DIRTY_PAGES);
+		for (uint32_t i = 0u; i < DIRTY_PAGES; i++) {
+			dirty[i].map = i < 20u ? 0u : 1u;
+			dirty[i].packed_page = ((i % 20u) & 63u) << 8u;
+			dirty[i].phys_entry = VSM::entry_pack(i, 0u, 0u);
+			dirty[i].flags = VSM::ENTRY_DIRTY_STATIC;
+		}
+		LocalVector<uint32_t> page_table;
+		page_table.resize(TABLE_MAPS * VSM::ENTRIES_PER_MAP);
+		for (const uint32_t slice : { 1u, 5u, 19u, 20u, 29u, 30u, 64u }) {
+			memset(page_table.ptr(), 0, page_table.size() * sizeof(uint32_t));
+			CHECK_EQ(nextgeo_vsm_launched_deferred_pages(0u, DIRTY_PAGES, slice, 1u), nextgeo_vsm_defer_slice_pages(dirty.ptr(), 0u, DIRTY_PAGES, slice, TABLE_MAPS, page_table.ptr()));
+		}
+		// The local chain's range starts after the directional pages.
+		memset(page_table.ptr(), 0, page_table.size() * sizeof(uint32_t));
+		CHECK_EQ(nextgeo_vsm_launched_deferred_pages(20u, DIRTY_PAGES, 4u, 1u), 6u);
+		CHECK_EQ(nextgeo_vsm_defer_slice_pages(dirty.ptr(), 20u, DIRTY_PAGES, 4u, TABLE_MAPS, page_table.ptr()), 6u);
+		// Without records VSM_DEFER is not launched; an empty or inverted range defers nothing.
+		CHECK_EQ(nextgeo_vsm_launched_deferred_pages(0u, DIRTY_PAGES, 5u, 0u), 0u);
+		CHECK_EQ(nextgeo_vsm_launched_deferred_pages(DIRTY_PAGES, DIRTY_PAGES, 5u, 1u), 0u);
+		CHECK_EQ(nextgeo_vsm_launched_deferred_pages(DIRTY_PAGES, 20u, 5u, 1u), 0u);
+	}
+
+	// The learned static slice: a chain held at the cap with no overflow is not learned, even while VSM_DEFER's marks
+	// drain (redraw_marks), so the cap alone never enables the #212 static budget. Without the cap the same counters
+	// would be learned.
+	{
+		NextGeoVSMCounters c = {};
+		c.dirty_page_slice = 48u;
+		c.dirty_pages = 300u;
+		c.redraw_marks = 252u;
+		c.cluster_count = 1000u;
+		CHECK_EQ(nextgeo_vsm_update_learned_static_slice(0u, c, NEXTGEO_VSM_NODE_CAPACITY, NEXTGEO_VSM_GROUP_CAPACITY, NEXTGEO_VSM_CLUSTER_CAPACITY, 0u, 0u), 48u);
+		uint32_t learned = 0u;
+		for (int i = 0; i < 8; i++) {
+			c.redraw_marks = (i & 1) ? 0u : 252u;
+			learned = nextgeo_vsm_update_learned_static_slice(learned, c, NEXTGEO_VSM_NODE_CAPACITY, NEXTGEO_VSM_GROUP_CAPACITY, NEXTGEO_VSM_CLUSTER_CAPACITY, 0u, 48u);
+			CHECK_EQ(learned, 0u);
+		}
+		CHECK_EQ(nextgeo_vsm_static_invalidation_budget(learned, 252u), 0u);
+		CHECK_EQ(nextgeo_vsm_static_invalidation_budget(learned, 0u), 0u);
+
+		// A real overflow under the cap is learned as before: the halved slice, then its budget.
+		c.overflow = 3u;
+		c.redraw_marks = 260u;
+		learned = nextgeo_vsm_update_learned_static_slice(learned, c, NEXTGEO_VSM_NODE_CAPACITY, NEXTGEO_VSM_GROUP_CAPACITY, NEXTGEO_VSM_CLUSTER_CAPACITY, 0u, 48u);
+		CHECK_EQ(learned, 24u);
+		CHECK_EQ(nextgeo_vsm_static_invalidation_budget(learned, 0u), 18u);
+
+		// An overflowing slice read back above the cap learns the cap, not its uncapped half. (VSM_SETUP writes the capped
+		// slice back, so a slice read back is not above the cap in practice.)
+		NextGeoVSMCounters above = {};
+		above.dirty_page_slice = NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX;
+		above.dirty_pages = 4000u;
+		above.overflow = 1u;
+		CHECK_EQ(nextgeo_vsm_update_learned_static_slice(0u, above, NEXTGEO_VSM_NODE_CAPACITY, NEXTGEO_VSM_GROUP_CAPACITY, NEXTGEO_VSM_CLUSTER_CAPACITY, 0u, 48u), 48u);
+		CHECK_EQ(nextgeo_vsm_update_learned_static_slice(0u, above, NEXTGEO_VSM_NODE_CAPACITY, NEXTGEO_VSM_GROUP_CAPACITY, NEXTGEO_VSM_CLUSTER_CAPACITY, 0u, 0u), 2000u);
+
+		// Light load grows it back to the cap, which counts as unlimited (0); uncapped, 48 would stay learned.
+		c.overflow = 0u;
+		c.redraw_marks = 0u;
+		c.dirty_pages = 48u;
+		CHECK_EQ(nextgeo_vsm_update_learned_static_slice(learned, c, NEXTGEO_VSM_NODE_CAPACITY, NEXTGEO_VSM_GROUP_CAPACITY, NEXTGEO_VSM_CLUSTER_CAPACITY, 0u, 0u), 48u);
+		learned = nextgeo_vsm_update_learned_static_slice(learned, c, NEXTGEO_VSM_NODE_CAPACITY, NEXTGEO_VSM_GROUP_CAPACITY, NEXTGEO_VSM_CLUSTER_CAPACITY, 0u, 48u);
+		CHECK_EQ(learned, 0u);
+		CHECK_EQ(nextgeo_vsm_static_invalidation_budget(learned, 0u), 0u);
+	}
+
+	// Per-map dirty counts: a view's MAP_STATE_DIRTY_COUNT row joined with the identities packed when it was copied.
+	// Maps 0 and 1 are free, 2 to 4 are a sun's levels, 5 a spot light and 6 to 11 an omni light's faces.
+	{
+		constexpr uint32_t TABLE_MAPS = 12u;
+		VSM::MapData maps[TABLE_MAPS];
+		for (uint32_t level = 0u; level < 3u; level++) {
+			maps[2u + level] = VSM::map_data_clipmap(Basis(), level, Vector2i(), 100.0f);
+		}
+		const Transform3D light_xf(Basis(), Vector3(0.0f, 6.0f, 0.0f));
+		maps[5] = VSM::map_data_face(VSM::MAP_KIND_SPOT, 0u, light_xf, 16.0f, 45.0f);
+		for (uint32_t face = 0u; face < 6u; face++) {
+			maps[6u + face] = VSM::map_data_face(VSM::MAP_KIND_OMNI, face, light_xf, 16.0f, 0.0f);
+		}
+		uint32_t identities[TABLE_MAPS] = {};
+		for (uint32_t map = 0u; map < TABLE_MAPS; map++) {
+			identities[map] = nextgeo_vsm_pack_map_identity(maps[map]);
+		}
+		// A free map's count is ignored.
+		const uint32_t counts[TABLE_MAPS] = { 7u, 0u, 21u, 0u, 25u, 3u, 0u, 1u, 0u, 0u, 0u, 9u };
+		LocalVector<NextGeoVSMDirtyMap> dirty_maps;
+		nextgeo_vsm_collect_dirty_maps(counts, identities, TABLE_MAPS, dirty_maps);
+		REQUIRE_EQ(dirty_maps.size(), 5u);
+		const NextGeoVSMDirtyMap expected[5] = {
+			{ 2u, VSM::MAP_KIND_DIRECTIONAL, 2u, 0u, 21u },
+			{ 4u, VSM::MAP_KIND_DIRECTIONAL, 2u, 2u, 25u },
+			{ 5u, VSM::MAP_KIND_SPOT, 5u, 0u, 3u },
+			{ 7u, VSM::MAP_KIND_OMNI, 6u, 1u, 1u },
+			{ 11u, VSM::MAP_KIND_OMNI, 6u, 5u, 9u },
+		};
+		for (uint32_t i = 0u; i < 5u; i++) {
+			CHECK_EQ(dirty_maps[i].map, expected[i].map);
+			CHECK_EQ(dirty_maps[i].kind, expected[i].kind);
+			CHECK_EQ(dirty_maps[i].light, expected[i].light);
+			CHECK_EQ(dirty_maps[i].level, expected[i].level);
+			CHECK_EQ(dirty_maps[i].dirty_pages, expected[i].dirty_pages);
+		}
+		nextgeo_vsm_collect_dirty_maps(counts, identities, 0u, dirty_maps);
+		CHECK(dirty_maps.is_empty());
+		nextgeo_vsm_collect_dirty_maps(nullptr, identities, TABLE_MAPS, dirty_maps);
+		CHECK(dirty_maps.is_empty());
 	}
 }
 
