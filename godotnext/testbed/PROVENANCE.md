@@ -78,6 +78,7 @@ and run a scene through the harness with `--scene=res://generated/pn_content/<na
 | `tests/vsm/projection*`, `tests/vsm/run_vsm_projection_check.sh` | hand-authored for #222 (Virtual Shadow Map projection and SMRT soft shadow check) | MIT | 2026-11-19 | the Apple M5 Max |
 | `tests/vsm/caching*`, `tests/vsm/run_vsm_caching_check.sh` | hand-authored for #212 (Virtual Shadow Map caching check; its meshes, MultiMeshes and materials are built at runtime) | MIT | 2026-11-22 | the Apple M5 Max |
 | `tests/vsm/dirty_slice*`, `tests/vsm/run_vsm_dirty_slice_check.sh` | hand-authored for #335 (Virtual Shadow Map x Nanite dirty-page slice check under the debug cap; its meshes, materials and lights are built at runtime) | MIT | 2026-12-06 | the Linux workstation (llvmpipe) |
+| `tests/vsm/run_vsm_partial_pages_check.sh` | hand-authored for #336 (stress case runner: cull-list overflows that leave Virtual Shadow Map pages partly rendered, over `tests/vsm/nanite.tscn`, `tests/vsm/non_nanite.tscn` and `tests/vsm/dirty_slice.tscn`) | MIT | 2026-12-06 | the Linux workstation (llvmpipe) |
 | `generators/dense_city/validate_dense_city.gd` | hand-authored for #63 | MIT | 2026-11-03 | the Apple M5 Max |
 | `generators/dense_city/variants.cfg` | hand-authored for #63 | MIT | 2026-11-03 | the Apple M5 Max |
 | `generators/dense_city/README.md` | hand-authored for #63 | MIT | 2026-11-03 | the Apple M5 Max |

@@ -184,9 +184,15 @@ struct NextGeoVSMCounters {
 	uint32_t deferred_pages = 0u; // 32
 	uint32_t deferred_pages_total = 0u; // 33
 	uint32_t overflow_total = 0u; // 34
-	uint32_t pad0 = 0u; // 35
+	// GodotNext: vsm_partial_pages (#336). Per view, zeroed by VSM_SETUP: the pages vsm_ng_mark_overflow() marked partly
+	// rendered first, and the partial markers VSM_DEFER cleared (nextgeo_vsm_defer_slice_pages()).
+	uint32_t partial_pages = 0u; // 35
+	uint32_t partial_deferred = 0u; // 36
+	uint32_t pad0 = 0u; // 37
+	uint32_t pad1 = 0u; // 38
+	uint32_t pad2 = 0u; // 39
 };
-static_assert(sizeof(NextGeoVSMCounters) == 144, "NextGeoVSMCounters must match GLSL layout (144 bytes).");
+static_assert(sizeof(NextGeoVSMCounters) == 160, "NextGeoVSMCounters must match GLSL layout (160 bytes).");
 static_assert(offsetof(NextGeoVSMCounters, cluster_count) == 11 * sizeof(uint32_t), "cluster_count word index must stay 11.");
 static_assert(offsetof(NextGeoVSMCounters, sw_clusters) == 12 * sizeof(uint32_t), "sw_clusters word index must stay 12.");
 static_assert(offsetof(NextGeoVSMCounters, sw_writes) == 20 * sizeof(uint32_t), "sw_writes word index must stay 20.");
@@ -200,6 +206,8 @@ static_assert(offsetof(NextGeoVSMCounters, dirty_page_slice) == 31 * sizeof(uint
 static_assert(offsetof(NextGeoVSMCounters, deferred_pages) == 32 * sizeof(uint32_t), "deferred_pages word index must stay 32.");
 static_assert(offsetof(NextGeoVSMCounters, deferred_pages_total) == 33 * sizeof(uint32_t), "deferred_pages_total word index must stay 33.");
 static_assert(offsetof(NextGeoVSMCounters, overflow_total) == 34 * sizeof(uint32_t), "overflow_total word index must stay 34.");
+static_assert(offsetof(NextGeoVSMCounters, partial_pages) == 35 * sizeof(uint32_t), "partial_pages word index must stay 35.");
+static_assert(offsetof(NextGeoVSMCounters, partial_deferred) == 36 * sizeof(uint32_t), "partial_deferred word index must stay 36.");
 
 static constexpr uint32_t NEXTGEO_VSM_COUNTER_CLUSTER_COUNT = 11u;
 static constexpr uint32_t NEXTGEO_VSM_COUNTER_SW_CLUSTERS = 12u;
@@ -241,6 +249,29 @@ inline uint32_t nextgeo_vsm_parse_dirty_page_slice_cap(const String &p_value) {
 		return 0u;
 	}
 	return uint32_t(requested);
+}
+
+// GodotNext: vsm_partial_pages (#336). GODOT_DEV_VSM_CULL_CAPACITY: a whole number from 1 to NEXTGEO_VSM_NODE_CAPACITY
+// caps the node, group and cluster capacities of the NextGeo shadow cull (nextgeo_vsm_cull_capacity()), not the buffer
+// sizes, so any device can overflow the lists. Anything else returns 0 (no cap); the caller warns when the variable is
+// set but not valid.
+inline uint32_t nextgeo_vsm_parse_cull_capacity(const String &p_value) {
+	const String value = p_value.strip_edges();
+	if (value.is_empty() || value.length() > 10 || !value.is_valid_int()) {
+		return 0u;
+	}
+	const int64_t requested = value.to_int();
+	if (requested < 1 || requested > int64_t(NEXTGEO_VSM_NODE_CAPACITY)) {
+		return 0u;
+	}
+	return uint32_t(requested);
+}
+
+// GodotNext: vsm_partial_pages (#336). The capacity the cull and the raster passes that share its lists use:
+// p_capacity, capped by p_cap > 0 (GODOT_DEV_VSM_CULL_CAPACITY). The cluster capacity is also the layout of the
+// hardware raster list, which grows down from capacity - 1, so every pass that reads it takes the same value.
+inline uint32_t nextgeo_vsm_cull_capacity(uint32_t p_capacity, uint32_t p_cap) {
+	return p_cap > 0u ? MIN(p_capacity, p_cap) : p_capacity;
 }
 
 // GodotNext: vsm_dirty_slice_order (#335). Matches VSM_SETUP's deferred_pages: the chain's dirty pages
@@ -719,7 +750,10 @@ inline uint32_t nextgeo_vsm_count_active_dirty_maps(const uint32_t *p_dirty_maps
 	return lo;
 }
 
-inline uint32_t nextgeo_vsm_defer_slice_pages(const RendererVirtualShadowMapStorage::DirtyPageRecord *p_dirty, uint32_t p_d_begin, uint32_t p_d_end, uint32_t p_slice, uint32_t p_table_maps, uint32_t *r_page_table) {
+// GodotNext: vsm_partial_pages (#336). A deferred page gets none of its NextGeo casters, so it is plain scrolled: the
+// partial marker a non-Nanite overflow may have set is cleared, and r_partial_deferred (when given) counts the markers
+// cleared, as VSM_DEFER's second atomic and partial_deferred do.
+inline uint32_t nextgeo_vsm_defer_slice_pages(const RendererVirtualShadowMapStorage::DirtyPageRecord *p_dirty, uint32_t p_d_begin, uint32_t p_d_end, uint32_t p_slice, uint32_t p_table_maps, uint32_t *r_page_table, uint32_t *r_partial_deferred = nullptr) {
 	using VSM = RendererVirtualShadowMapStorage;
 	if (p_dirty == nullptr || r_page_table == nullptr || p_d_end <= p_d_begin) {
 		return 0u;
@@ -733,7 +767,11 @@ inline uint32_t nextgeo_vsm_defer_slice_pages(const RendererVirtualShadowMapStor
 		if (rec.map < p_table_maps && mip < VSM::MIP_COUNT) {
 			const uint32_t sx = (rec.packed_page >> 8u) & 0xFFu;
 			const uint32_t sy = (rec.packed_page >> 16u) & 0xFFu;
-			r_page_table[VSM::entry_index(rec.map, mip, sx, sy)] |= VSM::ENTRY_SCROLLED;
+			uint32_t &entry = r_page_table[VSM::entry_index(rec.map, mip, sx, sy)];
+			if (r_partial_deferred != nullptr && (entry & VSM::ENTRY_OVERFLOW) != 0u) {
+				(*r_partial_deferred)++;
+			}
+			entry = VSM::entry_mark_scrolled(entry);
 			redraw_marks++;
 		}
 	}

@@ -43,7 +43,10 @@ extends Node3D
 ## With --overflow=true (run with GODOT_DEV_VSM_PAIR_CAPACITY set small), keeps the shadows off for the
 ## first frames, turns them on and captures every frame from then until a capture drops no pair: the first
 ## must overflow, each must mark the pages of the pairs it dropped, each next frame must draw those pages
-## again, and the last must match the CPU model.
+## again, and the last must match the CPU model. The run's counters must show the dropped pairs and the pages
+## they left partly rendered (dropped_pairs_total and partial_pages_total, #336), partial_pages_total no more than
+## the pages the captures marked, and it records which view samples that the last capture shows in shadow read lit
+## in each earlier one (not checked yet; the run fails when no view sample was read or none is in shadow).
 ## Every run checks that the last shadow mask pass (#319) adds each of its work items to exactly one tile
 ## class. The gallery must run the pass. With --mask-max-groups=<n> (run with GODOT_DEV_VSM_MASK_MAX_GROUPS=<n>),
 ## the pass must have more than n work items, so its X x Y dispatch took more than one row.
@@ -59,12 +62,19 @@ const REST_POSE_FRAME := 12
 const BILLBOARD_PARTICLE_COUNT := 4
 const BILLBOARD_QUAD_SIZE := 0.3
 const MAX_OVERFLOW_CAPTURES := 30
+# GodotNext: vsm_partial_pages (#336). The overflow run's view samples: every 16th pixel each way, lit at half the
+# unshadowed luminance or more.
+const LIT_SAMPLE_STEP := 16
+const LIT_FRACTION := 0.5
 
 var _expect_active := false
 var _gallery_mode := false
 var _overflow_mode := false
 var _mask_max_groups := 0
 var _overflow_captures: Array = []
+var _overflow_reference := PackedFloat32Array() # View samples with the shadows off.
+var _overflow_samples: Array = [] # View samples when each overflow capture's result arrived.
+var _overflow_grid := Vector2i()
 var _frame := 0
 var _stage := 0
 var _stage_frame := 0
@@ -744,7 +754,9 @@ func _step_controlled() -> void:
 	if _overflow_mode:
 		# Turning the shadows on makes every page new: the small list overflows in that frame, before a
 		# read-back grows it. Capture it, and then every frame (_evaluate_overflow_capture()).
-		if _stage_frame == 6:
+		if _stage_frame == 5:
+			_overflow_reference = _sample_view()
+		elif _stage_frame == 6:
 			_set_shadows(true)
 			_arm("overflow_0")
 		return
@@ -827,6 +839,7 @@ func _evaluate_overflow_capture(p_res: Dictionary) -> void:
 		"vertices_outside_box": int(p_res.get("vertices_outside_box", -1)),
 	}
 	_overflow_captures.append(summary)
+	_overflow_samples.append(_sample_view())
 	for f in p_res.get("failures", PackedStringArray()):
 		_failures.append("overflow_%d: %s" % [n, f])
 	if not bool(p_res.get("pass", false)):
@@ -843,10 +856,75 @@ func _evaluate_overflow_capture(p_res: Dictionary) -> void:
 		_armed_frame = -1
 		_result["overflow_captures"] = _overflow_captures
 		_result["info"] = RenderingServer.virtual_shadow_maps_get_debug_info()
+		_check_overflow_totals(_result["info"])
+		_record_overflow_lit_samples()
 		_finish()
 		return
 	# The next frame: its marked pages from this one must be drawn again.
 	_arm("overflow_%d" % (n + 1))
+
+
+# GodotNext: vsm_partial_pages (#336). The run's read-back totals: the pairs the list dropped, and the pages they left
+# partly rendered (each counted once, when first marked). The captures cover every view that dropped pairs (each the
+# frame after the previous one), and each reports the dirty pages its cull marked, so partial_pages_total is at most
+# their sum (the read-backs may skip a view): counting every dropped pair (redraw_marks), or only the marks after the
+# first, would exceed it.
+func _check_overflow_totals(p_info: Dictionary) -> void:
+	var nn: Dictionary = p_info.get("non_nanite", {})
+	if int(nn.get("dropped_pairs_total", 0)) <= 0:
+		_failures.append("overflow: non_nanite.dropped_pairs_total is %d, expected > 0" % int(nn.get("dropped_pairs_total", 0)))
+	var partial_pages_total := int(nn.get("partial_pages_total", 0))
+	if partial_pages_total <= 0:
+		_failures.append("overflow: non_nanite.partial_pages_total is %d, expected > 0: the dropped pairs marked no partly rendered page" % partial_pages_total)
+	var marked_pages := 0
+	for capture: Dictionary in _overflow_captures:
+		marked_pages += maxi(int(capture.get("marked_pages", 0)), 0)
+	_result["overflow_marked_pages"] = marked_pages
+	if partial_pages_total > marked_pages:
+		_failures.append("overflow: non_nanite.partial_pages_total %d is above the %d pages the captures marked: a page must count once per view, when first marked" % [partial_pages_total, marked_pages])
+
+
+# The view's luminance at every LIT_SAMPLE_STEP-th pixel each way, row by row.
+func _sample_view() -> PackedFloat32Array:
+	var out := PackedFloat32Array()
+	var img := get_viewport().get_texture().get_image()
+	if img == null or img.is_empty():
+		return out
+	_overflow_grid = Vector2i(img.get_width() / LIT_SAMPLE_STEP, img.get_height() / LIT_SAMPLE_STEP)
+	for gy in _overflow_grid.y:
+		for gx in _overflow_grid.x:
+			out.append(img.get_pixel(gx * LIT_SAMPLE_STEP + LIT_SAMPLE_STEP / 2, gy * LIT_SAMPLE_STEP + LIT_SAMPLE_STEP / 2).get_luminance())
+	return out
+
+
+# Reported only (#336 steps 3 and 4 will check occlusion): the samples the last capture (no dropped pair) shows in
+# shadow, and per earlier capture the ones that read lit while pages were partly rendered, with up to 8 pixel positions.
+func _record_overflow_lit_samples() -> void:
+	var empty := _overflow_samples.is_empty() or _overflow_reference.is_empty()
+	for samples: PackedFloat32Array in _overflow_samples:
+		empty = empty or samples.is_empty()
+	if empty:
+		_result["lit_samples"] = {}
+		_failures.append("overflow: no view samples were read (the reference or a capture's view image was empty)")
+		return
+	var last: PackedFloat32Array = _overflow_samples[_overflow_samples.size() - 1]
+	var covered := PackedInt32Array()
+	for i in mini(last.size(), _overflow_reference.size()):
+		if _overflow_reference[i] > 0.05 and last[i] < LIT_FRACTION * _overflow_reference[i]:
+			covered.append(i)
+	var captures := []
+	for samples: PackedFloat32Array in _overflow_samples:
+		var lit := 0
+		var positions := []
+		for i in covered:
+			if i < samples.size() and samples[i] >= LIT_FRACTION * _overflow_reference[i]:
+				lit += 1
+				if positions.size() < 8:
+					positions.append([(i % _overflow_grid.x) * LIT_SAMPLE_STEP + LIT_SAMPLE_STEP / 2, (i / _overflow_grid.x) * LIT_SAMPLE_STEP + LIT_SAMPLE_STEP / 2])
+		captures.append({"lit": lit, "lit_pixels": positions})
+	_result["lit_samples"] = {"step": LIT_SAMPLE_STEP, "covered": covered.size(), "captures": captures}
+	if covered.is_empty():
+		_failures.append("overflow: the last capture shows no view sample in shadow, so no lit sample can be recorded")
 
 
 func _evaluate_capture(p_name: String, p_res: Dictionary) -> void:

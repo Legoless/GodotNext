@@ -1064,7 +1064,8 @@ private:
 		VSM_CULL_STATE_DF_FAR_CULLED, // GodotNext: df_shadows (#214). Non-Nanite directional casters dropped beyond distance_field_shadow_start.
 		VSM_CULL_STATE_TOTAL_ROUTED, // GodotNext: vsm_non_nanite_page_routing (#318, step 3). Total page-routed draws emitted.
 		VSM_CULL_STATE_DROPPED_ROUTED, // Page-routed draws past routed_capacity.
-		VSM_CULL_STATE_WORDS = 9,
+		VSM_CULL_STATE_PARTIAL_PAGES, // GodotNext: vsm_partial_pages (#336). Pages a full list marked partly rendered first.
+		VSM_CULL_STATE_WORDS = 10,
 	};
 	static constexpr uint32_t VSM_CULL_FLAG_CAPTURE = 1u; // A raster check: write each pair's cull box.
 	static constexpr uint32_t VSM_CULL_FLAG_PAGE_ROUTING = 2u; // Route casters with >= 3 dirty pages per (map, mip) through one routed draw.
@@ -1383,6 +1384,7 @@ private:
 	uint64_t vsm_total_routed_last = 0;
 	uint64_t vsm_dropped_routed_total = 0;
 	uint64_t vsm_redraw_marks_total = 0;
+	uint64_t vsm_partial_pages_total = 0; // GodotNext: vsm_partial_pages (#336).
 	uint64_t vsm_write_mismatch_total = 0;
 	uint64_t vsm_df_far_culled_total = 0;
 	uint32_t vsm_df_far_culled_last = 0;

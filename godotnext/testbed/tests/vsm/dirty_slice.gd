@@ -31,8 +31,17 @@ extends Node3D
 ## In the last sample, each chain's deferral total is above its deferred_pages: VSM_SETUP adds every view's deferral to
 ## it.
 ##
+## With --partial-deferred=true (#336's stress case; run with GODOT_DEV_VSM_PAIR_CAPACITY set small), after those
+## samples the floor casts shadows too, with non-Nanite page routing off: a non-Nanite caster with a pair on every dirty
+## page. The non-Nanite cull runs before the NextGeo one over the whole dirty list, so in the first view the small pair
+## list overflows (until a read-back grows it) and marks pages partly rendered, and VSM_DEFER then defers the ones past
+## each chain's slice, which get none of their NextGeo casters and must become plain scrolled. The scene checks that
+## partial_deferred is 0 in every sample before (no non-Nanite caster can mark a page), and, polled every frame after,
+## that its peak is above 0, no more than non_nanite.partial_pages_total, and that the pair list dropped pairs.
+##
 ## Prints one "GODOTNEXT_RESULT <json>" line and exits 0 on pass, 1 on failure: also without --dirty-page-slice.
-## User arguments: --run=roots|tier1, --dirty-page-slice=<cap>, --out=<dir> (saves both captures as EXR).
+## User arguments: --run=roots|tier1, --dirty-page-slice=<cap>, --partial-deferred=true, --out=<dir> (saves both
+## captures as EXR).
 
 const SceneArgs = preload("res://scenes/scene_args.gd")
 
@@ -62,12 +71,16 @@ const SAMPLE_FRAMES := 8
 # Spot lights move by this much and directional lights turn by this many radians every frame, back and forth.
 const SPOT_JITTER := 0.0005
 const SUN_JITTER := 0.0001
+# GodotNext: vsm_partial_pages (#336). Frames polled after the floor starts casting (--partial-deferred=true).
+const PARTIAL_FRAMES := 16
 
 var _run := ""
 var _cap := 0
 var _out := ""
+var _partial_deferred := false
 var _viewport: SubViewport
 var _camera: Camera3D
+var _floor: MeshInstance3D
 var _casters: Array[MeshInstance3D] = []
 var _suns: Array[DirectionalLight3D] = []
 var _sun_bases: Array[Basis] = []
@@ -82,10 +95,13 @@ var _result := {}
 func _ready() -> void:
 	_run = SceneArgs.value("--run", "roots")
 	_out = SceneArgs.value("--out", "")
+	_partial_deferred = SceneArgs.value("--partial-deferred", "false") == "true"
 	var cap_text := SceneArgs.value("--dirty-page-slice", "")
 	_cap = int(cap_text) if cap_text.is_valid_int() else 0
 	_result["run"] = _run
 	_result["dirty_page_slice"] = _cap
+	if _partial_deferred:
+		_result["partial_deferred_run"] = true
 	_result["driver"] = RenderingServer.get_current_rendering_driver_name()
 	_result["device"] = RenderingServer.get_video_adapter_name()
 	if _cap <= 0:
@@ -176,6 +192,7 @@ func _build_scene() -> void:
 	floor_instance.material_override = white
 	floor_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	add_child(floor_instance)
+	_floor = floor_instance
 
 	var spot_box := _make_virtual_box(Vector3(SPOT_CASTER_HALF * 2.0, 0.04, SPOT_CASTER_HALF * 2.0), "spot")
 	var sun_box := _make_virtual_box(Vector3(SUN_CASTER_HALF * 2.0, 0.04, SUN_CASTER_HALF * 2.0), "sun")
@@ -285,6 +302,8 @@ func _run_check() -> void:
 		DirAccess.make_dir_recursive_absolute(_out)
 		reference.save_exr(_out.path_join("reference.exr"))
 		shadowed.save_exr(_out.path_join("shadowed.exr"))
+	if _partial_deferred:
+		await _run_partial_deferred(samples)
 
 	_check_samples(samples)
 	_report_lit_points(reference, shadowed)
@@ -429,6 +448,40 @@ func _check_dirty_maps(p_nanite: Dictionary, p_sample: int) -> void:
 	else:
 		if _cap < 2 or _cap >= spot_count:
 			_failures.append("sample %d: tier1: the cap %d is not from 2 to below the %d spot lights" % [p_sample, _cap, spot_count])
+
+
+# GodotNext: vsm_partial_pages (#336). The --partial-deferred=true stage (see the header): p_samples are the NextGeo-only
+# samples. The view where the floor first casts is read back a few frames late, so every frame is polled.
+func _run_partial_deferred(p_samples: Array) -> void:
+	for sample in p_samples.size():
+		var nanite: Dictionary = p_samples[sample].get("nanite", {})
+		if bool(nanite.get("gpu_counters_valid", false)) and int(nanite.get("partial_deferred", -1)) != 0:
+			_failures.append("partial_deferred: sample %d has partial_deferred %d with no non-Nanite caster: VSM_DEFER must count only the partial markers it clears" % [sample, int(nanite.get("partial_deferred", -1))])
+	# The floor covers at least 3 dirty pages per map and mip, so page routing would draw it through the routed-draw
+	# list, which no override caps: turn it off so its pairs go to the small pair list.
+	ProjectSettings.set_setting("rendering/lights_and_shadows/virtual_shadows/non_nanite_page_routing", false)
+	_floor.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	var peak := 0
+	var frames := []
+	for i in PARTIAL_FRAMES:
+		await RenderingServer.frame_post_draw
+		var nanite: Dictionary = RenderingServer.virtual_shadow_maps_get_debug_info().get("nanite", {})
+		if not bool(nanite.get("gpu_counters_valid", false)):
+			continue
+		var value := int(nanite.get("partial_deferred", -1))
+		peak = maxi(peak, value)
+		if value != 0:
+			frames.append({"frame": i, "partial_deferred": value, "deferred_pages": int(nanite.get("deferred_pages", -1))})
+	var non_nanite: Dictionary = RenderingServer.virtual_shadow_maps_get_debug_info().get("non_nanite", {})
+	var partial_pages_total := int(non_nanite.get("partial_pages_total", -1))
+	var dropped_pairs_total := int(non_nanite.get("dropped_pairs_total", -1))
+	_result["partial_deferred"] = {"peak": peak, "frames": frames, "partial_pages_total": partial_pages_total, "dropped_pairs_total": dropped_pairs_total, "redraw_marks_total": int(non_nanite.get("redraw_marks_total", -1)), "overflow_frames": int(non_nanite.get("overflow_frames", -1))}
+	if dropped_pairs_total <= 0:
+		_failures.append("partial_deferred: the non-Nanite pair list dropped no pair (dropped_pairs_total=%d; is GODOT_DEV_VSM_PAIR_CAPACITY set?)" % dropped_pairs_total)
+	if peak <= 0:
+		_failures.append("partial_deferred: no polled view had partial_deferred above 0: VSM_DEFER cleared no partial marker that the non-Nanite overflow set")
+	elif peak > partial_pages_total:
+		_failures.append("partial_deferred: its peak %d is above non_nanite.partial_pages_total %d: VSM_DEFER can only clear markers the non-Nanite cull set" % [peak, partial_pages_total])
 
 
 # Lit test points per light (reported only): the light's channel at points deep in its shadow, against the capture

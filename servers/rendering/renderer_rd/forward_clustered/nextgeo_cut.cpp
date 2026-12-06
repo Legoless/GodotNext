@@ -4102,7 +4102,7 @@ void NextGeoCut::_compact_vsm_bins(uint32_t p_chain) {
 	if (prefix_set.is_null() || scatter_set.is_null()) {
 		return;
 	}
-	const uint32_t push[4] = { 0u, 0u, RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY, RendererRD::NEXTGEO_RASTER_VERTEX_COUNT };
+	const uint32_t push[4] = { 0u, 0u, get_vsm_cluster_capacity(), RendererRD::NEXTGEO_RASTER_VERTEX_COUNT };
 	RD::ComputeListID list = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(list, raster_bin_prefix_pipeline);
 	rd->compute_list_bind_uniform_set(list, prefix_set, 0);
@@ -4412,7 +4412,7 @@ void NextGeoCut::_draw_vsm_bins(uint32_t p_chain, const NextGeoVSMInputs &p_inpu
 			const float limit = MAX(p_program.vertex_offset_max, 0.0f);
 			memcpy(&wpo_bits, &limit, sizeof(uint32_t));
 		}
-		return BinPush{ 0u, 0u, p_program.bin, flags, { ps, ps }, { RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY, wpo_bits } };
+		return BinPush{ 0u, 0u, p_program.bin, flags, { ps, ps }, { get_vsm_cluster_capacity(), wpo_bits } };
 	};
 	const uint32_t vsm_patch_cap = p_inputs.tessellation_debug_max_patches > 0u
 			? MIN(p_inputs.tessellation_debug_max_patches, RendererRD::NEXTGEO_TESS_VSM_PATCH_CAPACITY)
@@ -4437,7 +4437,7 @@ void NextGeoCut::_draw_vsm_bins(uint32_t p_chain, const NextGeoVSMInputs &p_inpu
 		push.flags = flags;
 		push.size[0] = ps;
 		push.size[1] = ps;
-		push.cluster_capacity = RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY;
+		push.cluster_capacity = get_vsm_cluster_capacity();
 		push.wpo_max_bits = wpo_bits;
 		push.dicing_rate = vsm_dicing_rate;
 		push.px_scale = 0.0f;
@@ -4613,9 +4613,9 @@ void NextGeoCut::_publish_vsm_stats(const PackedByteArray &p_data, uint32_t p_ri
 	vsm_learned_dir_slice = RendererRD::nextgeo_vsm_update_learned_static_slice(
 			vsm_learned_dir_slice,
 			dc,
-			RendererRD::NEXTGEO_VSM_NODE_CAPACITY,
-			RendererRD::NEXTGEO_VSM_GROUP_CAPACITY,
-			RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY,
+			RendererRD::nextgeo_vsm_cull_capacity(RendererRD::NEXTGEO_VSM_NODE_CAPACITY, vsm_cull_capacity_override),
+			RendererRD::nextgeo_vsm_cull_capacity(RendererRD::NEXTGEO_VSM_GROUP_CAPACITY, vsm_cull_capacity_override),
+			get_vsm_cluster_capacity(),
 			vsm_voxels_ready ? RendererRD::NEXTGEO_VSM_VOXEL_BRICK_CAPACITY : 0u,
 			vsm_dirty_page_slice_cap);
 	vsm_last_dir_redraw_marks = dc.redraw_marks;
@@ -4866,7 +4866,25 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 			}
 		}
 	}
+	// GodotNext: vsm_partial_pages (#336). Debug builds can cap the shadow cull's node, group and cluster capacities with
+	// GODOT_DEV_VSM_CULL_CAPACITY, read once per process, so any device overflows the lists (the buffers keep their size).
+	if (!vsm_cull_capacity_env_read) {
+		vsm_cull_capacity_env_read = true;
+		const String value = OS::get_singleton() != nullptr ? OS::get_singleton()->get_environment("GODOT_DEV_VSM_CULL_CAPACITY").strip_edges() : String();
+		if (!value.is_empty()) {
+			vsm_cull_capacity_override = RendererRD::nextgeo_vsm_parse_cull_capacity(value);
+			if (vsm_cull_capacity_override > 0u) {
+				print_line(vformat("VSM: GODOT_DEV_VSM_CULL_CAPACITY is set: the NextGeo shadow cull holds at most %d nodes, groups and clusters per list.", vsm_cull_capacity_override));
+			} else {
+				WARN_PRINT(vformat("GODOT_DEV_VSM_CULL_CAPACITY=%s is not a whole number from 1 to %d; it is ignored.", value, RendererRD::NEXTGEO_VSM_NODE_CAPACITY));
+			}
+		}
+	}
 #endif
+	// GodotNext: vsm_partial_pages (#336). The capacities the cull fills its lists to; the constants without the override.
+	const uint32_t vsm_node_capacity = RendererRD::nextgeo_vsm_cull_capacity(RendererRD::NEXTGEO_VSM_NODE_CAPACITY, vsm_cull_capacity_override);
+	const uint32_t vsm_group_capacity = RendererRD::nextgeo_vsm_cull_capacity(RendererRD::NEXTGEO_VSM_GROUP_CAPACITY, vsm_cull_capacity_override);
+	const uint32_t vsm_cluster_capacity = get_vsm_cluster_capacity();
 
 	// GodotNext: vsm_page_management (#320). Upload per-chain params and initialize per-chain
 	// indirect/state buffers ONCE before the chain loop so no CPU buffer updates/clears split the
@@ -4884,9 +4902,9 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 		vp.pool_pages = p_inputs.pool_pages;
 		vp.grid_width = p_inputs.grid_width;
 		vp.record_count = record_count;
-		vp.node_capacity = RendererRD::NEXTGEO_VSM_NODE_CAPACITY;
-		vp.group_capacity = RendererRD::NEXTGEO_VSM_GROUP_CAPACITY;
-		vp.cluster_capacity = RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY;
+		vp.node_capacity = vsm_node_capacity;
+		vp.group_capacity = vsm_group_capacity;
+		vp.cluster_capacity = vsm_cluster_capacity;
 		vp.cull_flags = cull_flags | (chain_tess ? RendererRD::NEXTGEO_VSM_CULL_FLAG_TESSELLATION : 0u) | (vsm_voxels_active ? RendererRD::NEXTGEO_VSM_CULL_FLAG_VOXELS : 0u);
 		vp.chain_index = chain;
 		vp.bucket_table_words = use_bins ? p_inputs.raster_bin_table_words : 0u;
@@ -5112,7 +5130,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, wind_meshes_buf));
 			const RID set = uniform_set_cache->get_cache_vec(sw_sh, 0, u);
 			if (set.is_valid()) {
-				const uint32_t push[4] = { RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY, p_inputs.count_sw_writes ? 1u : 0u, 0u, 0u };
+				const uint32_t push[4] = { vsm_cluster_capacity, p_inputs.count_sw_writes ? 1u : 0u, 0u, 0u };
 				RD::ComputeListID list = rd->compute_list_begin();
 				rd->compute_list_bind_compute_pipeline(list, vsm_sw_pipeline);
 				rd->compute_list_bind_uniform_set(list, set, 0);
@@ -5163,7 +5181,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 			}
 			const RID set = uniform_set_cache->get_cache_vec(hw_sh, 0, u);
 			if (pipeline.is_valid() && set.is_valid()) {
-				const uint32_t push[4] = { RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY, 0u, 0u, 0u };
+				const uint32_t push[4] = { vsm_cluster_capacity, 0u, 0u, 0u };
 				RD::DrawListID dl = rd->draw_list_begin(vsm_empty_fb, RD::DRAW_DEFAULT_ALL);
 				rd->draw_list_bind_render_pipeline(dl, pipeline);
 				rd->draw_list_bind_uniform_set(dl, set, 0);
@@ -5269,6 +5287,8 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 		stats["vsm_voxel_dispatches"] = int64_t(vsm_voxel_dispatches_last_frame);
 		// GodotNext: vsm_dirty_slice_order (#335). 0 without GODOT_DEV_VSM_DIRTY_PAGE_SLICE.
 		stats["dirty_page_slice_cap"] = int64_t(vsm_dirty_page_slice_cap);
+		// GodotNext: vsm_partial_pages (#336). 0 without GODOT_DEV_VSM_CULL_CAPACITY.
+		stats["cull_capacity_override"] = int64_t(vsm_cull_capacity_override);
 		stats["gpu_counters_valid"] = vsm_have_gpu_counters;
 		if (vsm_have_gpu_counters) {
 			const RendererRD::NextGeoVSMCounters &dc = vsm_last_gpu_counters[0];
@@ -5289,6 +5309,10 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 			stats["sw_writes"] = int64_t(dc.sw_writes + lc.sw_writes);
 			stats["overflow"] = int64_t(dc.overflow + lc.overflow);
 			stats["redraw_marks"] = int64_t(dc.redraw_marks + lc.redraw_marks);
+			// GodotNext: vsm_partial_pages (#336). The counters' view: pages a cull overflow marked partly rendered, and
+			// the markers VSM_DEFER cleared.
+			stats["partial_pages"] = int64_t(dc.partial_pages) + int64_t(lc.partial_pages);
+			stats["partial_deferred"] = int64_t(dc.partial_deferred) + int64_t(lc.partial_deferred);
 			stats["sink"] = int64_t(dc.sink | lc.sink);
 			// GodotNext: vsm_caching (#212).
 			stats["static_clusters"] = int64_t(dc.static_clusters + lc.static_clusters);

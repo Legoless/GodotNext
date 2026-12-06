@@ -33,6 +33,7 @@
 TEST_FORCE_LINK(test_virtual_shadow_maps)
 
 #include "core/config/project_settings.h"
+#include "core/io/dir_access.h"
 #include "core/io/file_access.h"
 #include "core/math/math_funcs.h"
 #include "core/math/random_pcg.h"
@@ -671,6 +672,40 @@ TEST_CASE("[VSM] Allocation: overflow, coarse requests first, scrolled and orpha
 	fixture.table[cleared] = 0;
 	counts = fixture.run(none, 4, cache);
 	CHECK(counts.orphaned == 1);
+	CHECK(fixture.consistent());
+
+	// GodotNext: vsm_partial_pages (#336). A partly rendered entry (a cull overflow marked it) that is requested keeps
+	// its page, is drawn again in full and loses both bits of the marker; one nobody requests is evicted like a
+	// scrolled entry. The allocation clears the marker today, but the marker's writers do not rely on it.
+	uint32_t partial_kept = UINT32_MAX;
+	uint32_t partial_evicted = UINT32_MAX;
+	for (uint32_t i = 0; i < 6; i++) {
+		if (fixture.page_of(i) == UINT32_MAX) {
+			continue;
+		}
+		if (partial_kept == UINT32_MAX) {
+			partial_kept = i;
+		} else if (partial_evicted == UINT32_MAX) {
+			partial_evicted = i;
+		}
+	}
+	REQUIRE(partial_kept != UINT32_MAX);
+	REQUIRE(partial_evicted != UINT32_MAX);
+	const uint32_t kept_page = fixture.page_of(partial_kept);
+	CHECK(VSM::entry_mark_partial(fixture.table[partial_kept]));
+	CHECK(VSM::entry_mark_partial(fixture.table[partial_evicted]));
+	CHECK(VSM::entry_is_partial(fixture.table[partial_kept]));
+	CHECK(VSM::entry_is_partial(fixture.table[partial_evicted]));
+	LocalVector<uint32_t> redraw;
+	redraw.push_back(partial_kept);
+	counts = fixture.run(redraw, 5, cache);
+	CHECK(counts.kept == 1);
+	CHECK(counts.dirty == 1);
+	CHECK(counts.evicted == 1);
+	CHECK(fixture.page_of(partial_kept) == kept_page);
+	CHECK((fixture.table[partial_kept] & VSM::ENTRY_PARTIAL_FLAGS) == 0);
+	CHECK(fixture.page_of(partial_evicted) == UINT32_MAX);
+	CHECK(fixture.table[partial_evicted] == 0);
 	CHECK(fixture.consistent());
 }
 
@@ -2522,6 +2557,28 @@ TEST_CASE("[VSM] Clipmap scroll offsets match a page-ownership model at every mi
 	}
 	CHECK(marked == expected);
 	CHECK(marked > 0);
+
+	// GodotNext: vsm_partial_pages (#336). New ground is plain scrolled: a partly rendered entry the scroll hits keeps
+	// its page and loses the partial marker, one it misses stays partial, and an entry without a page keeps the pool's
+	// overflow flag.
+	LocalVector<uint32_t> partial;
+	partial.resize(VSM::ENTRIES_PER_MAP);
+	memset(partial.ptr(), 0, partial.size() * sizeof(uint32_t));
+	scroll = VSM::clipmap_scroll(Vector2i(0, 0), Vector2i(1, 0)); // Column 0 of mip 0 wraps.
+	const uint32_t hit = VSM::mip_entry_offset(0) + 5 * VSM::PAGES_PER_SIDE;
+	const uint32_t missed = hit + 1;
+	const uint32_t no_page = hit + VSM::PAGES_PER_SIDE;
+	partial[hit] = VSM::entry_pack(7, 3, VSM::ENTRY_ALLOCATED | VSM::ENTRY_PARTIAL_FLAGS);
+	partial[missed] = VSM::entry_pack(8, 3, VSM::ENTRY_ALLOCATED | VSM::ENTRY_PARTIAL_FLAGS);
+	partial[no_page] = VSM::ENTRY_REQUESTED | VSM::ENTRY_OVERFLOW;
+	CHECK(VSM::entry_is_partial(partial[hit]));
+	CHECK(VSM::clipmap_scroll_hits(scroll, 0, 0, 5));
+	CHECK_FALSE(VSM::clipmap_scroll_hits(scroll, 0, 1, 5));
+	CHECK(VSM::clipmap_apply_scroll(partial.ptr(), scroll) == 1);
+	CHECK(partial[hit] == VSM::entry_pack(7, 3, VSM::ENTRY_ALLOCATED | VSM::ENTRY_SCROLLED));
+	CHECK_FALSE(VSM::entry_is_partial(partial[hit]));
+	CHECK(partial[missed] == VSM::entry_pack(8, 3, VSM::ENTRY_ALLOCATED | VSM::ENTRY_PARTIAL_FLAGS));
+	CHECK(partial[no_page] == uint32_t(VSM::ENTRY_REQUESTED | VSM::ENTRY_OVERFLOW));
 }
 
 TEST_CASE("[VSM] Directional lights allocate their levels and scroll only the pages that wrap") {
@@ -4211,7 +4268,7 @@ TEST_CASE("[VSM][NextGeo] Layout, capacities, provisional settings and shared RA
 
 	CHECK_EQ(sizeof(NextGeoVSMMapMeta), size_t(16));
 	CHECK_EQ(sizeof(NextGeoVSMParams), size_t(368));
-	CHECK_EQ(sizeof(NextGeoVSMCounters), size_t(144));
+	CHECK_EQ(sizeof(NextGeoVSMCounters), size_t(160));
 	CHECK_EQ(NEXTGEO_VSM_HIZ_PAGE_SIZE, 8u);
 	CHECK_EQ(NEXTGEO_VSM_HIZ_BLOCK_SIZE, 8u);
 	CHECK(NEXTGEO_VSM_CLUSTER_CAPACITY <= (1u << 21));
@@ -4456,6 +4513,35 @@ TEST_CASE("[VSM][NextGeo] Compact dirty-map slice cap and dedicated deferral pas
 		CHECK_EQ(entry & ~VSM::ENTRY_FLAGS_MASK, rec.phys_entry);
 	}
 
+	// GodotNext: vsm_partial_pages (#336). The non-Nanite cull runs first over the whole dirty list: an overflow there
+	// marked dirty page dir_slice - 1 (inside the slice) and dir_slice (past it) partly rendered. VSM_DEFER leaves the
+	// page past the slice plain scrolled, since it gets none of its NextGeo casters; the page inside stays partial. The
+	// marker it clears is counted (partial_deferred).
+	{
+		LocalVector<uint32_t> partial_table;
+		partial_table.resize(page_table.size());
+		memset(partial_table.ptr(), 0, partial_table.size() * sizeof(uint32_t));
+		auto entry_of = [&](uint32_t p_dirty_idx) -> uint32_t & {
+			const VSM::DirtyPageRecord &rec = dirty[p_dirty_idx];
+			return partial_table[VSM::entry_index(rec.map, rec.packed_page & 0xFFu, (rec.packed_page >> 8u) & 0xFFu, (rec.packed_page >> 16u) & 0xFFu)];
+		};
+		for (uint32_t idx = 0u; idx < dirty.size(); idx++) {
+			entry_of(idx) = dirty[idx].phys_entry | VSM::ENTRY_ALLOCATED;
+		}
+		CHECK(VSM::entry_mark_partial(entry_of(dir_slice - 1u)));
+		CHECK(VSM::entry_mark_partial(entry_of(dir_slice)));
+		uint32_t partial_deferred = 0u;
+		CHECK_EQ(nextgeo_vsm_defer_slice_pages(dirty.ptr(), 0u, dir_pages, dir_slice, TABLE_MAPS, partial_table.ptr(), &partial_deferred), dir_pages - dir_slice);
+		CHECK_EQ(partial_deferred, 1u);
+		CHECK(VSM::entry_is_partial(entry_of(dir_slice - 1u)));
+		CHECK_FALSE(VSM::entry_is_partial(entry_of(dir_slice)));
+		for (uint32_t idx = 0u; idx < dirty.size(); idx++) {
+			const bool deferred = idx >= dir_slice && idx < dir_pages;
+			const uint32_t expected = idx == dir_slice - 1u ? (dirty[idx].phys_entry | VSM::ENTRY_ALLOCATED | VSM::ENTRY_PARTIAL_FLAGS) : (dirty[idx].phys_entry | VSM::ENTRY_ALLOCATED | (deferred ? uint32_t(VSM::ENTRY_SCROLLED) : 0u));
+			CHECK_EQ(entry_of(idx), expected);
+		}
+	}
+
 	// Boundary map 2 (offsets[2]=5, count=15, map_d_end = min(20, 14) = 14) must seed ONLY dirty indices [5, 14),
 	// skipping [14, 20) even though dirty_mask has bits set for all 15 pages of map 2.
 	LocalVector<uint32_t> seeded;
@@ -4496,8 +4582,8 @@ TEST_CASE("[VSM][NextGeo] Compact dirty-map slice cap and dedicated deferral pas
 TEST_CASE("[VSM][NextGeo] Debug dirty-page slice cap, deferral counters and per-map dirty counts (#335)") {
 	using namespace RendererRD;
 
-	// The counter words and the cap are appended: no earlier word or byte moves.
-	CHECK_EQ(sizeof(NextGeoVSMCounters), size_t(144));
+	// The counter words and the cap are appended: no earlier word or byte moves (#336 appends two more words).
+	CHECK_EQ(sizeof(NextGeoVSMCounters), size_t(160));
 	CHECK_EQ(offsetof(NextGeoVSMCounters, dirty_page_slice), size_t(31u * sizeof(uint32_t)));
 	CHECK_EQ(offsetof(NextGeoVSMCounters, deferred_pages), size_t(32u * sizeof(uint32_t)));
 	CHECK_EQ(offsetof(NextGeoVSMCounters, deferred_pages_total), size_t(33u * sizeof(uint32_t)));
@@ -4712,6 +4798,203 @@ TEST_CASE("[VSM][NextGeo] Debug dirty-page slice cap, deferral counters and per-
 		CHECK(dirty_maps.is_empty());
 		nextgeo_vsm_collect_dirty_maps(nullptr, identities, TABLE_MAPS, dirty_maps);
 		CHECK(dirty_maps.is_empty());
+	}
+}
+
+TEST_CASE("[VSM][NextGeo] Partly rendered pages: the marker, its writers, its counters and the debug cull capacity (#336)") {
+	using namespace RendererRD;
+
+	// The marker: ENTRY_ALLOCATED | ENTRY_SCROLLED | ENTRY_OVERFLOW. The overflow sites set both bits with one atomicOr
+	// (vsm_entry_mark_partial(), CPU model entry_mark_partial()), which counts a page the first time it marks it.
+	CHECK_EQ(VSM::ENTRY_PARTIAL_FLAGS, uint32_t(VSM::ENTRY_SCROLLED) | uint32_t(VSM::ENTRY_OVERFLOW));
+	uint32_t entry = VSM::entry_pack(1234, 567, VSM::ENTRY_ALLOCATED | VSM::ENTRY_DIRTY_STATIC);
+	CHECK_FALSE(VSM::entry_is_partial(entry));
+	CHECK(VSM::entry_mark_partial(entry));
+	CHECK(VSM::entry_is_partial(entry));
+	CHECK_EQ(entry, VSM::entry_pack(1234, 567, VSM::ENTRY_ALLOCATED | VSM::ENTRY_DIRTY_STATIC | VSM::ENTRY_PARTIAL_FLAGS));
+	CHECK_FALSE(VSM::entry_mark_partial(entry)); // A second overflow of the same page does not count it again.
+	CHECK_EQ(entry, VSM::entry_pack(1234, 567, VSM::ENTRY_ALLOCATED | VSM::ENTRY_DIRTY_STATIC | VSM::ENTRY_PARTIAL_FLAGS));
+	// A plain scrolled page that overflows becomes partial and counts.
+	uint32_t scrolled = VSM::entry_pack(3, 4, VSM::ENTRY_ALLOCATED | VSM::ENTRY_SCROLLED);
+	CHECK(VSM::entry_mark_partial(scrolled));
+	CHECK(VSM::entry_is_partial(scrolled));
+	// Without a page the bits are not the marker (ENTRY_OVERFLOW alone is the pool's overflow flag).
+	CHECK_FALSE(VSM::entry_is_partial(VSM::ENTRY_PARTIAL_FLAGS | VSM::ENTRY_REQUESTED));
+	CHECK_FALSE(VSM::entry_is_partial(VSM::entry_pack(3, 4, VSM::ENTRY_ALLOCATED | VSM::ENTRY_OVERFLOW)));
+	// Every writer of plain ENTRY_SCROLLED clears the marker and keeps the page and the other flags.
+	CHECK_EQ(VSM::entry_mark_scrolled(entry), VSM::entry_pack(1234, 567, VSM::ENTRY_ALLOCATED | VSM::ENTRY_DIRTY_STATIC | VSM::ENTRY_SCROLLED));
+	CHECK_EQ(VSM::entry_mark_scrolled(VSM::entry_pack(9, 9, VSM::ENTRY_ALLOCATED)), VSM::entry_pack(9, 9, VSM::ENTRY_ALLOCATED | VSM::ENTRY_SCROLLED));
+	// The emit pass hands a requested partial page to the dirty list and clears both bits.
+	CHECK_EQ(VSM::entry_after_emit(entry | VSM::ENTRY_REQUESTED), VSM::entry_pack(1234, 567, VSM::ENTRY_ALLOCATED));
+
+	// The GPU writers: the overflow sites mark through the one helper, the scroll pass and VSM_DEFER clear the marker,
+	// and the helper is only compiled where the page table is writable.
+	{
+		const String inc_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/vsm_page_table_inc.glsl");
+		const String scroll_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/vsm_page_table.glsl");
+		const String cluster_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/nextgeo/cluster_cull.glsl");
+		const String cull_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/vsm_instance_cull.glsl");
+		const String alloc_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/vsm_allocate_pages.glsl");
+		REQUIRE_FALSE(inc_src.is_empty());
+		REQUIRE_FALSE(scroll_src.is_empty());
+		REQUIRE_FALSE(cluster_src.is_empty());
+		REQUIRE_FALSE(cull_src.is_empty());
+		REQUIRE_FALSE(alloc_src.is_empty());
+		const int guard = inc_src.find("#ifdef VSM_PAGE_TABLE_MARK_PARTIAL");
+		const int helper = inc_src.find("bool vsm_entry_mark_partial(uint index)");
+		const int guard_end = inc_src.find("#endif", guard);
+		CHECK_GE(guard, 0);
+		CHECK_GT(helper, guard);
+		CHECK_GT(guard_end, helper);
+		// The helper whole: one atomicOr of both bits, and it marked the page first when the entry did not carry both
+		// before (entry_mark_partial()), which is when partial_pages and partial_pages_total count it.
+		const String helper_body = "bool vsm_entry_mark_partial(uint index) {\n"
+								   "\tuint previous = atomicOr(vsm_page_table.entries[index], VSM_ENTRY_SCROLLED | VSM_ENTRY_OVERFLOW);\n"
+								   "\treturn (previous & (VSM_ENTRY_SCROLLED | VSM_ENTRY_OVERFLOW)) != (VSM_ENTRY_SCROLLED | VSM_ENTRY_OVERFLOW);\n"
+								   "}\n";
+		CHECK_EQ(inc_src.count(helper_body), 1);
+		CHECK_EQ(inc_src.find(helper_body), helper);
+		CHECK_LE(helper + helper_body.length(), guard_end);
+		// No lookup reads the marker in this change: every VSM_ENTRY_OVERFLOW in the include is inside the helper's guard.
+		for (int at = inc_src.find("VSM_ENTRY_OVERFLOW"); at >= 0; at = inc_src.find("VSM_ENTRY_OVERFLOW", at + 1)) {
+			CHECK(at > guard);
+			CHECK(at < guard_end);
+		}
+		// Nor does any other shader: every .glsl file under shaders/ but the pool overflow's writer (vsm_allocate_pages.glsl),
+		// the scroll pass and VSM_DEFER (each pinned here by its VSM_ENTRY_OVERFLOW count) leaves VSM_ENTRY_OVERFLOW alone,
+		// and only the two culls compile the helper. That covers every includer of vsm_page_table_inc.glsl and every shader that binds the page table.
+		{
+			const String shaders_dir = "servers/rendering/renderer_rd/shaders";
+			LocalVector<String> dirs;
+			dirs.push_back(shaders_dir);
+			uint32_t scanned = 0u;
+			bool saw_forward = false;
+			bool saw_debug_pages = false;
+			while (!dirs.is_empty()) {
+				const String dir = dirs[dirs.size() - 1u];
+				dirs.resize(dirs.size() - 1u);
+				for (const String &sub : DirAccess::get_directories_at(dir)) {
+					dirs.push_back(dir.path_join(sub));
+				}
+				for (const String &name : DirAccess::get_files_at(dir)) {
+					if (name.get_extension() != "glsl") {
+						continue;
+					}
+					const String path = dir.path_join(name);
+					const String rel = path.trim_prefix(shaders_dir + "/");
+					const String src = FileAccess::get_file_as_string(path);
+					REQUIRE_FALSE(src.is_empty());
+					INFO(rel);
+					scanned++;
+					saw_forward = saw_forward || rel == "forward_clustered/scene_forward_clustered.glsl";
+					saw_debug_pages = saw_debug_pages || rel == "effects/vsm_debug_pages.glsl";
+					if (rel != "vsm_allocate_pages.glsl" && rel != "vsm_page_table.glsl" && rel != "nextgeo/cluster_cull.glsl" && rel != "vsm_page_table_inc.glsl") {
+						CHECK_FALSE(src.contains("VSM_ENTRY_OVERFLOW"));
+					}
+					if (rel != "nextgeo/cluster_cull.glsl" && rel != "vsm_instance_cull.glsl") {
+						CHECK_FALSE(src.contains("#define VSM_PAGE_TABLE_MARK_PARTIAL"));
+					}
+				}
+			}
+			CHECK_GT(scanned, 50u);
+			CHECK(saw_forward);
+			CHECK(saw_debug_pages);
+		}
+		CHECK(scroll_src.contains("vsm_page_table.entries[slot] = (entry | VSM_ENTRY_SCROLLED) & ~VSM_ENTRY_OVERFLOW;"));
+		// The files the scan exempts keep their every VSM_ENTRY_OVERFLOW pinned, so a new read in any of them changes a
+		// count: the scroll pass's comment and clear, the allocation's comment, pool overflow write and allocated-entry
+		// clear, and (below) VSM_DEFER's guard and clear.
+		CHECK_EQ(scroll_src.count("VSM_ENTRY_OVERFLOW"), 2);
+		CHECK_EQ(alloc_src.count("VSM_ENTRY_OVERFLOW"), 3);
+		CHECK_EQ(alloc_src.count("vsm_page_table.entries[index] = entry | VSM_ENTRY_OVERFLOW;"), 1);
+		CHECK_EQ(alloc_src.count("cleared |= VSM_ENTRY_OVERFLOW;"), 1);
+		for (const String *src : { &cluster_src, &cull_src }) {
+			const int define = src->find("#define VSM_PAGE_TABLE_MARK_PARTIAL");
+			CHECK_GE(define, 0);
+			CHECK_GT(src->find("vsm_page_table_inc.glsl\""), define); // Defined before the include.
+		}
+		// vsm_ng_mark_overflow() and both non-Nanite sites mark through the helper; only VSM_DEFER still sets plain
+		// ENTRY_SCROLLED, and it clears the marker with a second atomic when the first one found it.
+		CHECK_EQ(cluster_src.count("if (vsm_entry_mark_partial("), 1);
+		CHECK_EQ(cull_src.count("if (vsm_entry_mark_partial("), 2);
+		CHECK_FALSE(cull_src.contains("VSM_ENTRY_SCROLLED));"));
+		CHECK_EQ(cluster_src.count("VSM_ENTRY_SCROLLED);"), 1);
+		// Each site ends its function, counts the page only when the helper marked it first (partial_pages in
+		// vsm_ng_mark_overflow(), the cull state's VSM_CULL_STATE_PARTIAL_PAGES word in vsm_write_pair() and
+		// vsm_write_routed_draw(), summed into partial_pages_total) and asks for the redraw either way. Nothing else counts.
+		const auto function_end = [](const String &p_src, const String &p_signature) -> int {
+			const int at = p_src.find(p_signature);
+			const int end = at < 0 ? -1 : p_src.find("\n}\n", at);
+			return end < 0 ? -1 : end + 3;
+		};
+		const String nextgeo_site = "\tif (vsm_entry_mark_partial(vsm_entry_index(map, mip, slot))) {\n"
+									"\t\tvsm_ng_sink(atomicAdd(vsm_counters.partial_pages, 1u));\n"
+									"\t}\n"
+									"\tvsm_ng_sink(atomicAdd(vsm_counters.redraw_marks, 1u));\n"
+									"}\n";
+		const String pair_site = "\tif (vsm_entry_mark_partial(vsm_entry_index(map, mip, page))) {\n"
+								 "\t\tvsm_cull_sink(atomicAdd(cull_state.data[VSM_CULL_STATE_PARTIAL_PAGES], 1u));\n"
+								 "\t}\n"
+								 "\tvsm_cull_sink(atomicAdd(cull_state.data[VSM_CULL_STATE_REDRAW_MARKS], 1u));\n"
+								 "}\n";
+		const String routed_site = "\t\tif (vsm_entry_mark_partial(vsm_entry_index(map, mip, slot))) {\n"
+								   "\t\t\tvsm_cull_sink(atomicAdd(cull_state.data[VSM_CULL_STATE_PARTIAL_PAGES], 1u));\n"
+								   "\t\t}\n"
+								   "\t\tvsm_cull_sink(atomicAdd(cull_state.data[VSM_CULL_STATE_REDRAW_MARKS], 1u));\n"
+								   "\t}\n"
+								   "}\n";
+		CHECK_EQ(cluster_src.count(nextgeo_site), 1);
+		CHECK_EQ(cluster_src.find(nextgeo_site) + nextgeo_site.length(), function_end(cluster_src, "void vsm_ng_mark_overflow(uvec4 rec) {"));
+		CHECK_EQ(cluster_src.count("vsm_counters.partial_pages, 1u"), 1);
+		CHECK_EQ(cull_src.count(pair_site), 1);
+		CHECK_EQ(cull_src.find(pair_site) + pair_site.length(), function_end(cull_src, "void vsm_write_pair("));
+		CHECK_EQ(cull_src.count(routed_site), 1);
+		CHECK_EQ(cull_src.find(routed_site) + routed_site.length(), function_end(cull_src, "void vsm_write_routed_draw("));
+		CHECK_EQ(cull_src.count("cull_state.data[VSM_CULL_STATE_PARTIAL_PAGES], 1u"), 2);
+		// VSM_DEFER: the plain mark, then only when it found the marker the clear and partial_deferred, and its
+		// redraw mark either way. The guard is cluster_cull.glsl's only other VSM_ENTRY_OVERFLOW.
+		const String defer_mark = "\t\tuint d_previous = atomicOr(vsm_page_table.entries[d_index], VSM_ENTRY_SCROLLED);\n"
+								  "\t\tvsm_ng_sink(d_previous);\n";
+		const String defer_clear = "\t\tif ((d_previous & VSM_ENTRY_OVERFLOW) != 0u) {\n"
+								   "\t\t\tvsm_ng_sink(atomicAnd(vsm_page_table.entries[d_index], ~VSM_ENTRY_OVERFLOW));\n"
+								   "\t\t\tvsm_ng_sink(atomicAdd(vsm_counters.partial_deferred, 1u));\n"
+								   "\t\t}\n"
+								   "\t\tvsm_ng_sink(atomicAdd(vsm_counters.redraw_marks, 1u));\n";
+		CHECK_EQ(cluster_src.count(defer_mark), 1);
+		CHECK_EQ(cluster_src.count(defer_clear), 1);
+		CHECK_GT(cluster_src.find(defer_clear), cluster_src.find(defer_mark));
+		CHECK_EQ(cluster_src.count("VSM_ENTRY_OVERFLOW"), 2);
+		CHECK_EQ(cluster_src.count("vsm_counters.partial_deferred, 1u"), 1);
+		// VSM_SETUP zeroes the per-view partial counters; MODE_CLEAR zeroes the non-Nanite word.
+		CHECK(cluster_src.contains("vsm_counters.partial_pages = 0u;"));
+		CHECK(cluster_src.contains("vsm_counters.partial_deferred = 0u;"));
+		CHECK(cull_src.contains("#define VSM_CULL_STATE_PARTIAL_PAGES 9u"));
+		CHECK(cull_src.contains("cull_state.data[VSM_CULL_STATE_PARTIAL_PAGES] = 0u;"));
+	}
+
+	// The counters are appended after #335's words: no earlier word moves.
+	CHECK_EQ(sizeof(NextGeoVSMCounters), size_t(160));
+	CHECK_EQ(offsetof(NextGeoVSMCounters, overflow_total), size_t(34u * sizeof(uint32_t)));
+	CHECK_EQ(offsetof(NextGeoVSMCounters, partial_pages), size_t(35u * sizeof(uint32_t)));
+	CHECK_EQ(offsetof(NextGeoVSMCounters, partial_deferred), size_t(36u * sizeof(uint32_t)));
+
+	// GODOT_DEV_VSM_CULL_CAPACITY takes a whole number from 1 to the node capacity; anything else is no cap (0).
+	CHECK_EQ(nextgeo_vsm_parse_cull_capacity("16"), 16u);
+	CHECK_EQ(nextgeo_vsm_parse_cull_capacity(" 1 "), 1u);
+	CHECK_EQ(nextgeo_vsm_parse_cull_capacity(itos(NEXTGEO_VSM_NODE_CAPACITY)), NEXTGEO_VSM_NODE_CAPACITY);
+	CHECK_EQ(nextgeo_vsm_parse_cull_capacity(itos(NEXTGEO_VSM_NODE_CAPACITY + 1u)), 0u);
+	CHECK_EQ(nextgeo_vsm_parse_cull_capacity(""), 0u);
+	CHECK_EQ(nextgeo_vsm_parse_cull_capacity("0"), 0u);
+	CHECK_EQ(nextgeo_vsm_parse_cull_capacity("-16"), 0u);
+	CHECK_EQ(nextgeo_vsm_parse_cull_capacity("1.5"), 0u);
+	CHECK_EQ(nextgeo_vsm_parse_cull_capacity("abc"), 0u);
+	CHECK_EQ(nextgeo_vsm_parse_cull_capacity("99999999999999999999"), 0u);
+	// The cap lowers each capacity and never raises one; without it the constants pass unchanged.
+	for (const uint32_t capacity : { NEXTGEO_VSM_NODE_CAPACITY, NEXTGEO_VSM_GROUP_CAPACITY, NEXTGEO_VSM_CLUSTER_CAPACITY }) {
+		CHECK_EQ(nextgeo_vsm_cull_capacity(capacity, 0u), capacity);
+		CHECK_EQ(nextgeo_vsm_cull_capacity(capacity, 1u), 1u);
+		CHECK_EQ(nextgeo_vsm_cull_capacity(capacity, 16u), 16u);
+		CHECK_EQ(nextgeo_vsm_cull_capacity(capacity, NEXTGEO_VSM_NODE_CAPACITY), capacity);
 	}
 }
 

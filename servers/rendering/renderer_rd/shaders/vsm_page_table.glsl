@@ -6,8 +6,8 @@
 
 // GodotNext: vsm_page_pool (#220). Page-table passes of the Virtual Shadow Map core.
 // MODE_SCROLL: a directional clipmap level moved; set VSM_ENTRY_SCROLLED on every allocated entry
-// of the map in a column or row that wrapped onto new ground (the CPU model is
-// RendererVirtualShadowMapStorage::clipmap_apply_scroll()).
+// of the map in a column or row that wrapped onto new ground, and clear the partial marker there (#336)
+// (the CPU model is RendererVirtualShadowMapStorage::clipmap_apply_scroll()).
 // MODE_LOOKUP_CHECK: runs vsm_lookup(), vsm_light_map() and vsm_lookup_clipmap() for a list of
 // queries, for the self-check that compares them with the CPU models.
 
@@ -55,7 +55,9 @@ void main() {
 	uint slot = params.map * VSM_ENTRIES_PER_MAP + index;
 	uint entry = vsm_page_table.entries[slot];
 	if ((entry & VSM_ENTRY_ALLOCATED) != 0u) {
-		vsm_page_table.entries[slot] = entry | VSM_ENTRY_SCROLLED;
+		// GodotNext: vsm_partial_pages (#336). New ground is plain scrolled: VSM_ENTRY_OVERFLOW on an allocated entry
+		// is the partial marker (RendererVirtualShadowMapStorage::entry_mark_scrolled()).
+		vsm_page_table.entries[slot] = (entry | VSM_ENTRY_SCROLLED) & ~VSM_ENTRY_OVERFLOW;
 	}
 }
 

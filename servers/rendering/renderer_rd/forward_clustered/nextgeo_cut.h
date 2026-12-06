@@ -282,6 +282,8 @@ public:
 	void mark_vsm_dynamic_test(RID p_page_table, uint32_t p_table_maps, uint32_t p_pool_pages);
 	RID get_vsm_clusters_buffer(uint32_t p_chain) const { return p_chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT ? vsm_clusters[p_chain] : RID(); }
 	RID get_vsm_counters_buffer(uint32_t p_chain) const { return p_chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT ? vsm_counters[p_chain] : RID(); }
+	// GodotNext: vsm_partial_pages (#336). The shadow cull's cluster capacity, which its cluster list holds.
+	uint32_t get_vsm_cluster_capacity() const { return RendererRD::nextgeo_vsm_cull_capacity(RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY, vsm_cull_capacity_override); }
 	uint32_t get_vsm_static_invalidation_budget() const { return RendererRD::nextgeo_vsm_static_invalidation_budget(vsm_learned_dir_slice, vsm_last_dir_redraw_marks); }
 	void begin_shadow_raster_timestamps();
 	void end_shadow_raster_timestamps();
@@ -594,6 +596,10 @@ private:
 	Array vsm_last_dirty_maps;
 	uint32_t vsm_dirty_page_slice_cap = 0; // GODOT_DEV_VSM_DIRTY_PAGE_SLICE (builds with DEBUG_ENABLED).
 	bool vsm_dirty_page_slice_cap_env_read = false;
+	// GodotNext: vsm_partial_pages (#336). GODOT_DEV_VSM_CULL_CAPACITY (builds with DEBUG_ENABLED): 0, or the cap of the
+	// shadow cull's node, group and cluster capacities (nextgeo_vsm_cull_capacity()).
+	uint32_t vsm_cull_capacity_override = 0;
+	bool vsm_cull_capacity_env_read = false;
 	uint32_t vsm_learned_dir_slice = 0;
 	uint32_t vsm_last_dir_redraw_marks = 0;
 	uint64_t vsm_dispatched_views = 0;

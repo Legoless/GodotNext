@@ -94,12 +94,34 @@ public:
 		ENTRY_COARSE = 1u << 28, // Kept resident for fog and transparents (#219).
 		ENTRY_UNCACHED = 1u << 29, // Rendered every frame, never cached.
 		ENTRY_SCROLLED = 1u << 30, // A clipmap scroll moved the page to new ground: re-render, keep the allocation.
-		ENTRY_OVERFLOW = 1u << 31, // The pool overflowed when the page was requested (#219).
+		ENTRY_OVERFLOW = 1u << 31, // Without ENTRY_ALLOCATED: the pool overflowed when the page was requested (#219). With ENTRY_ALLOCATED and ENTRY_SCROLLED: a cull overflow left the page partly rendered (#336, entry_is_partial()).
 		ENTRY_FLAGS_MASK = 0xFF000000u,
 	};
 
 	static constexpr uint32_t entry_pack(uint32_t p_page_x, uint32_t p_page_y, uint32_t p_flags) {
 		return (p_page_x & ENTRY_PAGE_MASK) | ((p_page_y & ENTRY_PAGE_MASK) << ENTRY_PAGE_BITS) | (p_flags & ENTRY_FLAGS_MASK);
+	}
+	// GodotNext: vsm_partial_pages (#336). A page that a NextGeo or non-Nanite cull overflow left partly rendered: the
+	// casters that fit rasterized into it, the rest did not. ENTRY_ALLOCATED | ENTRY_SCROLLED | ENTRY_OVERFLOW marks it
+	// (ENTRY_OVERFLOW is otherwise only left on entries without a page). The overflow sites are its only writers, through
+	// vsm_entry_mark_partial() in vsm_page_table_inc.glsl; every writer of plain ENTRY_SCROLLED clears it
+	// (entry_mark_scrolled()), and the emit pass clears both bits of a requested entry (entry_after_emit()). No lookup
+	// reads it yet: a partial page is skipped as a plain scrolled one.
+	static constexpr uint32_t ENTRY_PARTIAL_FLAGS = uint32_t(ENTRY_SCROLLED) | uint32_t(ENTRY_OVERFLOW);
+	static constexpr bool entry_is_partial(uint32_t p_entry) {
+		return (p_entry & (uint32_t(ENTRY_ALLOCATED) | ENTRY_PARTIAL_FLAGS)) == (uint32_t(ENTRY_ALLOCATED) | ENTRY_PARTIAL_FLAGS);
+	}
+	// The CPU model of vsm_entry_mark_partial(): the overflow sites' one atomicOr of ENTRY_PARTIAL_FLAGS. Returns true
+	// when it marked the page first (it did not carry both bits before), which is when the counters count it.
+	static constexpr bool entry_mark_partial(uint32_t &r_entry) {
+		const bool first = (r_entry & ENTRY_PARTIAL_FLAGS) != ENTRY_PARTIAL_FLAGS;
+		r_entry |= ENTRY_PARTIAL_FLAGS;
+		return first;
+	}
+	// A plain scrolled entry, as the scroll pass (clipmap_apply_scroll()) and VSM_DEFER write it: ENTRY_SCROLLED set and
+	// the partial marker cleared, so new ground or a page with none of its NextGeo casters never reads as partial.
+	static constexpr uint32_t entry_mark_scrolled(uint32_t p_entry) {
+		return (p_entry | uint32_t(ENTRY_SCROLLED)) & ~uint32_t(ENTRY_OVERFLOW);
 	}
 	static constexpr uint32_t entry_page_x(uint32_t p_entry) { return p_entry & ENTRY_PAGE_MASK; }
 	static constexpr uint32_t entry_page_y(uint32_t p_entry) { return (p_entry >> ENTRY_PAGE_BITS) & ENTRY_PAGE_MASK; }
@@ -241,7 +263,8 @@ public:
 	static ClipmapScroll clipmap_scroll_all();
 	static bool clipmap_scroll_hits(const ClipmapScroll &p_scroll, uint32_t p_mip, uint32_t p_x, uint32_t p_y);
 	// The CPU model of the scroll pass: sets ENTRY_SCROLLED on every allocated entry of the map in a
-	// moved column or row. Returns how many entries it marked.
+	// moved column or row, and clears the partial marker there (entry_mark_scrolled(), #336). Returns how
+	// many entries it marked.
 	static uint32_t clipmap_apply_scroll(uint32_t *r_map_entries, const ClipmapScroll &p_scroll);
 
 	// The CPU model of vsm_lookup() in vsm_page_table_inc.glsl, for spot, omni and area maps. p_uv

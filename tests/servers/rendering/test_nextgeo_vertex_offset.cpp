@@ -382,7 +382,7 @@ TEST_CASE("[NextGeo][VertexOffset] VirtualMeshStorage record persistence and GLS
 	// GLSL constant & VSM counter layout parity.
 	CHECK_EQ(glsl_constant(nextgeo_records_inc_shader_glsl, "NEXTGEO_RECORD_RT_EVALUATE_VERTEX_OFFSET"), String("1u << 15"));
 	CHECK_EQ(uint32_t(VMS::RECORD_RT_EVALUATE_VERTEX_OFFSET), 1u << 15u);
-	CHECK_EQ(sizeof(NextGeoVSMCounters), size_t(144));
+	CHECK_EQ(sizeof(NextGeoVSMCounters), size_t(160));
 	CHECK_EQ(offsetof(NextGeoVSMCounters, vertex_offset_distance_fixed), size_t(27 * sizeof(uint32_t)));
 	CHECK_EQ(offsetof(NextGeoVSMCounters, vertex_offset_clamped), size_t(28 * sizeof(uint32_t)));
 }

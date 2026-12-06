@@ -27,6 +27,12 @@ extends Node3D
 ## 5. VSM_OVERDRAW debug draw runs cleanly with NextGeo pairs (MODE_NANITE_PAIRS).
 ## 6. With --shadows=atlas (VSM off), verifies VSM stays completely inactive and NextGeo shadows still
 ##    render accurately through the legacy shadow atlas.
+## 7. With --cull-capacity=<n> (run with GODOT_DEV_VSM_CULL_CAPACITY=<n>, #336's stress case), runs only the slab under
+##    each light kind with the shadow cull's lists capped at n entries, so the cull overflows and leaves pages partly
+##    rendered. Checks that the cap is in effect, that the cull overflowed (overflow > 0) and marked partly rendered
+##    pages (partial_pages > 0) for every light kind, that VSM_DEFER cleared no marker (partial_deferred 0: nothing else
+##    casts) and that no #277 sink tripped. Records which floor samples inside the analytic shadow read lit (failing when
+##    none lies inside it); occlusion is not checked yet.
 ##
 ## Prints one "GODOTNEXT_RESULT <json>" line and exits 0 on pass, 1 on failure.
 
@@ -106,6 +112,7 @@ void fragment() {
 """
 
 var _mode := "vsm"
+var _cull_capacity := 0
 var _viewport: SubViewport
 var _camera: Camera3D
 var _floor: MeshInstance3D
@@ -138,6 +145,9 @@ func _ready() -> void:
 			hw_raster_enum = 2
 		ProjectSettings.set_setting("rendering/nextgeo/hw_raster_path", hw_raster_enum)
 	_result["shadows"] = _mode
+	_cull_capacity = int(SceneArgs.value("--cull-capacity", "0"))
+	if _cull_capacity > 0:
+		_result["cull_capacity"] = _cull_capacity
 	_result["hw_raster_path_arg"] = hw_raster_arg if hw_raster_arg != "" else "default"
 	_result["driver"] = RenderingServer.get_current_rendering_driver_name()
 	_result["device"] = RenderingServer.get_video_adapter_name()
@@ -515,6 +525,11 @@ func _run() -> void:
 	await _frames(15)
 	_light.queue_free()
 	await _frames(2)
+
+	if _cull_capacity > 0:
+		await _run_cull_overflow()
+		_finish()
+		return
 
 	var cases_out := {}
 
@@ -937,6 +952,111 @@ func _test_programmable_bins(r_out: Dictionary) -> void:
 	_caster.mesh = _vmesh_slab
 	await _frames(2)
 	r_out["programmable"] = prog_out
+
+
+# GodotNext: vsm_partial_pages (#336). The stress case: the slab under each light kind with the cull's lists capped at
+# --cull-capacity entries (GODOT_DEV_VSM_CULL_CAPACITY). Every overflowed page is partly rendered and drawn again by the next
+# views, until its casters fit. The counters are checked (their peaks over the read-back views, which arrive a few frames
+# late and skip some views); the lit samples are only recorded.
+func _run_cull_overflow() -> void:
+	if _mode != "vsm":
+		_failures.append("cull_overflow: --cull-capacity needs --shadows=vsm")
+		return
+	ProjectSettings.set_setting("rendering/lights_and_shadows/virtual_shadows/nanite_sw_raster_max_edge_texels", 8.0)
+	var cases := {}
+	for kind in ["sun", "spot", "omni", "area"]:
+		var label := "cull_overflow_%s" % kind
+		var case_out := await _run_cull_overflow_case(kind)
+		var n: Dictionary = case_out.nanite
+		if not bool(n.get("gpu_counters_valid", false)):
+			_failures.append("%s: no NextGeo VSM counters were read back" % label)
+		if int(n.get("cull_capacity_override", -1)) != _cull_capacity:
+			_failures.append("%s: nanite.cull_capacity_override is %d, not the argument %d (is GODOT_DEV_VSM_CULL_CAPACITY set?)" % [label, int(n.get("cull_capacity_override", -1)), _cull_capacity])
+		if int(n.get("overflow", 0)) <= 0:
+			_failures.append("%s: the capped cull did not overflow (overflow=%d)" % [label, int(n.get("overflow", 0))])
+		if int(n.get("partial_pages", 0)) <= 0:
+			_failures.append("%s: the overflow marked no partly rendered page (partial_pages=%d)" % [label, int(n.get("partial_pages", 0))])
+		if int(n.get("sink", 0)) != 0:
+			_failures.append("%s: #277 atomic sink tripped (sink=%d)" % [label, int(n.get("sink", 0))])
+		# The NextGeo cull marks only pages inside the slice, which VSM_DEFER never defers, and nothing else casts here.
+		if int(n.get("partial_deferred", -1)) != 0:
+			_failures.append("%s: partial_deferred is %d with no non-Nanite caster: VSM_DEFER must count only the partial markers it clears" % [label, int(n.get("partial_deferred", -1))])
+		if int(case_out.lit_samples.get("covered", 0)) <= 0:
+			_failures.append("%s: no floor sample lies inside the analytic shadow, so no lit sample can be recorded" % label)
+		cases[label] = case_out
+	_result["cull_overflow"] = cases
+
+
+func _run_cull_overflow_case(p_kind: String) -> Dictionary:
+	_caster.mesh = _vmesh_slab
+	_caster.position = SLAB_CENTER
+	_caster.rotation = Vector3.ZERO
+	_caster.visible = true
+	_caster.extra_cull_margin = 0.0
+
+	# Reference without shadow.
+	_caster.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_light = _new_light(p_kind)
+	await _frames(SETTLE_FRAMES)
+	var ref := _capture()
+	_light.queue_free()
+	await _frames(2)
+
+	# Shadowed with a fresh light: every page is new, and the capped lists overflow from the first views on.
+	_caster.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	_light = _new_light(p_kind)
+	var peak := {
+		"gpu_counters_valid": false,
+		"cull_capacity_override": -1,
+		"overflow": 0,
+		"overflow_total": 0,
+		"partial_pages": 0,
+		"partial_deferred": 0,
+		"redraw_marks": 0,
+		"sink": 0,
+		"sampled_frames": 0,
+		"partial_frames": 0,
+	}
+	for _i in SETTLE_FRAMES * 2:
+		await RenderingServer.frame_post_draw
+		var n: Dictionary = RenderingServer.virtual_shadow_maps_get_debug_info().get("nanite", {})
+		peak["cull_capacity_override"] = int(n.get("cull_capacity_override", -1))
+		if bool(n.get("gpu_counters_valid", false)):
+			peak["gpu_counters_valid"] = true
+			for k in ["overflow", "partial_pages", "partial_deferred", "redraw_marks", "sink"]:
+				peak[k] = maxi(int(peak[k]), int(n.get(k, 0)))
+			peak["overflow_total"] = maxi(int(peak["overflow_total"]), int(n.get("overflow_total", 0)) + int(n.get("overflow", 0)))
+			# The read-back views (a few frames late, some skipped) that marked partly rendered pages.
+			peak["sampled_frames"] = int(peak["sampled_frames"]) + 1
+			peak["partial_frames"] = int(peak["partial_frames"]) + (1 if int(n.get("partial_pages", 0)) > 0 else 0)
+	var lit := _capture()
+	_light.queue_free()
+	await _frames(2)
+	var cmp := _compare_analytic(p_kind, ref, lit)
+	return {"nanite": peak, "agreement": cmp.agreement, "lit_samples": _lit_shadow_samples(p_kind, ref, lit)}
+
+
+# The floor samples (every 8th pixel each way) inside the analytic shadow, away from its edge and the slab's footprint,
+# that read lit (at least half the unshadowed value): their count and the first 16 as world [x, z]. Reported only.
+func _lit_shadow_samples(p_kind: String, p_ref: PackedFloat32Array, p_lit: PackedFloat32Array) -> Dictionary:
+	var covered := 0
+	var lit := 0
+	var positions := []
+	for py in range(4, SIZE, 8):
+		var wz := _world_z[py]
+		for px in range(4, SIZE, 8):
+			var wx := _world_x[px]
+			if absf(wx - SLAB_CENTER.x) <= SLAB_HALF + EDGE_BAND and absf(wz - SLAB_CENTER.z) <= SLAB_HALF + EDGE_BAND:
+				continue
+			var r := p_ref[py * SIZE + px]
+			if r < 0.02 or _shadow_distance(p_kind, wx, wz) > -EDGE_BAND:
+				continue
+			covered += 1
+			if p_lit[py * SIZE + px] / r >= 0.5:
+				lit += 1
+				if positions.size() < 16:
+					positions.append([snappedf(wx, 0.001), snappedf(wz, 0.001)])
+	return {"covered": covered, "lit": lit, "lit_positions": positions}
 
 
 func _cleanup_temp_files() -> void:

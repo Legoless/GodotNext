@@ -53,6 +53,9 @@ layout(set = 0, binding = 14, std430) restrict buffer VSMPageTable {
 }
 vsm_page_table;
 
+// GodotNext: vsm_partial_pages (#336). The page table is writable here: vsm_page_table_inc.glsl adds vsm_entry_mark_partial().
+#define VSM_PAGE_TABLE_MARK_PARTIAL
+
 #include "vsm_mark_inc.glsl"
 #include "vsm_page_table_inc.glsl"
 #include "vsm_raster_inc.glsl"
@@ -70,6 +73,8 @@ vsm_page_table;
 // GodotNext: vsm_non_nanite_page_routing (#318, step 3). Page-routed draw counts (>= 3 dirty pages per map/mip).
 #define VSM_CULL_STATE_TOTAL_ROUTED 7u
 #define VSM_CULL_STATE_DROPPED_ROUTED 8u
+// GodotNext: vsm_partial_pages (#336). Pages a full list marked partly rendered first in this view.
+#define VSM_CULL_STATE_PARTIAL_PAGES 9u
 
 #define VSM_CULL_FLAG_CAPTURE 1u // A raster check: write each pair's cull box.
 #define VSM_CULL_FLAG_PAGE_ROUTING 2u // Route casters with >= 3 dirty pages per (map, mip) through one routed draw.
@@ -276,7 +281,7 @@ void vsm_mark_dynamic_page(uvec4 rec) {
 // Writes one pair into its group's range of the list. A pair the list cannot hold (the list is full, or
 // the write pass found more pairs than the count pass) is not drawn; its page keeps its allocation but
 // is marked scrolled, so the next view that requests it draws it again in full instead of caching it
-// without this caster.
+// without this caster. It is marked partly rendered (#336): the pairs that fit still draw into it.
 void vsm_write_pair(uint group_index, uint group_base, uint group_cap, uint element_index, uint sub_index, uint d, uvec4 rec, uint is_dynamic, uint caster_id, vec3 box_min, vec3 box_max) {
 	uint local_slot = atomicAdd(group_cursors.data[group_index], 1u);
 	if (local_slot < group_cap) {
@@ -297,7 +302,9 @@ void vsm_write_pair(uint group_index, uint group_base, uint group_cap, uint elem
 	}
 	uint mip = rec.y & 0xFFu;
 	uvec2 page = uvec2((rec.y >> 8u) & 0xFFu, (rec.y >> 16u) & 0xFFu);
-	vsm_cull_sink(atomicOr(vsm_page_table.entries[vsm_entry_index(map, mip, page)], VSM_ENTRY_SCROLLED));
+	if (vsm_entry_mark_partial(vsm_entry_index(map, mip, page))) {
+		vsm_cull_sink(atomicAdd(cull_state.data[VSM_CULL_STATE_PARTIAL_PAGES], 1u));
+	}
 	vsm_cull_sink(atomicAdd(cull_state.data[VSM_CULL_STATE_REDRAW_MARKS], 1u));
 }
 
@@ -332,7 +339,10 @@ void vsm_write_routed_draw(uint group_index, uint routed_base, uint routed_cap, 
 		if (wp.x < wp_min.x || wp.x > wp_max.x || wp.y < wp_min.y || wp.y > wp_max.y) {
 			continue;
 		}
-		vsm_cull_sink(atomicOr(vsm_page_table.entries[vsm_entry_index(map, mip, slot)], VSM_ENTRY_SCROLLED));
+		// GodotNext: vsm_partial_pages (#336). The page's other casters still draw: it is partly rendered.
+		if (vsm_entry_mark_partial(vsm_entry_index(map, mip, slot))) {
+			vsm_cull_sink(atomicAdd(cull_state.data[VSM_CULL_STATE_PARTIAL_PAGES], 1u));
+		}
 		vsm_cull_sink(atomicAdd(cull_state.data[VSM_CULL_STATE_REDRAW_MARKS], 1u));
 	}
 }
@@ -991,6 +1001,7 @@ void main() {
 		cull_state.data[VSM_CULL_STATE_DF_FAR_CULLED] = 0u;
 		cull_state.data[VSM_CULL_STATE_TOTAL_ROUTED] = 0u;
 		cull_state.data[VSM_CULL_STATE_DROPPED_ROUTED] = 0u;
+		cull_state.data[VSM_CULL_STATE_PARTIAL_PAGES] = 0u;
 	}
 }
 #endif

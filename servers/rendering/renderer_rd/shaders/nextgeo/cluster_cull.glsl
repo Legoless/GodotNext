@@ -230,7 +230,12 @@ layout(set = 0, binding = 5, std430) buffer restrict VSMCounters {
 	uint deferred_pages; // The dirty pages VSM_DEFER is launched with in this view.
 	uint deferred_pages_total; // Never cleared.
 	uint overflow_total; // Never cleared: every earlier view's overflow.
+	// GodotNext: vsm_partial_pages (#336). Zeroed by VSM_SETUP; no pass that draws reads them.
+	uint partial_pages; // Pages vsm_ng_mark_overflow() marked partly rendered first in this view.
+	uint partial_deferred; // Partial markers VSM_DEFER cleared in this view.
 	uint counters_pad0;
+	uint counters_pad1;
+	uint counters_pad2;
 }
 vsm_counters;
 
@@ -238,6 +243,9 @@ layout(set = 0, binding = 10, std430) buffer restrict VSMPageTable {
 	uint entries[];
 }
 vsm_page_table;
+
+// GodotNext: vsm_partial_pages (#336). The page table is writable here: vsm_page_table_inc.glsl adds vsm_entry_mark_partial().
+#define VSM_PAGE_TABLE_MARK_PARTIAL
 
 // clang-format off
 #include "../vsm_mark_inc.glsl"
@@ -444,7 +452,11 @@ void vsm_ng_mark_overflow(uvec4 rec) {
 		return;
 	}
 	uvec2 slot = uvec2((rec.y >> 8u) & 0xFFu, (rec.y >> 16u) & 0xFFu);
-	vsm_ng_sink(atomicOr(vsm_page_table.entries[vsm_entry_index(map, mip, slot)], VSM_ENTRY_SCROLLED));
+	// GodotNext: vsm_partial_pages (#336). The casters that fit still rasterize: mark the page partly rendered, which
+	// also asks the next view to draw it again.
+	if (vsm_entry_mark_partial(vsm_entry_index(map, mip, slot))) {
+		vsm_ng_sink(atomicAdd(vsm_counters.partial_pages, 1u));
+	}
 	vsm_ng_sink(atomicAdd(vsm_counters.redraw_marks, 1u));
 }
 
@@ -832,6 +844,8 @@ void main() {
 	vsm_counters.vertex_offset_clamped = 0u;
 	vsm_counters.voxel_bricks = 0u;
 	vsm_counters.voxel_writes = 0u;
+	vsm_counters.partial_pages = 0u;
+	vsm_counters.partial_deferred = 0u;
 	vsm_counters.dirty_page_slice = next_slice;
 
 	// GodotNext: vsm_footprint_culling (#317). Launch VSM_SEED over the compact dirty-map list
@@ -885,7 +899,17 @@ void main() {
 	uint d_mip = deferred_rec.y & 0xFFu;
 	if (d_map < vsm_params.table_maps && d_mip < VSM_MIP_COUNT) {
 		uvec2 d_slot = uvec2((deferred_rec.y >> 8u) & 0xFFu, (deferred_rec.y >> 16u) & 0xFFu);
-		vsm_ng_sink(atomicOr(vsm_page_table.entries[vsm_entry_index(d_map, d_mip, d_slot)], VSM_ENTRY_SCROLLED));
+		uint d_index = vsm_entry_index(d_map, d_mip, d_slot);
+		uint d_previous = atomicOr(vsm_page_table.entries[d_index], VSM_ENTRY_SCROLLED);
+		vsm_ng_sink(d_previous);
+		// GodotNext: vsm_partial_pages (#336). The page gets none of its NextGeo casters, so it must be plain scrolled.
+		// Only the non-Nanite cull, which runs before this pass over the whole dirty list, can have marked it partial;
+		// nothing else writes the entry while this pass runs (VSM_SEED only marks pages before slice_end), so a second
+		// atomic, run only when the marker is set, clears it. Without the marker this pass does what it did before #336.
+		if ((d_previous & VSM_ENTRY_OVERFLOW) != 0u) {
+			vsm_ng_sink(atomicAnd(vsm_page_table.entries[d_index], ~VSM_ENTRY_OVERFLOW));
+			vsm_ng_sink(atomicAdd(vsm_counters.partial_deferred, 1u));
+		}
 		vsm_ng_sink(atomicAdd(vsm_counters.redraw_marks, 1u));
 	}
 }

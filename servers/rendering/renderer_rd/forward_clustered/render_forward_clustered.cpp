@@ -4466,7 +4466,7 @@ void RenderForwardClustered::_vsm_debug_draw(const RenderDataRD *p_render_data) 
 			input.nanite_clusters[1] = nextgeo_cut.get_vsm_clusters_buffer(1);
 			input.nanite_counters[0] = nextgeo_cut.get_vsm_counters_buffer(0);
 			input.nanite_counters[1] = nextgeo_cut.get_vsm_counters_buffer(1);
-			input.nanite_cluster_capacity = RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY;
+			input.nanite_cluster_capacity = nextgeo_cut.get_vsm_cluster_capacity(); // GodotNext: vsm_partial_pages (#336).
 		}
 	}
 
@@ -4790,6 +4790,7 @@ void RenderForwardClustered::_vsm_cull_state_received(const Vector<uint8_t> &p_d
 	self->vsm_total_routed_last = total_routed;
 	self->vsm_dropped_routed_total += dropped_routed;
 	self->vsm_redraw_marks_total += state[VSM_CULL_STATE_REDRAW_MARKS];
+	self->vsm_partial_pages_total += state[VSM_CULL_STATE_PARTIAL_PAGES];
 	self->vsm_write_mismatch_total += state[VSM_CULL_STATE_WRITE_MISMATCH];
 	self->vsm_df_far_culled_last = state[VSM_CULL_STATE_DF_FAR_CULLED];
 	self->vsm_df_far_culled_total += self->vsm_df_far_culled_last;
@@ -6291,6 +6292,7 @@ void RenderForwardClustered::_vsm_raster_non_nanite(RenderDataRD *p_render_data)
 	stats["routed_draws_last"] = int64_t(vsm_total_routed_last);
 	stats["dropped_routed_total"] = int64_t(vsm_dropped_routed_total);
 	stats["redraw_marks_total"] = int64_t(vsm_redraw_marks_total);
+	stats["partial_pages_total"] = int64_t(vsm_partial_pages_total); // GodotNext: vsm_partial_pages (#336).
 	stats["write_mismatch_total"] = int64_t(vsm_write_mismatch_total);
 	stats["df_far_culled"] = int64_t(vsm_df_far_culled_last);
 	stats["df_far_culled_total"] = int64_t(vsm_df_far_culled_total);

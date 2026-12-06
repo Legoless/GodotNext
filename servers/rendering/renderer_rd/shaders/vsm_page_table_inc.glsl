@@ -59,6 +59,20 @@ uvec2 vsm_entry_page(uint entry) {
 	return uvec2(entry & VSM_ENTRY_PAGE_MASK, (entry >> VSM_ENTRY_PAGE_BITS) & VSM_ENTRY_PAGE_MASK);
 }
 
+#ifdef VSM_PAGE_TABLE_MARK_PARTIAL
+// GodotNext: vsm_partial_pages (#336). Marks the page of entry index partly rendered: a cull overflow dropped some of its
+// casters while the others rasterize into it. One atomicOr sets VSM_ENTRY_SCROLLED | VSM_ENTRY_OVERFLOW (with
+// VSM_ENTRY_ALLOCATED, the partial marker); VSM_ENTRY_SCROLLED alone still asks the next view to draw the page again.
+// Returns true when this call marked the page first, for the counters (it also uses the atomic's result, #277). Only
+// the two culls define VSM_PAGE_TABLE_MARK_PARTIAL, since their overflow sites are the marker's only writers; the other
+// includers (some of which write the table) must not mark pages partly rendered. No lookup reads the marker.
+// RendererVirtualShadowMapStorage::entry_mark_partial() is the CPU model.
+bool vsm_entry_mark_partial(uint index) {
+	uint previous = atomicOr(vsm_page_table.entries[index], VSM_ENTRY_SCROLLED | VSM_ENTRY_OVERFLOW);
+	return (previous & (VSM_ENTRY_SCROLLED | VSM_ENTRY_OVERFLOW)) != (VSM_ENTRY_SCROLLED | VSM_ENTRY_OVERFLOW);
+}
+#endif
+
 // The map of a light's clipmap level or face, from LightData's vsm_map_base and vsm_flags: VSM_MAP_NONE
 // when the light has no maps or index is not below its map count. Never add the index to
 // vsm_map_base directly: VSM_MAP_NONE + 1 wraps to map 0, another light's map.

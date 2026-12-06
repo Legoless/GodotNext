@@ -230,7 +230,8 @@ uint32_t RendererVirtualShadowMapStorage::clipmap_apply_scroll(uint32_t *r_map_e
 			for (uint32_t x = 0; x < pages; x++) {
 				uint32_t &entry = entries[y * pages + x];
 				if ((entry & ENTRY_ALLOCATED) && clipmap_scroll_hits(p_scroll, mip, x, y)) {
-					entry |= ENTRY_SCROLLED;
+					// GodotNext: vsm_partial_pages (#336). New ground is plain scrolled, never partly rendered.
+					entry = entry_mark_scrolled(entry);
 					marked++;
 				}
 			}
