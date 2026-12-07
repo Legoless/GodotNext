@@ -1070,4 +1070,134 @@ TEST_CASE("[NextGeo][Residency] High-throughput page streaming uploads full fram
 	CHECK_EQ(resident, PAGE_COUNT - 1u);
 }
 
+TEST_CASE("[NextGeo][Residency] Breadth-first topo_depth priority prevents near leaf detail from starving midground coarse boulders") {
+	using namespace TestNextGeoResidency;
+
+	// Mesh A (near foreground): root 0 -> depth1 page 1 -> depth2 page 2 -> depth3 page 3.
+	// Mesh B (midground boulder): root 0 -> depth1 page 1.
+	auto make_chain_mesh = [](MockVirtualMeshStorage &r_storage, RID p_mesh, uint32_t p_pages) {
+		LocalVector<uint32_t> groups;
+		Vector<Vector<uint8_t>> pages;
+		LocalVector<LocalVector<uint32_t>> parents;
+		pages.resize(int(p_pages));
+		parents.resize(p_pages);
+		for (uint32_t p = 0; p < p_pages; p++) {
+			groups.push_back(p);
+			pages.write[int(p)] = make_synthetic_raw_page(p + 1u < p_pages ? int32_t(p + 1u) : -1, p + 1u < p_pages ? 16.0f : 0.0f);
+			if (p > 0u) {
+				parents[p].push_back(p - 1u);
+			}
+		}
+		RenderingServerTypes::VirtualGeometryDesc desc;
+		desc.dag_header = make_synthetic_dag_header(groups);
+		desc.root_pages.push_back(pages[0]);
+		desc.eligible_surface_mask = 1u;
+		desc.vertex_layout = 1u;
+		desc.page_size = 256u;
+		desc.page_count = p_pages;
+		r_storage.mesh_set_in_memory_pages(p_mesh, pages);
+		r_storage.mesh_set_virtual_geometry(p_mesh, desc);
+		r_storage.mesh_set_page_parents(p_mesh, parents);
+	};
+
+	MockVirtualMeshStorage storage;
+	storage.set_page_arena_bytes_override(32u * 256u);
+	storage.set_page_upload_bytes_per_frame_override(200u); // 1 page per frame to observe exact order.
+
+	const RID near_mesh = make_test_rid(8401);
+	const RID mid_mesh = make_test_rid(8402);
+	make_chain_mesh(storage, near_mesh, 4u);
+	make_chain_mesh(storage, mid_mesh, 2u);
+
+	const RendererVirtualMeshStorage::PageRequest reqs[2] = {
+		{ 0u, 3u, true, 5.0f, 3.0f }, // Near mesh depth 3 (expands ancestors depth 1 & depth 2).
+		{ 1u, 1u, true, 40.0f, 60.0f }, // Midground boulder depth 1.
+	};
+	storage.submit_page_requests(reqs, 2u, true);
+
+	storage.begin_frame();
+	storage.flush();
+	storage.wait_for_streaming_tasks();
+
+	// Frame 1: near mesh depth-1 page 1 (closest within depth 1).
+	storage.begin_frame();
+	storage.flush();
+	CHECK(storage.mesh_is_page_resident(near_mesh, 1u));
+	CHECK_FALSE(storage.mesh_is_page_resident(mid_mesh, 1u));
+	CHECK_FALSE(storage.mesh_is_page_resident(near_mesh, 2u));
+
+	// Frame 2: midground boulder depth-1 page 1 MUST load before near mesh depth-2/depth-3 leaves.
+	storage.begin_frame();
+	storage.flush();
+	CHECK(storage.mesh_is_page_resident(mid_mesh, 1u));
+	CHECK_FALSE(storage.mesh_is_page_resident(near_mesh, 2u));
+
+	// Frame 3: near mesh depth-2 page 2.
+	storage.begin_frame();
+	storage.flush();
+	CHECK(storage.mesh_is_page_resident(near_mesh, 2u));
+	CHECK_FALSE(storage.mesh_is_page_resident(near_mesh, 3u));
+
+	// Frame 4: near mesh depth-3 page 3.
+	storage.begin_frame();
+	storage.flush();
+	CHECK(storage.mesh_is_page_resident(near_mesh, 3u));
+}
+
+TEST_CASE("[NextGeo][Residency] Worker read batches scale with high upload budget above legacy 256-page cap") {
+	using namespace TestNextGeoResidency;
+
+	constexpr uint32_t PAGE_COUNT = 400u;
+	LocalVector<uint32_t> groups;
+	Vector<Vector<uint8_t>> pages;
+	LocalVector<LocalVector<uint32_t>> parents;
+	pages.resize(int(PAGE_COUNT));
+	parents.resize(PAGE_COUNT);
+	for (uint32_t p = 0; p < PAGE_COUNT; p++) {
+		groups.push_back(p);
+		pages.write[int(p)] = make_synthetic_raw_page(p == 0u ? 1 : -1, p == 0u ? 16.0f : 0.0f);
+		if (p > 0u) {
+			parents[p].push_back(0u);
+		}
+	}
+
+	RenderingServerTypes::VirtualGeometryDesc desc;
+	desc.dag_header = make_synthetic_dag_header(groups);
+	desc.root_pages.push_back(pages[0]);
+	desc.eligible_surface_mask = 1u;
+	desc.vertex_layout = 1u;
+	desc.page_size = 256u;
+	desc.page_count = PAGE_COUNT;
+
+	MockVirtualMeshStorage storage;
+	storage.set_page_arena_bytes_override(512u * 256u);
+	storage.set_page_upload_bytes_per_frame_override(512u * 256u); // Budget for 512 pages/frame.
+
+	const RID mesh = make_test_rid(8403);
+	storage.mesh_set_in_memory_pages(mesh, pages);
+	storage.mesh_set_virtual_geometry(mesh, desc);
+	storage.mesh_set_page_parents(mesh, parents);
+
+	LocalVector<RendererVirtualMeshStorage::PageRequest> reqs;
+	for (uint32_t p = 1; p < PAGE_COUNT; p++) {
+		reqs.push_back({ 0u, p, true, float(p), 32.0f });
+	}
+	storage.submit_page_requests(reqs.ptr(), reqs.size(), true);
+
+	// One worker wave must dispatch and complete all 399 pages (previously hard-capped at 8*32 = 256).
+	storage.begin_frame();
+	storage.flush();
+	storage.wait_for_streaming_tasks();
+
+	storage.begin_frame();
+	storage.flush();
+	uint32_t resident = 0u;
+	for (uint32_t p = 1; p < PAGE_COUNT; p++) {
+		if (storage.mesh_is_page_resident(mesh, p)) {
+			resident++;
+		}
+	}
+	CHECK_EQ(resident, PAGE_COUNT - 1u);
+}
+
 #endif // _3D_DISABLED

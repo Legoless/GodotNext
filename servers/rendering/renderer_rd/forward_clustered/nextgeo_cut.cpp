@@ -215,7 +215,9 @@ const char *s_dynamic_wind_floor_reason = "DISABLED";
 Mutex s_page_req_registry_mutex;
 HashMap<uint64_t, NextGeoCut *> s_page_req_registry;
 uint64_t s_page_req_next_token = 1;
-constexpr uint32_t PAGE_REQ_BUFFER_BYTES = (4u + NextGeoCut::REQUEST_USED_WORDS + NextGeoCut::REQUEST_CAPACITY * 4u) * sizeof(uint32_t);
+constexpr uint32_t PAGE_REQ_DEDUP_OFFSET_WORDS = 4u + NextGeoCut::REQUEST_USED_WORDS + NextGeoCut::REQUEST_CAPACITY * 4u;
+constexpr uint32_t PAGE_REQ_READBACK_BYTES = PAGE_REQ_DEDUP_OFFSET_WORDS * sizeof(uint32_t);
+constexpr uint32_t PAGE_REQ_BUFFER_BYTES = (PAGE_REQ_DEDUP_OFFSET_WORDS + NextGeoCut::REQUEST_DEDUP_WORDS) * sizeof(uint32_t);
 
 uint32_t read_u32(const uint8_t *p_data, uint32_t p_offset) {
 	uint32_t value = 0;
@@ -3153,6 +3155,7 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 			capture_requests = true;
 			const uint32_t req_hdr[4] = { 0u, REQUEST_CAPACITY, 0u, REQUEST_USED_WORDS };
 			rd->buffer_clear(request_buf, 16, REQUEST_USED_WORDS * sizeof(uint32_t));
+			rd->buffer_clear(request_buf, PAGE_REQ_READBACK_BYTES, REQUEST_DEDUP_WORDS * sizeof(uint32_t));
 			rd->buffer_update(request_buf, 0, sizeof(req_hdr), req_hdr);
 		}
 	}
@@ -3336,7 +3339,7 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 		}
 		pending_readback_tokens.push_back(token);
 		request_ring_pending[ring_slot] = true;
-		if (rd->buffer_get_data_async(request_buf, callable_mp_static(&NextGeoCut::_readback_page_requests_static).bind(token, ring_slot), 0, PAGE_REQ_BUFFER_BYTES) != OK) {
+		if (rd->buffer_get_data_async(request_buf, callable_mp_static(&NextGeoCut::_readback_page_requests_static).bind(token, ring_slot), 0, PAGE_REQ_READBACK_BYTES) != OK) {
 			request_ring_pending[ring_slot] = false;
 			pending_readback_tokens.erase(token);
 			MutexLock lock(s_page_req_registry_mutex);

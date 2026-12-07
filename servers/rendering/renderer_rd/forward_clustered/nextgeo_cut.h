@@ -250,8 +250,9 @@ public:
 	static constexpr uint32_t PHASE2_CLUSTER_BASE = 1966080u;
 	static constexpr uint32_t CLUSTER_CAPACITY = PHASE2_CLUSTER_BASE * 2u;
 	static constexpr uint32_t HIZ_MAX_MIPS = 16;
-	static constexpr uint32_t REQUEST_CAPACITY = 16384;
+	static constexpr uint32_t REQUEST_CAPACITY = 32768;
 	static constexpr uint32_t REQUEST_USED_WORDS = 2048;
+	static constexpr uint32_t REQUEST_DEDUP_WORDS = 4096;
 	static constexpr uint32_t MAX_SHADOW_VIEWS = 80;
 	static constexpr uint32_t SHADOW_NODES_PER_VIEW = 8192;
 	static constexpr uint32_t SHADOW_GROUPS_PER_VIEW = 8192;

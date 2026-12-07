@@ -380,4 +380,90 @@ TEST_CASE("[NextGeo][NGM] Handle pool stays at 16 and a pack uses one") {
 	CHECK(NGMHandlePool::get_singleton().get_handle_count() == handles_before);
 }
 
+TEST_CASE("[NGM] scan_page_parents matches per-page cluster headers and respects abort") {
+	NGMHandlePool::get_singleton().clear();
+	PoolCleanup cleanup;
+	const String path = TestUtils::get_temp_path("ngm_scan_parents.ngm");
+	cleanup.files.push_back(path);
+
+	auto make_page = [](const Vector<int32_t> &p_refined_groups) {
+		const uint32_t c_count = uint32_t(p_refined_groups.size());
+		Vector<uint8_t> bytes;
+		bytes.resize(int(16u + c_count * NGM_CLUSTER_RECORD_SIZE));
+		memset(bytes.ptrw(), 0, bytes.size());
+		memcpy(bytes.ptrw(), &c_count, sizeof(uint32_t));
+		for (uint32_t i = 0; i < c_count; i++) {
+			const int32_t rg = p_refined_groups[int(i)];
+			memcpy(bytes.ptrw() + 16u + i * NGM_CLUSTER_RECORD_SIZE + 60u, &rg, sizeof(int32_t));
+		}
+		return bytes;
+	};
+
+	// 4 pages, 4 groups (group g -> page g): 0 -> {1, 2}, 1 -> {3}, 2 -> {3}, 3 -> leaf.
+	Vector<NGMPage> pages;
+	pages.resize(4);
+	{
+		Vector<int32_t> rg0;
+		rg0.push_back(1);
+		rg0.push_back(2);
+		rg0.push_back(1); // Duplicate edge must deduplicate.
+		pages.write[0] = { make_page(rg0), 0, 1 };
+	}
+	{
+		Vector<int32_t> rg1;
+		rg1.push_back(3);
+		pages.write[1] = { make_page(rg1), 1, 1 };
+	}
+	{
+		Vector<int32_t> rg2;
+		rg2.push_back(3);
+		pages.write[2] = { make_page(rg2), 2, 1 };
+	}
+	{
+		Vector<int32_t> rg3;
+		rg3.push_back(-1);
+		pages.write[3] = { make_page(rg3), 3, 1 };
+	}
+
+	NGMHeader header;
+	header.page_size = NGM_PROVISIONAL_PAGE_SIZE;
+	header.page_count = 4;
+	header.root_page_count = 1;
+	header.cluster_count = 6;
+	header.group_count = 4;
+	header.dag_depth = 3;
+	header.vertex_layout = 1;
+	REQUIRE(NGMWriter::write(path, header, pages) == OK);
+
+	Ref<NGMFile> ngm;
+	ngm.instantiate();
+	REQUIRE(ngm->open(path) == OK);
+	const int handles_before = NGMHandlePool::get_singleton().get_handle_count();
+
+	LocalVector<uint32_t> group_page_ids;
+	for (uint32_t g = 0; g < 4; g++) {
+		group_page_ids.push_back(g);
+	}
+	LocalVector<LocalVector<uint32_t>> parents;
+	parents.resize(4);
+	REQUIRE(ngm->scan_page_parents(group_page_ids, parents) == OK);
+	// Must not perturb NGMHandlePool's LRU cache.
+	CHECK(NGMHandlePool::get_singleton().get_handle_count() == handles_before);
+	CHECK(parents[0].is_empty());
+	REQUIRE(parents[1].size() == 1u);
+	CHECK(parents[1][0] == 0u);
+	REQUIRE(parents[2].size() == 1u);
+	CHECK(parents[2][0] == 0u);
+	REQUIRE(parents[3].size() == 2u);
+	CHECK(parents[3].has(1u));
+	CHECK(parents[3].has(2u));
+
+	// Abort flag stops the scan cleanly with ERR_BUSY.
+	SafeFlag abort_flag;
+	abort_flag.set();
+	LocalVector<LocalVector<uint32_t>> aborted_parents;
+	aborted_parents.resize(4);
+	CHECK(ngm->scan_page_parents(group_page_ids, aborted_parents, &abort_flag) == ERR_BUSY);
+}
+
 } // namespace TestNGMFile

@@ -152,14 +152,14 @@ struct StagedPagePriorityComparator {
 		if (p_a.visible != p_b.visible) {
 			return p_a.visible; // Visible first.
 		}
+		if (p_a.topo_depth != p_b.topo_depth) {
+			return p_a.topo_depth < p_b.topo_depth; // Breadth-first coarse-to-fine so midground meshes refine off root LOD before near leaf detail.
+		}
 		if (p_a.distance != p_b.distance) {
-			return p_a.distance < p_b.distance; // Front-to-back.
+			return p_a.distance < p_b.distance; // Front-to-back within each DAG tier.
 		}
 		if (p_a.px_error != p_b.px_error) {
 			return p_a.px_error > p_b.px_error; // Highest projected error first.
-		}
-		if (p_a.topo_depth != p_b.topo_depth) {
-			return p_a.topo_depth < p_b.topo_depth; // Coarser parents before finer children.
 		}
 		if (p_a.mesh != p_b.mesh) {
 			return p_a.mesh < p_b.mesh;
@@ -168,9 +168,11 @@ struct StagedPagePriorityComparator {
 	}
 };
 
-static constexpr uint32_t MAX_ACTIVE_IO_BATCHES = 8;
-static constexpr uint32_t MAX_ITEMS_PER_IO_BATCH = 32;
-static constexpr uint32_t MAX_DAG_SCAN_PAGES_PER_BATCH = 1024;
+static constexpr uint32_t MAX_ACTIVE_READ_BATCHES = 8;
+static constexpr uint32_t MAX_ACTIVE_SCAN_BATCHES = 4;
+static constexpr uint32_t MIN_ITEMS_PER_IO_BATCH = 32;
+static constexpr uint32_t MAX_ITEMS_PER_IO_BATCH = 256;
+static constexpr uint32_t MAX_DAG_SCAN_PAGES_PER_BATCH = 4096;
 
 struct IODagScanPriorityComparator {
 	template <typename T>
@@ -3186,27 +3188,7 @@ void RendererVirtualMeshStorage::_io_worker_entry(void *p_userdata) {
 		if (ngm->open(scan.ngm_path) != OK) {
 			continue;
 		}
-		const uint32_t count = MIN(scan.total_page_count, ngm->get_page_count());
-		Vector<uint8_t> records;
-		bool all_ok = true;
-		for (uint32_t p = 0; p < count; p++) {
-			uint32_t c_count = 0;
-			if (ngm->read_page_cluster_records(p, c_count, records) != OK) {
-				all_ok = false;
-				break;
-			}
-			for (uint32_t i = 0; i < c_count; i++) {
-				int32_t refined_group = -1;
-				memcpy(&refined_group, records.ptr() + i * 80u + 60u, sizeof(int32_t));
-				if (refined_group >= 0 && uint32_t(refined_group) < scan.group_page_ids.size()) {
-					const uint32_t child_page = scan.group_page_ids[uint32_t(refined_group)];
-					if (child_page != p && child_page < scan.total_page_count && !scan.page_parents[child_page].has(p)) {
-						scan.page_parents[child_page].push_back(p);
-					}
-				}
-			}
-		}
-		scan.ok = all_ok;
+		scan.ok = (ngm->scan_page_parents(scan.group_page_ids, scan.page_parents, &batch->owner->shutting_down) == OK);
 	}
 
 	// 2. Read requested page payloads (with deterministic wall-time debug IO delay per request).
@@ -3360,7 +3342,27 @@ void RendererVirtualMeshStorage::_poll_worker_batches() {
 }
 
 void RendererVirtualMeshStorage::_dispatch_worker_batches() {
-	if (pending_requests.is_empty() || active_batches.size() >= MAX_ACTIVE_IO_BATCHES) {
+	if (pending_requests.is_empty()) {
+		return;
+	}
+
+	Vector2 delay_ms;
+	if (ProjectSettings::get_singleton() != nullptr && ProjectSettings::get_singleton()->has_setting("rendering/nextgeo/streaming/debug_io_delay_ms")) {
+		delay_ms = parse_debug_io_delay_setting(ProjectSettings::get_singleton()->get_setting("rendering/nextgeo/streaming/debug_io_delay_ms"));
+	}
+	const bool serialized_delay = delay_ms.x > 0.0f || delay_ms.y > 0.0f;
+	const uint32_t max_read_batches = serialized_delay ? 1u : MAX_ACTIVE_READ_BATCHES;
+	uint32_t active_read_batches = 0;
+	uint32_t active_scan_batches = 0;
+	for (uint32_t i = 0; i < active_batches.size(); i++) {
+		if (!active_batches[i]->items.is_empty()) {
+			active_read_batches++;
+		}
+		if (!active_batches[i]->dag_scans.is_empty()) {
+			active_scan_batches++;
+		}
+	}
+	if (active_read_batches >= max_read_batches && active_scan_batches >= MAX_ACTIVE_SCAN_BATCHES) {
 		return;
 	}
 
@@ -3419,91 +3421,82 @@ void RendererVirtualMeshStorage::_dispatch_worker_batches() {
 	SortArray<IODagScanItem, IODagScanPriorityComparator> scan_sorter;
 	scan_sorter.sort(dag_scans.ptr(), dag_scans.size());
 
-	Vector2 delay_ms;
-	if (ProjectSettings::get_singleton() != nullptr && ProjectSettings::get_singleton()->has_setting("rendering/nextgeo/streaming/debug_io_delay_ms")) {
-		delay_ms = parse_debug_io_delay_setting(ProjectSettings::get_singleton()->get_setting("rendering/nextgeo/streaming/debug_io_delay_ms"));
-	}
-	const bool serialized_delay = delay_ms.x > 0.0f || delay_ms.y > 0.0f;
-	uint32_t active_read_batches = 0;
-	uint32_t active_scan_batches = 0;
-	for (uint32_t i = 0; i < active_batches.size(); i++) {
-		if (!active_batches[i]->items.is_empty()) {
-			active_read_batches++;
-		}
-		if (!active_batches[i]->dag_scans.is_empty()) {
-			active_scan_batches++;
-		}
-	}
+	// Scale per-batch page count to feed the configured per-frame upload budget instead of stalling
+	// high-budget scenes at 192-256 pages/frame. Debug delay mode stays serialized at 32 items/batch.
+	const uint64_t budget_bytes = _desired_page_upload_budget_bytes();
+	const uint32_t budget_pages = uint32_t(MAX<uint64_t>(budget_bytes / MAX<uint64_t>(slot_page_size, 1ull), 1ull));
+	const uint32_t items_per_batch = serialized_delay ? MIN_ITEMS_PER_IO_BATCH : CLAMP((budget_pages + MAX_ACTIVE_READ_BATCHES - 1u) / MAX_ACTIVE_READ_BATCHES, MIN_ITEMS_PER_IO_BATCH, MAX_ITEMS_PER_IO_BATCH);
 
 	uint32_t scan_cursor = 0;
 	uint32_t req_cursor = 0;
-	while ((active_batches.size() < MAX_ACTIVE_IO_BATCHES) && (scan_cursor < dag_scans.size() || req_cursor < ready_requests.size())) {
-		const bool can_read_pages = req_cursor < ready_requests.size() && (!serialized_delay || active_read_batches == 0);
-		if (scan_cursor >= dag_scans.size() && !can_read_pages) {
-			break;
-		}
+	// Dispatch independent DAG scan batches (up to MAX_ACTIVE_SCAN_BATCHES) so header scans never
+	// steal worker slots from ready page reads.
+	while (active_scan_batches < MAX_ACTIVE_SCAN_BATCHES && scan_cursor < dag_scans.size()) {
 		IOWorkerBatch *batch = memnew(IOWorkerBatch);
 		batch->owner = this;
-
-		// Reserve up to 2 worker batches for pending DAG scans while keeping the remaining batches
-		// dedicated to ready page reads so foreground meshes become streamable immediately.
-		const bool reserve_for_scan = scan_cursor < dag_scans.size() && active_scan_batches < 2u && (active_read_batches > 0u || !can_read_pages || active_batches.size() + 2u >= MAX_ACTIVE_IO_BATCHES);
-		if (can_read_pages && !reserve_for_scan) {
-			while (req_cursor < ready_requests.size() && batch->items.size() < MAX_ITEMS_PER_IO_BATCH) {
-				const PrioritizedPageRequest &req = ready_requests[req_cursor++];
-				const QueuedPageKey key = { req.mesh, req.page_id };
-				pending_requests.erase(key);
-				MeshInfo *info = meshes.getptr(req.mesh);
-				if (info == nullptr || info->page_to_slot[req.page_id] != INVALID_PAGE_SLOT || in_flight_pages.has(key)) {
-					continue;
-				}
-
-				IOBatchItem item;
-				item.mesh = req.mesh;
-				item.generation = req.generation;
-				item.ngm_path = info->desc.ngm_path;
-				item.page_id = req.page_id;
-				item.topo_depth = req.topo_depth;
-				item.visible = req.visible;
-				item.distance = req.distance;
-				item.px_error = req.px_error;
-				item.request_index = next_io_request_index++;
-				item.delay_seed = io_delay_seed;
-				item.delay_ms = delay_ms;
-				const Vector<Vector<uint8_t>> *mem_pages = in_memory_mesh_pages.getptr(req.mesh);
-				if (mem_pages != nullptr && int(req.page_id) < mem_pages->size()) {
-					item.in_memory_raw = (*mem_pages)[int(req.page_id)];
-					item.has_in_memory = true;
-				}
-				in_flight_pages.insert(key);
-				batch->items.push_back(item);
+		uint32_t scan_pages = 0;
+		while (scan_cursor < dag_scans.size()) {
+			const uint32_t next_pages = dag_scans[scan_cursor].total_page_count;
+			if (!batch->dag_scans.is_empty() && scan_pages + next_pages > MAX_DAG_SCAN_PAGES_PER_BATCH) {
+				break;
 			}
-			if (!batch->items.is_empty()) {
-				active_read_batches++;
-			}
-		} else if (scan_cursor < dag_scans.size()) {
-			uint32_t scan_pages = 0;
-			while (scan_cursor < dag_scans.size()) {
-				const uint32_t next_pages = dag_scans[scan_cursor].total_page_count;
-				if (!batch->dag_scans.is_empty() && scan_pages + next_pages > MAX_DAG_SCAN_PAGES_PER_BATCH) {
-					break;
-				}
-				batch->dag_scans.push_back(dag_scans[scan_cursor++]);
-				scan_pages += next_pages;
-				if (scan_pages >= MAX_DAG_SCAN_PAGES_PER_BATCH) {
-					break;
-				}
-			}
-			if (!batch->dag_scans.is_empty()) {
-				active_scan_batches++;
+			batch->dag_scans.push_back(dag_scans[scan_cursor++]);
+			scan_pages += next_pages;
+			if (scan_pages >= MAX_DAG_SCAN_PAGES_PER_BATCH) {
+				break;
 			}
 		}
+		if (batch->dag_scans.is_empty()) {
+			memdelete(batch);
+			break;
+		}
+		active_scan_batches++;
+		active_batches.push_back(batch);
+		if (WorkerThreadPool::get_singleton() != nullptr) {
+			batch->task_id = WorkerThreadPool::get_singleton()->add_native_task(&RendererVirtualMeshStorage::_io_worker_entry, batch, false, "NextGeo DAG Scan IO");
+		} else {
+			_io_worker_entry(batch);
+		}
+	}
 
-		if (batch->dag_scans.is_empty() && batch->items.is_empty()) {
+	// Dispatch ready page read batches (up to max_read_batches).
+	while (active_read_batches < max_read_batches && req_cursor < ready_requests.size()) {
+		IOWorkerBatch *batch = memnew(IOWorkerBatch);
+		batch->owner = this;
+		while (req_cursor < ready_requests.size() && batch->items.size() < items_per_batch) {
+			const PrioritizedPageRequest &req = ready_requests[req_cursor++];
+			const QueuedPageKey key = { req.mesh, req.page_id };
+			pending_requests.erase(key);
+			MeshInfo *info = meshes.getptr(req.mesh);
+			if (info == nullptr || info->page_to_slot[req.page_id] != INVALID_PAGE_SLOT || in_flight_pages.has(key)) {
+				continue;
+			}
+
+			IOBatchItem item;
+			item.mesh = req.mesh;
+			item.generation = req.generation;
+			item.ngm_path = info->desc.ngm_path;
+			item.page_id = req.page_id;
+			item.topo_depth = req.topo_depth;
+			item.visible = req.visible;
+			item.distance = req.distance;
+			item.px_error = req.px_error;
+			item.request_index = next_io_request_index++;
+			item.delay_seed = io_delay_seed;
+			item.delay_ms = delay_ms;
+			const Vector<Vector<uint8_t>> *mem_pages = in_memory_mesh_pages.getptr(req.mesh);
+			if (mem_pages != nullptr && int(req.page_id) < mem_pages->size()) {
+				item.in_memory_raw = (*mem_pages)[int(req.page_id)];
+				item.has_in_memory = true;
+			}
+			in_flight_pages.insert(key);
+			batch->items.push_back(item);
+		}
+		if (batch->items.is_empty()) {
 			memdelete(batch);
 			continue;
 		}
-
+		active_read_batches++;
 		active_batches.push_back(batch);
 		if (WorkerThreadPool::get_singleton() != nullptr) {
 			batch->task_id = WorkerThreadPool::get_singleton()->add_native_task(&RendererVirtualMeshStorage::_io_worker_entry, batch, false, "NextGeo Page Streaming IO");

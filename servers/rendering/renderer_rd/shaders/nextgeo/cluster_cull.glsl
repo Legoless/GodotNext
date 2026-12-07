@@ -3309,15 +3309,30 @@ void main() {
 								// GodotNext: nextgeo_displacement (#150), nextgeo_vertex_offset (#164), nextgeo_foliage_wind (#152). Inflate sphere radius by displacement, WPO, and wind sway bounds.
 								float expand = max(record.prev_world_aabb_max.w, 0.0) + nextgeo_record_vertex_offset_bound(record) + nextgeo_wind_mesh_max_sway(record.virtual_mesh);
 								float dist = max(length(center - cull.camera.xyz) - (req_lod.w + expand) * scale, 0.0);
-								uint req_slot = atomicAdd(page_requests.data[0], 1u);
-								if (req_slot < page_requests.data[1]) {
-									uint req_base = 4u + page_requests.data[3] + req_slot * 4u;
-									page_requests.data[req_base + 0u] = (1u << 31u) | mesh_idx;
-									page_requests.data[req_base + 1u] = missing_page;
-									page_requests.data[req_base + 2u] = floatBitsToUint(dist);
-									page_requests.data[req_base + 3u] = floatBitsToUint(child_px_err);
-								} else {
-									atomicAdd(page_requests.data[2], 1u);
+								uint req_cap = page_requests.data[1];
+								if (req_cap > 0u) {
+									// Coalesce multi-instance duplicates per (mesh, page, log2 distance octave) so
+									// dense MultiMeshes do not overflow the request queue and starve other visible meshes.
+									uint dist_octave = uint(findMSB(max(uint(dist), 1u)));
+									uint dh = (mesh_idx * 73856093u) ^ (missing_page * 19349663u) ^ (dist_octave * 83492791u);
+									dh ^= dh >> 16u;
+									dh *= 0x85EBCA6Bu;
+									dh ^= dh >> 13u;
+									uint dedup_bit = dh & 131071u; // 4096 words * 32 bits (NextGeoCut::REQUEST_DEDUP_WORDS).
+									uint dedup_word = 4u + page_requests.data[3] + req_cap * 4u + (dedup_bit >> 5u);
+									uint dedup_mask = 1u << (dedup_bit & 31u);
+									if ((atomicOr(page_requests.data[dedup_word], dedup_mask) & dedup_mask) == 0u) {
+										uint req_slot = atomicAdd(page_requests.data[0], 1u);
+										if (req_slot < req_cap) {
+											uint req_base = 4u + page_requests.data[3] + req_slot * 4u;
+											page_requests.data[req_base + 0u] = (1u << 31u) | mesh_idx;
+											page_requests.data[req_base + 1u] = missing_page;
+											page_requests.data[req_base + 2u] = floatBitsToUint(dist);
+											page_requests.data[req_base + 3u] = floatBitsToUint(child_px_err);
+										} else {
+											atomicAdd(page_requests.data[2], 1u);
+										}
+									}
 								}
 							}
 						}

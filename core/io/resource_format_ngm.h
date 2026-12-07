@@ -35,6 +35,8 @@
 #include "core/os/mutex.h"
 #include "core/templates/hash_map.h"
 #include "core/templates/list.h"
+#include "core/templates/local_vector.h"
+#include "core/templates/safe_refcount.h"
 #include "core/templates/vector.h"
 
 // `.ngm` v2, the paged sidecar for one virtualized mesh (plan §7.2). It is not a
@@ -194,6 +196,9 @@ public:
 	Error read_page(uint32_t p_index, Vector<uint8_t> &r_raw) const;
 	// Reads only the 16-byte page header and 80-byte cluster records of `p_index` (raw v1 or v2).
 	Error read_page_cluster_records(uint32_t p_index, uint32_t &r_cluster_count, Vector<uint8_t> &r_records) const;
+	// Scans all pages' cluster headers in one uncontended pass to populate `r_page_parents` from `p_group_page_ids`.
+	// Checks `p_abort` (when non-null) between pages and returns ERR_BUSY if aborted.
+	Error scan_page_parents(const LocalVector<uint32_t> &p_group_page_ids, LocalVector<LocalVector<uint32_t>> &r_page_parents, const SafeFlag *p_abort = nullptr) const;
 
 	bool is_open() const { return opened; }
 	const NGMHeader &get_header() const { return header; }
@@ -207,9 +212,14 @@ public:
 // reads seek to the packed file's offset plus the page offset. ZIP and directory entries,
 // and loose files, are opened with FileAccess::open and keyed by that path.
 class NGMHandlePool {
+	struct PoolHandle : public RefCounted {
+		Ref<FileAccess> file;
+		Mutex io_mutex;
+	};
+
 	struct Handle {
 		String key;
-		Ref<FileAccess> file;
+		Ref<PoolHandle> entry;
 	};
 
 	static NGMHandlePool &singleton();
@@ -223,7 +233,7 @@ public:
 private:
 	friend class NGMFile;
 
-	Ref<FileAccess> _acquire(const String &p_key, const String &p_open_path, Error &r_error);
+	Ref<PoolHandle> _acquire(const String &p_key, const String &p_open_path, Error &r_error);
 	Error get_length(const String &p_key, const String &p_open_path, uint64_t &r_length);
 	Error read_at(const String &p_key, const String &p_open_path, uint64_t p_position, uint64_t p_length, Vector<uint8_t> &r_out);
 

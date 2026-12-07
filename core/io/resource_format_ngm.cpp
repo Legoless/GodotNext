@@ -86,19 +86,19 @@ void NGMHandlePool::clear() {
 	order.clear();
 }
 
-Ref<FileAccess> NGMHandlePool::_acquire(const String &p_key, const String &p_open_path, Error &r_error) {
+Ref<NGMHandlePool::PoolHandle> NGMHandlePool::_acquire(const String &p_key, const String &p_open_path, Error &r_error) {
 	HashMap<String, List<Handle>::Element *>::Iterator found = by_key.find(p_key);
 	if (found) {
 		order.move_to_front(found->value);
 		r_error = OK;
-		return found->value->get().file;
+		return found->value->get().entry;
 	}
 
 	Error open_error = OK;
 	Ref<FileAccess> file = FileAccess::open(p_open_path, FileAccess::READ, &open_error);
 	if (file.is_null()) {
 		r_error = open_error != OK ? open_error : ERR_FILE_CANT_OPEN;
-		return Ref<FileAccess>();
+		return Ref<PoolHandle>();
 	}
 
 	while (order.size() >= NGM_MAX_HANDLES) {
@@ -108,23 +108,31 @@ Ref<FileAccess> NGMHandlePool::_acquire(const String &p_key, const String &p_ope
 		order.erase(oldest);
 	}
 
+	Ref<PoolHandle> entry;
+	entry.instantiate();
+	entry->file = file;
+
 	Handle handle;
 	handle.key = p_key;
-	handle.file = file;
+	handle.entry = entry;
 	List<Handle>::Element *element = order.push_front(handle);
 	by_key.insert(p_key, element);
 	r_error = OK;
-	return file;
+	return entry;
 }
 
 Error NGMHandlePool::get_length(const String &p_key, const String &p_open_path, uint64_t &r_length) {
-	MutexLock lock(mutex);
-	Error open_error = OK;
-	Ref<FileAccess> file = _acquire(p_key, p_open_path, open_error);
-	if (file.is_null()) {
-		return open_error;
+	Ref<PoolHandle> entry;
+	{
+		MutexLock lock(mutex);
+		Error open_error = OK;
+		entry = _acquire(p_key, p_open_path, open_error);
+		if (entry.is_null()) {
+			return open_error;
+		}
 	}
-	r_length = file->get_length();
+	MutexLock io_lock(entry->io_mutex);
+	r_length = entry->file->get_length();
 	return OK;
 }
 
@@ -134,22 +142,26 @@ Error NGMHandlePool::read_at(const String &p_key, const String &p_open_path, uin
 		return ERR_FILE_CORRUPT;
 	}
 
-	MutexLock lock(mutex);
-	Error open_error = OK;
-	Ref<FileAccess> file = _acquire(p_key, p_open_path, open_error);
-	if (file.is_null()) {
-		return open_error;
+	Ref<PoolHandle> entry;
+	{
+		MutexLock lock(mutex);
+		Error open_error = OK;
+		entry = _acquire(p_key, p_open_path, open_error);
+		if (entry.is_null()) {
+			return open_error;
+		}
 	}
-	if (p_position + p_length > file->get_length()) {
+	MutexLock io_lock(entry->io_mutex);
+	if (p_position + p_length > entry->file->get_length()) {
 		return ERR_FILE_CORRUPT;
 	}
 	if (p_length == 0) {
 		return OK;
 	}
 
-	file->seek(p_position);
+	entry->file->seek(p_position);
 	r_out.resize(int(p_length));
-	const uint64_t got = file->get_buffer(r_out.ptrw(), p_length);
+	const uint64_t got = entry->file->get_buffer(r_out.ptrw(), p_length);
 	if (got != p_length) {
 		r_out.clear();
 		return ERR_FILE_CORRUPT;
@@ -704,5 +716,70 @@ Error NGMFile::read_page_cluster_records(uint32_t p_index, uint32_t &r_cluster_c
 		}
 	}
 	r_cluster_count = cluster_count;
+	return OK;
+}
+
+Error NGMFile::scan_page_parents(const LocalVector<uint32_t> &p_group_page_ids, LocalVector<LocalVector<uint32_t>> &r_page_parents, const SafeFlag *p_abort) const {
+	if (!opened) {
+		return ERR_UNCONFIGURED;
+	}
+	const uint32_t page_count = uint32_t(pages.size());
+	const uint32_t target_count = MIN(page_count, r_page_parents.size());
+	if (target_count == 0u) {
+		return OK;
+	}
+	Error open_error = OK;
+	Ref<FileAccess> file = FileAccess::open(open_path, FileAccess::READ, &open_error);
+	if (file.is_null()) {
+		return open_error != OK ? open_error : ERR_FILE_CANT_OPEN;
+	}
+	const uint64_t physical_len = file->get_length();
+	// Read 16-byte page header + up to 64 cluster records (5,136 B) in a single syscall per page.
+	constexpr uint64_t PREFETCH_BYTES = 16ull + 64ull * NGM_CLUSTER_RECORD_SIZE;
+	LocalVector<uint8_t> buf;
+	buf.resize(uint32_t(PREFETCH_BYTES));
+	for (uint32_t p = 0; p < target_count; p++) {
+		if (p_abort != nullptr && p_abort->is_set()) {
+			return ERR_BUSY;
+		}
+		const PageEntry &page = pages[p];
+		if (page.stored_size < 16u || page.offset > UINT64_MAX - base_offset) {
+			return ERR_FILE_CORRUPT;
+		}
+		const uint64_t pos = base_offset + page.offset;
+		if (pos > physical_len || uint64_t(page.stored_size) > physical_len - pos) {
+			return ERR_FILE_CORRUPT;
+		}
+		const uint64_t first_read = MIN<uint64_t>(uint64_t(page.stored_size), PREFETCH_BYTES);
+		file->seek(pos);
+		if (file->get_buffer(buf.ptr(), first_read) != first_read) {
+			return ERR_FILE_CORRUPT;
+		}
+		const uint32_t cluster_count = load_u32(buf.ptr());
+		const uint64_t needed = 16ull + uint64_t(cluster_count) * NGM_CLUSTER_RECORD_SIZE;
+		if (needed > uint64_t(page.stored_size)) {
+			return ERR_FILE_CORRUPT;
+		}
+		if (needed > first_read) {
+			if (needed > uint64_t(buf.size())) {
+				buf.resize(uint32_t(needed));
+			}
+			const uint64_t tail = needed - first_read;
+			if (file->get_buffer(buf.ptr() + first_read, tail) != tail) {
+				return ERR_FILE_CORRUPT;
+			}
+		}
+		const uint8_t *rec_base = buf.ptr() + 16u;
+		for (uint32_t i = 0; i < cluster_count; i++) {
+			int32_t refined_group = -1;
+			memcpy(&refined_group, rec_base + i * NGM_CLUSTER_RECORD_SIZE + 60u, sizeof(int32_t));
+			if (refined_group >= 0 && uint32_t(refined_group) < p_group_page_ids.size()) {
+				const uint32_t child_page = p_group_page_ids[uint32_t(refined_group)];
+				if (child_page != p && child_page < r_page_parents.size() && !r_page_parents[child_page].has(p)) {
+					r_page_parents[child_page].push_back(p);
+				}
+			}
+		}
+	}
 	return OK;
 }
