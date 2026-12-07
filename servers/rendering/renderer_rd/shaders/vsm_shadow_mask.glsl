@@ -186,7 +186,7 @@ vec3 mask_view_normal_to_world(vec3 p_view_n) {
 	return dot(wn, wn) > 1.0e-12 ? normalize(wn) : vec3(0.0, 1.0, 0.0);
 }
 
-vec3 mask_world_normal(uvec2 p_pixel, vec3 p_world) {
+vec3 mask_shading_normal(uvec2 p_pixel) {
 	if (mask_view.data.screen.z != 0u) {
 		vec3 encoded = texelFetch(sampler2D(vsm_normal_roughness_tex, vsm_sampler_nearest_clamp), ivec2(p_pixel), 0).xyz;
 		if (dot(encoded, encoded) > 1.0e-6) {
@@ -196,23 +196,59 @@ vec3 mask_world_normal(uvec2 p_pixel, vec3 p_world) {
 			}
 		}
 	}
-	uvec2 max_px = mask_view.data.screen.xy - uvec2(1u);
-	uvec2 px = min(p_pixel + uvec2(1u, 0u), max_px);
-	uvec2 py = min(p_pixel + uvec2(0u, 1u), max_px);
-	float dx = texelFetch(sampler2D(vsm_depth_tex, vsm_sampler_nearest_clamp), ivec2(px), 0).r;
-	float dy = texelFetch(sampler2D(vsm_depth_tex, vsm_sampler_nearest_clamp), ivec2(py), 0).r;
-	vec3 wx = (px.x != p_pixel.x && dx > 0.0) ? (mask_view_to_world(mask_reconstruct_view(px, dx)) - p_world) : vec3(0.0);
-	vec3 wy = (py.y != p_pixel.y && dy > 0.0) ? (mask_view_to_world(mask_reconstruct_view(py, dy)) - p_world) : vec3(0.0);
-	vec3 wn = cross(wx, wy);
-	if (dot(wn, wn) <= 1.0e-12) {
-		return mask_view_normal_to_world(vec3(0.0, 0.0, 1.0));
+	return vec3(0.0);
+}
+
+// Reconstruct the flat triangle geometric plane normal from the depth buffer using min-depth-delta
+// 4-neighbor pairs so shadow biasing and receiver-plane slopes track the actual VSM rasterized
+// triangle plane rather than smooth/normal-mapped shading normals. Falls back to shading normal on
+// thin silhouette pixels where both sides cross depth discontinuities.
+vec3 mask_geometric_normal(uvec2 p_pixel, float p_depth, vec3 p_view_pos, vec3 p_shading_normal) {
+	uvec2 size = mask_view.data.screen.xy;
+	bool has_l = p_pixel.x > 0u;
+	bool has_r = p_pixel.x + 1u < size.x;
+	bool has_u = p_pixel.y > 0u;
+	bool has_d = p_pixel.y + 1u < size.y;
+
+	float dl = has_l ? texelFetch(sampler2D(vsm_depth_tex, vsm_sampler_nearest_clamp), ivec2(p_pixel) + ivec2(-1, 0), 0).r : 0.0;
+	float dr = has_r ? texelFetch(sampler2D(vsm_depth_tex, vsm_sampler_nearest_clamp), ivec2(p_pixel) + ivec2(1, 0), 0).r : 0.0;
+	float du = has_u ? texelFetch(sampler2D(vsm_depth_tex, vsm_sampler_nearest_clamp), ivec2(p_pixel) + ivec2(0, -1), 0).r : 0.0;
+	float dd = has_d ? texelFetch(sampler2D(vsm_depth_tex, vsm_sampler_nearest_clamp), ivec2(p_pixel) + ivec2(0, 1), 0).r : 0.0;
+
+	has_l = has_l && dl > 0.0;
+	has_r = has_r && dr > 0.0;
+	has_u = has_u && du > 0.0;
+	has_d = has_d && dd > 0.0;
+
+	if ((has_l || has_r) && (has_u || has_d)) {
+		bool pick_r = has_r && (!has_l || abs(dr - p_depth) < abs(p_depth - dl));
+		bool pick_d = has_d && (!has_u || abs(dd - p_depth) < abs(p_depth - du));
+		vec3 vx = mask_reconstruct_view(pick_r ? (p_pixel + uvec2(1u, 0u)) : (p_pixel - uvec2(1u, 0u)), pick_r ? dr : dl);
+		vec3 vy = mask_reconstruct_view(pick_d ? (p_pixel + uvec2(0u, 1u)) : (p_pixel - uvec2(0u, 1u)), pick_d ? dd : du);
+		vec3 dx = pick_r ? (vx - p_view_pos) : (p_view_pos - vx);
+		vec3 dy = pick_d ? (vy - p_view_pos) : (p_view_pos - vy);
+		float view_z = max(-p_view_pos.z, 0.01);
+		float max_dz_x = max(length(dx.xy) * 16.0, view_z * 0.02);
+		float max_dz_y = max(length(dy.xy) * 16.0, view_z * 0.02);
+		if (abs(dx.z) <= max_dz_x && abs(dy.z) <= max_dz_y) {
+			vec3 vn = cross(dx, dy);
+			float len2 = dot(vn, vn);
+			if (len2 > 1.0e-12) {
+				vn *= inversesqrt(len2);
+				if (dot(vn, -p_view_pos) < 0.0) {
+					vn = -vn;
+				}
+				vec3 wn = mask_view_normal_to_world(vn);
+				if (dot(p_shading_normal, p_shading_normal) <= 1.0e-6 || dot(wn, p_shading_normal) > 0.05) {
+					return wn;
+				}
+			}
+		}
 	}
-	wn = normalize(wn);
-	vec3 cam_forward = -mask_view_normal_to_world(vec3(0.0, 0.0, -1.0));
-	if (dot(wn, cam_forward) < 0.0) {
-		wn = -wn;
+	if (dot(p_shading_normal, p_shading_normal) > 1.0e-6) {
+		return p_shading_normal;
 	}
-	return wn;
+	return mask_view_normal_to_world(vec3(0.0, 0.0, 1.0));
 }
 
 shared uint s_flags; // bit0: non_sky, bit1: in_range, bit2: facing, bit3: any_lit, bit4: any_shadowed.
@@ -275,18 +311,20 @@ void main() {
 			}
 
 			if (in_range) {
-				world_normal = mask_world_normal(px, world_pos);
+				vec3 shading_normal = mask_shading_normal(px);
+				world_normal = mask_geometric_normal(px, depth, view_pos, shading_normal);
+				vec3 facing_normal = dot(shading_normal, shading_normal) > 1.0e-6 ? shading_normal : world_normal;
 				if (is_dir) {
-					facing = dot(world_normal, light.dir_size.xyz) + vsm_dir_horizon_offset(light.dir_size.w) + VSM_MASK_NORMAL_QUANT_EPS > 0.0;
+					facing = dot(facing_normal, light.dir_size.xyz) + vsm_dir_horizon_offset(light.dir_size.w) + VSM_MASK_NORMAL_QUANT_EPS > 0.0;
 				} else if (light_type == VSM_MASK_TYPE_AREA) {
 					vec3 to_light = light.pos_range.xyz - world_pos;
 					float dist = length(to_light);
-					float f = dot(world_normal, to_light) + 0.5 * (abs(dot(world_normal, light.area_a.xyz)) + abs(dot(world_normal, light.area_b.xyz))) + dist * VSM_MASK_NORMAL_QUANT_EPS;
+					float f = dot(facing_normal, to_light) + 0.5 * (abs(dot(facing_normal, light.area_a.xyz)) + abs(dot(facing_normal, light.area_b.xyz))) + dist * VSM_MASK_NORMAL_QUANT_EPS;
 					facing = f > 0.0;
 				} else {
 					vec3 to_light = light.pos_range.xyz - world_pos;
 					float dist = length(to_light);
-					float ndl = dist > 1.0e-6 ? dot(world_normal, to_light / dist) : 1.0;
+					float ndl = dist > 1.0e-6 ? dot(facing_normal, to_light / dist) : 1.0;
 					facing = ndl + vsm_local_horizon_offset(light.dir_size.w, dist) + VSM_MASK_NORMAL_QUANT_EPS > 0.0;
 				}
 			}

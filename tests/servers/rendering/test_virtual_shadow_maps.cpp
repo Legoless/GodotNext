@@ -4091,11 +4091,11 @@ TEST_CASE("[VSM] SMRT low contact caster preservation, sub-texel anti-aliasing, 
 		CHECK(partial >= 2u);
 	}
 
-	// 3) Receiver-plane depth projection: sloped directional receivers (0, 30, 45, 60 deg)
-	//    must stay acne-free (> 0.95 lit) for both 2x2 PCF (rays = 0) and Epic SMRT (rays = 8).
+	// 3) Receiver-plane depth projection: sloped directional receivers from flat up to steep grazing
+	//    angles (0..85 deg) must stay acne-free (> 0.95 lit) for both 2x2 PCF (rays = 0) and Epic SMRT.
 	{
 		const uint32_t count = 4;
-		const float angles_deg[] = { 0.0f, 30.0f, 45.0f, 60.0f };
+		const float angles_deg[] = { 0.0f, 30.0f, 45.0f, 60.0f, 70.0f, 75.0f, 80.0f, 85.0f };
 		const float tan_half = VSM::directional_tan_half_angle(1.0f - Math::cos(Math::deg_to_rad(1.2f)));
 		const uint32_t flags = VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count);
 		for (float deg : angles_deg) {
@@ -4149,6 +4149,76 @@ TEST_CASE("[VSM] SMRT low contact caster preservation, sub-texel anti-aliasing, 
 				CHECK(VSM::shadow_directional(in, 0, flags, pt, normal, tan_half) > 0.95f);
 			}
 		}
+	}
+
+	// 3b) Side-lit terminator anti-aliasing: an angled receiver at 65 deg (n_dot_l ~= 0.42 < 0.50) receiving
+	//     a close cast shadow must retain stochastic sub-texel anti-aliasing instead of snapping to raw
+	//     binary VSM-texel sawtooth steps.
+	{
+		const uint32_t count = 4;
+		const float slope_k = Math::tan(Math::deg_to_rad(65.0f));
+		const Vector3 normal = Vector3(0.0f, 1.0f, -slope_k).normalized(); // Tilted along Z (n_dot_l ~= 0.423).
+		ProjectionScene ramp_caster;
+		ramp_caster.set_maps(sun_levels(count));
+		ramp_caster.allocate(0, 2); // 3.906 mm texels.
+		const uint32_t rows = (ramp_caster.pages.size() + ProjectionScene::GRID - 1) / ProjectionScene::GRID;
+		ramp_caster.pool_height = rows * VSM::PAGE_SIZE;
+		ramp_caster.pool.resize(uint64_t(ramp_caster.pool_width) * ramp_caster.pool_height * 2);
+		memset(ramp_caster.pool.ptr(), 0, ramp_caster.pool.size() * sizeof(uint32_t));
+		const VSM::MapData &map = ramp_caster.maps[0];
+		const float scale = std::ldexp(1.0f, VSM::CLIPMAP_TEXEL0_EXPONENT);
+		const Vector3 axis_x = Vector3(map.rows[0][0], map.rows[0][1], map.rows[0][2]) * scale;
+		const Vector3 axis_y = Vector3(map.rows[1][0], map.rows[1][1], map.rows[1][2]) * scale;
+		for (uint32_t page = 0; page < ramp_caster.pages.size(); page++) {
+			const ProjectionScene::Page &rec = ramp_caster.pages[page];
+			const Vector2i mip_origin = VSM::clipmap_mip_origin(Vector2i(map.origin[0], map.origin[1]), rec.mip);
+			const int32_t side = int32_t(VSM::PAGES_PER_SIDE >> rec.mip);
+			auto unwrap = [side](int32_t p_slot, int32_t p_origin) {
+				int32_t d = (p_slot - p_origin) % side;
+				return p_origin + (d < 0 ? d + side : d);
+			};
+			const int32_t ax = unwrap(int32_t(rec.x), mip_origin.x);
+			const int32_t ay = unwrap(int32_t(rec.y), mip_origin.y);
+			const double span = std::ldexp(1.0, int32_t(rec.mip) + VSM::CLIPMAP_TEXEL0_EXPONENT);
+			for (uint32_t ty = 0; ty < VSM::PAGE_SIZE; ty++) {
+				for (uint32_t tx = 0; tx < VSM::PAGE_SIZE; tx++) {
+					const double cx = (double(ax * int32_t(VSM::PAGE_SIZE) + int32_t(tx)) + 0.5) * span;
+					const double cy = (double(ay * int32_t(VSM::PAGE_SIZE) + int32_t(ty)) + 0.5) * span;
+					const Vector3 col = axis_x * float(cx) + axis_y * float(cy);
+					float y = slope_k * float(col.z);
+					if (std::fabs(float(col.x)) <= 0.08f && std::fabs(float(col.z)) <= 0.08f) {
+						y = MAX(y, slope_k * float(col.z) + 0.06f); // Close ridge 6 cm above the sloped face.
+					}
+					const uint32_t px = (page % ProjectionScene::GRID) * VSM::PAGE_SIZE + tx;
+					const uint32_t py = (page / ProjectionScene::GRID) * VSM::PAGE_SIZE + ty;
+					ramp_caster.pool[uint64_t(py) * ramp_caster.pool_width + px] = VSM::depth_pack(VSM::row_dot(map.rows[2], Vector3(col.x, y, col.z)));
+				}
+			}
+		}
+		VSM::ProjectionInput in = ramp_caster.input();
+		in.footprint = std::ldexp(1.0f, -8);
+		in.rays = VSM::smrt_preset_rays(VSM::POOL_QUALITY_EPIC);
+		in.steps = VSM::smrt_preset_steps(VSM::POOL_QUALITY_EPIC);
+		const uint32_t flags = VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count);
+		const float tan_half = VSM::directional_tan_half_angle(1.0f - Math::cos(Math::deg_to_rad(0.53f)));
+		auto eval_avg = [&](float p_x) {
+			float sum = 0.0f;
+			for (uint32_t i = 0; i < 16; i++) {
+				in.noise = Vector2((float(i % 4) + 0.5f) / 4.0f, (float(i / 4) + 0.5f) / 4.0f);
+				sum += VSM::shadow_directional(in, 0, flags, Vector3(p_x, 0.0f, 0.0f), normal, tan_half);
+			}
+			return sum / 16.0f;
+		};
+		CHECK(eval_avg(0.0f) < 0.05f);
+		CHECK(eval_avg(0.20f) > 0.95f);
+		uint32_t partial = 0;
+		for (float x = 0.072f; x <= 0.088f; x += 0.0005f) {
+			const float s = eval_avg(x);
+			if (s > 0.10f && s < 0.90f) {
+				partial++;
+			}
+		}
+		CHECK(partial >= 2u);
 	}
 
 	// 4) Local perspective face receiver-plane depth projection: sloped plane near cube-face off-axis corner

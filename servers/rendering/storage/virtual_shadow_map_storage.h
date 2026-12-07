@@ -1038,7 +1038,7 @@ public:
 	static constexpr float SMRT_FIRST_STEP_TEXELS = 2.0f;
 	// The receiver's offset along its normal (times the sine of its angle to the light) and the depth bias
 	// of every compare, in texels of the mip a sample reads.
-	static constexpr float SMRT_NORMAL_BIAS_TEXELS = 1.0f;
+	static constexpr float SMRT_NORMAL_BIAS_TEXELS = 1.5f;
 	static constexpr float SMRT_DEPTH_BIAS_TEXELS = 1.0f;
 	// Local lights: no step goes further than this share of the way from the receiver to the light, and
 	// the march ends once the ray sweeps this tangent angle (tan 5 deg) across the light face so penumbras

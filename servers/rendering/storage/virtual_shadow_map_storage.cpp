@@ -3611,10 +3611,10 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 	// Receiver tangent-plane depth slope per meter along the clipmap's X and Y axes.
 	const Vector3 lx(level0.rows[0][0] * level0.texel_scale, level0.rows[0][1] * level0.texel_scale, level0.rows[0][2] * level0.texel_scale);
 	const Vector3 ly(level0.rows[1][0] * level0.texel_scale, level0.rows[1][1] * level0.texel_scale, level0.rows[1][2] * level0.texel_scale);
-	const float inv_ndl = n_dot_l > 0.15f ? (1.0f / n_dot_l) : 0.0f;
+	const float inv_ndl = n_dot_l > 0.0f ? (1.0f / MAX(n_dot_l, 0.10f)) : 0.0f;
 	const Vector2 rp_slope(
-			CLAMP(float(p_normal.dot(lx)) * inv_ndl, -2.0f, 2.0f),
-			CLAMP(float(p_normal.dot(ly)) * inv_ndl, -2.0f, 2.0f));
+			CLAMP(float(p_normal.dot(lx)) * inv_ndl, -4.0f, 4.0f),
+			CLAMP(float(p_normal.dot(ly)) * inv_ndl, -4.0f, 4.0f));
 
 	if (p_in.prefiltered_distant && prefiltered_distant_level(level, count)) {
 		return prefiltered_distant(p_in, first, count, t, depth, level, mip);
@@ -3643,7 +3643,7 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 	const uint32_t steps = CLAMP(p_in.steps, 1u, SMRT_MAX_STEPS);
 	const float first_height = texel * SMRT_FIRST_STEP_TEXELS;
 	const float level_extent = CLIPMAP_LEVEL0_EXTENT * std::ldexp(1.0f, int32_t(level));
-	const float sub_scale = CLAMP((n_dot_l - 0.50f) * 3.0f, 0.0f, 1.0f);
+	const float sub_scale = CLAMP((n_dot_l - 0.15f) * 2.5f, 0.0f, 1.0f);
 	const Vector2 sub_noise(
 			float(p_in.noise.x) + 0.381966f - std::floor(float(p_in.noise.x) + 0.381966f),
 			float(p_in.noise.y) + 0.754878f - std::floor(float(p_in.noise.y) + 0.754878f));
@@ -3658,12 +3658,14 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 		float init_stored = 0.0f;
 		float init_texel = texel;
 		bool prev_behind = false;
+		float z_prev = ray_depth;
 		if (_smrt_clipmap_depth(p_in, first, count, ray_t, level, mip, init_stored, init_texel)) {
 			const float init_scale = init_texel * texels_per_meter;
 			const Vector2 init_center((std::floor(float(ray_t.x) / init_scale) + 0.5f) * init_scale, (std::floor(float(ray_t.y) / init_scale) + 0.5f) * init_scale);
 			const Vector2 init_delta_tx = (init_center - ray_t) / init_scale;
 			const float init_depth = ray_depth + MIN(float(rp_slope.x * init_delta_tx.x) + float(rp_slope.y * init_delta_tx.y), 0.0f) * init_texel;
 			prev_behind = init_stored < init_depth - init_texel * SMRT_DEPTH_BIAS_TEXELS;
+			z_prev = init_depth;
 		}
 		// The ray's slope across the light: a point of the light's disk, in tangent units.
 		const Vector2 slope = smrt_disk(p_ray, rays, p_in.noise) * p_tan_half_angle;
@@ -3675,7 +3677,6 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 		last_height = MAX(last_height, first_height);
 		const float jitter = smrt_jitter(p_ray, p_in.noise);
 		bool occluded = false;
-		float z_prev = ray_depth;
 		for (uint32_t step = 0; step < steps && !occluded; step++) {
 			const float height = smrt_step(step, steps, jitter, first_height, last_height);
 			const float z_curr = ray_depth - height;
@@ -3875,10 +3876,10 @@ float RendererVirtualShadowMapStorage::shadow_local(const ProjectionInput &p_in,
 	const Vector3 fx(rmd.rows[0][0] * inv_cot, rmd.rows[0][1] * inv_cot, rmd.rows[0][2] * inv_cot);
 	const Vector3 fy(rmd.rows[1][0] * inv_cot, rmd.rows[1][1] * inv_cot, rmd.rows[1][2] * inv_cot);
 	const float f_ndl = float(p_normal.dot(p_light_position - receiver)) / MAX(rw, 1.0e-20f);
-	const float inv_f_ndl = f_ndl > 0.15f ? (1.0f / f_ndl) : 0.0f;
+	const float inv_f_ndl = f_ndl > 0.0f ? (1.0f / MAX(f_ndl, 0.10f)) : 0.0f;
 	const Vector2 f_slope(
-			CLAMP(float(p_normal.dot(fx)) * inv_f_ndl, -2.0f, 2.0f),
-			CLAMP(float(p_normal.dot(fy)) * inv_f_ndl, -2.0f, 2.0f));
+			CLAMP(float(p_normal.dot(fx)) * inv_f_ndl, -4.0f, 4.0f),
+			CLAMP(float(p_normal.dot(fy)) * inv_f_ndl, -4.0f, 4.0f));
 	if (p_in.rays == 0 || (!area && !(p_radius > 0.0f))) {
 		// One 2 x 2 filtered tap at the receiver's mip with uphill receiver-plane depth projection.
 		const float mip_size = float(VIRTUAL_SIZE >> mip);

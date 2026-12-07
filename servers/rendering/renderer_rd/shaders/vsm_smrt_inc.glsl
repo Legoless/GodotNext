@@ -313,8 +313,8 @@ bool vsm_smrt_dir_prepare(uint p_map_base, uint p_light_flags, vec3 p_world, vec
 	// Receiver tangent-plane depth slope per meter along the clipmap's X and Y axes.
 	vec3 lx = level0.row0.xyz * level0.texel_scale;
 	vec3 ly = level0.row1.xyz * level0.texel_scale;
-	float inv_ndl = n_dot_l > 0.15 ? (1.0 / n_dot_l) : 0.0;
-	vec2 rp_slope = clamp(vec2(dot(p_normal, lx), dot(p_normal, ly)) * inv_ndl, vec2(-2.0), vec2(2.0));
+	float inv_ndl = n_dot_l > 0.0 ? (1.0 / max(n_dot_l, 0.10)) : 0.0;
+	vec2 rp_slope = clamp(vec2(dot(p_normal, lx), dot(p_normal, ly)) * inv_ndl, vec2(-4.0), vec2(4.0));
 
 	if (vsm_projection.data.misc.x != 0u && count > VSM_PREFILTERED_DISTANT_LEVELS && level + VSM_PREFILTERED_DISTANT_LEVELS >= count) {
 		r_immediate = vsm_prefiltered_distant(first, count, t, depth, level, mip);
@@ -355,7 +355,7 @@ bool vsm_smrt_dir_prepare(uint p_map_base, uint p_light_flags, vec3 p_world, vec
 	r_state.first_height = texel * VSM_SMRT_FIRST_STEP_TEXELS;
 	r_state.level_extent = VSM_CLIPMAP_LEVEL0_EXTENT * exp2(float(level));
 	r_state.tan_half_angle = p_tan_half_angle;
-	r_state.sub_scale = clamp((n_dot_l - 0.50) * 3.0, 0.0, 1.0);
+	r_state.sub_scale = clamp((n_dot_l - 0.15) * 2.5, 0.0, 1.0);
 	r_state.t = t;
 	r_state.rp_slope = rp_slope;
 	r_state.sub_noise = fract(p_noise + vec2(0.381966, 0.754878));
@@ -370,12 +370,14 @@ bool vsm_smrt_dir_trace_ray(VSMDirSMRTState p_state, uint p_ray, vec2 p_noise) {
 	float init_stored;
 	float init_texel;
 	bool prev_behind = false;
+	float z_prev = ray_depth;
 	if (vsm_smrt_clipmap_depth(p_state.first, p_state.count, ray_t, p_state.level, p_state.mip, init_stored, init_texel)) {
 		float init_scale = init_texel * p_state.texels_per_meter;
 		vec2 init_center = (floor(ray_t / init_scale) + vec2(0.5)) * init_scale;
 		vec2 init_delta_tx = (init_center - ray_t) / init_scale;
 		float init_depth = ray_depth + min(dot(p_state.rp_slope, init_delta_tx), 0.0) * init_texel;
 		prev_behind = init_stored < init_depth - init_texel * VSM_SMRT_DEPTH_BIAS_TEXELS;
+		z_prev = init_depth;
 	}
 	vec2 slope = vsm_smrt_disk(p_ray, p_state.rays, p_noise) * p_state.tan_half_angle;
 	float slope_length = length(slope);
@@ -386,7 +388,6 @@ bool vsm_smrt_dir_trace_ray(VSMDirSMRTState p_state, uint p_ray, vec2 p_noise) {
 	last_height = max(last_height, p_state.first_height);
 	float jitter = vsm_smrt_jitter(p_ray, p_noise);
 	bool occluded = false;
-	float z_prev = ray_depth;
 	for (uint step_index = 0u; step_index < p_state.steps && !occluded; step_index++) {
 		float height = vsm_smrt_step(step_index, p_state.steps, jitter, p_state.first_height, last_height);
 		float z_curr = ray_depth - height;
@@ -555,8 +556,8 @@ bool vsm_smrt_local_prepare(uint p_map_base, uint p_light_flags, vec3 p_world, v
 	vec3 fx = rmd.row0.xyz * inv_cot;
 	vec3 fy = rmd.row1.xyz * inv_cot;
 	float f_ndl = dot(p_normal, p_light_position - receiver) / max(rw, 1.0e-20);
-	float inv_f_ndl = f_ndl > 0.15 ? (1.0 / f_ndl) : 0.0;
-	vec2 f_slope = clamp(vec2(dot(p_normal, fx), dot(p_normal, fy)) * inv_f_ndl, vec2(-2.0), vec2(2.0));
+	float inv_f_ndl = f_ndl > 0.0 ? (1.0 / max(f_ndl, 0.10)) : 0.0;
+	vec2 f_slope = clamp(vec2(dot(p_normal, fx), dot(p_normal, fy)) * inv_f_ndl, vec2(-4.0), vec2(4.0));
 	uint rays = min(vsm_projection.data.counts.y, VSM_SMRT_MAX_RAYS);
 	if (rays == 0u || (!area && !(p_radius > 0.0))) {
 		float mip_size = float(VSM_VIRTUAL_SIZE >> mip);
