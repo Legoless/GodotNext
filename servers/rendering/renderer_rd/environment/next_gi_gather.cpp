@@ -196,7 +196,7 @@ static HashMap<uint64_t, NextGIGather *> nextgi_gather_counter_registry;
 static uint64_t nextgi_gather_counter_next_token = 1;
 
 static constexpr int NEXTGI_GATHER_VARIANT_COUNT = 13;
-static constexpr uint32_t NEXTGI_GATHER_BASE_UNIFORM_COUNT = 37;
+static constexpr uint32_t NEXTGI_GATHER_BASE_UNIFORM_COUNT = 39;
 
 struct NextGIGather::ShaderState {
 	NextgiGatherShaderRD shader;
@@ -354,7 +354,7 @@ void NextGIGather::free_resources() {
 		rd->free_rid(readback_buffer);
 		readback_buffer = RID();
 	}
-	RID resources[32] = { blue_noise_texture, specular_debug_variance, specular_debug_rejected, probe_image, probe_mean_image, probe_scratch, probe_history, history_length, debug_raw, debug_variance, debug_history, debug_rejected, reflect_counter_buffer, specular_debug, clamp_totals_buffer, specular_raw, specular_history, specular_scratch, specular_denoised, specular_history_length, front_hit_distance, reset_mask_buffer, ambient_scratch, prev_ambient, params_buffer, counter_buffer, feedback_buffer, confidence_buffer, dummy_color, dummy_storage, dummy_buffer, dummy_rw_buffer };
+	RID resources[38] = { blue_noise_texture, specular_debug_variance, specular_debug_rejected, probe_image, probe_mean_image, probe_scratch, probe_history, history_length, history_length_prev, probe_normal_cur, probe_normal_prev, debug_raw, debug_variance, debug_history, debug_rejected, reflect_counter_buffer, specular_debug, clamp_totals_buffer, specular_raw, specular_history, specular_scratch, specular_denoised, specular_history_length, front_hit_distance, reset_mask_buffer, ambient_scratch, prev_ambient, ambient_dist_cur, ambient_dist_prev, params_buffer, counter_buffer, feedback_buffer, confidence_buffer, dummy_color, dummy_3d, dummy_storage, dummy_buffer, dummy_rw_buffer };
 	for (RID resource : resources) {
 		if (resource.is_valid()) {
 			rd->free_rid(resource);
@@ -368,6 +368,12 @@ void NextGIGather::free_resources() {
 	}
 	probe_image = RID();
 	probe_mean_image = RID();
+	probe_scratch = RID();
+	probe_history = RID();
+	history_length = RID();
+	history_length_prev = RID();
+	probe_normal_cur = RID();
+	probe_normal_prev = RID();
 	debug_raw = RID();
 	debug_variance = RID();
 	debug_history = RID();
@@ -385,12 +391,18 @@ void NextGIGather::free_resources() {
 	specular_final = RID();
 	specular_ring.reset();
 	front_hit_distance = RID();
+	reset_mask_buffer = RID();
+	ambient_scratch = RID();
+	prev_ambient = RID();
+	ambient_dist_cur = RID();
+	ambient_dist_prev = RID();
 	blue_noise_texture = RID();
 	params_buffer = RID();
 	counter_buffer = RID();
 	feedback_buffer = RID();
 	confidence_buffer = RID();
 	dummy_color = RID();
+	dummy_3d = RID();
 	dummy_storage = RID();
 	dummy_buffer = RID();
 	dummy_rw_buffer = RID();
@@ -565,6 +577,17 @@ bool NextGIGather::_ensure_targets(uint32_t p_screen_w, uint32_t p_screen_h) {
 		dummy_color = rd->texture_create(tf, RD::TextureView());
 		rd->texture_clear(dummy_color, Color(0, 0, 0, 1), 0, 1, 0, 1);
 	}
+	if (!dummy_3d.is_valid()) {
+		RD::TextureFormat tf;
+		tf.texture_type = RD::TEXTURE_TYPE_3D;
+		tf.width = 1;
+		tf.height = 1;
+		tf.depth = 1;
+		tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+		tf.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		dummy_3d = rd->texture_create(tf, RD::TextureView());
+		rd->texture_clear(dummy_3d, Color(0, 0, 0, 0), 0, 1, 0, 1);
+	}
 	if (!dummy_storage.is_valid()) {
 		RD::TextureFormat tf;
 		tf.width = 1;
@@ -595,6 +618,14 @@ bool NextGIGather::_ensure_targets(uint32_t p_screen_w, uint32_t p_screen_h) {
 			rd->free_rid(prev_ambient);
 			prev_ambient = RID();
 		}
+		if (ambient_dist_cur.is_valid()) {
+			rd->free_rid(ambient_dist_cur);
+			ambient_dist_cur = RID();
+		}
+		if (ambient_dist_prev.is_valid()) {
+			rd->free_rid(ambient_dist_prev);
+			ambient_dist_prev = RID();
+		}
 		RD::TextureFormat ambient_tf;
 		ambient_tf.width = MAX(p_screen_w, 1u);
 		ambient_tf.height = MAX(p_screen_h, 1u);
@@ -606,6 +637,17 @@ bool NextGIGather::_ensure_targets(uint32_t p_screen_w, uint32_t p_screen_h) {
 		prev_ambient = rd->texture_create(ambient_tf, RD::TextureView());
 		ERR_FAIL_COND_V(prev_ambient.is_null(), false);
 		rd->texture_clear(prev_ambient, Color(0, 0, 0, 0), 0, 1, 0, 1);
+		RD::TextureFormat dist_tf;
+		dist_tf.width = MAX(p_screen_w, 1u);
+		dist_tf.height = MAX(p_screen_h, 1u);
+		dist_tf.format = RD::DATA_FORMAT_R16_SFLOAT;
+		dist_tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		ambient_dist_cur = rd->texture_create(dist_tf, RD::TextureView());
+		ERR_FAIL_COND_V(ambient_dist_cur.is_null(), false);
+		rd->texture_clear(ambient_dist_cur, Color(0, 0, 0, 0), 0, 1, 0, 1);
+		ambient_dist_prev = rd->texture_create(dist_tf, RD::TextureView());
+		ERR_FAIL_COND_V(ambient_dist_prev.is_null(), false);
+		rd->texture_clear(ambient_dist_prev, Color(0, 0, 0, 0), 0, 1, 0, 1);
 		ambient_w = p_screen_w;
 		ambient_h = p_screen_h;
 		ambient_history_valid = false;
@@ -636,6 +678,18 @@ bool NextGIGather::_ensure_targets(uint32_t p_screen_w, uint32_t p_screen_h) {
 	if (history_length.is_valid()) {
 		rd->free_rid(history_length);
 		history_length = RID();
+	}
+	if (history_length_prev.is_valid()) {
+		rd->free_rid(history_length_prev);
+		history_length_prev = RID();
+	}
+	if (probe_normal_cur.is_valid()) {
+		rd->free_rid(probe_normal_cur);
+		probe_normal_cur = RID();
+	}
+	if (probe_normal_prev.is_valid()) {
+		rd->free_rid(probe_normal_prev);
+		probe_normal_prev = RID();
 	}
 	if (debug_raw.is_valid()) {
 		rd->free_rid(debug_raw);
@@ -693,9 +747,25 @@ bool NextGIGather::_ensure_targets(uint32_t p_screen_w, uint32_t p_screen_h) {
 	tf_length.width = MAX(probes_x, 1u);
 	tf_length.height = MAX(probes_y, 1u);
 	tf_length.format = RD::DATA_FORMAT_R8_UINT;
-	tf_length.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT;
+	tf_length.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
 	history_length = rd->texture_create(tf_length, RD::TextureView());
 	ERR_FAIL_COND_V(history_length.is_null(), false);
+	rd->texture_clear(history_length, Color(0, 0, 0, 0), 0, 1, 0, 1);
+	history_length_prev = rd->texture_create(tf_length, RD::TextureView());
+	ERR_FAIL_COND_V(history_length_prev.is_null(), false);
+	rd->texture_clear(history_length_prev, Color(0, 0, 0, 0), 0, 1, 0, 1);
+
+	RD::TextureFormat tf_normal;
+	tf_normal.width = MAX(probes_x, 1u);
+	tf_normal.height = MAX(probes_y, 1u);
+	tf_normal.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
+	tf_normal.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+	probe_normal_cur = rd->texture_create(tf_normal, RD::TextureView());
+	ERR_FAIL_COND_V(probe_normal_cur.is_null(), false);
+	rd->texture_clear(probe_normal_cur, Color(0, 0, 0, 0), 0, 1, 0, 1);
+	probe_normal_prev = rd->texture_create(tf_normal, RD::TextureView());
+	ERR_FAIL_COND_V(probe_normal_prev.is_null(), false);
+	rd->texture_clear(probe_normal_prev, Color(0, 0, 0, 0), 0, 1, 0, 1);
 
 	// No per-probe dirty AABB list exists yet, so the mask starts clear. select_reset_probes()
 	// already turns such a list into the mask the temporal pass reads.
@@ -1033,6 +1103,7 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 	NextGIWRC *wrc = next_gi->get_wrc(p_render_data->render_buffers.ptr());
 	RID wrc_radiance = dummy_color;
 	RID wrc_visibility = dummy_color;
+	RID wrc_offsets = dummy_3d;
 	RID wrc_params = dummy_buffer;
 	if (wrc != nullptr && wrc->is_ready()) {
 		if (wrc->get_radiance().is_valid()) {
@@ -1040,6 +1111,9 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 		}
 		if (wrc->get_visibility().is_valid()) {
 			wrc_visibility = wrc->get_visibility();
+		}
+		if (wrc->get_offsets().is_valid()) {
+			wrc_offsets = wrc->get_offsets();
 		}
 		if (wrc->get_params_buffer().is_valid()) {
 			wrc_params = wrc->get_params_buffer();
@@ -1145,6 +1219,7 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ sampler, radiance })),
 		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ sampler_nearest, material_depth })),
 		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ sampler, sky_tex })),
+		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ sampler_nearest, ambient_dist_prev.is_valid() ? ambient_dist_prev : dummy_color })),
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, cards),
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, card_sets),
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, records),
@@ -1162,6 +1237,7 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, counter_buffer),
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, feedback_buffer),
 		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 21, probe_mean_image),
+		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 22, Vector<RID>({ sampler_nearest, wrc_offsets })),
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 23, ref_materials),
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 24, ref_lights),
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 25, ref_params),
@@ -1711,6 +1787,8 @@ void NextGIGather::_denoise_probes() {
 	const Vector3i mean_extent(probe_w, probe_h, 1);
 	if (!history_valid) {
 		// First frame: the spatially filtered probe means seed the history and there is nothing to reproject.
+		rd->texture_clear(history_length_prev, Color(0, 0, 0, 0), 0, 1, 0, 1);
+		rd->texture_clear(probe_normal_prev, Color(0, 0, 0, 0), 0, 1, 0, 1);
 		rd->texture_copy(probe_mean_image, probe_history, Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(mean_extent), 0, 0, 0, 0);
 		history_valid = true;
 		return;
@@ -1724,6 +1802,9 @@ void NextGIGather::_denoise_probes() {
 	temporal.normal_roughness = last_normal_roughness;
 	temporal.velocity = last_velocity.is_valid() ? last_velocity : dummy_color;
 	temporal.history_length = history_length;
+	temporal.history_length_prev = history_length_prev;
+	temporal.prev_probe_normal = probe_normal_prev;
+	temporal.probe_normal_out = probe_normal_cur;
 	temporal.reset_mask = reset_mask_buffer;
 	temporal.probe_size = mean_size;
 	temporal.screen_size = Size2i(last_screen_w, last_screen_h);
@@ -1746,6 +1827,8 @@ void NextGIGather::_denoise_probes() {
 	// Integration and rough reflections read probe_mean_image; keep this frame's output as next frame's history.
 	rd->texture_copy(probe_scratch, probe_mean_image, Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(mean_extent), 0, 0, 0, 0);
 	SWAP(probe_history, probe_scratch);
+	SWAP(history_length, history_length_prev);
+	SWAP(probe_normal_cur, probe_normal_prev);
 }
 
 bool NextGIGather::_ensure_debug_textures() {
@@ -1968,7 +2051,7 @@ void NextGIGather::integrate(RenderDataRD *p_render_data) {
 }
 
 void NextGIGather::_stabilize_ambient(Ref<RenderSceneBuffersRD> p_render_buffers) {
-	if (!rr_stabilizer_enabled || current_frame_rr_bypass || denoise == nullptr || !ambient_scratch.is_valid() || !prev_ambient.is_valid() || p_render_buffers.is_null()) {
+	if (!rr_stabilizer_enabled || current_frame_rr_bypass || denoise == nullptr || !ambient_scratch.is_valid() || !prev_ambient.is_valid() || !ambient_dist_cur.is_valid() || !ambient_dist_prev.is_valid() || !last_depth.is_valid() || !last_normal_roughness.is_valid() || p_render_buffers.is_null()) {
 		if (current_frame_rr_bypass) {
 			ambient_history_valid = false;
 		}
@@ -1984,13 +2067,24 @@ void NextGIGather::_stabilize_ambient(Ref<RenderSceneBuffersRD> p_render_buffers
 	params.current = ambient_scratch;
 	params.previous = prev_ambient;
 	params.output = ambient;
+	params.depth = last_depth;
+	params.normal_roughness = last_normal_roughness;
+	params.velocity = last_velocity.is_valid() ? last_velocity : dummy_color;
+	params.prev_dist = ambient_dist_prev;
+	params.cur_dist = ambient_dist_cur;
+	params.prev_view_proj = last_prev_view_proj;
+	params.inv_view_proj = last_inv_view_proj;
+	params.camera_pos = last_camera_pos;
+	params.prev_camera_pos = last_prev_camera_pos;
 	params.screen_size = Size2i(format.width, format.height);
 	// The first frame has no previous output: write the current value through unchanged.
 	params.stabilizer_enabled = ambient_history_valid;
+	params.velocity_enabled = last_velocity.is_valid();
 	RENDER_TIMESTAMP_DETAIL("NextGI: Integration: Stabilize");
 	denoise->process_stabilize(params);
 
 	SWAP(ambient_scratch, prev_ambient);
+	SWAP(ambient_dist_cur, ambient_dist_prev);
 	ambient_history_valid = true;
 }
 

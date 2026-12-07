@@ -219,6 +219,9 @@ class NextGIGather {
 	RID probe_scratch;
 	RID probe_history;
 	RID history_length;
+	RID history_length_prev;
+	RID probe_normal_cur;
+	RID probe_normal_prev;
 	// GodotNext: nextgi_denoise_debug — per-view debug copies for the denoise views (#53).
 	RID debug_raw;
 	RID debug_variance;
@@ -227,6 +230,8 @@ class NextGIGather {
 	RID reset_mask_buffer;
 	RID ambient_scratch;
 	RID prev_ambient;
+	RID ambient_dist_cur;
+	RID ambient_dist_prev;
 	uint32_t ambient_w = 0;
 	uint32_t ambient_h = 0;
 	bool ambient_history_valid = false;
@@ -303,6 +308,7 @@ class NextGIGather {
 	uint32_t uniform_set_reuse_count = 0;
 	RID confidence_buffer;
 	RID dummy_color;
+	RID dummy_3d;
 	RID dummy_storage;
 	RID dummy_buffer;
 	RID dummy_rw_buffer;

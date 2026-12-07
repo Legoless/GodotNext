@@ -125,10 +125,13 @@ layout(set = 0, binding = 6, std430) restrict readonly buffer NextGIDenoiseReset
 	uint data[];
 }
 reset_mask;
-layout(r8ui, set = 0, binding = 7) uniform uimage2D history_length_image;
+layout(r8ui, set = 0, binding = 7) uniform writeonly uimage2D history_length_image;
 layout(rgba16f, set = 0, binding = 9) uniform image2D debug_variance_image;
 layout(rgba16f, set = 0, binding = 10) uniform image2D debug_history_image;
 layout(rgba16f, set = 0, binding = 11) uniform image2D debug_rejected_image;
+layout(r8ui, set = 0, binding = 12) uniform readonly uimage2D history_length_prev;
+layout(set = 0, binding = 13) uniform sampler2D prev_probe_normal_tex;
+layout(rgba8, set = 0, binding = 14) uniform writeonly image2D probe_normal_out;
 
 layout(set = 0, binding = 8, std430) restrict readonly buffer NextGIDenoiseTemporalParams {
 	mat4 prev_view_proj;
@@ -184,22 +187,29 @@ void main() {
 		imageStore(probe_radiance_out, texel, vec4(0.0));
 		if (ray.x == 0 && ray.y == 0) {
 			imageStore(history_length_image, probe, uvec4(0u));
+			imageStore(probe_normal_out, probe, vec4(0.0));
 		}
 		return;
 	}
-	vec3 normal = normalize(textureLod(normal_roughness_tex, uv, 0.0).xyz * 2.0 - 1.0);
+	vec4 nr_sample = textureLod(normal_roughness_tex, uv, 0.0);
+	vec3 raw_n = nr_sample.xyz * 2.0 - 1.0;
+	vec3 normal = length(raw_n) > 1e-5 ? normalize(raw_n) : vec3(0.0, 0.0, 1.0);
 	vec3 world = nextgi_denoise_world_position(uv, depth);
 	float distance_to_camera = length(world - temporal.camera_pos.xyz);
 
-	// Reproject: dynamic texels follow the prepass velocity, static ones the previous view-projection.
+	// Reproject: dynamic texels follow the prepass velocity (guarding the (-1, -1) unwritten sentinel),
+	// static ones use the previous view-projection.
 	bool have_prev = false;
 	ivec2 prev_probe = probe;
 	ivec2 anchor = min(probe * int(params.probe_extent) + int(params.probe_extent) / 2, params.screen_size - ivec2(1));
-	if (params.velocity_enabled != 0u && textureLod(normal_roughness_tex, uv, 0.0).a > 0.5) {
+	if (params.velocity_enabled != 0u && nr_sample.a > 0.5) {
 		vec2 motion = textureLod(velocity_tex, uv, 0.0).xy;
-		prev_probe = ivec2((vec2(anchor) + motion * vec2(params.screen_size)) / float(params.probe_extent));
-		have_prev = true;
-	} else {
+		if (!(abs(motion.x + 1.0) < 1e-4 && abs(motion.y + 1.0) < 1e-4)) {
+			prev_probe = ivec2((vec2(anchor) + motion * vec2(params.screen_size)) / float(params.probe_extent));
+			have_prev = true;
+		}
+	}
+	if (!have_prev) {
 		vec3 prev_uv_depth = nextgi_view_project(temporal.prev_view_proj, world);
 		if (prev_uv_depth.z >= 0.0) {
 			vec2 prev_pixel = prev_uv_depth.xy * vec2(params.screen_size);
@@ -223,18 +233,21 @@ void main() {
 		reset = true;
 	}
 
-	// Normal rejection: compare the guide of the reprojected tile against this one.
-	vec2 prev_uv = nextgi_denoise_probe_uv(prev_probe);
-	vec3 prev_normal = normalize(textureLod(normal_roughness_tex, prev_uv, 0.0).xyz * 2.0 - 1.0);
-	if (dot(normal, prev_normal) < params.normal_tolerance) {
-		reset = true;
+	// Normal rejection: compare against the previous frame's stored probe normal so disoccluded
+	// pixels behind moving foreground stems reject stale occluder radiance.
+	vec4 prev_n_sample = texelFetch(prev_probe_normal_tex, prev_probe, 0);
+	if (prev_n_sample.a > 0.5) {
+		vec3 prev_raw = prev_n_sample.xyz * 2.0 - 1.0;
+		vec3 prev_normal = length(prev_raw) > 1e-5 ? normalize(prev_raw) : vec3(0.0, 0.0, 1.0);
+		if (dot(normal, prev_normal) < params.normal_tolerance) {
+			reset = true;
+		}
 	}
 
-	// The length is stored per probe, written by the first ray only. A static camera can read the
-	// value it is writing in the same dispatch, which at worst advances the length by one.
+	// Double-buffered history length prevents cross-workgroup read/write races when reprojecting.
 	uint history_length = 0u;
 	if (!reset) {
-		history_length = min(imageLoad(history_length_image, prev_probe).r + 1u, params.history_cap);
+		history_length = min(imageLoad(history_length_prev, prev_probe).r + 1u, params.history_cap);
 	}
 
 	// Clamp the history to the depth- and normal-compatible 3x3 neighbourhood's mean +/- 2.5 sigma
@@ -293,6 +306,7 @@ void main() {
 	imageStore(probe_radiance_out, texel, vec4(out_rgb, distance_to_camera));
 	if (ray.x == 0 && ray.y == 0) {
 		imageStore(history_length_image, probe, uvec4(min(history_length, 255u)));
+		imageStore(probe_normal_out, probe, vec4(normal * 0.5 + 0.5, 1.0));
 	}
 }
 
@@ -300,12 +314,28 @@ void main() {
 
 layout(set = 0, binding = 0) uniform sampler2D current_tex;
 layout(set = 0, binding = 1) uniform sampler2D previous_tex;
-layout(rgba16f, set = 0, binding = 2) uniform image2D output_image;
+layout(rgba16f, set = 0, binding = 2) uniform writeonly image2D output_image;
+layout(set = 0, binding = 3) uniform sampler2D depth_tex;
+layout(set = 0, binding = 4) uniform sampler2D normal_roughness_tex;
+layout(set = 0, binding = 5) uniform sampler2D velocity_tex;
+layout(set = 0, binding = 6, std430) restrict readonly buffer NextGIDenoiseStabilizeParams {
+	mat4 prev_view_proj;
+	mat4 inv_view_proj;
+	vec4 camera_pos;
+	vec4 prev_camera_pos;
+}
+temporal;
+layout(set = 0, binding = 7) uniform sampler2D prev_dist_tex;
+layout(r16f, set = 0, binding = 8) uniform writeonly image2D cur_dist_image;
 
 layout(push_constant, std430) uniform Params {
 	ivec2 screen_size;
 	float blend_weight; // Fixed and at most 0.5: this pass never accumulates.
 	uint stabilizer_enabled;
+	uint velocity_enabled;
+	uint pad0;
+	uint pad1;
+	uint pad2;
 }
 params;
 
@@ -317,21 +347,94 @@ void main() {
 
 	vec2 uv = (vec2(pixel) + 0.5) / vec2(params.screen_size);
 	vec4 current = textureLod(current_tex, uv, 0.0);
+	float depth = textureLod(depth_tex, uv, 0.0).r;
+	if (depth <= 0.0) {
+		imageStore(cur_dist_image, pixel, vec4(0.0));
+		imageStore(output_image, pixel, current);
+		return;
+	}
+
+	vec3 world = nextgi_view_reconstruct(temporal.inv_view_proj, uv, depth);
+	float cur_dist = length(world - temporal.camera_pos.xyz);
+	imageStore(cur_dist_image, pixel, vec4(cur_dist, 0.0, 0.0, 0.0));
+
 	vec4 result = current;
 	if (params.stabilizer_enabled != 0u) {
-		// Clamp the previous output to the current 3x3 min/max, then blend with a fixed weight.
-		vec3 min_rgb = current.rgb;
-		vec3 max_rgb = current.rgb;
-		for (int y = -1; y <= 1; y++) {
-			for (int x = -1; x <= 1; x++) {
-				ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), params.screen_size - ivec2(1));
-				vec3 c = textureLod(current_tex, (vec2(q) + 0.5) / vec2(params.screen_size), 0.0).rgb;
-				min_rgb = min(min_rgb, c);
-				max_rgb = max(max_rgb, c);
+		vec4 nr = textureLod(normal_roughness_tex, uv, 0.0);
+		vec3 raw_n = nr.xyz * 2.0 - 1.0;
+		vec3 normal = length(raw_n) > 1e-5 ? normalize(raw_n) : vec3(0.0, 0.0, 1.0);
+
+		bool have_prev = false;
+		vec2 prev_uv = uv;
+		if (params.velocity_enabled != 0u && nr.a > 0.5) {
+			vec2 motion = textureLod(velocity_tex, uv, 0.0).xy;
+			if (!(abs(motion.x + 1.0) < 1e-4 && abs(motion.y + 1.0) < 1e-4)) {
+				prev_uv = uv + motion;
+				have_prev = true;
 			}
 		}
-		vec3 previous = clamp(textureLod(previous_tex, uv, 0.0).rgb, min_rgb, max_rgb);
-		result = vec4(mix(previous, current.rgb, clamp(params.blend_weight, 0.0, 0.5)), current.a);
+		if (!have_prev) {
+			vec3 proj = nextgi_view_project(temporal.prev_view_proj, world);
+			if (proj.z >= 0.0) {
+				prev_uv = proj.xy;
+				have_prev = true;
+			}
+		}
+
+		if (have_prev && all(greaterThanEqual(prev_uv, vec2(0.0))) && all(lessThanEqual(prev_uv, vec2(1.0)))) {
+			// Verify the entire 2x2 bilinear footprint in prev_dist_tex so linear sampling of
+			// previous_tex cannot bleed foreground occluder radiance onto disoccluded background.
+			float prev_dist = length(world - temporal.prev_camera_pos.xyz);
+			float max_dist_err = 0.08 * max(prev_dist, 0.05);
+			vec2 pf = prev_uv * vec2(params.screen_size) - 0.5;
+			ivec2 p0 = ivec2(floor(pf));
+			bool depth_valid = true;
+			for (int dy = 0; dy <= 1; dy++) {
+				for (int dx = 0; dx <= 1; dx++) {
+					ivec2 pc = clamp(p0 + ivec2(dx, dy), ivec2(0), params.screen_size - ivec2(1));
+					float sd = texelFetch(prev_dist_tex, pc, 0).r;
+					if (sd <= 0.0 || abs(prev_dist - sd) > max_dist_err) {
+						depth_valid = false;
+					}
+				}
+			}
+
+			if (depth_valid) {
+				// Clamp previous output to depth- and normal-compatible 3x3 neighbors only so
+				// nearby moving foreground foliage cannot widen the clamp box on background rock.
+				float max_cur_err = 0.08 * max(cur_dist, 0.05);
+				vec3 min_rgb = current.rgb;
+				vec3 max_rgb = current.rgb;
+				for (int y = -1; y <= 1; y++) {
+					for (int x = -1; x <= 1; x++) {
+						if (x == 0 && y == 0) {
+							continue;
+						}
+						ivec2 q = clamp(pixel + ivec2(x, y), ivec2(0), params.screen_size - ivec2(1));
+						vec2 q_uv = (vec2(q) + 0.5) / vec2(params.screen_size);
+						float q_depth = textureLod(depth_tex, q_uv, 0.0).r;
+						if (q_depth <= 0.0) {
+							continue;
+						}
+						vec3 q_raw = textureLod(normal_roughness_tex, q_uv, 0.0).xyz * 2.0 - 1.0;
+						vec3 q_normal = length(q_raw) > 1e-5 ? normalize(q_raw) : vec3(0.0, 0.0, 1.0);
+						if (dot(normal, q_normal) < 0.85) {
+							continue;
+						}
+						vec3 q_world = nextgi_view_reconstruct(temporal.inv_view_proj, q_uv, q_depth);
+						float q_dist = length(q_world - temporal.camera_pos.xyz);
+						if (abs(q_dist - cur_dist) > max_cur_err) {
+							continue;
+						}
+						vec3 c = textureLod(current_tex, q_uv, 0.0).rgb;
+						min_rgb = min(min_rgb, c);
+						max_rgb = max(max_rgb, c);
+					}
+				}
+				vec3 previous = clamp(textureLod(previous_tex, prev_uv, 0.0).rgb, min_rgb, max_rgb);
+				result = vec4(mix(previous, current.rgb, clamp(params.blend_weight, 0.0, 0.5)), current.a);
+			}
+		}
 	}
 	imageStore(output_image, pixel, result);
 }

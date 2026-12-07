@@ -37,15 +37,16 @@ float nextgi_pt_schlick(float cos_theta) {
 }
 
 float nextgi_pt_d_ggx(float n_dot_h, float alpha) {
-	float a = n_dot_h * alpha;
-	float denom = 1.0 - n_dot_h * n_dot_h + a * a;
-	float k = alpha / denom;
+	float a_clamped = max(alpha, 1e-4);
+	float a = n_dot_h * a_clamped;
+	float denom = max(1.0 - n_dot_h * n_dot_h + a * a, 1e-7);
+	float k = a_clamped / denom;
 	return k * k * (1.0 / NEXTGI_PT_PI);
 }
 
 float nextgi_pt_v_ggx(float n_dot_l, float n_dot_v, float alpha) {
-	float denom = mix(2.0 * n_dot_l * n_dot_v, n_dot_l + n_dot_v, alpha);
-	return denom > 0.0 ? 0.5 / denom : 0.0;
+	float denom = mix(2.0 * n_dot_l * n_dot_v, n_dot_l + n_dot_v, max(alpha, 1e-4));
+	return denom > 1e-7 ? 0.5 / denom : 0.0;
 }
 
 void nextgi_pt_basis(vec3 normal, out vec3 tangent, out vec3 bitangent) {
@@ -72,7 +73,12 @@ float nextgi_pt_diffuse_nl(uint material, vec3 normal, vec3 view, vec3 light_dir
 	}
 	float roughness = NEXTGI_PT_MATERIAL(material).emission_roughness.w;
 	float n_dot_v = max(dot(normal, view), 1e-4);
-	vec3 half_vec = normalize(view + light_dir);
+	vec3 h_sum = view + light_dir;
+	float h_len = length(h_sum);
+	if (h_len <= 1e-6) {
+		return n_dot_l * (1.0 / NEXTGI_PT_PI);
+	}
+	vec3 half_vec = h_sum / h_len;
 	float l_dot_h = clamp(dot(light_dir, half_vec), 0.0, 1.0);
 	float fd90_minus_1 = 2.0 * l_dot_h * l_dot_h * roughness - 0.5;
 	float fdv = 1.0 + fd90_minus_1 * nextgi_pt_schlick(n_dot_v);
@@ -87,7 +93,12 @@ vec3 nextgi_pt_specular_nl(uint material, vec3 normal, vec3 view, vec3 light_dir
 	}
 	vec3 f0 = nextgi_pt_f0(material);
 	float n_dot_v = max(dot(normal, view), 1e-4);
-	vec3 half_vec = normalize(view + light_dir);
+	vec3 h_sum = view + light_dir;
+	float h_len = length(h_sum);
+	if (h_len <= 1e-6) {
+		return vec3(0.0);
+	}
+	vec3 half_vec = h_sum / h_len;
 	float n_dot_h = clamp(dot(normal, half_vec), 0.0, 1.0);
 	float l_dot_h = clamp(dot(light_dir, half_vec), 0.0, 1.0);
 	float alpha = roughness * roughness;
@@ -105,7 +116,7 @@ float nextgi_pt_omni(float dist, float inv_range, float decay) {
 	nd *= nd;
 	nd = max(1.0 - nd, 0.0);
 	nd *= nd;
-	return nd * pow(max(dist, 0.0001), -decay);
+	return nd * pow(max(dist, 0.05), -decay);
 }
 
 vec3 nextgi_pt_mul_point(NextGIInstanceRecord rec, vec3 p) {
@@ -118,7 +129,9 @@ vec3 nextgi_pt_mul_point(NextGIInstanceRecord rec, vec3 p) {
 
 // GodotNext: nextgi_card_normal (#251). The same inverse transpose as the gather and the relight.
 vec3 nextgi_pt_mul_normal(NextGIInstanceRecord rec, vec3 n) {
-	return normalize(nextgi_record_normal_to_world(rec, n));
+	vec3 n_w = nextgi_record_normal_to_world(rec, n);
+	float len = length(n_w);
+	return len > 1e-8 ? (n_w / len) : vec3(0.0, 1.0, 0.0);
 }
 
 uint nextgi_pt_chunk_uint(uint chunk, uint byte_offset) {
@@ -273,7 +286,12 @@ vec3 nextgi_pt_ggx(vec3 normal, vec3 view, float alpha, vec2 random_uv) {
 float nextgi_pt_ggx_pdf(uint material, vec3 normal, vec3 view, vec3 light_dir) {
 	float roughness = NEXTGI_PT_MATERIAL(material).emission_roughness.w;
 	float alpha = roughness * roughness;
-	vec3 half_vec = normalize(view + light_dir);
+	vec3 h_sum = view + light_dir;
+	float h_len = length(h_sum);
+	if (h_len <= 1e-6) {
+		return 0.0;
+	}
+	vec3 half_vec = h_sum / h_len;
 	float n_dot_h = clamp(dot(normal, half_vec), 0.0, 1.0);
 	float n_dot_v = max(dot(normal, view), 1e-4);
 	float v_dot_h = max(dot(view, half_vec), 0.0);
@@ -341,7 +359,7 @@ vec3 nextgi_pt_radiance_at(vec3 position, vec3 normal, vec3 wo, uint material, i
 		vec3 direction;
 		float pdf = 0.0;
 		vec3 weight = nextgi_pt_sample(material, normal, view, rng, direction, pdf);
-		if (pdf <= 0.0 || weight.r != weight.r) {
+		if (pdf <= 0.0 || any(isnan(weight)) || any(isinf(weight))) {
 			break;
 		}
 		throughput *= weight;

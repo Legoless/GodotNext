@@ -6802,4 +6802,63 @@ TEST_CASE("[NextGI][Denoise] Specular tile classification and indirect temporal/
 	CHECK(spatial.contains("active_tiles.data[tile_idx]"));
 	CHECK_FALSE(spatial.contains("binding = 5, std430"));
 }
+
+TEST_CASE("[NextGI][WRC] Relocated fresh boundary probes re-trace and gather samples WRC offsets") {
+	const String wrc_hw = RendererRD::NextGIWRC::build_update_shader_source(0);
+	const String wrc_sw = RendererRD::NextGIWRC::build_update_swrt_shader_source(0);
+	for (const String &src : { wrc_hw, wrc_sw }) {
+		REQUIRE_FALSE(src.is_empty());
+		CHECK(src.contains("shared vec3 wrc_relocated_pos;"));
+		CHECK(src.contains("shared bool wrc_retrace;"));
+		CHECK(src.contains("if (fresh && fraction > 0.25 && length(final_pos - probe_pos) > 1e-3)"));
+		CHECK(src.contains("if (wrc_retrace)"));
+	}
+
+	const String gather_hw = RendererRD::NextGIGather::build_shader_source(0);
+	const String gather_sw = RendererRD::NextGIGather::build_swrt_shader_source(0);
+	for (const String &src : { gather_hw, gather_sw }) {
+		REQUIRE_FALSE(src.is_empty());
+		CHECK(src.contains("layout(set = 0, binding = 5) uniform sampler2D nextgi_prev_dist_tex;"));
+		CHECK(src.contains("layout(set = 0, binding = 22) uniform sampler3D nextgi_wrc_offset;"));
+		CHECK(src.contains("texelFetch(NEXTGI_WRC_OFFSET_TEX,"));
+		CHECK(src.contains("if (probe_off.w < 0.5 || probe_off.w > 1.5)"));
+		CHECK(src.contains("nextgi_view_project(params.prev_view_proj, march_end)"));
+	}
+	CHECK(gather_hw.contains("float screen_tmax = max(tmax, min(params.rt_radius, 16.0));"));
+}
+
+TEST_CASE("[NextGI][Gather] Reference hit-radiance and firefly clamp sanitize non-finite samples") {
+	const String ref_src = RendererRD::NextGIGather::build_shader_source(4);
+	const String clamp_src = RendererRD::NextGIGather::build_shader_source(10);
+	const String mean_src = RendererRD::NextGIGather::build_shader_source(12);
+	REQUIRE_FALSE(ref_src.is_empty());
+	REQUIRE_FALSE(clamp_src.is_empty());
+	REQUIRE_FALSE(mean_src.is_empty());
+
+	CHECK(ref_src.contains("float a_clamped = max(alpha, 1e-4);"));
+	CHECK(ref_src.contains("max(dist, 0.05)"));
+	CHECK(ref_src.contains("any(isnan(weight)) || any(isinf(weight))"));
+	CHECK(ref_src.contains("clamp(sample_rad, vec3(0.0), vec3(16.0))"));
+	CHECK(clamp_src.contains("clamp(sample_val.rgb, vec3(0.0), vec3(65504.0))"));
+	CHECK(mean_src.contains("if (any(isnan(texel_rad)) || any(isinf(texel_rad)))"));
+}
+
+TEST_CASE("[NextGI][Denoise] Diffuse temporal and stabilize passes reject disoccluded history") {
+	const String temporal = RendererRD::NextGIDenoise::build_shader_source(RendererRD::NextGIDenoise::MODE_PROBE_TEMPORAL);
+	const String stabilize = RendererRD::NextGIDenoise::build_shader_source(RendererRD::NextGIDenoise::MODE_STABILIZE);
+	REQUIRE_FALSE(temporal.is_empty());
+	REQUIRE_FALSE(stabilize.is_empty());
+
+	// Temporal pass double-buffers history length, validates (-1,-1) velocity sentinel, and compares previous-frame probe normals.
+	CHECK(temporal.contains("history_length_prev"));
+	CHECK(temporal.contains("prev_probe_normal_tex"));
+	CHECK(temporal.contains("probe_normal_out"));
+	CHECK(temporal.contains("abs(motion.x + 1.0) < 1e-4 && abs(motion.y + 1.0) < 1e-4"));
+
+	// Stabilizer reprojects previous output, validates the 2x2 depth footprint, and restricts the 3x3 clamp to compatible neighbors.
+	CHECK(stabilize.contains("prev_dist_tex"));
+	CHECK(stabilize.contains("cur_dist_image"));
+	CHECK(stabilize.contains("nextgi_view_project(temporal.prev_view_proj, world)"));
+	CHECK(stabilize.contains("if (dot(normal, q_normal) < 0.85)"));
+}
 #endif // RD_ENABLED

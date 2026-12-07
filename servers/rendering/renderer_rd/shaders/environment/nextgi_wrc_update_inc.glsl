@@ -131,6 +131,9 @@ shared uint wrc_backfaces;
 shared uint wrc_probe;
 shared uint wrc_flags;
 shared vec3 wrc_escape_samples[64];
+shared vec3 wrc_relocated_pos;
+shared vec3 wrc_total_offset;
+shared bool wrc_retrace;
 
 #if defined(NEXTGI_TRACE_SDF) && !defined(MODE_TRANSLUCENCY_TRACE)
 // GodotNext: ps_swrt_trace (#186). The software tier's probe-ray counters (nextgi_sdf_hit_inc.glsl).
@@ -507,6 +510,7 @@ void nextgi_wrc_trace() {
 	if (gl_LocalInvocationIndex == 0u) {
 		wrc_backfaces = 0u;
 		wrc_flags = 0u;
+		wrc_retrace = false;
 #ifdef MODE_TRANSLUCENCY_TRACE
 		wrc_probe = 0xFFFFFFFFu;
 		uint candidate = gl_WorkGroupID.x;
@@ -686,8 +690,76 @@ void nextgi_wrc_trace() {
 		if (offset_len > max_offset) {
 			total_offset *= max_offset / offset_len;
 		}
-		// GodotNext: ps_lumen_lite (#183). w > 1.5 marks a probe inside geometry. 1.0 still counts as history.
-		imageStore(offset_image, cell, vec4(total_offset, fraction > 0.30 ? 2.0 : 1.0));
+		vec3 final_pos = base_pos + total_offset;
+		// When a newly entered boundary probe spawned inside geometry and relocated outward, re-trace
+		// immediately from the relocated position so it starts with valid radiance and visibility
+		// instead of staying black until the next round-robin cycle.
+		if (fresh && fraction > 0.25 && length(final_pos - probe_pos) > 1e-3) {
+			wrc_relocated_pos = final_pos;
+			wrc_total_offset = total_offset;
+			wrc_backfaces = 0u;
+			wrc_retrace = true;
+		} else {
+			// GodotNext: ps_lumen_lite (#183). w > 1.5 marks a probe inside geometry. 1.0 still counts as history.
+			imageStore(offset_image, cell, vec4(total_offset, fraction > 0.30 ? 2.0 : 1.0));
+		}
+	}
+	barrier();
+	if (wrc_retrace) {
+		NextGIHit hit2;
+		vec3 sample_rad2 = nextgi_wrc_miss_radiance(direction);
+		bool back_face2 = false;
+		bool probe_hit2 = nextgi_trace(wrc_relocated_pos, direction, 1.0e6, hit2);
+		if (probe_hit2) {
+			bool uncovered2 = false;
+			vec3 looked_up2 = vec3(0.0);
+#if defined(MODE_WORLD_CACHE) && !defined(NEXTGI_TRACE_SDF)
+			vec3 hit_obj_pos2;
+			vec3 hit_face_normal2;
+			bool wc_found2 = false;
+			if (nextgi_wrc_hit_pos_normal(hit2, hit_obj_pos2, hit_face_normal2)) {
+				NextGIInstanceRecord rec2 = records.data[hit2.custom_index];
+				vec3 hit_world2 = vec3(
+						dot(vec3(rec2.object_to_world[0], rec2.object_to_world[1], rec2.object_to_world[2]), hit_obj_pos2) + rec2.object_to_world[3],
+						dot(vec3(rec2.object_to_world[4], rec2.object_to_world[5], rec2.object_to_world[6]), hit_obj_pos2) + rec2.object_to_world[7],
+						dot(vec3(rec2.object_to_world[8], rec2.object_to_world[9], rec2.object_to_world[10]), hit_obj_pos2) + rec2.object_to_world[11]);
+				vec3 hit_world_normal2 = normalize(nextgi_record_normal_to_world(rec2, hit_face_normal2));
+				if (dot(hit_world_normal2, -direction) < 0.0) {
+					hit_world_normal2 = -hit_world_normal2;
+				}
+				wc_found2 = nextgi_wrc_wc_lookup(hit_world2, hit_world_normal2, params.camera.xyz, looked_up2);
+			}
+			if (!wc_found2) {
+				looked_up2 = vec3(0.0);
+			}
+#else
+			if (!nextgi_src_lookup(hit2, looked_up2, uncovered2)) {
+				looked_up2 = vec3(0.0);
+			}
+#endif
+			sample_rad2 = looked_up2;
+#ifdef NEXTGI_TRACE_SDF
+			back_face2 = !hit2.front_face && hit2.t < 0.5 * spacing;
+#else
+			back_face2 = hit2.front_face && hit2.t < 0.5 * spacing;
+#endif
+		} else {
+#ifdef MODE_TRANSLUCENCY_TRACE
+			if (params.history.w < 0.5) {
+				sample_rad2 = vec3(0.0);
+			}
+#endif
+		}
+		imageStore(radiance_image, radiance_texel, vec4(sample_rad2, 1.0));
+		imageStore(visibility_image, visibility_texel, vec4(hit2.hit ? hit2.t : 0.0, hit2.hit ? hit2.t * hit2.t : 0.0, 0.0, 0.0));
+		if (back_face2) {
+			atomicAdd(wrc_backfaces, 1u);
+		}
+		barrier();
+		if (gl_LocalInvocationIndex == 0u) {
+			float new_fraction = float(wrc_backfaces) / 64.0;
+			imageStore(offset_image, cell, vec4(wrc_total_offset, new_fraction > 0.30 ? 2.0 : 1.0));
+		}
 	}
 }
 

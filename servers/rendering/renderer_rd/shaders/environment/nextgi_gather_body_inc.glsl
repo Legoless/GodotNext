@@ -521,9 +521,13 @@ vec3 nextgi_shade_hit(NextGIHit hit, vec3 ray_dir, inout uint uncovered_count, o
 	vec3 world = nextgi_pt_mul_point(rec, object_pos);
 	vec3 face = nextgi_pt_mul_normal(rec, face_normal);
 	vec3 accum = vec3(0.0);
-	uint rng = nextgi_pt_hash(hit.custom_index ^ params.frame ^ ref_params.counts.x);
+	uint rng = nextgi_pt_hash(hit.custom_index ^ (hit.primitive * 1664525u) ^ (gl_GlobalInvocationID.x * 2246822519u) ^ (gl_GlobalInvocationID.y * 3266489917u) ^ (params.frame * 747796405u) ^ ref_params.counts.x);
 	for (uint s = 0u; s < 16u; s++) {
-		accum += nextgi_pt_radiance(world + face * rec.origin_offset, -ray_dir, rng);
+		vec3 sample_rad = nextgi_pt_radiance(world + face * rec.origin_offset, -ray_dir, rng);
+		if (any(isnan(sample_rad)) || any(isinf(sample_rad))) {
+			sample_rad = vec3(0.0);
+		}
+		accum += clamp(sample_rad, vec3(0.0), vec3(16.0));
 	}
 	return accum / 16.0;
 #elif defined(MODE_WORLD_CACHE)
@@ -602,7 +606,35 @@ bool nextgi_screen_trace(vec3 origin, vec3 direction, float tmax, out vec3 color
 	if (params.pad0 == 0u) {
 		return false;
 	}
-	return nextgi_screen_trace_hiz(params.view_proj, params.inv_view_proj, params.camera_pos.xyz, params.screen_jitter.xy, float(params.pad1), origin, direction, tmax, color, march_end);
+	if (!nextgi_screen_trace_hiz(params.view_proj, params.inv_view_proj, params.camera_pos.xyz, params.screen_jitter.xy, float(params.pad1), origin, direction, tmax, color, march_end)) {
+		return false;
+	}
+	// Reproject the screen-space hit into the previous frame before sampling last_frame_tex and
+	// reject hits whose 2x2 footprint was occluded by a nearer foreground surface last frame.
+	vec3 prev_proj = nextgi_view_project(params.prev_view_proj, march_end);
+	if (!(prev_proj.z >= 0.0) || any(lessThan(prev_proj.xy, vec2(0.0))) || any(greaterThan(prev_proj.xy, vec2(1.0)))) {
+		march_end = origin;
+		return false;
+	}
+	ivec2 dist_size = textureSize(nextgi_prev_dist_tex, 0);
+	if (dist_size.x > 1 && dist_size.y > 1) {
+		float prev_hit_dist = length(march_end - params.prev_camera_pos.xyz);
+		float max_err = 0.10 * max(prev_hit_dist, 0.05);
+		vec2 pf = prev_proj.xy * vec2(dist_size) - 0.5;
+		ivec2 p0 = ivec2(floor(pf));
+		for (int dy = 0; dy <= 1; dy++) {
+			for (int dx = 0; dx <= 1; dx++) {
+				ivec2 pc = clamp(p0 + ivec2(dx, dy), ivec2(0), dist_size - ivec2(1));
+				float sd = texelFetch(nextgi_prev_dist_tex, pc, 0).r;
+				if (sd > 0.0 && abs(prev_hit_dist - sd) > max_err) {
+					march_end = origin;
+					return false;
+				}
+			}
+		}
+	}
+	color = textureLod(NEXTGI_SCREEN_LAST_FRAME_TEX, prev_proj.xy, 0.0).rgb;
+	return true;
 }
 
 // GodotNext: ps_swrt_trace (#186 step 4). A screen miss that left the screen or passed
@@ -685,7 +717,8 @@ void nextgi_clamp_main() {
 		bool is_hl = sample_val.a < -0.5;
 		confidence_sum += is_hl ? 1.0 : max(sample_val.a, 0.0);
 		if (!is_hl) {
-			float lum = dot(max(sample_val.rgb, vec3(0.0)), luminance_weights);
+			vec3 safe_rgb = (any(isnan(sample_val.rgb)) || any(isinf(sample_val.rgb))) ? vec3(0.0) : clamp(sample_val.rgb, vec3(0.0), vec3(65504.0));
+			float lum = dot(safe_rgb, luminance_weights);
 			lum_sum += lum;
 			non_hl_count++;
 			if (lum > max_lum1) {
@@ -720,7 +753,8 @@ void nextgi_clamp_main() {
 		ivec2 texel = base_texel + ivec2(int(i % rstride), int(i / rstride));
 		vec4 sample_val = imageLoad(probe_image, texel);
 		if (!(sample_val.a < -0.5)) {
-			const float delta = dot(max(sample_val.rgb, vec3(0.0)), luminance_weights) - mean_lum;
+			vec3 safe_rgb = (any(isnan(sample_val.rgb)) || any(isinf(sample_val.rgb))) ? vec3(0.0) : clamp(sample_val.rgb, vec3(0.0), vec3(65504.0));
+			const float delta = dot(safe_rgb, luminance_weights) - mean_lum;
 			variance += delta * delta;
 		}
 	}
@@ -731,6 +765,10 @@ void nextgi_clamp_main() {
 	for (uint i = 0u; i < rcount; i++) {
 		ivec2 texel = base_texel + ivec2(int(i % rstride), int(i / rstride));
 		vec3 radiance = imageLoad(probe_image, texel).rgb;
+		if (any(isnan(radiance)) || any(isinf(radiance))) {
+			radiance = vec3(0.0);
+		}
+		radiance = max(radiance, vec3(0.0));
 		const float luminance = dot(radiance, luminance_weights);
 		if (luminance > clamp_limit && luminance > 0.0) {
 			radiance *= clamp_limit / luminance;
@@ -827,8 +865,13 @@ void nextgi_gather_main() {
 #endif
 	vec3 screen_color;
 	vec3 march_end;
-	bool screen_hit = nextgi_screen_trace(origin, dir, tmax, screen_color, march_end);
-	float traveled = length(march_end - origin);
+#ifdef NEXTGI_TRACE_SDF
+	float screen_tmax = tmax;
+#else
+	float screen_tmax = max(tmax, min(params.rt_radius, 16.0));
+#endif
+	bool screen_hit = nextgi_screen_trace(origin, dir, screen_tmax, screen_color, march_end);
+	float traveled = min(length(march_end - origin), tmax);
 	vec3 trace_origin = origin;
 	float trace_tmax = tmax;
 	// GodotNext: ps_swrt_trace (#186 step 4). Both tiers resume after the screen march
@@ -928,6 +971,10 @@ void nextgi_gather_main() {
 #ifdef NEXTGI_TRACE_SDF
 	nextgi_sdf_flush_counters(false);
 #endif
+	if (any(isnan(radiance)) || any(isinf(radiance))) {
+		radiance = vec3(0.0);
+	}
+	radiance = max(radiance, vec3(0.0));
 	imageStore(probe_image, ivec2(gid), vec4(radiance, queued_hl ? -1.0 : ray_confidence));
 }
 
@@ -946,7 +993,11 @@ void nextgi_probe_mean_main() {
 	}
 	vec3 irradiance = vec3(0.0);
 	for (uint i = 0u; i < params.ray_stride * params.ray_stride; i++) {
-		irradiance += imageLoad(probe_image, probe_base + ivec2(i % params.ray_stride, i / params.ray_stride)).rgb;
+		vec3 texel_rad = imageLoad(probe_image, probe_base + ivec2(i % params.ray_stride, i / params.ray_stride)).rgb;
+		if (any(isnan(texel_rad)) || any(isinf(texel_rad))) {
+			texel_rad = vec3(0.0);
+		}
+		irradiance += max(texel_rad, vec3(0.0));
 	}
 	irradiance /= float(params.ray_stride * params.ray_stride);
 	imageStore(probe_mean_image, id, vec4(irradiance, probe_dist));

@@ -5,6 +5,9 @@
 #ifndef NEXTGI_GATHER_WRC_BINDINGS_INC_GLSL
 #define NEXTGI_GATHER_WRC_BINDINGS_INC_GLSL
 
+layout(set = 0, binding = 5) uniform sampler2D nextgi_prev_dist_tex;
+layout(set = 0, binding = 22) uniform sampler3D nextgi_wrc_offset;
+#define NEXTGI_WRC_OFFSET_TEX nextgi_wrc_offset
 layout(set = 0, binding = 26) uniform sampler2D nextgi_wrc_radiance;
 layout(set = 0, binding = 27) uniform sampler2D nextgi_wrc_visibility;
 layout(set = 0, binding = 29, std430) restrict buffer NextGIGatherConfidence {

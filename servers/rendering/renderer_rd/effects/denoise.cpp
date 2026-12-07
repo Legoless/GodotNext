@@ -933,8 +933,13 @@ void NextGIDenoise::process_temporal(const TemporalParams &p_params) {
 	ERR_FAIL_COND_MSG(!p_params.normal_roughness.is_valid(), "NextGIDenoise: normal-roughness guide is invalid.");
 	ERR_FAIL_COND_MSG(!p_params.velocity.is_valid(), "NextGIDenoise: velocity is invalid.");
 	ERR_FAIL_COND_MSG(!p_params.history_length.is_valid(), "NextGIDenoise: history length is invalid.");
+	ERR_FAIL_COND_MSG(!p_params.history_length_prev.is_valid(), "NextGIDenoise: previous history length is invalid.");
+	ERR_FAIL_COND_MSG(!p_params.prev_probe_normal.is_valid(), "NextGIDenoise: previous probe normal is invalid.");
+	ERR_FAIL_COND_MSG(!p_params.probe_normal_out.is_valid(), "NextGIDenoise: probe normal output is invalid.");
 	ERR_FAIL_COND_MSG(!p_params.reset_mask.is_valid(), "NextGIDenoise: reset mask is invalid.");
 	ERR_FAIL_COND_MSG(p_params.probe_radiance == p_params.probe_radiance_out, "NextGIDenoise: the temporal pass cannot read and write the same probe texture.");
+	ERR_FAIL_COND_MSG(p_params.history_length == p_params.history_length_prev, "NextGIDenoise: the temporal pass cannot alias history_length input and output.");
+	ERR_FAIL_COND_MSG(p_params.prev_probe_normal == p_params.probe_normal_out, "NextGIDenoise: the temporal pass cannot alias probe normal input and output.");
 
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	ERR_FAIL_NULL(uniform_set_cache);
@@ -991,8 +996,11 @@ void NextGIDenoise::process_temporal(const TemporalParams &p_params) {
 	RD::Uniform u_debug_variance(RD::UNIFORM_TYPE_IMAGE, 9, Vector<RID>({ debug_variance }));
 	RD::Uniform u_debug_history(RD::UNIFORM_TYPE_IMAGE, 10, Vector<RID>({ debug_history }));
 	RD::Uniform u_debug_rejected(RD::UNIFORM_TYPE_IMAGE, 11, Vector<RID>({ debug_rejected }));
+	RD::Uniform u_history_length_prev(RD::UNIFORM_TYPE_IMAGE, 12, Vector<RID>({ p_params.history_length_prev }));
+	RD::Uniform u_prev_probe_normal(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 13, Vector<RID>({ nearest_sampler, p_params.prev_probe_normal }));
+	RD::Uniform u_probe_normal_out(RD::UNIFORM_TYPE_IMAGE, 14, Vector<RID>({ p_params.probe_normal_out }));
 
-	RID uniform_set = uniform_set_cache->get_cache(denoise_shader, 0, u_probe_radiance, u_probe_radiance_out, u_probe_history, u_depth, u_normal_roughness, u_velocity, u_reset_mask, u_history_length, u_temporal_params, u_debug_variance, u_debug_history, u_debug_rejected);
+	RID uniform_set = uniform_set_cache->get_cache(denoise_shader, 0, u_probe_radiance, u_probe_radiance_out, u_probe_history, u_depth, u_normal_roughness, u_velocity, u_reset_mask, u_history_length, u_temporal_params, u_debug_variance, u_debug_history, u_debug_rejected, u_history_length_prev, u_prev_probe_normal, u_probe_normal_out);
 	ERR_FAIL_COND_MSG(uniform_set.is_null(), "NextGIDenoise: could not build the temporal uniform set.");
 
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
@@ -1007,26 +1015,55 @@ void NextGIDenoise::process_stabilize(const StabilizeParams &p_params) {
 	ERR_FAIL_COND_MSG(!p_params.current.is_valid(), "NextGIDenoise: current ambient is invalid.");
 	ERR_FAIL_COND_MSG(!p_params.previous.is_valid(), "NextGIDenoise: previous ambient is invalid.");
 	ERR_FAIL_COND_MSG(!p_params.output.is_valid(), "NextGIDenoise: ambient output is invalid.");
+	ERR_FAIL_COND_MSG(!p_params.depth.is_valid(), "NextGIDenoise: stabilize depth is invalid.");
+	ERR_FAIL_COND_MSG(!p_params.normal_roughness.is_valid(), "NextGIDenoise: stabilize normal-roughness is invalid.");
+	ERR_FAIL_COND_MSG(!p_params.velocity.is_valid(), "NextGIDenoise: stabilize velocity is invalid.");
+	ERR_FAIL_COND_MSG(!p_params.prev_dist.is_valid(), "NextGIDenoise: stabilize previous distance is invalid.");
+	ERR_FAIL_COND_MSG(!p_params.cur_dist.is_valid(), "NextGIDenoise: stabilize current distance is invalid.");
+	ERR_FAIL_COND_MSG(p_params.prev_dist == p_params.cur_dist, "NextGIDenoise: stabilize cannot alias distance input and output.");
 
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	ERR_FAIL_NULL(uniform_set_cache);
 	MaterialStorage *material_storage = MaterialStorage::get_singleton();
 	ERR_FAIL_NULL(material_storage);
 
+	TemporalParamsGPU gpu_params;
+	for (int i = 0; i < 16; i++) {
+		gpu_params.prev_view_proj[i] = p_params.prev_view_proj.columns[i / 4][i % 4];
+		gpu_params.inv_view_proj[i] = p_params.inv_view_proj.columns[i / 4][i % 4];
+	}
+	gpu_params.camera_pos[0] = p_params.camera_pos.x;
+	gpu_params.camera_pos[1] = p_params.camera_pos.y;
+	gpu_params.camera_pos[2] = p_params.camera_pos.z;
+	gpu_params.camera_pos[3] = 1.0f;
+	gpu_params.prev_camera_pos[0] = p_params.prev_camera_pos.x;
+	gpu_params.prev_camera_pos[1] = p_params.prev_camera_pos.y;
+	gpu_params.prev_camera_pos[2] = p_params.prev_camera_pos.z;
+	gpu_params.prev_camera_pos[3] = 1.0f;
+	RD::get_singleton()->buffer_update(temporal_params_buffer, 0, sizeof(TemporalParamsGPU), &gpu_params);
+
 	StabilizePushConstant push_constant;
 	push_constant.screen_size[0] = p_params.screen_size.width;
 	push_constant.screen_size[1] = p_params.screen_size.height;
 	push_constant.blend_weight = p_params.blend_weight;
 	push_constant.stabilizer_enabled = p_params.stabilizer_enabled ? 1u : 0u;
+	push_constant.velocity_enabled = p_params.velocity_enabled ? 1u : 0u;
 
 	RID linear_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RID denoise_shader = shader.version_get_shader(shader_version, MODE_STABILIZE);
 
 	RD::Uniform u_current(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ linear_sampler, p_params.current }));
 	RD::Uniform u_previous(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ linear_sampler, p_params.previous }));
 	RD::Uniform u_output(RD::UNIFORM_TYPE_IMAGE, 2, Vector<RID>({ p_params.output }));
+	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ nearest_sampler, p_params.depth }));
+	RD::Uniform u_normal_roughness(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ nearest_sampler, p_params.normal_roughness }));
+	RD::Uniform u_velocity(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, Vector<RID>({ nearest_sampler, p_params.velocity }));
+	RD::Uniform u_temporal_params(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, temporal_params_buffer);
+	RD::Uniform u_prev_dist(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ nearest_sampler, p_params.prev_dist }));
+	RD::Uniform u_cur_dist(RD::UNIFORM_TYPE_IMAGE, 8, Vector<RID>({ p_params.cur_dist }));
 
-	RID uniform_set = uniform_set_cache->get_cache(denoise_shader, 0, u_current, u_previous, u_output);
+	RID uniform_set = uniform_set_cache->get_cache(denoise_shader, 0, u_current, u_previous, u_output, u_depth, u_normal_roughness, u_velocity, u_temporal_params, u_prev_dist, u_cur_dist);
 	ERR_FAIL_COND_MSG(uniform_set.is_null(), "NextGIDenoise: could not build the stabilize uniform set.");
 
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();

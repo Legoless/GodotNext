@@ -99,16 +99,30 @@ vec3 nextgi_wrc_sample(vec3 p, vec3 dir) {
 	bool primary_clear = false;
 	if (all(greaterThanEqual(best_cell, ivec3(0))) && all(lessThan(best_cell, ivec3(16)))) {
 		vec3 best_pos = level_origin + (vec3(best_cell) - vec3(7.5)) * spacing;
-		vec3 best_to_p = p - best_pos;
-		float best_dist = length(best_to_p);
-		primary_tested = true;
-		if (best_dist <= 0.02) {
-			primary_clear = true;
+		bool best_valid = true;
+#ifdef NEXTGI_WRC_OFFSET_TEX
+		ivec3 best_slot = (origin_cell + best_cell) & ivec3(15);
+		vec4 best_off = texelFetch(NEXTGI_WRC_OFFSET_TEX, ivec3(best_slot.xy, best_slot.z + int(level) * 16), 0);
+		if (best_off.w < 0.5 || best_off.w > 1.5) {
+			best_valid = false;
 		} else {
-#ifdef NEXTGI_DETAIL_COUNTERS
-			nextgi_wrc_vis_rays_traced++;
+			best_pos += best_off.xyz;
+		}
 #endif
-			primary_clear = !nextgi_trace_occluded(p, 0.0, -best_to_p / best_dist, best_dist - 0.01);
+		primary_tested = true;
+		if (!best_valid) {
+			primary_clear = false;
+		} else {
+			vec3 best_to_p = p - best_pos;
+			float best_dist = length(best_to_p);
+			if (best_dist <= 0.02) {
+				primary_clear = true;
+			} else {
+#ifdef NEXTGI_DETAIL_COUNTERS
+				nextgi_wrc_vis_rays_traced++;
+#endif
+				primary_clear = !nextgi_trace_occluded(p, 0.0, -best_to_p / best_dist, best_dist - 0.01);
+			}
 		}
 	}
 #endif
@@ -123,6 +137,13 @@ vec3 nextgi_wrc_sample(vec3 p, vec3 dir) {
 		uint probe = uint(slot.x) + uint(slot.y) * 16u + uint(slot.z) * 256u + level * 4096u;
 		uvec2 tile = uvec2(probe % 128u, probe / 128u);
 		vec3 probe_pos = level_origin + (vec3(cell) - vec3(7.5)) * spacing;
+#ifdef NEXTGI_WRC_OFFSET_TEX
+		vec4 probe_off = texelFetch(NEXTGI_WRC_OFFSET_TEX, ivec3(slot.xy, slot.z + int(level) * 16), 0);
+		if (probe_off.w < 0.5 || probe_off.w > 1.5) {
+			continue;
+		}
+		probe_pos += probe_off.xyz;
+#endif
 		vec3 to_p = p - probe_pos;
 		float dist_to_p = length(to_p);
 		float chebyshev = 1.0;

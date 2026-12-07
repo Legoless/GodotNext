@@ -84,7 +84,10 @@ public:
 		RID depth;
 		RID normal_roughness;
 		RID velocity; // Prepass motion vectors (#37); a dummy texture when velocity_enabled is false.
-		RID history_length; // Probe-sized r8ui image, read and written in place.
+		RID history_length; // Probe-sized r8ui output image written this frame.
+		RID history_length_prev; // Probe-sized r8ui input image from previous frame (double-buffered).
+		RID prev_probe_normal; // Probe-sized rgba8 texture holding previous frame's encoded probe normal.
+		RID probe_normal_out; // Probe-sized rgba8 image written with current frame's encoded probe normal.
 		RID reset_mask; // Storage buffer of one uint per probe; non-zero resets the probe.
 		Size2i probe_size;
 		Size2i screen_size;
@@ -109,15 +112,25 @@ public:
 		RID debug_rejected;
 	};
 
-	// One stabilizer pass. It never accumulates: the previous output is clamped to the current
-	// 3x3 min/max and blended with a fixed weight of at most 0.5.
+	// One stabilizer pass. It never accumulates: the reprojected previous output is depth-checked,
+	// clamped to depth/normal-compatible 3x3 neighbors, and blended with a fixed weight <= 0.5.
 	struct StabilizeParams {
 		RID current; // Upsampled ambient for this frame.
 		RID previous; // The previous stabilizer output.
 		RID output; // Destination; must differ from current.
+		RID depth; // Full-resolution reverse-Z depth.
+		RID normal_roughness; // Full-resolution normal-roughness guide.
+		RID velocity; // Prepass motion vectors (#37) or dummy texture.
+		RID prev_dist; // Previous frame's per-pixel camera distance (r16f).
+		RID cur_dist; // Current frame's per-pixel camera distance output (r16f).
+		Projection prev_view_proj;
+		Projection inv_view_proj;
+		Vector3 camera_pos;
+		Vector3 prev_camera_pos;
 		Size2i screen_size;
 		float blend_weight = 0.25f;
 		bool stabilizer_enabled = true;
+		bool velocity_enabled = false;
 	};
 
 	explicit NextGIDenoise(bool p_init_gi_shaders = true);
@@ -371,6 +384,8 @@ private:
 		int32_t screen_size[2];
 		float blend_weight;
 		uint32_t stabilizer_enabled;
+		uint32_t velocity_enabled;
+		uint32_t pad[3] = {};
 	};
 
 	NextgiDenoiseDiffuseShaderRD shader;
