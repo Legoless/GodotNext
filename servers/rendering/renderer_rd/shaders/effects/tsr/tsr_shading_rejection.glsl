@@ -85,16 +85,20 @@ void main() {
 
 	vec3 mu = m1 * (1.0 / 9.0);
 	vec3 sigma = sqrt(max(m2 * (1.0 / 9.0) - mu * mu, vec3(1e-6)));
-	vec3 box_lo = min(bmin, mu - 1.25 * sigma);
-	vec3 box_hi = max(bmax, mu + 1.25 * sigma);
+	// Quantization deadzone for B10G11R11_UFLOAT history (5-bit Blue mantissa = ~1/32 relative step):
+	// prevents smooth sky/fog gradients from tripping false chroma rejection bands on 1-LSB rounding.
+	vec3 quant_pad = vec3(0.010, 0.018, 0.018) * max(mu.x, 0.25);
+	vec3 box_lo = min(bmin, mu - 1.25 * sigma) - quant_pad;
+	vec3 box_hi = max(bmax, mu + 1.25 * sigma) + quant_pad;
 
 	vec3 hist_rgb = sanitize_hdr(textureLod(history_color_prev_tex, clamp(uv_prev, vec2(0.0), vec2(1.0)), 0.0).rgb);
 	vec3 hist_ycocg = rgb_to_perceptual_ycocg(hist_rgb);
 
 	vec3 excess = max(max(box_lo - hist_ycocg, hist_ycocg - box_hi), vec3(0.0));
-	vec3 scale = max(sigma * 2.25, vec3(0.02, 0.015, 0.015));
+	vec3 scale = max(sigma * 2.5, vec3(0.028, 0.024, 0.024));
 	vec3 norm_excess = excess / scale;
-	float shade_rej = clamp(max(norm_excess.x, 0.85 * length(norm_excess.yz)), 0.0, 1.0);
+	float raw_rej = clamp(max(norm_excess.x, 0.85 * length(norm_excess.yz)), 0.0, 1.0);
+	float shade_rej = raw_rej * raw_rej * (3.0 - 2.0 * raw_rej);
 
 	// Reactive mask from RB_TEX_COLOR.a (0 on opaque/sky, >0 on translucent surfaces).
 	float reactive = clamp(texelFetch(reactive_tex, px, 0).r, 0.0, 1.0);

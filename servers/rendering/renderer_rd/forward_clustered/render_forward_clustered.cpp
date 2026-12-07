@@ -34,6 +34,7 @@
 #include "core/templates/hash_set.h"
 #include "servers/rendering/renderer_rd/dispatch_rows_rd.h"
 #include "servers/rendering/renderer_rd/effects/denoiser_bypass.h"
+#include "servers/rendering/renderer_rd/effects/path_tracer.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_wrc.h"
 #include "servers/rendering/renderer_rd/environment/nextgeo_cull.h"
@@ -8000,6 +8001,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		print_verbose(vformat("GODOTNEXT_TEMPORAL_RESET mode=%d", scale_type));
 	}
 
+	bool using_motion_blur = !is_reflection_probe && p_render_data->environment.is_valid() && environment_get_post_process(p_render_data->environment).motion_blur_enabled && environment_get_post_process(p_render_data->environment).motion_blur_amount > 1e-4f && !RendererRD::PathTracer::is_compositing(rb.ptr());
+
 	// check if we need motion vectors
 	bool motion_vectors_required;
 	if (using_debug_mvs) {
@@ -8009,6 +8012,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	} else if (!is_reflection_probe && using_taa) {
 		motion_vectors_required = true;
 	} else if (!is_reflection_probe && using_upscaling) {
+		motion_vectors_required = true;
+	} else if (using_motion_blur) {
 		motion_vectors_required = true;
 	} else {
 		motion_vectors_required = false;
@@ -8053,7 +8058,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	NextGIVelocityPlan velocity_plan;
 	bool reverse_cull = p_render_data->scene_data->cam_transform.basis.determinant() < 0;
 	bool using_ssil = !is_reflection_probe && p_render_data->environment.is_valid() && environment_get_ssil_enabled(p_render_data->environment);
-	bool using_motion_pass = rb_data.is_valid() && using_upscaling;
+	bool using_motion_pass = rb_data.is_valid() && (using_upscaling || using_motion_blur);
 	NextGeoBoolScope nextgeo_scene_proxy_scope(nextgeo_proxy_active, is_reflection_probe);
 
 	if (is_reflection_probe) {
@@ -8136,6 +8141,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		} else if (scale_type == SCALE_TSR) {
 			velocity_mode = NEXTGI_VELOCITY_DENSE;
 			velocity_scale = NEXTGI_VELOCITY_SCALE_TSR;
+		} else if (using_motion_blur) {
+			velocity_mode = NEXTGI_VELOCITY_DENSE;
 		} else if (using_taa || ce_needs_motion_vectors || using_debug_mvs) {
 			velocity_mode = NEXTGI_VELOCITY_TAA;
 		}
@@ -9847,7 +9854,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		// The path-traced mean replaces the HDR color before tonemapping.
 		next_gi.composite_reference(rb->get_internal_texture());
 
-		_render_buffers_post_process_and_tonemap(p_render_data);
+		_render_buffers_post_process_and_tonemap(p_render_data, false, reset_temporal_history);
 	}
 
 	if (rb_data.is_valid()) {

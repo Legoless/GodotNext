@@ -759,6 +759,15 @@ public:
 	virtual void environment_set_tonemap(RID p_env, RSE::EnvironmentToneMapper p_tone_mapper, float p_exposure, float p_white) = 0;
 	virtual void environment_set_tonemap_agx_contrast(RID p_env, float p_agx_contrast) = 0;
 	virtual void environment_set_adjustment(RID p_env, bool p_enable, float p_brightness, float p_contrast, float p_saturation, bool p_use_1d_color_correction, RID p_color_correction) = 0;
+	// Extended UE 5.9 Post-Processing Parity
+	virtual void environment_set_motion_blur(RID p_env, bool p_enable, float p_amount, float p_max_percent, float p_target_fps, int p_sample_count) = 0;
+	virtual void environment_set_local_exposure(RID p_env, bool p_enable, float p_highlight_contrast, float p_shadow_contrast, float p_detail_strength, float p_blurred_luminance_blend, float p_middle_grey) = 0;
+	virtual void environment_set_lens_flare(RID p_env, bool p_enable, float p_intensity, float p_threshold, float p_bokeh_size, float p_dispersal, float p_halo_width, int p_ghost_count, const Color &p_tint) = 0;
+	virtual void environment_set_lens_optics(RID p_env, float p_vignette_intensity, float p_chromatic_aberration_intensity, float p_chromatic_aberration_start_offset, float p_film_grain_intensity, float p_film_grain_texel_size, float p_tonemap_sharpen) = 0;
+	virtual void environment_set_tonemap_filmic_params(RID p_env, float p_slope, float p_toe, float p_shoulder, float p_black_clip, float p_white_clip, float p_blue_correct, float p_expand_gamut) = 0;
+	virtual void environment_set_white_balance(RID p_env, bool p_enable, float p_temperature, float p_tint) = 0;
+	virtual void environment_set_color_grading(RID p_env, bool p_enable, float p_shadows_max, float p_highlights_min) = 0;
+	virtual void environment_set_color_grading_range(RID p_env, int p_range, const Color &p_saturation, const Color &p_contrast, const Color &p_gamma, const Color &p_gain, const Color &p_offset) = 0;
 
 	virtual void environment_set_ssr(RID p_env, bool p_enable, int p_max_steps, float p_fade_in, float p_fade_out, float p_depth_tolerance) = 0;
 

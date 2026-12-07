@@ -1397,6 +1397,29 @@
 				Sets the maximum layer to use if using Canvas background mode.
 			</description>
 		</method>
+		<method name="environment_set_color_grading">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<param index="2" name="shadows_max" type="float" />
+			<param index="3" name="highlights_min" type="float" />
+			<description>
+				Enables or disables linear-space tonal color grading and sets shadow/highlight range thresholds for the given environment.
+			</description>
+		</method>
+		<method name="environment_set_color_grading_range">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="range" type="int" />
+			<param index="2" name="saturation" type="Color" />
+			<param index="3" name="contrast" type="Color" />
+			<param index="4" name="gamma" type="Color" />
+			<param index="5" name="gain" type="Color" />
+			<param index="6" name="offset" type="Color" />
+			<description>
+				Sets saturation, contrast, gamma, gain, and offset wheels for a tonal range on the given environment.
+			</description>
+		</method>
 		<method name="environment_set_fog">
 			<return type="void" />
 			<param index="0" name="env" type="RID" />
@@ -1441,6 +1464,59 @@
 			<param index="12" name="glow_map" type="RID" />
 			<description>
 				Configures glow for the specified environment RID. See [code]glow_*[/code] properties in [Environment] for more information.
+			</description>
+		</method>
+		<method name="environment_set_lens_flare">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<param index="2" name="intensity" type="float" />
+			<param index="3" name="threshold" type="float" />
+			<param index="4" name="bokeh_size" type="float" />
+			<param index="5" name="dispersal" type="float" />
+			<param index="6" name="halo_width" type="float" />
+			<param index="7" name="ghost_count" type="int" />
+			<param index="8" name="tint" type="Color" />
+			<description>
+				Configures screen-space chromatic lens flare parameters for the given environment.
+			</description>
+		</method>
+		<method name="environment_set_lens_optics">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="vignette_intensity" type="float" />
+			<param index="2" name="chromatic_aberration_intensity" type="float" />
+			<param index="3" name="chromatic_aberration_start_offset" type="float" />
+			<param index="4" name="film_grain_intensity" type="float" />
+			<param index="5" name="film_grain_texel_size" type="float" />
+			<param index="6" name="tonemap_sharpen" type="float" />
+			<description>
+				Configures optical vignette, chromatic aberration, film grain, and pre-tonemap sharpen parameters for the given environment.
+			</description>
+		</method>
+		<method name="environment_set_local_exposure">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<param index="2" name="highlight_contrast" type="float" />
+			<param index="3" name="shadow_contrast" type="float" />
+			<param index="4" name="detail_strength" type="float" />
+			<param index="5" name="blurred_luminance_blend" type="float" />
+			<param index="6" name="middle_grey" type="float" />
+			<description>
+				Configures 3D bilateral Local Exposure parameters for the given environment.
+			</description>
+		</method>
+		<method name="environment_set_motion_blur">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<param index="2" name="amount" type="float" />
+			<param index="3" name="max_percent" type="float" />
+			<param index="4" name="target_fps" type="float" />
+			<param index="5" name="sample_count" type="int" />
+			<description>
+				Configures depth-aware per-pixel motion blur parameters for the given environment.
 			</description>
 		</method>
 		<method name="environment_set_nextgi">
@@ -1618,6 +1694,20 @@
 				See [member Environment.tonemap_agx_contrast] for more details.
 			</description>
 		</method>
+		<method name="environment_set_tonemap_filmic_params">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="slope" type="float" />
+			<param index="2" name="toe" type="float" />
+			<param index="3" name="shoulder" type="float" />
+			<param index="4" name="black_clip" type="float" />
+			<param index="5" name="white_clip" type="float" />
+			<param index="6" name="blue_correct" type="float" />
+			<param index="7" name="expand_gamut" type="float" />
+			<description>
+				Configures parametric ACES Filmic curve and AP1 gamut parameters for [constant ENV_TONE_MAPPER_ACES_FILMIC].
+			</description>
+		</method>
 		<method name="environment_set_volumetric_fog">
 			<return type="void" />
 			<param index="0" name="env" type="RID" />
@@ -1651,6 +1741,16 @@
 			<param index="1" name="depth" type="int" />
 			<description>
 				Sets the resolution of the volumetric fog's froxel buffer. [param size] is modified by the screen's aspect ratio and then used to set the width and height of the buffer. While [param depth] is directly used to set the depth of the buffer.
+			</description>
+		</method>
+		<method name="environment_set_white_balance">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="enable" type="bool" />
+			<param index="2" name="temperature" type="float" />
+			<param index="3" name="tint" type="float" />
+			<description>
+				Configures Bradford LMS chromatic-adaptation white balance parameters for the given environment.
 			</description>
 		</method>
 		<method name="fog_volume_create">
@@ -6732,6 +6832,9 @@
 		</constant>
 		<constant name="ENV_TONE_MAPPER_AGX" value="4" enum="EnvironmentToneMapper">
 			Uses an adjustable film-like tonemapping curve and desaturates bright values for a more realistic appearance. Better than other tonemappers at maintaining the hue of colors as they become brighter. The slowest tonemapping option.
+		</constant>
+		<constant name="ENV_TONE_MAPPER_ACES_FILMIC" value="5" enum="EnvironmentToneMapper">
+			Parametric ACES Filmic tonemapper in AP1 working gamut.
 		</constant>
 		<constant name="ENV_SSR_ROUGHNESS_QUALITY_DISABLED" value="0" enum="EnvironmentSSRRoughnessQuality">
 			Lowest quality of roughness filter for screen-space reflections. Rough materials will not have blurrier screen-space reflections compared to smooth (non-rough) materials. This is the fastest option.

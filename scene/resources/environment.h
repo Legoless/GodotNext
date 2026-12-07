@@ -68,6 +68,14 @@ public:
 		TONE_MAPPER_FILMIC,
 		TONE_MAPPER_ACES,
 		TONE_MAPPER_AGX,
+		TONE_MAPPER_ACES_FILMIC,
+	};
+
+	enum ColorGradingRange {
+		COLOR_GRADING_RANGE_GLOBAL = 0,
+		COLOR_GRADING_RANGE_SHADOWS = 1,
+		COLOR_GRADING_RANGE_MIDTONES = 2,
+		COLOR_GRADING_RANGE_HIGHLIGHTS = 3,
 	};
 
 	enum SDFGIYScale {
@@ -244,6 +252,68 @@ private:
 	bool use_1d_color_correction = true;
 	Ref<Texture> adjustment_color_correction;
 	void _update_adjustment();
+
+	// Extended UE 5.9 Post-Processing Parity
+	bool motion_blur_enabled = false;
+	float motion_blur_amount = 0.5f;
+	float motion_blur_max = 5.0f;
+	float motion_blur_target_fps = 30.0f;
+	int motion_blur_sample_count = 13;
+	void _update_motion_blur();
+
+	bool local_exposure_enabled = false;
+	float local_exposure_highlight_contrast = 1.0f;
+	float local_exposure_shadow_contrast = 1.0f;
+	float local_exposure_detail_strength = 1.0f;
+	float local_exposure_blurred_luminance_blend = 0.6f;
+	float local_exposure_middle_grey = 0.18f;
+	void _update_local_exposure();
+
+	bool lens_flare_enabled = false;
+	float lens_flare_intensity = 0.25f;
+	float lens_flare_threshold = 4.0f;
+	float lens_flare_bokeh_size = 3.0f;
+	float lens_flare_dispersal = 0.35f;
+	float lens_flare_halo_width = 0.45f;
+	int lens_flare_ghost_count = 6;
+	Color lens_flare_tint = Color(1.0f, 1.0f, 1.0f, 1.0f);
+	void _update_lens_flare();
+
+	float vignette_intensity = 0.0f;
+	float chromatic_aberration_intensity = 0.0f;
+	float chromatic_aberration_start_offset = 0.0f;
+	float film_grain_intensity = 0.0f;
+	float film_grain_texel_size = 1.0f;
+	float tonemap_sharpen = 0.0f;
+	void _update_lens_optics();
+
+	float tonemap_filmic_slope = 0.88f;
+	float tonemap_filmic_toe = 0.55f;
+	float tonemap_filmic_shoulder = 0.26f;
+	float tonemap_filmic_black_clip = 0.0f;
+	float tonemap_filmic_white_clip = 0.04f;
+	float tonemap_filmic_blue_correct = 1.0f;
+	float tonemap_filmic_expand_gamut = 1.0f;
+	void _update_tonemap_filmic();
+
+	bool white_balance_enabled = false;
+	float white_balance_temperature = 6500.0f;
+	float white_balance_tint = 0.0f;
+	void _update_white_balance();
+
+	struct ColorGradeRangeData {
+		Color saturation = Color(1.0f, 1.0f, 1.0f, 1.0f);
+		Color contrast = Color(1.0f, 1.0f, 1.0f, 1.0f);
+		Color gamma = Color(1.0f, 1.0f, 1.0f, 1.0f);
+		Color gain = Color(1.0f, 1.0f, 1.0f, 1.0f);
+		Color offset = Color(0.0f, 0.0f, 0.0f, 0.0f);
+	};
+	bool color_grading_enabled = false;
+	float color_grading_shadows_max = 0.09f;
+	float color_grading_highlights_min = 0.5f;
+	ColorGradeRangeData color_grading_ranges[4];
+	void _update_color_grading();
+	void _update_color_grading_range(int p_range);
 
 protected:
 	static void _bind_methods();
@@ -491,6 +561,106 @@ public:
 	void set_adjustment_color_correction(Ref<Texture> p_color_correction);
 	Ref<Texture> get_adjustment_color_correction() const;
 
+	// Motion Blur
+	void set_motion_blur_enabled(bool p_enabled);
+	bool is_motion_blur_enabled() const;
+	void set_motion_blur_amount(float p_amount);
+	float get_motion_blur_amount() const;
+	void set_motion_blur_max(float p_max);
+	float get_motion_blur_max() const;
+	void set_motion_blur_target_fps(float p_fps);
+	float get_motion_blur_target_fps() const;
+	void set_motion_blur_sample_count(int p_samples);
+	int get_motion_blur_sample_count() const;
+
+	// Local Exposure
+	void set_local_exposure_enabled(bool p_enabled);
+	bool is_local_exposure_enabled() const;
+	void set_local_exposure_highlight_contrast(float p_contrast);
+	float get_local_exposure_highlight_contrast() const;
+	void set_local_exposure_shadow_contrast(float p_contrast);
+	float get_local_exposure_shadow_contrast() const;
+	void set_local_exposure_detail_strength(float p_strength);
+	float get_local_exposure_detail_strength() const;
+	void set_local_exposure_blurred_luminance_blend(float p_blend);
+	float get_local_exposure_blurred_luminance_blend() const;
+	void set_local_exposure_middle_grey(float p_grey);
+	float get_local_exposure_middle_grey() const;
+
+	// Lens Flare
+	void set_lens_flare_enabled(bool p_enabled);
+	bool is_lens_flare_enabled() const;
+	void set_lens_flare_intensity(float p_intensity);
+	float get_lens_flare_intensity() const;
+	void set_lens_flare_threshold(float p_threshold);
+	float get_lens_flare_threshold() const;
+	void set_lens_flare_bokeh_size(float p_size);
+	float get_lens_flare_bokeh_size() const;
+	void set_lens_flare_dispersal(float p_dispersal);
+	float get_lens_flare_dispersal() const;
+	void set_lens_flare_halo_width(float p_width);
+	float get_lens_flare_halo_width() const;
+	void set_lens_flare_ghost_count(int p_count);
+	int get_lens_flare_ghost_count() const;
+	void set_lens_flare_tint(const Color &p_tint);
+	Color get_lens_flare_tint() const;
+
+	// Lens Optics, Film Grain & Tonemapper Sharpen
+	void set_vignette_intensity(float p_intensity);
+	float get_vignette_intensity() const;
+	void set_chromatic_aberration_intensity(float p_intensity);
+	float get_chromatic_aberration_intensity() const;
+	void set_chromatic_aberration_start_offset(float p_offset);
+	float get_chromatic_aberration_start_offset() const;
+	void set_film_grain_intensity(float p_intensity);
+	float get_film_grain_intensity() const;
+	void set_film_grain_texel_size(float p_size);
+	float get_film_grain_texel_size() const;
+	void set_tonemap_sharpen(float p_sharpen);
+	float get_tonemap_sharpen() const;
+
+	// ACES Filmic Curve Controls
+	void set_tonemap_filmic_slope(float p_slope);
+	float get_tonemap_filmic_slope() const;
+	void set_tonemap_filmic_toe(float p_toe);
+	float get_tonemap_filmic_toe() const;
+	void set_tonemap_filmic_shoulder(float p_shoulder);
+	float get_tonemap_filmic_shoulder() const;
+	void set_tonemap_filmic_black_clip(float p_black_clip);
+	float get_tonemap_filmic_black_clip() const;
+	void set_tonemap_filmic_white_clip(float p_white_clip);
+	float get_tonemap_filmic_white_clip() const;
+	void set_tonemap_filmic_blue_correct(float p_blue_correct);
+	float get_tonemap_filmic_blue_correct() const;
+	void set_tonemap_filmic_expand_gamut(float p_expand_gamut);
+	float get_tonemap_filmic_expand_gamut() const;
+
+	// White Balance
+	void set_white_balance_enabled(bool p_enabled);
+	bool is_white_balance_enabled() const;
+	void set_white_balance_temperature(float p_temperature);
+	float get_white_balance_temperature() const;
+	void set_white_balance_tint(float p_tint);
+	float get_white_balance_tint() const;
+
+	// Color Grading
+	void set_color_grading_enabled(bool p_enabled);
+	bool is_color_grading_enabled() const;
+	void set_color_grading_shadows_max(float p_max);
+	float get_color_grading_shadows_max() const;
+	void set_color_grading_highlights_min(float p_min);
+	float get_color_grading_highlights_min() const;
+	void set_color_grading_saturation(int p_range, const Color &p_color);
+	Color get_color_grading_saturation(int p_range) const;
+	void set_color_grading_contrast(int p_range, const Color &p_color);
+	Color get_color_grading_contrast(int p_range) const;
+	void set_color_grading_gamma(int p_range, const Color &p_color);
+	Color get_color_grading_gamma(int p_range) const;
+	void set_color_grading_gain(int p_range, const Color &p_color);
+	Color get_color_grading_gain(int p_range) const;
+	void set_color_grading_offset(int p_range, const Color &p_color);
+	Color get_color_grading_offset(int p_range) const;
+
 	Environment();
 	~Environment();
 };
@@ -499,6 +669,7 @@ VARIANT_ENUM_CAST(Environment::BGMode)
 VARIANT_ENUM_CAST(Environment::AmbientSource)
 VARIANT_ENUM_CAST(Environment::ReflectionSource)
 VARIANT_ENUM_CAST(Environment::ToneMapper)
+VARIANT_ENUM_CAST(Environment::ColorGradingRange)
 VARIANT_ENUM_CAST(Environment::SDFGIYScale)
 VARIANT_ENUM_CAST(Environment::NextGIRayLightingMode)
 VARIANT_ENUM_CAST(Environment::GlowBlendMode)

@@ -192,6 +192,72 @@ private:
 		float adjustments_saturation = 1.0f;
 		bool use_1d_color_correction = false;
 		RID color_correction;
+
+		// Extended UE 5.9 post-processing parity settings.
+		struct ColorGradeRange {
+			Color saturation = Color(1.0f, 1.0f, 1.0f, 1.0f);
+			Color contrast = Color(1.0f, 1.0f, 1.0f, 1.0f);
+			Color gamma = Color(1.0f, 1.0f, 1.0f, 1.0f);
+			Color gain = Color(1.0f, 1.0f, 1.0f, 1.0f);
+			Color offset = Color(0.0f, 0.0f, 0.0f, 0.0f);
+		};
+
+		struct PostProcessData {
+			// Motion Blur
+			bool motion_blur_enabled = false;
+			float motion_blur_amount = 0.5f;
+			float motion_blur_max = 5.0f;
+			float motion_blur_target_fps = 30.0f;
+			int motion_blur_sample_count = 13;
+
+			// Local Exposure
+			bool local_exposure_enabled = false;
+			float local_exposure_highlight_contrast = 1.0f;
+			float local_exposure_shadow_contrast = 1.0f;
+			float local_exposure_detail_strength = 1.0f;
+			float local_exposure_blurred_luminance_blend = 0.6f;
+			float local_exposure_middle_grey = 0.18f;
+
+			// Lens Flare
+			bool lens_flare_enabled = false;
+			float lens_flare_intensity = 0.25f;
+			float lens_flare_threshold = 4.0f;
+			float lens_flare_bokeh_size = 3.0f;
+			float lens_flare_dispersal = 0.35f;
+			float lens_flare_halo_width = 0.45f;
+			int lens_flare_ghost_count = 6;
+			Color lens_flare_tint = Color(1.0f, 1.0f, 1.0f, 1.0f);
+
+			// Lens Optics, Film Grain & Tonemapper Sharpen
+			float vignette_intensity = 0.0f;
+			float chromatic_aberration_intensity = 0.0f;
+			float chromatic_aberration_start_offset = 0.0f;
+			float film_grain_intensity = 0.0f;
+			float film_grain_texel_size = 1.0f;
+			float tonemap_sharpen = 0.0f;
+
+			// ACES Filmic Curve Controls
+			float filmic_slope = 0.88f;
+			float filmic_toe = 0.55f;
+			float filmic_shoulder = 0.26f;
+			float filmic_black_clip = 0.0f;
+			float filmic_white_clip = 0.04f;
+			float filmic_blue_correct = 1.0f;
+			float filmic_expand_gamut = 1.0f;
+
+			// White Balance
+			bool white_balance_enabled = false;
+			float white_balance_temperature = 6500.0f;
+			float white_balance_tint = 0.0f;
+
+			// Color Grading (0 = Global, 1 = Shadows, 2 = Midtones, 3 = Highlights)
+			bool color_grading_enabled = false;
+			float color_grading_shadows_max = 0.09f;
+			float color_grading_highlights_min = 0.5f;
+			ColorGradeRange color_grading_ranges[4];
+		};
+
+		PostProcessData post_process;
 	};
 
 	mutable RID_Owner<Environment, true> environment_owner;
@@ -361,4 +427,16 @@ public:
 	float environment_get_adjustments_saturation(RID p_env) const;
 	bool environment_get_use_1d_color_correction(RID p_env) const;
 	RID environment_get_color_correction(RID p_env) const;
+
+	// Extended UE 5.9 Post-Processing Parity
+	using PostProcessData = Environment::PostProcessData;
+	void environment_set_motion_blur(RID p_env, bool p_enable, float p_amount, float p_max_percent, float p_target_fps, int p_sample_count);
+	void environment_set_local_exposure(RID p_env, bool p_enable, float p_highlight_contrast, float p_shadow_contrast, float p_detail_strength, float p_blurred_luminance_blend, float p_middle_grey);
+	void environment_set_lens_flare(RID p_env, bool p_enable, float p_intensity, float p_threshold, float p_bokeh_size, float p_dispersal, float p_halo_width, int p_ghost_count, const Color &p_tint);
+	void environment_set_lens_optics(RID p_env, float p_vignette_intensity, float p_chromatic_aberration_intensity, float p_chromatic_aberration_start_offset, float p_film_grain_intensity, float p_film_grain_texel_size, float p_tonemap_sharpen);
+	void environment_set_tonemap_filmic_params(RID p_env, float p_slope, float p_toe, float p_shoulder, float p_black_clip, float p_white_clip, float p_blue_correct, float p_expand_gamut);
+	void environment_set_white_balance(RID p_env, bool p_enable, float p_temperature, float p_tint);
+	void environment_set_color_grading(RID p_env, bool p_enable, float p_shadows_max, float p_highlights_min);
+	void environment_set_color_grading_range(RID p_env, int p_range, const Color &p_saturation, const Color &p_contrast, const Color &p_gamma, const Color &p_gain, const Color &p_offset);
+	const PostProcessData &environment_get_post_process(RID p_env) const;
 };

@@ -3653,6 +3653,14 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("environment_set_tonemap", "env", "tone_mapper", "exposure", "white"), &RenderingServer::environment_set_tonemap);
 	ClassDB::bind_method(D_METHOD("environment_set_tonemap_agx_contrast", "env", "agx_contrast"), &RenderingServer::environment_set_tonemap_agx_contrast);
 	ClassDB::bind_method(D_METHOD("environment_set_adjustment", "env", "enable", "brightness", "contrast", "saturation", "use_1d_color_correction", "color_correction"), &RenderingServer::environment_set_adjustment);
+	ClassDB::bind_method(D_METHOD("environment_set_motion_blur", "env", "enable", "amount", "max_percent", "target_fps", "sample_count"), &RenderingServer::environment_set_motion_blur);
+	ClassDB::bind_method(D_METHOD("environment_set_local_exposure", "env", "enable", "highlight_contrast", "shadow_contrast", "detail_strength", "blurred_luminance_blend", "middle_grey"), &RenderingServer::environment_set_local_exposure);
+	ClassDB::bind_method(D_METHOD("environment_set_lens_flare", "env", "enable", "intensity", "threshold", "bokeh_size", "dispersal", "halo_width", "ghost_count", "tint"), &RenderingServer::environment_set_lens_flare);
+	ClassDB::bind_method(D_METHOD("environment_set_lens_optics", "env", "vignette_intensity", "chromatic_aberration_intensity", "chromatic_aberration_start_offset", "film_grain_intensity", "film_grain_texel_size", "tonemap_sharpen"), &RenderingServer::environment_set_lens_optics);
+	ClassDB::bind_method(D_METHOD("environment_set_tonemap_filmic_params", "env", "slope", "toe", "shoulder", "black_clip", "white_clip", "blue_correct", "expand_gamut"), &RenderingServer::environment_set_tonemap_filmic_params);
+	ClassDB::bind_method(D_METHOD("environment_set_white_balance", "env", "enable", "temperature", "tint"), &RenderingServer::environment_set_white_balance);
+	ClassDB::bind_method(D_METHOD("environment_set_color_grading", "env", "enable", "shadows_max", "highlights_min"), &RenderingServer::environment_set_color_grading);
+	ClassDB::bind_method(D_METHOD("environment_set_color_grading_range", "env", "range", "saturation", "contrast", "gamma", "gain", "offset"), &RenderingServer::environment_set_color_grading_range);
 	ClassDB::bind_method(D_METHOD("environment_set_ssr", "env", "enable", "max_steps", "fade_in", "fade_out", "depth_tolerance"), &RenderingServer::environment_set_ssr);
 	ClassDB::bind_method(D_METHOD("environment_set_ssao", "env", "enable", "radius", "intensity", "power", "detail", "horizon", "sharpness", "light_affect", "ao_channel_affect"), &RenderingServer::environment_set_ssao);
 	ClassDB::bind_method(D_METHOD("environment_set_fog", "env", "enable", "light_color", "light_energy", "sun_scatter", "density", "height", "height_density", "aerial_perspective", "sky_affect", "fog_mode"), &RenderingServer::environment_set_fog, DEFVAL(RSE::ENV_FOG_MODE_EXPONENTIAL));
@@ -3723,6 +3731,7 @@ void RenderingServer::_bind_methods() {
 	BIND_ENUM_CONSTANT(RSE::ENV_TONE_MAPPER_FILMIC);
 	BIND_ENUM_CONSTANT(RSE::ENV_TONE_MAPPER_ACES);
 	BIND_ENUM_CONSTANT(RSE::ENV_TONE_MAPPER_AGX);
+	BIND_ENUM_CONSTANT(RSE::ENV_TONE_MAPPER_ACES_FILMIC);
 
 	BIND_ENUM_CONSTANT(RSE::ENV_SSR_ROUGHNESS_QUALITY_DISABLED);
 	BIND_ENUM_CONSTANT(RSE::ENV_SSR_ROUGHNESS_QUALITY_LOW);

@@ -673,3 +673,41 @@ bool RendererSceneRender::environment_get_use_1d_color_correction(RID p_env) con
 RID RendererSceneRender::environment_get_color_correction(RID p_env) const {
 	return environment_storage.environment_get_color_correction(p_env);
 }
+
+// Extended UE 5.9 Post-Processing Parity
+
+void RendererSceneRender::environment_set_motion_blur(RID p_env, bool p_enable, float p_amount, float p_max_percent, float p_target_fps, int p_sample_count) {
+	environment_storage.environment_set_motion_blur(p_env, p_enable, p_amount, p_max_percent, p_target_fps, p_sample_count);
+}
+
+void RendererSceneRender::environment_set_local_exposure(RID p_env, bool p_enable, float p_highlight_contrast, float p_shadow_contrast, float p_detail_strength, float p_blurred_luminance_blend, float p_middle_grey) {
+	environment_storage.environment_set_local_exposure(p_env, p_enable, p_highlight_contrast, p_shadow_contrast, p_detail_strength, p_blurred_luminance_blend, p_middle_grey);
+}
+
+void RendererSceneRender::environment_set_lens_flare(RID p_env, bool p_enable, float p_intensity, float p_threshold, float p_bokeh_size, float p_dispersal, float p_halo_width, int p_ghost_count, const Color &p_tint) {
+	environment_storage.environment_set_lens_flare(p_env, p_enable, p_intensity, p_threshold, p_bokeh_size, p_dispersal, p_halo_width, p_ghost_count, p_tint);
+}
+
+void RendererSceneRender::environment_set_lens_optics(RID p_env, float p_vignette_intensity, float p_chromatic_aberration_intensity, float p_chromatic_aberration_start_offset, float p_film_grain_intensity, float p_film_grain_texel_size, float p_tonemap_sharpen) {
+	environment_storage.environment_set_lens_optics(p_env, p_vignette_intensity, p_chromatic_aberration_intensity, p_chromatic_aberration_start_offset, p_film_grain_intensity, p_film_grain_texel_size, p_tonemap_sharpen);
+}
+
+void RendererSceneRender::environment_set_tonemap_filmic_params(RID p_env, float p_slope, float p_toe, float p_shoulder, float p_black_clip, float p_white_clip, float p_blue_correct, float p_expand_gamut) {
+	environment_storage.environment_set_tonemap_filmic_params(p_env, p_slope, p_toe, p_shoulder, p_black_clip, p_white_clip, p_blue_correct, p_expand_gamut);
+}
+
+void RendererSceneRender::environment_set_white_balance(RID p_env, bool p_enable, float p_temperature, float p_tint) {
+	environment_storage.environment_set_white_balance(p_env, p_enable, p_temperature, p_tint);
+}
+
+void RendererSceneRender::environment_set_color_grading(RID p_env, bool p_enable, float p_shadows_max, float p_highlights_min) {
+	environment_storage.environment_set_color_grading(p_env, p_enable, p_shadows_max, p_highlights_min);
+}
+
+void RendererSceneRender::environment_set_color_grading_range(RID p_env, int p_range, const Color &p_saturation, const Color &p_contrast, const Color &p_gamma, const Color &p_gain, const Color &p_offset) {
+	environment_storage.environment_set_color_grading_range(p_env, p_range, p_saturation, p_contrast, p_gamma, p_gain, p_offset);
+}
+
+const RendererEnvironmentStorage::PostProcessData &RendererSceneRender::environment_get_post_process(RID p_env) const {
+	return environment_storage.environment_get_post_process(p_env);
+}

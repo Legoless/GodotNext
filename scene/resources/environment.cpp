@@ -1181,6 +1181,439 @@ void Environment::_update_adjustment() {
 			color_correction);
 }
 
+// Extended UE 5.9 Post-Processing Parity
+
+void Environment::set_motion_blur_enabled(bool p_enabled) {
+	motion_blur_enabled = p_enabled;
+	_update_motion_blur();
+}
+
+bool Environment::is_motion_blur_enabled() const {
+	return motion_blur_enabled;
+}
+
+void Environment::set_motion_blur_amount(float p_amount) {
+	motion_blur_amount = CLAMP(p_amount, 0.0f, 4.0f);
+	_update_motion_blur();
+}
+
+float Environment::get_motion_blur_amount() const {
+	return motion_blur_amount;
+}
+
+void Environment::set_motion_blur_max(float p_max) {
+	motion_blur_max = CLAMP(p_max, 0.0f, 100.0f);
+	_update_motion_blur();
+}
+
+float Environment::get_motion_blur_max() const {
+	return motion_blur_max;
+}
+
+void Environment::set_motion_blur_target_fps(float p_fps) {
+	motion_blur_target_fps = MAX(p_fps, 0.0f);
+	_update_motion_blur();
+}
+
+float Environment::get_motion_blur_target_fps() const {
+	return motion_blur_target_fps;
+}
+
+void Environment::set_motion_blur_sample_count(int p_samples) {
+	motion_blur_sample_count = CLAMP(p_samples, 5, 19);
+	_update_motion_blur();
+}
+
+int Environment::get_motion_blur_sample_count() const {
+	return motion_blur_sample_count;
+}
+
+void Environment::_update_motion_blur() {
+	RS::get_singleton()->environment_set_motion_blur(environment, motion_blur_enabled, motion_blur_amount, motion_blur_max, motion_blur_target_fps, motion_blur_sample_count);
+}
+
+void Environment::set_local_exposure_enabled(bool p_enabled) {
+	local_exposure_enabled = p_enabled;
+	_update_local_exposure();
+}
+
+bool Environment::is_local_exposure_enabled() const {
+	return local_exposure_enabled;
+}
+
+void Environment::set_local_exposure_highlight_contrast(float p_contrast) {
+	local_exposure_highlight_contrast = CLAMP(p_contrast, 0.0f, 2.0f);
+	_update_local_exposure();
+}
+
+float Environment::get_local_exposure_highlight_contrast() const {
+	return local_exposure_highlight_contrast;
+}
+
+void Environment::set_local_exposure_shadow_contrast(float p_contrast) {
+	local_exposure_shadow_contrast = CLAMP(p_contrast, 0.0f, 2.0f);
+	_update_local_exposure();
+}
+
+float Environment::get_local_exposure_shadow_contrast() const {
+	return local_exposure_shadow_contrast;
+}
+
+void Environment::set_local_exposure_detail_strength(float p_strength) {
+	local_exposure_detail_strength = CLAMP(p_strength, 0.0f, 4.0f);
+	_update_local_exposure();
+}
+
+float Environment::get_local_exposure_detail_strength() const {
+	return local_exposure_detail_strength;
+}
+
+void Environment::set_local_exposure_blurred_luminance_blend(float p_blend) {
+	local_exposure_blurred_luminance_blend = CLAMP(p_blend, 0.0f, 1.0f);
+	_update_local_exposure();
+}
+
+float Environment::get_local_exposure_blurred_luminance_blend() const {
+	return local_exposure_blurred_luminance_blend;
+}
+
+void Environment::set_local_exposure_middle_grey(float p_grey) {
+	local_exposure_middle_grey = CLAMP(p_grey, 0.01f, 1.0f);
+	_update_local_exposure();
+}
+
+float Environment::get_local_exposure_middle_grey() const {
+	return local_exposure_middle_grey;
+}
+
+void Environment::_update_local_exposure() {
+	RS::get_singleton()->environment_set_local_exposure(environment, local_exposure_enabled, local_exposure_highlight_contrast, local_exposure_shadow_contrast, local_exposure_detail_strength, local_exposure_blurred_luminance_blend, local_exposure_middle_grey);
+}
+
+void Environment::set_lens_flare_enabled(bool p_enabled) {
+	lens_flare_enabled = p_enabled;
+	_update_lens_flare();
+}
+
+bool Environment::is_lens_flare_enabled() const {
+	return lens_flare_enabled;
+}
+
+void Environment::set_lens_flare_intensity(float p_intensity) {
+	lens_flare_intensity = CLAMP(p_intensity, 0.0f, 16.0f);
+	_update_lens_flare();
+}
+
+float Environment::get_lens_flare_intensity() const {
+	return lens_flare_intensity;
+}
+
+void Environment::set_lens_flare_threshold(float p_threshold) {
+	lens_flare_threshold = MAX(p_threshold, 0.0f);
+	_update_lens_flare();
+}
+
+float Environment::get_lens_flare_threshold() const {
+	return lens_flare_threshold;
+}
+
+void Environment::set_lens_flare_bokeh_size(float p_size) {
+	lens_flare_bokeh_size = CLAMP(p_size, 0.25f, 16.0f);
+	_update_lens_flare();
+}
+
+float Environment::get_lens_flare_bokeh_size() const {
+	return lens_flare_bokeh_size;
+}
+
+void Environment::set_lens_flare_dispersal(float p_dispersal) {
+	lens_flare_dispersal = CLAMP(p_dispersal, 0.05f, 1.5f);
+	_update_lens_flare();
+}
+
+float Environment::get_lens_flare_dispersal() const {
+	return lens_flare_dispersal;
+}
+
+void Environment::set_lens_flare_halo_width(float p_width) {
+	lens_flare_halo_width = CLAMP(p_width, 0.0f, 1.0f);
+	_update_lens_flare();
+}
+
+float Environment::get_lens_flare_halo_width() const {
+	return lens_flare_halo_width;
+}
+
+void Environment::set_lens_flare_ghost_count(int p_count) {
+	lens_flare_ghost_count = CLAMP(p_count, 1, 8);
+	_update_lens_flare();
+}
+
+int Environment::get_lens_flare_ghost_count() const {
+	return lens_flare_ghost_count;
+}
+
+void Environment::set_lens_flare_tint(const Color &p_tint) {
+	lens_flare_tint = p_tint;
+	_update_lens_flare();
+}
+
+Color Environment::get_lens_flare_tint() const {
+	return lens_flare_tint;
+}
+
+void Environment::_update_lens_flare() {
+	RS::get_singleton()->environment_set_lens_flare(environment, lens_flare_enabled, lens_flare_intensity, lens_flare_threshold, lens_flare_bokeh_size, lens_flare_dispersal, lens_flare_halo_width, lens_flare_ghost_count, lens_flare_tint);
+}
+
+void Environment::set_vignette_intensity(float p_intensity) {
+	vignette_intensity = CLAMP(p_intensity, 0.0f, 4.0f);
+	_update_lens_optics();
+}
+
+float Environment::get_vignette_intensity() const {
+	return vignette_intensity;
+}
+
+void Environment::set_chromatic_aberration_intensity(float p_intensity) {
+	chromatic_aberration_intensity = CLAMP(p_intensity, 0.0f, 5.0f);
+	_update_lens_optics();
+}
+
+float Environment::get_chromatic_aberration_intensity() const {
+	return chromatic_aberration_intensity;
+}
+
+void Environment::set_chromatic_aberration_start_offset(float p_offset) {
+	chromatic_aberration_start_offset = CLAMP(p_offset, 0.0f, 1.0f);
+	_update_lens_optics();
+}
+
+float Environment::get_chromatic_aberration_start_offset() const {
+	return chromatic_aberration_start_offset;
+}
+
+void Environment::set_film_grain_intensity(float p_intensity) {
+	film_grain_intensity = CLAMP(p_intensity, 0.0f, 2.0f);
+	_update_lens_optics();
+}
+
+float Environment::get_film_grain_intensity() const {
+	return film_grain_intensity;
+}
+
+void Environment::set_film_grain_texel_size(float p_size) {
+	film_grain_texel_size = CLAMP(p_size, 0.25f, 8.0f);
+	_update_lens_optics();
+}
+
+float Environment::get_film_grain_texel_size() const {
+	return film_grain_texel_size;
+}
+
+void Environment::set_tonemap_sharpen(float p_sharpen) {
+	tonemap_sharpen = CLAMP(p_sharpen, 0.0f, 2.0f);
+	_update_lens_optics();
+}
+
+float Environment::get_tonemap_sharpen() const {
+	return tonemap_sharpen;
+}
+
+void Environment::_update_lens_optics() {
+	RS::get_singleton()->environment_set_lens_optics(environment, vignette_intensity, chromatic_aberration_intensity, chromatic_aberration_start_offset, film_grain_intensity, film_grain_texel_size, tonemap_sharpen);
+}
+
+void Environment::set_tonemap_filmic_slope(float p_slope) {
+	tonemap_filmic_slope = CLAMP(p_slope, 0.1f, 3.0f);
+	_update_tonemap_filmic();
+}
+
+float Environment::get_tonemap_filmic_slope() const {
+	return tonemap_filmic_slope;
+}
+
+void Environment::set_tonemap_filmic_toe(float p_toe) {
+	tonemap_filmic_toe = CLAMP(p_toe, 0.0f, 1.0f);
+	_update_tonemap_filmic();
+}
+
+float Environment::get_tonemap_filmic_toe() const {
+	return tonemap_filmic_toe;
+}
+
+void Environment::set_tonemap_filmic_shoulder(float p_shoulder) {
+	tonemap_filmic_shoulder = CLAMP(p_shoulder, 0.0f, 1.0f);
+	_update_tonemap_filmic();
+}
+
+float Environment::get_tonemap_filmic_shoulder() const {
+	return tonemap_filmic_shoulder;
+}
+
+void Environment::set_tonemap_filmic_black_clip(float p_black_clip) {
+	tonemap_filmic_black_clip = CLAMP(p_black_clip, 0.0f, 0.5f);
+	_update_tonemap_filmic();
+}
+
+float Environment::get_tonemap_filmic_black_clip() const {
+	return tonemap_filmic_black_clip;
+}
+
+void Environment::set_tonemap_filmic_white_clip(float p_white_clip) {
+	tonemap_filmic_white_clip = CLAMP(p_white_clip, 0.0f, 0.5f);
+	_update_tonemap_filmic();
+}
+
+float Environment::get_tonemap_filmic_white_clip() const {
+	return tonemap_filmic_white_clip;
+}
+
+void Environment::set_tonemap_filmic_blue_correct(float p_blue_correct) {
+	tonemap_filmic_blue_correct = CLAMP(p_blue_correct, 0.0f, 1.0f);
+	_update_tonemap_filmic();
+}
+
+float Environment::get_tonemap_filmic_blue_correct() const {
+	return tonemap_filmic_blue_correct;
+}
+
+void Environment::set_tonemap_filmic_expand_gamut(float p_expand_gamut) {
+	tonemap_filmic_expand_gamut = CLAMP(p_expand_gamut, 0.0f, 1.0f);
+	_update_tonemap_filmic();
+}
+
+float Environment::get_tonemap_filmic_expand_gamut() const {
+	return tonemap_filmic_expand_gamut;
+}
+
+void Environment::_update_tonemap_filmic() {
+	RS::get_singleton()->environment_set_tonemap_filmic_params(environment, tonemap_filmic_slope, tonemap_filmic_toe, tonemap_filmic_shoulder, tonemap_filmic_black_clip, tonemap_filmic_white_clip, tonemap_filmic_blue_correct, tonemap_filmic_expand_gamut);
+}
+
+void Environment::set_white_balance_enabled(bool p_enabled) {
+	white_balance_enabled = p_enabled;
+	_update_white_balance();
+}
+
+bool Environment::is_white_balance_enabled() const {
+	return white_balance_enabled;
+}
+
+void Environment::set_white_balance_temperature(float p_temperature) {
+	white_balance_temperature = CLAMP(p_temperature, 1500.0f, 15000.0f);
+	_update_white_balance();
+}
+
+float Environment::get_white_balance_temperature() const {
+	return white_balance_temperature;
+}
+
+void Environment::set_white_balance_tint(float p_tint) {
+	white_balance_tint = CLAMP(p_tint, -1.0f, 1.0f);
+	_update_white_balance();
+}
+
+float Environment::get_white_balance_tint() const {
+	return white_balance_tint;
+}
+
+void Environment::_update_white_balance() {
+	RS::get_singleton()->environment_set_white_balance(environment, white_balance_enabled, white_balance_temperature, white_balance_tint);
+}
+
+void Environment::set_color_grading_enabled(bool p_enabled) {
+	color_grading_enabled = p_enabled;
+	_update_color_grading();
+}
+
+bool Environment::is_color_grading_enabled() const {
+	return color_grading_enabled;
+}
+
+void Environment::set_color_grading_shadows_max(float p_max) {
+	color_grading_shadows_max = MAX(p_max, 0.01f);
+	_update_color_grading();
+}
+
+float Environment::get_color_grading_shadows_max() const {
+	return color_grading_shadows_max;
+}
+
+void Environment::set_color_grading_highlights_min(float p_min) {
+	color_grading_highlights_min = MAX(p_min, 0.05f);
+	_update_color_grading();
+}
+
+float Environment::get_color_grading_highlights_min() const {
+	return color_grading_highlights_min;
+}
+
+void Environment::set_color_grading_saturation(int p_range, const Color &p_color) {
+	ERR_FAIL_INDEX(p_range, 4);
+	color_grading_ranges[p_range].saturation = p_color;
+	_update_color_grading_range(p_range);
+}
+
+Color Environment::get_color_grading_saturation(int p_range) const {
+	ERR_FAIL_INDEX_V(p_range, 4, Color(1, 1, 1, 1));
+	return color_grading_ranges[p_range].saturation;
+}
+
+void Environment::set_color_grading_contrast(int p_range, const Color &p_color) {
+	ERR_FAIL_INDEX(p_range, 4);
+	color_grading_ranges[p_range].contrast = p_color;
+	_update_color_grading_range(p_range);
+}
+
+Color Environment::get_color_grading_contrast(int p_range) const {
+	ERR_FAIL_INDEX_V(p_range, 4, Color(1, 1, 1, 1));
+	return color_grading_ranges[p_range].contrast;
+}
+
+void Environment::set_color_grading_gamma(int p_range, const Color &p_color) {
+	ERR_FAIL_INDEX(p_range, 4);
+	color_grading_ranges[p_range].gamma = p_color;
+	_update_color_grading_range(p_range);
+}
+
+Color Environment::get_color_grading_gamma(int p_range) const {
+	ERR_FAIL_INDEX_V(p_range, 4, Color(1, 1, 1, 1));
+	return color_grading_ranges[p_range].gamma;
+}
+
+void Environment::set_color_grading_gain(int p_range, const Color &p_color) {
+	ERR_FAIL_INDEX(p_range, 4);
+	color_grading_ranges[p_range].gain = p_color;
+	_update_color_grading_range(p_range);
+}
+
+Color Environment::get_color_grading_gain(int p_range) const {
+	ERR_FAIL_INDEX_V(p_range, 4, Color(1, 1, 1, 1));
+	return color_grading_ranges[p_range].gain;
+}
+
+void Environment::set_color_grading_offset(int p_range, const Color &p_color) {
+	ERR_FAIL_INDEX(p_range, 4);
+	color_grading_ranges[p_range].offset = p_color;
+	_update_color_grading_range(p_range);
+}
+
+Color Environment::get_color_grading_offset(int p_range) const {
+	ERR_FAIL_INDEX_V(p_range, 4, Color(0, 0, 0, 0));
+	return color_grading_ranges[p_range].offset;
+}
+
+void Environment::_update_color_grading() {
+	RS::get_singleton()->environment_set_color_grading(environment, color_grading_enabled, color_grading_shadows_max, color_grading_highlights_min);
+}
+
+void Environment::_update_color_grading_range(int p_range) {
+	ERR_FAIL_INDEX(p_range, 4);
+	const ColorGradeRangeData &r = color_grading_ranges[p_range];
+	RS::get_singleton()->environment_set_color_grading_range(environment, p_range, r.saturation, r.contrast, r.gamma, r.gain, r.offset);
+}
+
 // Private methods, constructor and destructor
 
 void Environment::_validate_property(PropertyInfo &p_property) const {
@@ -1223,7 +1656,14 @@ void Environment::_validate_property(PropertyInfo &p_property) const {
 	}
 
 	if (p_property.name == "tonemap_white") {
-		if (tone_mapper == TONE_MAPPER_LINEAR || tone_mapper == TONE_MAPPER_AGX) {
+		if (tone_mapper == TONE_MAPPER_LINEAR || tone_mapper == TONE_MAPPER_AGX || tone_mapper == TONE_MAPPER_ACES_FILMIC) {
+			p_property.usage = PROPERTY_USAGE_NO_EDITOR;
+		}
+		return;
+	}
+
+	if (p_property.name.begins_with("tonemap_filmic_")) {
+		if (tone_mapper != TONE_MAPPER_ACES_FILMIC) {
 			p_property.usage = PROPERTY_USAGE_NO_EDITOR;
 		}
 		return;
@@ -1388,13 +1828,37 @@ void Environment::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_tonemap_agx_white"), &Environment::get_tonemap_agx_white);
 	ClassDB::bind_method(D_METHOD("set_tonemap_agx_contrast", "contrast"), &Environment::set_tonemap_agx_contrast);
 	ClassDB::bind_method(D_METHOD("get_tonemap_agx_contrast"), &Environment::get_tonemap_agx_contrast);
+	ClassDB::bind_method(D_METHOD("set_tonemap_filmic_slope", "slope"), &Environment::set_tonemap_filmic_slope);
+	ClassDB::bind_method(D_METHOD("get_tonemap_filmic_slope"), &Environment::get_tonemap_filmic_slope);
+	ClassDB::bind_method(D_METHOD("set_tonemap_filmic_toe", "toe"), &Environment::set_tonemap_filmic_toe);
+	ClassDB::bind_method(D_METHOD("get_tonemap_filmic_toe"), &Environment::get_tonemap_filmic_toe);
+	ClassDB::bind_method(D_METHOD("set_tonemap_filmic_shoulder", "shoulder"), &Environment::set_tonemap_filmic_shoulder);
+	ClassDB::bind_method(D_METHOD("get_tonemap_filmic_shoulder"), &Environment::get_tonemap_filmic_shoulder);
+	ClassDB::bind_method(D_METHOD("set_tonemap_filmic_black_clip", "black_clip"), &Environment::set_tonemap_filmic_black_clip);
+	ClassDB::bind_method(D_METHOD("get_tonemap_filmic_black_clip"), &Environment::get_tonemap_filmic_black_clip);
+	ClassDB::bind_method(D_METHOD("set_tonemap_filmic_white_clip", "white_clip"), &Environment::set_tonemap_filmic_white_clip);
+	ClassDB::bind_method(D_METHOD("get_tonemap_filmic_white_clip"), &Environment::get_tonemap_filmic_white_clip);
+	ClassDB::bind_method(D_METHOD("set_tonemap_filmic_blue_correct", "blue_correct"), &Environment::set_tonemap_filmic_blue_correct);
+	ClassDB::bind_method(D_METHOD("get_tonemap_filmic_blue_correct"), &Environment::get_tonemap_filmic_blue_correct);
+	ClassDB::bind_method(D_METHOD("set_tonemap_filmic_expand_gamut", "expand_gamut"), &Environment::set_tonemap_filmic_expand_gamut);
+	ClassDB::bind_method(D_METHOD("get_tonemap_filmic_expand_gamut"), &Environment::get_tonemap_filmic_expand_gamut);
+	ClassDB::bind_method(D_METHOD("set_tonemap_sharpen", "sharpen"), &Environment::set_tonemap_sharpen);
+	ClassDB::bind_method(D_METHOD("get_tonemap_sharpen"), &Environment::get_tonemap_sharpen);
 
 	ADD_GROUP("Tonemap", "tonemap_");
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "tonemap_mode", PROPERTY_HINT_ENUM, "Linear,Reinhard,Filmic,ACES,AgX"), "set_tonemapper", "get_tonemapper");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "tonemap_mode", PROPERTY_HINT_ENUM, "Linear,Reinhard,Filmic,ACES,AgX,ACES Filmic"), "set_tonemapper", "get_tonemapper");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "tonemap_exposure", PROPERTY_HINT_RANGE, "0,4,0.01,or_greater"), "set_tonemap_exposure", "get_tonemap_exposure");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "tonemap_white", PROPERTY_HINT_RANGE, "1,16,0.01,or_greater"), "set_tonemap_white", "get_tonemap_white");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "tonemap_agx_white", PROPERTY_HINT_RANGE, "2,16.5,0.01,or_greater"), "set_tonemap_agx_white", "get_tonemap_agx_white");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "tonemap_agx_contrast", PROPERTY_HINT_RANGE, "1.0,2.0,0.01,or_greater"), "set_tonemap_agx_contrast", "get_tonemap_agx_contrast");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "tonemap_filmic_slope", PROPERTY_HINT_RANGE, "0.1,3.0,0.01"), "set_tonemap_filmic_slope", "get_tonemap_filmic_slope");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "tonemap_filmic_toe", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_tonemap_filmic_toe", "get_tonemap_filmic_toe");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "tonemap_filmic_shoulder", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_tonemap_filmic_shoulder", "get_tonemap_filmic_shoulder");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "tonemap_filmic_black_clip", PROPERTY_HINT_RANGE, "0.0,0.5,0.005"), "set_tonemap_filmic_black_clip", "get_tonemap_filmic_black_clip");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "tonemap_filmic_white_clip", PROPERTY_HINT_RANGE, "0.0,0.5,0.005"), "set_tonemap_filmic_white_clip", "get_tonemap_filmic_white_clip");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "tonemap_filmic_blue_correct", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_tonemap_filmic_blue_correct", "get_tonemap_filmic_blue_correct");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "tonemap_filmic_expand_gamut", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_tonemap_filmic_expand_gamut", "get_tonemap_filmic_expand_gamut");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "tonemap_sharpen", PROPERTY_HINT_RANGE, "0.0,2.0,0.01"), "set_tonemap_sharpen", "get_tonemap_sharpen");
 
 	// SSR
 
@@ -1730,6 +2194,160 @@ void Environment::_bind_methods() {
 	BIND_ENUM_CONSTANT(TONE_MAPPER_FILMIC);
 	BIND_ENUM_CONSTANT(TONE_MAPPER_ACES);
 	BIND_ENUM_CONSTANT(TONE_MAPPER_AGX);
+	BIND_ENUM_CONSTANT(TONE_MAPPER_ACES_FILMIC);
+
+	BIND_ENUM_CONSTANT(COLOR_GRADING_RANGE_GLOBAL);
+	BIND_ENUM_CONSTANT(COLOR_GRADING_RANGE_SHADOWS);
+	BIND_ENUM_CONSTANT(COLOR_GRADING_RANGE_MIDTONES);
+	BIND_ENUM_CONSTANT(COLOR_GRADING_RANGE_HIGHLIGHTS);
+
+	// Motion Blur
+	ClassDB::bind_method(D_METHOD("set_motion_blur_enabled", "enabled"), &Environment::set_motion_blur_enabled);
+	ClassDB::bind_method(D_METHOD("is_motion_blur_enabled"), &Environment::is_motion_blur_enabled);
+	ClassDB::bind_method(D_METHOD("set_motion_blur_amount", "amount"), &Environment::set_motion_blur_amount);
+	ClassDB::bind_method(D_METHOD("get_motion_blur_amount"), &Environment::get_motion_blur_amount);
+	ClassDB::bind_method(D_METHOD("set_motion_blur_max", "max"), &Environment::set_motion_blur_max);
+	ClassDB::bind_method(D_METHOD("get_motion_blur_max"), &Environment::get_motion_blur_max);
+	ClassDB::bind_method(D_METHOD("set_motion_blur_target_fps", "target_fps"), &Environment::set_motion_blur_target_fps);
+	ClassDB::bind_method(D_METHOD("get_motion_blur_target_fps"), &Environment::get_motion_blur_target_fps);
+	ClassDB::bind_method(D_METHOD("set_motion_blur_sample_count", "sample_count"), &Environment::set_motion_blur_sample_count);
+	ClassDB::bind_method(D_METHOD("get_motion_blur_sample_count"), &Environment::get_motion_blur_sample_count);
+
+	ADD_GROUP("Motion Blur", "motion_blur_");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "motion_blur_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_motion_blur_enabled", "is_motion_blur_enabled");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "motion_blur_amount", PROPERTY_HINT_RANGE, "0.0,4.0,0.01"), "set_motion_blur_amount", "get_motion_blur_amount");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "motion_blur_max", PROPERTY_HINT_RANGE, "0.0,100.0,0.1"), "set_motion_blur_max", "get_motion_blur_max");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "motion_blur_target_fps", PROPERTY_HINT_RANGE, "0.0,240.0,1.0"), "set_motion_blur_target_fps", "get_motion_blur_target_fps");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "motion_blur_sample_count", PROPERTY_HINT_RANGE, "5,19,2"), "set_motion_blur_sample_count", "get_motion_blur_sample_count");
+
+	// Local Exposure
+	ClassDB::bind_method(D_METHOD("set_local_exposure_enabled", "enabled"), &Environment::set_local_exposure_enabled);
+	ClassDB::bind_method(D_METHOD("is_local_exposure_enabled"), &Environment::is_local_exposure_enabled);
+	ClassDB::bind_method(D_METHOD("set_local_exposure_highlight_contrast", "contrast"), &Environment::set_local_exposure_highlight_contrast);
+	ClassDB::bind_method(D_METHOD("get_local_exposure_highlight_contrast"), &Environment::get_local_exposure_highlight_contrast);
+	ClassDB::bind_method(D_METHOD("set_local_exposure_shadow_contrast", "contrast"), &Environment::set_local_exposure_shadow_contrast);
+	ClassDB::bind_method(D_METHOD("get_local_exposure_shadow_contrast"), &Environment::get_local_exposure_shadow_contrast);
+	ClassDB::bind_method(D_METHOD("set_local_exposure_detail_strength", "strength"), &Environment::set_local_exposure_detail_strength);
+	ClassDB::bind_method(D_METHOD("get_local_exposure_detail_strength"), &Environment::get_local_exposure_detail_strength);
+	ClassDB::bind_method(D_METHOD("set_local_exposure_blurred_luminance_blend", "blend"), &Environment::set_local_exposure_blurred_luminance_blend);
+	ClassDB::bind_method(D_METHOD("get_local_exposure_blurred_luminance_blend"), &Environment::get_local_exposure_blurred_luminance_blend);
+	ClassDB::bind_method(D_METHOD("set_local_exposure_middle_grey", "middle_grey"), &Environment::set_local_exposure_middle_grey);
+	ClassDB::bind_method(D_METHOD("get_local_exposure_middle_grey"), &Environment::get_local_exposure_middle_grey);
+
+	ADD_GROUP("Local Exposure", "local_exposure_");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "local_exposure_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_local_exposure_enabled", "is_local_exposure_enabled");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "local_exposure_highlight_contrast", PROPERTY_HINT_RANGE, "0.0,2.0,0.01"), "set_local_exposure_highlight_contrast", "get_local_exposure_highlight_contrast");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "local_exposure_shadow_contrast", PROPERTY_HINT_RANGE, "0.0,2.0,0.01"), "set_local_exposure_shadow_contrast", "get_local_exposure_shadow_contrast");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "local_exposure_detail_strength", PROPERTY_HINT_RANGE, "0.0,4.0,0.01"), "set_local_exposure_detail_strength", "get_local_exposure_detail_strength");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "local_exposure_blurred_luminance_blend", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_local_exposure_blurred_luminance_blend", "get_local_exposure_blurred_luminance_blend");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "local_exposure_middle_grey", PROPERTY_HINT_RANGE, "0.01,1.0,0.01"), "set_local_exposure_middle_grey", "get_local_exposure_middle_grey");
+
+	// Lens Flare
+	ClassDB::bind_method(D_METHOD("set_lens_flare_enabled", "enabled"), &Environment::set_lens_flare_enabled);
+	ClassDB::bind_method(D_METHOD("is_lens_flare_enabled"), &Environment::is_lens_flare_enabled);
+	ClassDB::bind_method(D_METHOD("set_lens_flare_intensity", "intensity"), &Environment::set_lens_flare_intensity);
+	ClassDB::bind_method(D_METHOD("get_lens_flare_intensity"), &Environment::get_lens_flare_intensity);
+	ClassDB::bind_method(D_METHOD("set_lens_flare_threshold", "threshold"), &Environment::set_lens_flare_threshold);
+	ClassDB::bind_method(D_METHOD("get_lens_flare_threshold"), &Environment::get_lens_flare_threshold);
+	ClassDB::bind_method(D_METHOD("set_lens_flare_bokeh_size", "bokeh_size"), &Environment::set_lens_flare_bokeh_size);
+	ClassDB::bind_method(D_METHOD("get_lens_flare_bokeh_size"), &Environment::get_lens_flare_bokeh_size);
+	ClassDB::bind_method(D_METHOD("set_lens_flare_dispersal", "dispersal"), &Environment::set_lens_flare_dispersal);
+	ClassDB::bind_method(D_METHOD("get_lens_flare_dispersal"), &Environment::get_lens_flare_dispersal);
+	ClassDB::bind_method(D_METHOD("set_lens_flare_halo_width", "halo_width"), &Environment::set_lens_flare_halo_width);
+	ClassDB::bind_method(D_METHOD("get_lens_flare_halo_width"), &Environment::get_lens_flare_halo_width);
+	ClassDB::bind_method(D_METHOD("set_lens_flare_ghost_count", "ghost_count"), &Environment::set_lens_flare_ghost_count);
+	ClassDB::bind_method(D_METHOD("get_lens_flare_ghost_count"), &Environment::get_lens_flare_ghost_count);
+	ClassDB::bind_method(D_METHOD("set_lens_flare_tint", "tint"), &Environment::set_lens_flare_tint);
+	ClassDB::bind_method(D_METHOD("get_lens_flare_tint"), &Environment::get_lens_flare_tint);
+
+	ADD_GROUP("Lens Flare", "lens_flare_");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "lens_flare_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_lens_flare_enabled", "is_lens_flare_enabled");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lens_flare_intensity", PROPERTY_HINT_RANGE, "0.0,16.0,0.01"), "set_lens_flare_intensity", "get_lens_flare_intensity");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lens_flare_threshold", PROPERTY_HINT_RANGE, "0.0,32.0,0.05,or_greater"), "set_lens_flare_threshold", "get_lens_flare_threshold");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lens_flare_bokeh_size", PROPERTY_HINT_RANGE, "0.25,16.0,0.05"), "set_lens_flare_bokeh_size", "get_lens_flare_bokeh_size");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lens_flare_dispersal", PROPERTY_HINT_RANGE, "0.05,1.5,0.01"), "set_lens_flare_dispersal", "get_lens_flare_dispersal");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "lens_flare_halo_width", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_lens_flare_halo_width", "get_lens_flare_halo_width");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "lens_flare_ghost_count", PROPERTY_HINT_RANGE, "1,8,1"), "set_lens_flare_ghost_count", "get_lens_flare_ghost_count");
+	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "lens_flare_tint", PROPERTY_HINT_COLOR_NO_ALPHA), "set_lens_flare_tint", "get_lens_flare_tint");
+
+	// Lens Optics & Film Grain
+	ClassDB::bind_method(D_METHOD("set_vignette_intensity", "intensity"), &Environment::set_vignette_intensity);
+	ClassDB::bind_method(D_METHOD("get_vignette_intensity"), &Environment::get_vignette_intensity);
+	ClassDB::bind_method(D_METHOD("set_chromatic_aberration_intensity", "intensity"), &Environment::set_chromatic_aberration_intensity);
+	ClassDB::bind_method(D_METHOD("get_chromatic_aberration_intensity"), &Environment::get_chromatic_aberration_intensity);
+	ClassDB::bind_method(D_METHOD("set_chromatic_aberration_start_offset", "offset"), &Environment::set_chromatic_aberration_start_offset);
+	ClassDB::bind_method(D_METHOD("get_chromatic_aberration_start_offset"), &Environment::get_chromatic_aberration_start_offset);
+	ClassDB::bind_method(D_METHOD("set_film_grain_intensity", "intensity"), &Environment::set_film_grain_intensity);
+	ClassDB::bind_method(D_METHOD("get_film_grain_intensity"), &Environment::get_film_grain_intensity);
+	ClassDB::bind_method(D_METHOD("set_film_grain_texel_size", "texel_size"), &Environment::set_film_grain_texel_size);
+	ClassDB::bind_method(D_METHOD("get_film_grain_texel_size"), &Environment::get_film_grain_texel_size);
+
+	ADD_GROUP("Lens Optics & Film Grain", "");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "vignette_intensity", PROPERTY_HINT_RANGE, "0.0,4.0,0.01"), "set_vignette_intensity", "get_vignette_intensity");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "chromatic_aberration_intensity", PROPERTY_HINT_RANGE, "0.0,5.0,0.01"), "set_chromatic_aberration_intensity", "get_chromatic_aberration_intensity");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "chromatic_aberration_start_offset", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_chromatic_aberration_start_offset", "get_chromatic_aberration_start_offset");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "film_grain_intensity", PROPERTY_HINT_RANGE, "0.0,2.0,0.01"), "set_film_grain_intensity", "get_film_grain_intensity");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "film_grain_texel_size", PROPERTY_HINT_RANGE, "0.25,8.0,0.05"), "set_film_grain_texel_size", "get_film_grain_texel_size");
+
+	// White Balance
+	ClassDB::bind_method(D_METHOD("set_white_balance_enabled", "enabled"), &Environment::set_white_balance_enabled);
+	ClassDB::bind_method(D_METHOD("is_white_balance_enabled"), &Environment::is_white_balance_enabled);
+	ClassDB::bind_method(D_METHOD("set_white_balance_temperature", "temperature"), &Environment::set_white_balance_temperature);
+	ClassDB::bind_method(D_METHOD("get_white_balance_temperature"), &Environment::get_white_balance_temperature);
+	ClassDB::bind_method(D_METHOD("set_white_balance_tint", "tint"), &Environment::set_white_balance_tint);
+	ClassDB::bind_method(D_METHOD("get_white_balance_tint"), &Environment::get_white_balance_tint);
+
+	ADD_GROUP("White Balance", "white_balance_");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "white_balance_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_white_balance_enabled", "is_white_balance_enabled");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "white_balance_temperature", PROPERTY_HINT_RANGE, "1500.0,15000.0,10.0"), "set_white_balance_temperature", "get_white_balance_temperature");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "white_balance_tint", PROPERTY_HINT_RANGE, "-1.0,1.0,0.01"), "set_white_balance_tint", "get_white_balance_tint");
+
+	// Color Grading
+	ClassDB::bind_method(D_METHOD("set_color_grading_enabled", "enabled"), &Environment::set_color_grading_enabled);
+	ClassDB::bind_method(D_METHOD("is_color_grading_enabled"), &Environment::is_color_grading_enabled);
+	ClassDB::bind_method(D_METHOD("set_color_grading_shadows_max", "shadows_max"), &Environment::set_color_grading_shadows_max);
+	ClassDB::bind_method(D_METHOD("get_color_grading_shadows_max"), &Environment::get_color_grading_shadows_max);
+	ClassDB::bind_method(D_METHOD("set_color_grading_highlights_min", "highlights_min"), &Environment::set_color_grading_highlights_min);
+	ClassDB::bind_method(D_METHOD("get_color_grading_highlights_min"), &Environment::get_color_grading_highlights_min);
+	ClassDB::bind_method(D_METHOD("set_color_grading_saturation", "range", "color"), &Environment::set_color_grading_saturation);
+	ClassDB::bind_method(D_METHOD("get_color_grading_saturation", "range"), &Environment::get_color_grading_saturation);
+	ClassDB::bind_method(D_METHOD("set_color_grading_contrast", "range", "color"), &Environment::set_color_grading_contrast);
+	ClassDB::bind_method(D_METHOD("get_color_grading_contrast", "range"), &Environment::get_color_grading_contrast);
+	ClassDB::bind_method(D_METHOD("set_color_grading_gamma", "range", "color"), &Environment::set_color_grading_gamma);
+	ClassDB::bind_method(D_METHOD("get_color_grading_gamma", "range"), &Environment::get_color_grading_gamma);
+	ClassDB::bind_method(D_METHOD("set_color_grading_gain", "range", "color"), &Environment::set_color_grading_gain);
+	ClassDB::bind_method(D_METHOD("get_color_grading_gain", "range"), &Environment::get_color_grading_gain);
+	ClassDB::bind_method(D_METHOD("set_color_grading_offset", "range", "color"), &Environment::set_color_grading_offset);
+	ClassDB::bind_method(D_METHOD("get_color_grading_offset", "range"), &Environment::get_color_grading_offset);
+
+	ADD_GROUP("Color Grading", "color_grading_");
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "color_grading_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_color_grading_enabled", "is_color_grading_enabled");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "color_grading_shadows_max", PROPERTY_HINT_RANGE, "0.01,1.0,0.01"), "set_color_grading_shadows_max", "get_color_grading_shadows_max");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "color_grading_highlights_min", PROPERTY_HINT_RANGE, "0.05,4.0,0.01"), "set_color_grading_highlights_min", "get_color_grading_highlights_min");
+
+	ADD_PROPERTYI(PropertyInfo(Variant::COLOR, "color_grading_global_saturation", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_saturation", "get_color_grading_saturation", COLOR_GRADING_RANGE_GLOBAL);
+	ADD_PROPERTYI(PropertyInfo(Variant::COLOR, "color_grading_global_contrast", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_contrast", "get_color_grading_contrast", COLOR_GRADING_RANGE_GLOBAL);
+	ADD_PROPERTYI(PropertyInfo(Variant::COLOR, "color_grading_global_gamma", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_gamma", "get_color_grading_gamma", COLOR_GRADING_RANGE_GLOBAL);
+	ADD_PROPERTYI(PropertyInfo(Variant::COLOR, "color_grading_global_gain", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_gain", "get_color_grading_gain", COLOR_GRADING_RANGE_GLOBAL);
+	ADD_PROPERTYI(PropertyInfo(Variant::COLOR, "color_grading_global_offset", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_offset", "get_color_grading_offset", COLOR_GRADING_RANGE_GLOBAL);
+
+	ADD_PROPERTYI(PropertyInfo(Variant::COLOR, "color_grading_shadows_saturation", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_saturation", "get_color_grading_saturation", COLOR_GRADING_RANGE_SHADOWS);
+	ADD_PROPERTYI(PropertyInfo(Variant::COLOR, "color_grading_shadows_contrast", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_contrast", "get_color_grading_contrast", COLOR_GRADING_RANGE_SHADOWS);
+	ADD_PROPERTYI(PropertyInfo(Variant::COLOR, "color_grading_shadows_gamma", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_gamma", "get_color_grading_gamma", COLOR_GRADING_RANGE_SHADOWS);
+	ADD_PROPERTYI(PropertyInfo(Variant::COLOR, "color_grading_shadows_gain", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_gain", "get_color_grading_gain", COLOR_GRADING_RANGE_SHADOWS);
+	ADD_PROPERTYI(PropertyInfo(Variant::COLOR, "color_grading_shadows_offset", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_offset", "get_color_grading_offset", COLOR_GRADING_RANGE_SHADOWS);
+
+	ADD_PROPERTYI(PropertyInfo(Variant::COLOR, "color_grading_midtones_saturation", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_saturation", "get_color_grading_saturation", COLOR_GRADING_RANGE_MIDTONES);
+	ADD_PROPERTYI(PropertyInfo(Variant::COLOR, "color_grading_midtones_contrast", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_contrast", "get_color_grading_contrast", COLOR_GRADING_RANGE_MIDTONES);
+	ADD_PROPERTYI(PropertyInfo(Variant::COLOR, "color_grading_midtones_gamma", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_gamma", "get_color_grading_gamma", COLOR_GRADING_RANGE_MIDTONES);
+	ADD_PROPERTYI(PropertyInfo(Variant::COLOR, "color_grading_midtones_gain", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_gain", "get_color_grading_gain", COLOR_GRADING_RANGE_MIDTONES);
+	ADD_PROPERTYI(PropertyInfo(Variant::COLOR, "color_grading_midtones_offset", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_offset", "get_color_grading_offset", COLOR_GRADING_RANGE_MIDTONES);
+
+	ADD_PROPERTYI(PropertyInfo(Variant::COLOR, "color_grading_highlights_saturation", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_saturation", "get_color_grading_saturation", COLOR_GRADING_RANGE_HIGHLIGHTS);
+	ADD_PROPERTYI(PropertyInfo(Variant::COLOR, "color_grading_highlights_contrast", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_contrast", "get_color_grading_contrast", COLOR_GRADING_RANGE_HIGHLIGHTS);
+	ADD_PROPERTYI(PropertyInfo(Variant::COLOR, "color_grading_highlights_gamma", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_gamma", "get_color_grading_gamma", COLOR_GRADING_RANGE_HIGHLIGHTS);
+	ADD_PROPERTYI(PropertyInfo(Variant::COLOR, "color_grading_highlights_gain", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_gain", "get_color_grading_gain", COLOR_GRADING_RANGE_HIGHLIGHTS);
+	ADD_PROPERTYI(PropertyInfo(Variant::COLOR, "color_grading_highlights_offset", PROPERTY_HINT_COLOR_NO_ALPHA), "set_color_grading_offset", "get_color_grading_offset", COLOR_GRADING_RANGE_HIGHLIGHTS);
 
 	BIND_ENUM_CONSTANT(GLOW_BLEND_MODE_ADDITIVE);
 	BIND_ENUM_CONSTANT(GLOW_BLEND_MODE_SCREEN);
@@ -1774,6 +2392,16 @@ Environment::Environment() {
 	_update_glow();
 	_update_fog();
 	_update_adjustment();
+	_update_motion_blur();
+	_update_local_exposure();
+	_update_lens_flare();
+	_update_lens_optics();
+	_update_tonemap_filmic();
+	_update_white_balance();
+	_update_color_grading();
+	for (int i = 0; i < 4; i++) {
+		_update_color_grading_range(i);
+	}
 	_update_volumetric_fog();
 	_update_bg_energy();
 	notify_property_list_changed();

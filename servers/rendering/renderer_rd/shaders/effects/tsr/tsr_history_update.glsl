@@ -201,7 +201,8 @@ void main() {
 	float align_w = exp(-2.5 * dot(subpixel_delta, subpixel_delta));
 	float base_alpha = mix(0.04, 0.12, align_w);
 	float bootstrap_alpha = 1.0 / (1.0 + eff_conf * 16.0);
-	float alpha = clamp(max(mix(base_alpha, 1.0, rej), bootstrap_alpha * mix(0.35, 1.0, max(align_w, rej))), 0.03, 1.0);
+	float rej_blend = rej * rej;
+	float alpha = clamp(max(mix(base_alpha, 1.0, rej_blend), bootstrap_alpha * mix(0.35, 1.0, max(align_w, rej))), 0.03, 1.0);
 
 	vec3 out_ycocg = mix(clipped_hist, curr_ycocg, alpha);
 	vec3 out_rgb = perceptual_ycocg_to_rgb(out_ycocg);

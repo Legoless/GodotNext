@@ -45,14 +45,67 @@ layout(location = 0) in vec2 uv_interp;
 #endif
 
 layout(set = 0, binding = 0) uniform SAMPLER_FORMAT source_color;
+layout(set = 0, binding = 1, std140) uniform PostProcessParams {
+	vec4 optics; // x: vignette, y: ca_intensity, z: ca_start_offset, w: sharpen
+	vec4 grain; // x: grain_intensity, y: grain_texel_size, z: frame_seed, w: lens_flare_intensity
+	vec4 local_exp; // x: highlight_contrast, y: shadow_contrast, z: detail_strength, w: middle_grey
+	vec4 filmic_a; // x: slope, y: toe, z: shoulder, w: black_clip
+	vec4 filmic_b; // x: white_clip, y: blue_correct, z: expand_gamut, w: highlights_min
+	vec4 wb_and_thresholds; // xyz: Bradford LMS white balance scale, w: shadows_max
+	uvec4 post_flags; // x: POST_FLAG_* bitmask
+
+	vec4 global_saturation;
+	vec4 global_contrast;
+	vec4 global_gamma;
+	vec4 global_gain;
+	vec4 global_offset;
+
+	vec4 shadows_saturation;
+	vec4 shadows_contrast;
+	vec4 shadows_gamma;
+	vec4 shadows_gain;
+	vec4 shadows_offset;
+
+	vec4 midtones_saturation;
+	vec4 midtones_contrast;
+	vec4 midtones_gamma;
+	vec4 midtones_gain;
+	vec4 midtones_offset;
+
+	vec4 highlights_saturation;
+	vec4 highlights_contrast;
+	vec4 highlights_gamma;
+	vec4 highlights_gain;
+	vec4 highlights_offset;
+}
+post;
 layout(set = 1, binding = 0) uniform sampler2D source_auto_exposure;
+layout(set = 1, binding = 1) uniform sampler3D source_local_exposure;
 layout(set = 2, binding = 0) uniform SAMPLER_FORMAT source_glow;
 layout(set = 2, binding = 1) uniform sampler2D glow_map; // TODO needs multiview support
+layout(set = 2, binding = 2) uniform SAMPLER_FORMAT source_lens_flare;
 
 #ifdef USE_1D_LUT
 layout(set = 3, binding = 0) uniform sampler2D source_color_correction;
 #else
 layout(set = 3, binding = 0) uniform sampler3D source_color_correction;
+#endif
+
+#define POST_FLAG_LOCAL_EXPOSURE (1u << 0)
+#define POST_FLAG_LENS_FLARE (1u << 1)
+#define POST_FLAG_VIGNETTE (1u << 2)
+#define POST_FLAG_CHROMATIC_ABERRATION (1u << 3)
+#define POST_FLAG_FILM_GRAIN (1u << 4)
+#define POST_FLAG_SHARPEN (1u << 5)
+#define POST_FLAG_WHITE_BALANCE (1u << 6)
+#define POST_FLAG_COLOR_GRADING (1u << 7)
+
+#ifdef USE_MULTIVIEW
+#define SAMPLE_SOURCE_COLOR(m_uv) textureLod(source_color, vec3(clamp((m_uv), vec2(0.0), vec2(1.0)), ViewIndex), 0.0f)
+#define SAMPLE_LENS_FLARE(m_uv) textureLod(source_lens_flare, vec3(clamp((m_uv), vec2(0.0), vec2(1.0)), ViewIndex), 0.0f)
+#else
+#define SAMPLE_SOURCE_COLOR(m_uv) textureLod(source_color, clamp((m_uv), vec2(0.0), vec2(1.0)), 0.0f)
+#define SAMPLE_LENS_FLARE(m_uv) textureLod(source_lens_flare, clamp((m_uv), vec2(0.0), vec2(1.0)), 0.0f)
 #endif
 
 #define FLAG_USE_BCS (1 << 0)
@@ -242,6 +295,57 @@ vec3 srgb_to_linear(vec3 color) {
 #define TONEMAPPER_FILMIC 2
 #define TONEMAPPER_ACES 3
 #define TONEMAPPER_AGX 4
+#define TONEMAPPER_ACES_FILMIC 5
+
+// Clean-room parametric ACES Filmic S-curve in AP1 working gamut (matches post_process_math.h).
+vec3 filmic_curve_vec3(vec3 x, float slope, float toe, float shoulder, float black_clip, float white_clip) {
+	vec3 cx = max(x, vec3(0.0));
+	vec3 u = max(cx * (1.0 / 0.18), vec3(1e-6));
+	vec3 lx = log(u) * (1.0 / log(10.0));
+	float p_toe = slope * (1.05 + 1.05 * toe);
+	float p_sh = slope * (1.72 / (0.85 + 1.45 * shoulder));
+	vec3 t = vec3(1.0) / (vec3(1.0) + exp(-2.8 * lx));
+	vec3 p = mix(vec3(p_toe), vec3(p_sh), t);
+	vec3 v = pow(u, p);
+	float c_mid = (1.0 + white_clip) / 0.18 - 1.0;
+	vec3 y = ((1.0 + white_clip) * v) / (v + vec3(c_mid)) - vec3(black_clip);
+	y = mix(y, vec3(0.0), lessThanEqual(cx, vec3(1e-7)));
+	return clamp(y, vec3(0.0), vec3(1.0));
+}
+
+vec3 tonemap_aces_filmic(vec3 color) {
+	// Standard linear Rec.709 (sRGB) -> ACEScg (AP1) and inverse matrices (column-major).
+	const mat3 srgb_to_ap1 = mat3(
+			vec3(0.613097, 0.070194, 0.020616),
+			vec3(0.339523, 0.916354, 0.109570),
+			vec3(0.047379, 0.013452, 0.869815));
+
+	const mat3 ap1_to_srgb = mat3(
+			vec3(1.705051, -0.130256, -0.024003),
+			vec3(-0.621792, 1.140805, -0.128969),
+			vec3(-0.083259, -0.010548, 1.152972));
+
+	// AMPAS ACES blue-light artifact correction rotation in AP1 (tames electric-blue -> purple shift).
+	const mat3 ap1_blue_fix = mat3(
+			vec3(0.940437, 0.008379, 0.000547),
+			vec3(-0.018307, 0.828660, -0.000883),
+			vec3(0.077869, 0.162961, 1.000336));
+
+	vec3 ap1 = max(srgb_to_ap1 * color, vec3(0.0));
+	if (post.filmic_b.y > 0.001) {
+		ap1 = mix(ap1, max(ap1_blue_fix * ap1, vec3(0.0)), clamp(post.filmic_b.y, 0.0, 1.0));
+	}
+	if (post.filmic_b.z > 0.001) {
+		// Gentle highlight gamut preservation before S-curve compression.
+		float luma = dot(ap1, vec3(0.272229, 0.674082, 0.053689));
+		float boost = 1.0 + 0.14 * clamp(post.filmic_b.z, 0.0, 1.0) * smoothstep(0.18, 2.5, luma);
+		ap1 = max(mix(vec3(luma), ap1, boost), vec3(0.0));
+	}
+
+	vec3 mapped = filmic_curve_vec3(ap1, post.filmic_a.x, post.filmic_a.y, post.filmic_a.z, post.filmic_a.w, post.filmic_b.x);
+	vec3 out_rgb = ap1_to_srgb * mapped;
+	return clamp(out_rgb, vec3(0.0), vec3(params.output_max_value));
+}
 
 vec3 apply_tonemapping(vec3 color) { // inputs are LINEAR
 	if (params.tonemapper == TONEMAPPER_LINEAR) {
@@ -258,6 +362,8 @@ vec3 apply_tonemapping(vec3 color) { // inputs are LINEAR
 		return tonemap_filmic(color);
 	} else if (params.tonemapper == TONEMAPPER_ACES) {
 		return tonemap_aces(color);
+	} else if (params.tonemapper == TONEMAPPER_ACES_FILMIC) {
+		return tonemap_aces_filmic(color);
 	} else { // TONEMAPPER_AGX
 		return tonemap_agx(color);
 	}
@@ -851,12 +957,145 @@ vec3 screen_space_dither(vec2 frag_coord, float bit_alignment_diviser) {
 	return (dither.rgb - 0.5) / bit_alignment_diviser;
 }
 
+// Clean-room post-process helpers: chromatic aberration, perceptual CAS sharpen,
+// local exposure bilateral slicing, Bradford white balance, tonal color grading,
+// optical vignette, and perceptual film grain.
+vec3 sample_chromatic_aberration(vec2 uv) {
+	vec2 d = uv - vec2(0.5);
+	float r = length(d) * 2.0;
+	float mask = smoothstep(post.optics.z, 1.42, r);
+	vec2 shift = d * (mask * post.optics.y * 0.015);
+	if (dot(shift, shift) < 1e-10) {
+		return SAMPLE_SOURCE_COLOR(uv).rgb;
+	}
+	vec3 c_r = SAMPLE_SOURCE_COLOR(uv + shift).rgb;
+	vec3 c_ro = SAMPLE_SOURCE_COLOR(uv + shift * 0.5).rgb;
+	vec3 c_g = SAMPLE_SOURCE_COLOR(uv).rgb;
+	vec3 c_bc = SAMPLE_SOURCE_COLOR(uv - shift * 0.5).rgb;
+	vec3 c_b = SAMPLE_SOURCE_COLOR(uv - shift).rgb;
+	// 5-tap spectral weighting avoids harsh 3-color stepping near frame corners.
+	float r_out = c_r.r * 0.65 + c_ro.r * 0.35;
+	float g_out = c_ro.g * 0.20 + c_g.g * 0.60 + c_bc.g * 0.20;
+	float b_out = c_bc.b * 0.35 + c_b.b * 0.65;
+	return vec3(r_out, g_out, b_out);
+}
+
+vec3 apply_perceptual_sharpen(vec3 center_rgb, vec2 uv) {
+	// Contrast-Adaptive Sharpening in Karis perceptual domain (c / (1 + c)):
+	// clamped strictly to local cross bounds so bright HDR highlights never ring.
+	vec3 c = max(center_rgb, vec3(0.0));
+	vec3 n = max(SAMPLE_SOURCE_COLOR(uv + vec2(0.0, -params.pixel_size.y)).rgb, vec3(0.0));
+	vec3 s = max(SAMPLE_SOURCE_COLOR(uv + vec2(0.0, params.pixel_size.y)).rgb, vec3(0.0));
+	vec3 w = max(SAMPLE_SOURCE_COLOR(uv + vec2(-params.pixel_size.x, 0.0)).rgb, vec3(0.0));
+	vec3 e = max(SAMPLE_SOURCE_COLOR(uv + vec2(params.pixel_size.x, 0.0)).rgb, vec3(0.0));
+
+	vec3 pc = c / (vec3(1.0) + c);
+	vec3 pn = n / (vec3(1.0) + n);
+	vec3 ps = s / (vec3(1.0) + s);
+	vec3 pw = w / (vec3(1.0) + w);
+	vec3 pe = e / (vec3(1.0) + e);
+
+	vec3 mn = min(pc, min(min(pn, ps), min(pw, pe)));
+	vec3 mx = max(pc, max(max(pn, ps), max(pw, pe)));
+
+	vec3 amp = sqrt(clamp(min(mn, vec3(1.0) - mx) / max(mx, vec3(1e-4)), vec3(0.0), vec3(1.0)));
+	vec3 k = -amp * clamp(post.optics.w, 0.0, 2.0) * 0.18;
+	vec3 p_out = (pc + k * (pn + ps + pw + pe)) / max(vec3(1.0) + 4.0 * k, vec3(0.25));
+	p_out = clamp(p_out, mn, mx);
+	return p_out / max(vec3(1.0) - p_out, vec3(1e-4));
+}
+
+vec3 apply_local_exposure(vec3 linear_rgb, vec2 uv) {
+	float lum = max(dot(linear_rgb, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+	float log_lum = log2(lum);
+	float u_log = clamp((log_lum - (-8.0)) / 16.0, 0.0, 1.0);
+	float z_coord = (0.5 + u_log * 15.0) / 16.0;
+	vec2 grid = textureLod(source_local_exposure, vec3(clamp(uv, vec2(0.0), vec2(1.0)), z_coord), 0.0).rg;
+	float base_log = mix(log_lum, grid.x / max(grid.y, 1e-4), smoothstep(0.0, 0.005, grid.y));
+	float detail_log = log_lum - base_log;
+	float mid_log = log2(max(post.local_exp.w, 0.01));
+	float base_off = base_log - mid_log;
+	float base_scale = (base_off >= 0.0) ? post.local_exp.x : post.local_exp.y;
+	float target_log = mid_log + base_off * base_scale + detail_log * post.local_exp.z;
+	float gain = exp2(clamp(target_log - log_lum, -4.0, 4.0));
+	return linear_rgb * gain;
+}
+
+vec3 apply_white_balance(vec3 linear_rgb) {
+	// Linear Rec.709 -> XYZ -> Bradford LMS -> scale -> XYZ -> Rec.709 (column-major).
+	const mat3 srgb_to_lms = mat3(
+			vec3(0.390472, 0.070926, 0.023143),
+			vec3(0.549904, 0.963107, 0.128012),
+			vec3(0.008902, 0.001358, 0.936052));
+	const mat3 lms_to_srgb = mat3(
+			vec3(2.858311, -0.210435, -0.041882),
+			vec3(-1.628708, 1.158415, -0.118154),
+			vec3(-0.024818, 0.000320, 1.068887));
+	vec3 lms = srgb_to_lms * linear_rgb;
+	lms *= post.wb_and_thresholds.xyz;
+	return max(lms_to_srgb * lms, vec3(0.0));
+}
+
+vec3 apply_grade_wheel(vec3 c, vec4 sat, vec4 con, vec4 gam, vec4 gain, vec4 off) {
+	float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+	vec3 res = mix(vec3(luma), c, sat.rgb);
+	res = max(res, vec3(0.0));
+	res = pow(res * (1.0 / 0.18), con.rgb) * 0.18;
+	res = pow(max(res, vec3(0.0)), vec3(1.0) / max(gam.rgb, vec3(0.01)));
+	res = res * gain.rgb + off.rgb;
+	return max(res, vec3(0.0));
+}
+
+vec3 apply_color_grading(vec3 linear_rgb) {
+	vec3 c = apply_grade_wheel(linear_rgb, post.global_saturation, post.global_contrast, post.global_gamma, post.global_gain, post.global_offset);
+	float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+	float sh_max = max(post.wb_and_thresholds.w, 0.01);
+	float hi_min = max(post.filmic_b.w, 0.05);
+	float w_sh = 1.0 - smoothstep(0.0, sh_max, luma);
+	float w_hi = smoothstep(hi_min, hi_min * 4.0 + 0.5, luma);
+	float w_mid = clamp(1.0 - w_sh - w_hi, 0.0, 1.0);
+
+	vec3 c_sh = apply_grade_wheel(c, post.shadows_saturation, post.shadows_contrast, post.shadows_gamma, post.shadows_gain, post.shadows_offset);
+	vec3 c_mid = apply_grade_wheel(c, post.midtones_saturation, post.midtones_contrast, post.midtones_gamma, post.midtones_gain, post.midtones_offset);
+	vec3 c_hi = apply_grade_wheel(c, post.highlights_saturation, post.highlights_contrast, post.highlights_gamma, post.highlights_gain, post.highlights_offset);
+	return max(c_sh * w_sh + c_mid * w_mid + c_hi * w_hi, vec3(0.0));
+}
+
+uint pcg_hash(uint v) {
+	uint state = v * 747796405u + 2891336453u;
+	uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+	return (word >> 22u) ^ word;
+}
+
+vec3 apply_film_grain(vec3 display_rgb, vec2 frag_coord) {
+	uvec2 cell = uvec2(floor(frag_coord / max(post.grain.y, 0.25)));
+	uint frame = uint(post.grain.z);
+	uint seed_base = pcg_hash(cell.x + pcg_hash(cell.y + pcg_hash(frame)));
+	// Triangular-distributed zero-mean noise in [-1, 1] per channel.
+	float n0 = float(pcg_hash(seed_base) & 0xFFFFu) / 65535.0;
+	float n1 = float(pcg_hash(seed_base + 1u) & 0xFFFFu) / 65535.0;
+	float n2 = float(pcg_hash(seed_base + 2u) & 0xFFFFu) / 65535.0;
+	float n3 = float(pcg_hash(seed_base + 3u) & 0xFFFFu) / 65535.0;
+	float luma_noise = (n0 - n1);
+	// Mix 80% monochrome silver-halide grain + 20% subtle chroma grain.
+	vec3 chroma_noise = vec3(n1 - n2, n2 - n3, n3 - n0);
+	vec3 g = mix(vec3(luma_noise), chroma_noise, 0.20);
+
+	float l_disp = clamp(dot(display_rgb, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+	// Photographic response: strongest in shadows/midtones, softly attenuates at pure black & white.
+	float response = mix(0.25, 1.0, clamp(4.0 * l_disp * (1.0 - l_disp), 0.0, 1.0));
+	return clamp(display_rgb + g * (post.grain.x * 0.06 * response), vec3(0.0), vec3(params.output_max_value));
+}
+
 void main() {
-#ifdef USE_MULTIVIEW
-	vec4 color = textureLod(source_color, vec3(uv_interp, ViewIndex), 0.0f);
-#else
-	vec4 color = textureLod(source_color, uv_interp, 0.0f);
-#endif
+	uint pp_flags = post.post_flags.x;
+	vec4 color = SAMPLE_SOURCE_COLOR(uv_interp);
+	if ((pp_flags & POST_FLAG_CHROMATIC_ABERRATION) != 0u) {
+		color.rgb = sample_chromatic_aberration(uv_interp);
+	}
+	if ((pp_flags & POST_FLAG_SHARPEN) != 0u) {
+		color.rgb = apply_perceptual_sharpen(color.rgb, uv_interp);
+	}
 	color.rgb *= params.luminance_multiplier;
 
 	// Exposure
@@ -868,6 +1107,10 @@ void main() {
 	}
 
 	color.rgb *= exposure;
+
+	if ((pp_flags & POST_FLAG_LOCAL_EXPOSURE) != 0u) {
+		color.rgb = apply_local_exposure(color.rgb, uv_interp);
+	}
 
 	// Single-pass FXAA and pre-tonemap glow.
 	if (bool(params.flags & FLAG_USE_FXAA)) {
@@ -886,6 +1129,30 @@ void main() {
 		} else {
 			color.rgb = apply_glow(color.rgb, glow, params.white);
 		}
+	}
+
+	if ((pp_flags & POST_FLAG_LENS_FLARE) != 0u) {
+		vec3 flare = SAMPLE_LENS_FLARE(uv_interp).rgb * post.grain.w;
+		if (params.glow_map_strength > 0.001) {
+			flare = mix(flare, texture(glow_map, uv_interp).rgb * flare, params.glow_map_strength);
+		}
+		color.rgb += max(flare, vec3(0.0));
+	}
+
+	// Pre-tonemap White Balance & Tonal Color Grading (linear working space).
+	if ((pp_flags & POST_FLAG_WHITE_BALANCE) != 0u) {
+		color.rgb = apply_white_balance(color.rgb);
+	}
+	if ((pp_flags & POST_FLAG_COLOR_GRADING) != 0u) {
+		color.rgb = apply_color_grading(color.rgb);
+	}
+
+	// Optical lens vignette (physical cos^4 falloff in linear light before tonemapping).
+	if ((pp_flags & POST_FLAG_VIGNETTE) != 0u) {
+		vec2 vc = (uv_interp - vec2(0.5)) * 2.0;
+		float r2 = dot(vc, vc) * 0.25;
+		float vig = 1.0 / (1.0 + r2 * post.optics.x * 1.4);
+		color.rgb *= vig * vig;
 	}
 
 	// Tonemap to lower dynamic range.
@@ -941,6 +1208,11 @@ void main() {
 		}
 	} else if (bool(params.flags & FLAG_CONVERT_TO_SRGB)) {
 		color.rgb = linear_to_srgb(color.rgb);
+	}
+
+	// Perceptual Film Grain (applied in display space right before final quantization/debanding).
+	if ((pp_flags & POST_FLAG_FILM_GRAIN) != 0u) {
+		color.rgb = apply_film_grain(color.rgb, gl_FragCoord.xy);
 	}
 
 	// Debanding should be done at the end of tonemapping, but before writing to the LDR buffer.

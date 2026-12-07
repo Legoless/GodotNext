@@ -101,6 +101,51 @@ private:
 		TONEMAP_MOBILE_ADRENO_BUG = (1 << 18), // Needs to be last so we force the pipeline cache to specify specializations for all variants.
 	};
 
+	enum PostFlags : uint32_t {
+		POST_FLAG_LOCAL_EXPOSURE = (1u << 0),
+		POST_FLAG_LENS_FLARE = (1u << 1),
+		POST_FLAG_VIGNETTE = (1u << 2),
+		POST_FLAG_CHROMATIC_ABERRATION = (1u << 3),
+		POST_FLAG_FILM_GRAIN = (1u << 4),
+		POST_FLAG_SHARPEN = (1u << 5),
+		POST_FLAG_WHITE_BALANCE = (1u << 6),
+		POST_FLAG_COLOR_GRADING = (1u << 7),
+	};
+
+	struct PostProcessUBO {
+		float optics[4]; // vignette, ca_intensity, ca_start_offset, sharpen
+		float grain[4]; // grain_intensity, grain_texel_size, frame_seed, lens_flare_intensity
+		float local_exp[4]; // highlight_contrast, shadow_contrast, detail_strength, middle_grey
+		float filmic_a[4]; // slope, toe, shoulder, black_clip
+		float filmic_b[4]; // white_clip, blue_correct, expand_gamut, highlights_min
+		float wb_and_thresholds[4]; // wb_lms.xyz, shadows_max
+		uint32_t post_flags[4]; // post_flags, 0, 0, 0
+
+		float global_saturation[4];
+		float global_contrast[4];
+		float global_gamma[4];
+		float global_gain[4];
+		float global_offset[4];
+
+		float shadows_saturation[4];
+		float shadows_contrast[4];
+		float shadows_gamma[4];
+		float shadows_gain[4];
+		float shadows_offset[4];
+
+		float midtones_saturation[4];
+		float midtones_contrast[4];
+		float midtones_gamma[4];
+		float midtones_gain[4];
+		float midtones_offset[4];
+
+		float highlights_saturation[4];
+		float highlights_contrast[4];
+		float highlights_gamma[4];
+		float highlights_gain[4];
+		float highlights_offset[4];
+	};
+
 	struct TonemapPushConstant {
 		float bcs[3]; // 12 - 12
 		uint32_t flags; //  4 - 16
@@ -150,6 +195,8 @@ private:
 		TonemapShaderRD shader;
 		RID shader_version;
 		PipelineCacheRD pipelines[TONEMAP_MODE_MAX];
+		RID post_process_ubo;
+		uint32_t grain_frame_counter = 0;
 	} tonemap;
 
 	struct TonemapMobile {
@@ -207,6 +254,66 @@ public:
 		bool bilinear_filtering = true;
 
 		bool convert_to_srgb = false;
+
+		// Extended UE 5.9 post-processing parity settings (Forward+ tonemapper).
+		bool use_local_exposure = false;
+		float local_exposure_highlight_contrast = 1.0f;
+		float local_exposure_shadow_contrast = 1.0f;
+		float local_exposure_detail_strength = 1.0f;
+		float local_exposure_middle_grey = 0.18f;
+		RID local_exposure_texture;
+
+		bool use_lens_flare = false;
+		float lens_flare_intensity = 0.0f;
+		RID lens_flare_texture;
+
+		float vignette_intensity = 0.0f;
+		float chromatic_aberration_intensity = 0.0f;
+		float chromatic_aberration_start_offset = 0.0f;
+		float film_grain_intensity = 0.0f;
+		float film_grain_texel_size = 1.0f;
+		float tonemap_sharpen = 0.0f;
+
+		// ACES Filmic parametric curve controls.
+		float filmic_slope = 0.88f;
+		float filmic_toe = 0.55f;
+		float filmic_shoulder = 0.26f;
+		float filmic_black_clip = 0.0f;
+		float filmic_white_clip = 0.04f;
+		float filmic_blue_correct = 1.0f;
+		float filmic_expand_gamut = 1.0f;
+
+		// White Balance & Color Grading.
+		bool use_white_balance = false;
+		float white_balance_temperature = 6500.0f;
+		float white_balance_tint = 0.0f;
+
+		bool use_color_grading = false;
+		float color_grading_shadows_max = 0.09f;
+		float color_grading_highlights_min = 0.5f;
+		Color global_saturation = Color(1, 1, 1, 1);
+		Color global_contrast = Color(1, 1, 1, 1);
+		Color global_gamma = Color(1, 1, 1, 1);
+		Color global_gain = Color(1, 1, 1, 1);
+		Color global_offset = Color(0, 0, 0, 0);
+
+		Color shadows_saturation = Color(1, 1, 1, 1);
+		Color shadows_contrast = Color(1, 1, 1, 1);
+		Color shadows_gamma = Color(1, 1, 1, 1);
+		Color shadows_gain = Color(1, 1, 1, 1);
+		Color shadows_offset = Color(0, 0, 0, 0);
+
+		Color midtones_saturation = Color(1, 1, 1, 1);
+		Color midtones_contrast = Color(1, 1, 1, 1);
+		Color midtones_gamma = Color(1, 1, 1, 1);
+		Color midtones_gain = Color(1, 1, 1, 1);
+		Color midtones_offset = Color(0, 0, 0, 0);
+
+		Color highlights_saturation = Color(1, 1, 1, 1);
+		Color highlights_contrast = Color(1, 1, 1, 1);
+		Color highlights_gamma = Color(1, 1, 1, 1);
+		Color highlights_gain = Color(1, 1, 1, 1);
+		Color highlights_offset = Color(0, 0, 0, 0);
 	};
 
 	void tonemapper(RID p_source_color, RID p_dst_framebuffer, const TonemapSettings &p_settings);

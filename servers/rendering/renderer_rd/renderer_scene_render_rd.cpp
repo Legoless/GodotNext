@@ -458,7 +458,7 @@ void RendererSceneRenderRD::_render_buffers_copy_depth_texture(const RenderDataR
 	RD::get_singleton()->draw_command_end_label();
 }
 
-void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const RenderDataRD *p_render_data, bool p_use_msaa) {
+void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const RenderDataRD *p_render_data, bool p_use_msaa, bool p_reset_temporal_history) {
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
 	ERR_FAIL_NULL(p_render_data);
@@ -496,6 +496,15 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 	RID render_target = rb->get_render_target();
 	RID color_texture = use_upscaled_texture ? rb->get_upscaled_texture() : rb->get_internal_texture();
 	Size2i color_size = use_upscaled_texture ? target_size : rb->get_internal_size();
+	bool using_motion_blur_color = false;
+	auto get_color_slice = [&](uint32_t p_view) -> RID {
+		if (using_motion_blur_color) {
+			return rb->get_texture_slice(SNAME("PostProcess"), SNAME("motion_blur_color"), p_view, 0);
+		}
+		return use_upscaled_texture ? rb->get_upscaled_texture(p_view) : rb->get_internal_texture(p_view);
+	};
+
+	const RendererEnvironmentStorage::PostProcessData &pp = environment_get_post_process(p_render_data->environment);
 
 	bool dest_is_msaa_2d = rb->get_view_count() == 1 && texture_storage->render_target_get_msaa(render_target) != RSE::VIEWPORT_MSAA_DISABLED;
 
@@ -563,6 +572,52 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		RD::get_singleton()->draw_command_end_label();
 	}
 
+	// Per-pixel camera & object motion blur (after TSR/upscaling and DoF, before exposure/bloom/tonemap).
+	bool using_motion_blur = can_use_effects && can_use_storage && motion_blur != nullptr && p_render_data->environment.is_valid() && pp.motion_blur_enabled && pp.motion_blur_amount > 1e-4f && rb->has_velocity_buffer(false) && !RendererRD::PathTracer::is_compositing(rb.ptr());
+	if (using_motion_blur) {
+		RENDER_TIMESTAMP("Motion Blur");
+		RD::get_singleton()->draw_command_begin_label("Motion Blur");
+
+		const StringName mb_scope("PostProcess");
+		const StringName mb_color_name("motion_blur_color");
+		bool need_recreate = !rb->has_texture(mb_scope, mb_color_name);
+		if (!need_recreate) {
+			const RD::TextureFormat tf = rb->get_texture_format(mb_scope, mb_color_name);
+			if (int(tf.width) != color_size.width || int(tf.height) != color_size.height || tf.array_layers != rb->get_view_count()) {
+				need_recreate = true;
+			}
+		}
+		if (need_recreate) {
+			rb->free_texture(mb_scope, mb_color_name);
+			rb->create_texture(mb_scope, mb_color_name, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT, RD::TEXTURE_SAMPLES_1, color_size, rb->get_view_count());
+		}
+
+		for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+			RendererRD::MotionBlur::Parameters mb_params;
+			mb_params.render_buffers = rb;
+			mb_params.source_color = get_color_slice(v);
+			mb_params.depth = rb->get_depth_texture(v);
+			mb_params.velocity = rb->get_velocity_buffer(false, v);
+			mb_params.dest_color = rb->get_texture_slice(mb_scope, mb_color_name, v, 0);
+			mb_params.color_size = color_size;
+			mb_params.view = v;
+			mb_params.amount = pp.motion_blur_amount;
+			mb_params.max_percent = pp.motion_blur_max;
+			mb_params.target_fps = pp.motion_blur_target_fps;
+			mb_params.delta_time = float(time_step);
+			mb_params.z_near = p_render_data->scene_data->view_projection[v].get_z_near();
+			mb_params.z_far = p_render_data->scene_data->view_projection[v].get_z_far();
+			mb_params.is_orthogonal = p_render_data->scene_data->cam_orthogonal;
+			mb_params.reset = p_reset_temporal_history;
+			mb_params.sample_count = pp.motion_blur_sample_count;
+			motion_blur->process(mb_params);
+		}
+
+		color_texture = rb->get_texture(mb_scope, mb_color_name);
+		using_motion_blur_color = true;
+		RD::get_singleton()->draw_command_end_label();
+	}
+
 	float auto_exposure_scale = 1.0;
 
 	if (can_use_effects && RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes)) {
@@ -579,13 +634,37 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 		double step = RSG::camera_attributes->camera_attributes_get_auto_exposure_adjust_speed(p_render_data->camera_attributes) * time_step;
 		float auto_exposure_min_sensitivity = RSG::camera_attributes->camera_attributes_get_auto_exposure_min_sensitivity(p_render_data->camera_attributes);
 		float auto_exposure_max_sensitivity = RSG::camera_attributes->camera_attributes_get_auto_exposure_max_sensitivity(p_render_data->camera_attributes);
-		luminance->luminance_reduction(rb->get_internal_texture(0), rb->get_internal_size(), luminance_buffers, auto_exposure_min_sensitivity, auto_exposure_max_sensitivity, step, set_immediate);
+		// Sample post-TSR/post-DoF/post-Motion-Blur color instead of raw jittered internal buffer.
+		luminance->luminance_reduction(get_color_slice(0), color_size, luminance_buffers, auto_exposure_min_sensitivity, auto_exposure_max_sensitivity, step, set_immediate);
 
 		// Swap final reduce with prev luminance.
 
 		auto_exposure_scale = RSG::camera_attributes->camera_attributes_get_auto_exposure_scale(p_render_data->camera_attributes);
 
 		RenderingServerDefault::redraw_request(); // Redraw all the time if auto exposure rendering is on.
+		RD::get_singleton()->draw_command_end_label();
+	}
+
+	RID local_exposure_grid;
+	bool using_local_exposure = can_use_effects && can_use_storage && local_exposure != nullptr && p_render_data->environment.is_valid() && pp.local_exposure_enabled;
+	if (using_local_exposure) {
+		RENDER_TIMESTAMP("Local Exposure");
+		RD::get_singleton()->draw_command_begin_label("Local Exposure");
+
+		RendererRD::LocalExposure::Parameters le_params;
+		le_params.render_buffers = rb;
+		le_params.source_color = get_color_slice(0);
+		le_params.color_size = color_size;
+		le_params.exposure = environment_get_exposure(p_render_data->environment);
+		le_params.luminance_multiplier = rb->get_luminance_multiplier();
+		le_params.blurred_luminance_blend = pp.local_exposure_blurred_luminance_blend;
+		if (RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes)) {
+			le_params.auto_exposure_texture = luminance->get_current_luminance_buffer(rb);
+			le_params.auto_exposure_scale = auto_exposure_scale;
+			le_params.use_auto_exposure = le_params.auto_exposure_texture.is_valid();
+		}
+		local_exposure_grid = local_exposure->process(le_params);
+
 		RD::get_singleton()->draw_command_end_label();
 	}
 
@@ -618,7 +697,8 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			}
 			for (uint32_t l = 0; l < rb->get_view_count(); l++) {
 				Size2i vp_size = rb->get_texture_slice_size(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, 0);
-				RID source = rb->get_internal_texture(l);
+				// Sample post-TSR/post-DoF/post-Motion-Blur color instead of raw jittered internal buffer.
+				RID source = get_color_slice(l);
 				RID dest = rb->get_texture_slice(RB_SCOPE_BUFFERS, RB_TEX_BLUR_1, l, 0);
 				copy_effects->gaussian_glow(source, dest, vp_size, environment_get_glow_strength(p_render_data->environment), true, environment_get_glow_hdr_luminance_cap(p_render_data->environment), environment_get_exposure(p_render_data->environment), environment_get_glow_bloom(p_render_data->environment), environment_get_glow_hdr_bleed_threshold(p_render_data->environment), environment_get_glow_hdr_bleed_scale(p_render_data->environment), luminance_texture, auto_exposure_scale);
 
@@ -682,6 +762,39 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				RD::get_singleton()->draw_command_end_label();
 			}
 		}
+	}
+
+	RID lens_flare_texture;
+	bool using_lens_flare = can_use_effects && can_use_storage && lens_flare != nullptr && p_render_data->environment.is_valid() && pp.lens_flare_enabled && pp.lens_flare_intensity > 1e-4f;
+	if (using_lens_flare) {
+		RENDER_TIMESTAMP("Lens Flare");
+		RD::get_singleton()->draw_command_begin_label("Lens Flare");
+
+		RID ae_tex;
+		if (RSG::camera_attributes->camera_attributes_uses_auto_exposure(p_render_data->camera_attributes)) {
+			ae_tex = luminance->get_current_luminance_buffer(rb);
+		}
+		for (uint32_t l = 0; l < rb->get_view_count(); l++) {
+			RendererRD::LensFlare::Parameters lf_params;
+			lf_params.render_buffers = rb;
+			lf_params.source_color = get_color_slice(l);
+			lf_params.auto_exposure_texture = ae_tex;
+			lf_params.color_size = color_size;
+			lf_params.view = l;
+			lf_params.threshold = pp.lens_flare_threshold;
+			lf_params.bokeh_size = pp.lens_flare_bokeh_size;
+			lf_params.dispersal = pp.lens_flare_dispersal;
+			lf_params.halo_width = pp.lens_flare_halo_width;
+			lf_params.ghost_count = pp.lens_flare_ghost_count;
+			lf_params.tint = pp.lens_flare_tint;
+			lf_params.exposure = environment_get_exposure(p_render_data->environment);
+			lf_params.auto_exposure_scale = auto_exposure_scale;
+			lf_params.luminance_multiplier = rb->get_luminance_multiplier();
+			lf_params.use_auto_exposure = ae_tex.is_valid();
+			lens_flare_texture = lens_flare->process(lf_params);
+		}
+
+		RD::get_singleton()->draw_command_end_label();
 	}
 
 	{
@@ -773,6 +886,64 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 				tonemap.use_1d_color_correction = environment_get_use_1d_color_correction(p_render_data->environment);
 				tonemap.color_correction_texture = texture_storage->texture_get_rd_texture(environment_get_color_correction(p_render_data->environment), !tonemap.convert_to_srgb);
 			}
+
+			// Extended UE 5.9 post-processing parity settings.
+			tonemap.use_local_exposure = using_local_exposure && local_exposure_grid.is_valid();
+			tonemap.local_exposure_highlight_contrast = pp.local_exposure_highlight_contrast;
+			tonemap.local_exposure_shadow_contrast = pp.local_exposure_shadow_contrast;
+			tonemap.local_exposure_detail_strength = pp.local_exposure_detail_strength;
+			tonemap.local_exposure_middle_grey = pp.local_exposure_middle_grey;
+			tonemap.local_exposure_texture = local_exposure_grid;
+
+			tonemap.use_lens_flare = using_lens_flare && lens_flare_texture.is_valid();
+			tonemap.lens_flare_intensity = pp.lens_flare_intensity;
+			tonemap.lens_flare_texture = lens_flare_texture;
+
+			tonemap.vignette_intensity = pp.vignette_intensity;
+			tonemap.chromatic_aberration_intensity = pp.chromatic_aberration_intensity;
+			tonemap.chromatic_aberration_start_offset = pp.chromatic_aberration_start_offset;
+			tonemap.film_grain_intensity = pp.film_grain_intensity;
+			tonemap.film_grain_texel_size = pp.film_grain_texel_size;
+			tonemap.tonemap_sharpen = pp.tonemap_sharpen;
+
+			tonemap.filmic_slope = pp.filmic_slope;
+			tonemap.filmic_toe = pp.filmic_toe;
+			tonemap.filmic_shoulder = pp.filmic_shoulder;
+			tonemap.filmic_black_clip = pp.filmic_black_clip;
+			tonemap.filmic_white_clip = pp.filmic_white_clip;
+			tonemap.filmic_blue_correct = pp.filmic_blue_correct;
+			tonemap.filmic_expand_gamut = pp.filmic_expand_gamut;
+
+			tonemap.use_white_balance = pp.white_balance_enabled;
+			tonemap.white_balance_temperature = pp.white_balance_temperature;
+			tonemap.white_balance_tint = pp.white_balance_tint;
+
+			tonemap.use_color_grading = pp.color_grading_enabled;
+			tonemap.color_grading_shadows_max = pp.color_grading_shadows_max;
+			tonemap.color_grading_highlights_min = pp.color_grading_highlights_min;
+			tonemap.global_saturation = pp.color_grading_ranges[0].saturation;
+			tonemap.global_contrast = pp.color_grading_ranges[0].contrast;
+			tonemap.global_gamma = pp.color_grading_ranges[0].gamma;
+			tonemap.global_gain = pp.color_grading_ranges[0].gain;
+			tonemap.global_offset = pp.color_grading_ranges[0].offset;
+
+			tonemap.shadows_saturation = pp.color_grading_ranges[1].saturation;
+			tonemap.shadows_contrast = pp.color_grading_ranges[1].contrast;
+			tonemap.shadows_gamma = pp.color_grading_ranges[1].gamma;
+			tonemap.shadows_gain = pp.color_grading_ranges[1].gain;
+			tonemap.shadows_offset = pp.color_grading_ranges[1].offset;
+
+			tonemap.midtones_saturation = pp.color_grading_ranges[2].saturation;
+			tonemap.midtones_contrast = pp.color_grading_ranges[2].contrast;
+			tonemap.midtones_gamma = pp.color_grading_ranges[2].gamma;
+			tonemap.midtones_gain = pp.color_grading_ranges[2].gain;
+			tonemap.midtones_offset = pp.color_grading_ranges[2].offset;
+
+			tonemap.highlights_saturation = pp.color_grading_ranges[3].saturation;
+			tonemap.highlights_contrast = pp.color_grading_ranges[3].contrast;
+			tonemap.highlights_gamma = pp.color_grading_ranges[3].gamma;
+			tonemap.highlights_gain = pp.color_grading_ranges[3].gain;
+			tonemap.highlights_offset = pp.color_grading_ranges[3].offset;
 		}
 
 		tonemap.luminance_multiplier = rb->get_luminance_multiplier();
@@ -1996,6 +2167,9 @@ void RendererSceneRenderRD::init() {
 	}
 	if (can_use_storage) {
 		fsr = memnew(RendererRD::FSR);
+		motion_blur = memnew(RendererRD::MotionBlur);
+		local_exposure = memnew(RendererRD::LocalExposure);
+		lens_flare = memnew(RendererRD::LensFlare);
 	}
 #ifdef METAL_ENABLED
 	mfx_spatial = memnew(RendererRD::MFXSpatialEffect);
@@ -2014,6 +2188,15 @@ RendererSceneRenderRD::~RendererSceneRenderRD() {
 	memdelete(tone_mapper);
 	memdelete(vrs);
 	memdelete(fsr);
+	if (motion_blur != nullptr) {
+		memdelete(motion_blur);
+	}
+	if (local_exposure != nullptr) {
+		memdelete(local_exposure);
+	}
+	if (lens_flare != nullptr) {
+		memdelete(lens_flare);
+	}
 #ifdef METAL_ENABLED
 	memdelete(mfx_spatial);
 #endif

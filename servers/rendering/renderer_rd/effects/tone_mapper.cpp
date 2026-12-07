@@ -30,8 +30,10 @@
 
 #include "tone_mapper.h"
 
+#include "servers/rendering/renderer_rd/effects/post_process_math.h"
 #include "servers/rendering/renderer_rd/renderer_compositor_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 
 using namespace RendererRD;
@@ -103,6 +105,8 @@ ToneMapper::ToneMapper(bool p_use_mobile_version) {
 				tonemap.pipelines[i].clear();
 			}
 		}
+
+		tonemap.post_process_ubo = RD::get_singleton()->uniform_buffer_create(sizeof(PostProcessUBO));
 	}
 }
 
@@ -110,6 +114,9 @@ ToneMapper::~ToneMapper() {
 	if (using_mobile_version) {
 		tonemap_mobile.shader.version_free(tonemap_mobile.shader_version);
 	} else {
+		if (tonemap.post_process_ubo.is_valid()) {
+			RD::get_singleton()->free_rid(tonemap.post_process_ubo);
+		}
 		tonemap.shader.version_free(tonemap.shader_version);
 	}
 }
@@ -175,17 +182,120 @@ void ToneMapper::tonemapper(RID p_source_color, RID p_dst_framebuffer, const Ton
 		mode += 4;
 	}
 
+	PostProcessUBO pp_ubo;
+	memset(&pp_ubo, 0, sizeof(PostProcessUBO));
+
+	auto store_color4 = [](const Color &p_c, float p_dst[4]) {
+		p_dst[0] = p_c.r;
+		p_dst[1] = p_c.g;
+		p_dst[2] = p_c.b;
+		p_dst[3] = p_c.a;
+	};
+
+	uint32_t pp_flags = 0u;
+	if (p_settings.use_local_exposure && p_settings.local_exposure_texture.is_valid()) {
+		pp_flags |= POST_FLAG_LOCAL_EXPOSURE;
+	}
+	if (p_settings.use_lens_flare && p_settings.lens_flare_intensity > 1e-4f && p_settings.lens_flare_texture.is_valid()) {
+		pp_flags |= POST_FLAG_LENS_FLARE;
+	}
+	if (p_settings.vignette_intensity > 1e-4f) {
+		pp_flags |= POST_FLAG_VIGNETTE;
+	}
+	if (p_settings.chromatic_aberration_intensity > 1e-4f) {
+		pp_flags |= POST_FLAG_CHROMATIC_ABERRATION;
+	}
+	if (p_settings.film_grain_intensity > 1e-4f) {
+		pp_flags |= POST_FLAG_FILM_GRAIN;
+	}
+	if (p_settings.tonemap_sharpen > 1e-4f) {
+		pp_flags |= POST_FLAG_SHARPEN;
+	}
+	if (p_settings.use_white_balance && (Math::abs(p_settings.white_balance_temperature - 6500.0f) > 1e-2f || Math::abs(p_settings.white_balance_tint) > 1e-4f)) {
+		pp_flags |= POST_FLAG_WHITE_BALANCE;
+	}
+	if (p_settings.use_color_grading) {
+		pp_flags |= POST_FLAG_COLOR_GRADING;
+	}
+
+	pp_ubo.optics[0] = CLAMP(p_settings.vignette_intensity, 0.0f, 4.0f);
+	pp_ubo.optics[1] = CLAMP(p_settings.chromatic_aberration_intensity, 0.0f, 5.0f);
+	pp_ubo.optics[2] = CLAMP(p_settings.chromatic_aberration_start_offset, 0.0f, 1.0f);
+	pp_ubo.optics[3] = CLAMP(p_settings.tonemap_sharpen, 0.0f, 2.0f);
+
+	pp_ubo.grain[0] = CLAMP(p_settings.film_grain_intensity, 0.0f, 2.0f);
+	pp_ubo.grain[1] = CLAMP(p_settings.film_grain_texel_size, 0.25f, 8.0f);
+	pp_ubo.grain[2] = float(tonemap.grain_frame_counter++ & 0xFFFFu);
+	pp_ubo.grain[3] = CLAMP(p_settings.lens_flare_intensity, 0.0f, 16.0f);
+
+	pp_ubo.local_exp[0] = CLAMP(p_settings.local_exposure_highlight_contrast, 0.0f, 2.0f);
+	pp_ubo.local_exp[1] = CLAMP(p_settings.local_exposure_shadow_contrast, 0.0f, 2.0f);
+	pp_ubo.local_exp[2] = CLAMP(p_settings.local_exposure_detail_strength, 0.0f, 4.0f);
+	pp_ubo.local_exp[3] = CLAMP(p_settings.local_exposure_middle_grey, 0.01f, 1.0f);
+
+	pp_ubo.filmic_a[0] = CLAMP(p_settings.filmic_slope, 0.1f, 3.0f);
+	pp_ubo.filmic_a[1] = CLAMP(p_settings.filmic_toe, 0.0f, 1.0f);
+	pp_ubo.filmic_a[2] = CLAMP(p_settings.filmic_shoulder, 0.0f, 1.0f);
+	pp_ubo.filmic_a[3] = CLAMP(p_settings.filmic_black_clip, 0.0f, 0.5f);
+
+	pp_ubo.filmic_b[0] = CLAMP(p_settings.filmic_white_clip, 0.0f, 0.5f);
+	pp_ubo.filmic_b[1] = CLAMP(p_settings.filmic_blue_correct, 0.0f, 1.0f);
+	pp_ubo.filmic_b[2] = CLAMP(p_settings.filmic_expand_gamut, 0.0f, 1.0f);
+	pp_ubo.filmic_b[3] = MAX(p_settings.color_grading_highlights_min, 0.05f);
+
+	const Vector3 wb_lms = (pp_flags & POST_FLAG_WHITE_BALANCE)
+			? nextgi_white_balance_lms_scale(p_settings.white_balance_temperature, p_settings.white_balance_tint)
+			: Vector3(1.0f, 1.0f, 1.0f);
+	pp_ubo.wb_and_thresholds[0] = wb_lms.x;
+	pp_ubo.wb_and_thresholds[1] = wb_lms.y;
+	pp_ubo.wb_and_thresholds[2] = wb_lms.z;
+	pp_ubo.wb_and_thresholds[3] = MAX(p_settings.color_grading_shadows_max, 0.01f);
+	pp_ubo.post_flags[0] = pp_flags;
+
+	store_color4(p_settings.global_saturation, pp_ubo.global_saturation);
+	store_color4(p_settings.global_contrast, pp_ubo.global_contrast);
+	store_color4(p_settings.global_gamma, pp_ubo.global_gamma);
+	store_color4(p_settings.global_gain, pp_ubo.global_gain);
+	store_color4(p_settings.global_offset, pp_ubo.global_offset);
+
+	store_color4(p_settings.shadows_saturation, pp_ubo.shadows_saturation);
+	store_color4(p_settings.shadows_contrast, pp_ubo.shadows_contrast);
+	store_color4(p_settings.shadows_gamma, pp_ubo.shadows_gamma);
+	store_color4(p_settings.shadows_gain, pp_ubo.shadows_gain);
+	store_color4(p_settings.shadows_offset, pp_ubo.shadows_offset);
+
+	store_color4(p_settings.midtones_saturation, pp_ubo.midtones_saturation);
+	store_color4(p_settings.midtones_contrast, pp_ubo.midtones_contrast);
+	store_color4(p_settings.midtones_gamma, pp_ubo.midtones_gamma);
+	store_color4(p_settings.midtones_gain, pp_ubo.midtones_gain);
+	store_color4(p_settings.midtones_offset, pp_ubo.midtones_offset);
+
+	store_color4(p_settings.highlights_saturation, pp_ubo.highlights_saturation);
+	store_color4(p_settings.highlights_contrast, pp_ubo.highlights_contrast);
+	store_color4(p_settings.highlights_gamma, pp_ubo.highlights_gamma);
+	store_color4(p_settings.highlights_gain, pp_ubo.highlights_gain);
+	store_color4(p_settings.highlights_offset, pp_ubo.highlights_offset);
+
+	RD::get_singleton()->buffer_update(tonemap.post_process_ubo, 0, sizeof(PostProcessUBO), &pp_ubo);
+
+	TextureStorage *texture_storage = TextureStorage::get_singleton();
 	RID default_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RID default_mipmap_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 
 	RD::Uniform u_source_color(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ p_settings.bilinear_filtering ? default_sampler : nearest_sampler, p_source_color }));
+	RD::Uniform u_post_process_ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, tonemap.post_process_ubo);
 
 	RD::Uniform u_exposure_texture;
 	u_exposure_texture.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
 	u_exposure_texture.binding = 0;
 	u_exposure_texture.append_id(default_sampler);
 	u_exposure_texture.append_id(p_settings.exposure_texture);
+
+	RID local_exposure_tex = p_settings.local_exposure_texture.is_valid()
+			? p_settings.local_exposure_texture
+			: texture_storage->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_3D_WHITE);
+	RD::Uniform u_local_exposure_texture(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ default_sampler, local_exposure_tex }));
 
 	RD::Uniform u_glow_texture;
 	u_glow_texture.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
@@ -199,6 +309,11 @@ void ToneMapper::tonemapper(RID p_source_color, RID p_dst_framebuffer, const Ton
 	u_glow_map.append_id(default_mipmap_sampler);
 	u_glow_map.append_id(p_settings.glow_map);
 
+	RID lens_flare_tex = p_settings.lens_flare_texture.is_valid()
+			? p_settings.lens_flare_texture
+			: texture_storage->texture_rd_get_default(p_settings.view_count > 1 ? TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK : TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+	RD::Uniform u_lens_flare_texture(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ default_sampler, lens_flare_tex }));
+
 	RD::Uniform u_color_correction_texture;
 	u_color_correction_texture.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
 	u_color_correction_texture.binding = 0;
@@ -210,9 +325,9 @@ void ToneMapper::tonemapper(RID p_source_color, RID p_dst_framebuffer, const Ton
 
 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_dst_framebuffer);
 	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, tonemap.pipelines[mode].get_render_pipeline(RD::INVALID_ID, RD::get_singleton()->framebuffer_get_format(p_dst_framebuffer), false, RD::get_singleton()->draw_list_get_current_pass()));
-	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_color), 0);
-	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 1, u_exposure_texture), 1);
-	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 2, u_glow_texture, u_glow_map), 2);
+	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 0, u_source_color, u_post_process_ubo), 0);
+	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 1, u_exposure_texture, u_local_exposure_texture), 1);
+	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 2, u_glow_texture, u_glow_map, u_lens_flare_texture), 2);
 	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set_cache->get_cache(shader, 3, u_color_correction_texture), 3);
 
 	RD::get_singleton()->draw_list_set_push_constant(draw_list, &tonemap.push_constant, sizeof(TonemapPushConstant));
@@ -262,7 +377,7 @@ void ToneMapper::tonemapper_mobile(RID p_source_color, RID p_dst_framebuffer, co
 	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_LINEAR ? TONEMAP_MOBILE_FLAG_TONEMAPPER_LINEAR : 0;
 	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_REINHARD ? TONEMAP_MOBILE_FLAG_TONEMAPPER_REINHARD : 0;
 	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_FILMIC ? TONEMAP_MOBILE_FLAG_TONEMAPPER_FILMIC : 0;
-	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_ACES ? TONEMAP_MOBILE_FLAG_TONEMAPPER_ACES : 0;
+	spec_constant |= (p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_ACES || p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_ACES_FILMIC) ? TONEMAP_MOBILE_FLAG_TONEMAPPER_ACES : 0;
 	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_AGX ? TONEMAP_MOBILE_FLAG_TONEMAPPER_AGX : 0;
 	spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_ADDITIVE ? TONEMAP_MOBILE_FLAG_GLOW_MODE_ADD : 0;
 	spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_SCREEN ? TONEMAP_MOBILE_FLAG_GLOW_MODE_SCREEN : 0;
@@ -352,7 +467,7 @@ void ToneMapper::tonemapper_subpass(RD::DrawListID p_subpass_draw_list, RID p_so
 	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_LINEAR ? TONEMAP_MOBILE_FLAG_TONEMAPPER_LINEAR : 0;
 	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_REINHARD ? TONEMAP_MOBILE_FLAG_TONEMAPPER_REINHARD : 0;
 	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_FILMIC ? TONEMAP_MOBILE_FLAG_TONEMAPPER_FILMIC : 0;
-	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_ACES ? TONEMAP_MOBILE_FLAG_TONEMAPPER_ACES : 0;
+	spec_constant |= (p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_ACES || p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_ACES_FILMIC) ? TONEMAP_MOBILE_FLAG_TONEMAPPER_ACES : 0;
 	spec_constant |= p_settings.tonemap_mode == RSE::ENV_TONE_MAPPER_AGX ? TONEMAP_MOBILE_FLAG_TONEMAPPER_AGX : 0;
 	//spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_ADDITIVE ? TONEMAP_MOBILE_FLAG_GLOW_MODE_ADD : 0;
 	//spec_constant |= p_settings.glow_mode == RSE::ENV_GLOW_BLEND_MODE_SCREEN ? TONEMAP_MOBILE_FLAG_GLOW_MODE_SCREEN : 0;

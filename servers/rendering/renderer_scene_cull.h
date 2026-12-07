@@ -1612,6 +1612,16 @@ public:
 	PASS1RC(bool, environment_get_use_1d_color_correction, RID)
 	PASS1RC(RID, environment_get_color_correction, RID)
 
+	// Extended UE 5.9 Post-Processing Parity
+	PASS6(environment_set_motion_blur, RID, bool, float, float, float, int)
+	PASS7(environment_set_local_exposure, RID, bool, float, float, float, float, float)
+	PASS9(environment_set_lens_flare, RID, bool, float, float, float, float, float, int, const Color &)
+	PASS7(environment_set_lens_optics, RID, float, float, float, float, float, float)
+	PASS8(environment_set_tonemap_filmic_params, RID, float, float, float, float, float, float, float)
+	PASS4(environment_set_white_balance, RID, bool, float, float)
+	PASS4(environment_set_color_grading, RID, bool, float, float)
+	PASS7(environment_set_color_grading_range, RID, int, const Color &, const Color &, const Color &, const Color &, const Color &)
+
 	PASS3R(Ref<Image>, environment_bake_panorama, RID, bool, const Size2i &)
 
 	PASS3(screen_space_roughness_limiter_set_active, bool, float, float)

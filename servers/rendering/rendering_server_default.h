@@ -1003,6 +1003,16 @@ public:
 
 	FUNC7(environment_set_adjustment, RID, bool, float, float, float, bool, RID)
 
+	// Extended UE 5.9 Post-Processing Parity
+	FUNC6(environment_set_motion_blur, RID, bool, float, float, float, int)
+	FUNC7(environment_set_local_exposure, RID, bool, float, float, float, float, float)
+	FUNC9(environment_set_lens_flare, RID, bool, float, float, float, float, float, int, const Color &)
+	FUNC7(environment_set_lens_optics, RID, float, float, float, float, float, float)
+	FUNC8(environment_set_tonemap_filmic_params, RID, float, float, float, float, float, float, float)
+	FUNC4(environment_set_white_balance, RID, bool, float, float)
+	FUNC4(environment_set_color_grading, RID, bool, float, float)
+	FUNC7(environment_set_color_grading_range, RID, int, const Color &, const Color &, const Color &, const Color &, const Color &)
+
 	FUNC11(environment_set_fog, RID, bool, const Color &, float, float, float, float, float, float, float, RSE::EnvironmentFogMode)
 
 	FUNC4(environment_set_fog_depth, RID, float, float, float)

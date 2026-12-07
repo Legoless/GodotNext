@@ -235,7 +235,7 @@ float RendererEnvironmentStorage::environment_get_white(RID p_env, bool p_limit_
 	// it is at least 1.0 for all tonemappers:
 	if (env->tone_mapper == RSE::ENV_TONE_MAPPER_LINEAR) {
 		return p_output_max_value;
-	} else if (env->tone_mapper == RSE::ENV_TONE_MAPPER_FILMIC || env->tone_mapper == RSE::ENV_TONE_MAPPER_ACES) {
+	} else if (env->tone_mapper == RSE::ENV_TONE_MAPPER_FILMIC || env->tone_mapper == RSE::ENV_TONE_MAPPER_ACES || env->tone_mapper == RSE::ENV_TONE_MAPPER_ACES_FILMIC) {
 		// Filmic and ACES only support SDR; their white is stable regardless
 		// of output_max_value.
 		return MAX(1.0, env->white);
@@ -298,7 +298,7 @@ RendererEnvironmentStorage::TonemapParameters RendererEnvironmentStorage::enviro
 		const float F = 0.30f;
 
 		tonemap_parameters.white_tonemapped = ((white * (A * white + C * B) + D * E) / (white * (A * white + B) + D * F)) - E / F;
-	} else if (env->tone_mapper == RSE::ENV_TONE_MAPPER_ACES) {
+	} else if (env->tone_mapper == RSE::ENV_TONE_MAPPER_ACES || env->tone_mapper == RSE::ENV_TONE_MAPPER_ACES_FILMIC) {
 		// These constants must match those in the shader code.
 		const float exposure_bias = 1.8f;
 		const float A = 0.0245786f;
@@ -1020,4 +1020,100 @@ RID RendererEnvironmentStorage::environment_get_color_correction(RID p_env) cons
 	Environment *env = environment_owner.get_or_null(p_env);
 	ERR_FAIL_NULL_V(env, RID());
 	return env->color_correction;
+}
+
+// Extended UE 5.9 Post-Processing Parity
+
+void RendererEnvironmentStorage::environment_set_motion_blur(RID p_env, bool p_enable, float p_amount, float p_max_percent, float p_target_fps, int p_sample_count) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->post_process.motion_blur_enabled = p_enable;
+	env->post_process.motion_blur_amount = CLAMP(p_amount, 0.0f, 4.0f);
+	env->post_process.motion_blur_max = CLAMP(p_max_percent, 0.0f, 100.0f);
+	env->post_process.motion_blur_target_fps = MAX(p_target_fps, 0.0f);
+	env->post_process.motion_blur_sample_count = CLAMP(p_sample_count, 5, 19);
+}
+
+void RendererEnvironmentStorage::environment_set_local_exposure(RID p_env, bool p_enable, float p_highlight_contrast, float p_shadow_contrast, float p_detail_strength, float p_blurred_luminance_blend, float p_middle_grey) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->post_process.local_exposure_enabled = p_enable;
+	env->post_process.local_exposure_highlight_contrast = CLAMP(p_highlight_contrast, 0.0f, 2.0f);
+	env->post_process.local_exposure_shadow_contrast = CLAMP(p_shadow_contrast, 0.0f, 2.0f);
+	env->post_process.local_exposure_detail_strength = CLAMP(p_detail_strength, 0.0f, 4.0f);
+	env->post_process.local_exposure_blurred_luminance_blend = CLAMP(p_blurred_luminance_blend, 0.0f, 1.0f);
+	env->post_process.local_exposure_middle_grey = CLAMP(p_middle_grey, 0.01f, 1.0f);
+}
+
+void RendererEnvironmentStorage::environment_set_lens_flare(RID p_env, bool p_enable, float p_intensity, float p_threshold, float p_bokeh_size, float p_dispersal, float p_halo_width, int p_ghost_count, const Color &p_tint) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->post_process.lens_flare_enabled = p_enable;
+	env->post_process.lens_flare_intensity = CLAMP(p_intensity, 0.0f, 16.0f);
+	env->post_process.lens_flare_threshold = MAX(p_threshold, 0.0f);
+	env->post_process.lens_flare_bokeh_size = CLAMP(p_bokeh_size, 0.25f, 16.0f);
+	env->post_process.lens_flare_dispersal = CLAMP(p_dispersal, 0.05f, 1.5f);
+	env->post_process.lens_flare_halo_width = CLAMP(p_halo_width, 0.0f, 1.0f);
+	env->post_process.lens_flare_ghost_count = CLAMP(p_ghost_count, 1, 8);
+	env->post_process.lens_flare_tint = p_tint;
+}
+
+void RendererEnvironmentStorage::environment_set_lens_optics(RID p_env, float p_vignette_intensity, float p_chromatic_aberration_intensity, float p_chromatic_aberration_start_offset, float p_film_grain_intensity, float p_film_grain_texel_size, float p_tonemap_sharpen) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->post_process.vignette_intensity = CLAMP(p_vignette_intensity, 0.0f, 4.0f);
+	env->post_process.chromatic_aberration_intensity = CLAMP(p_chromatic_aberration_intensity, 0.0f, 5.0f);
+	env->post_process.chromatic_aberration_start_offset = CLAMP(p_chromatic_aberration_start_offset, 0.0f, 1.0f);
+	env->post_process.film_grain_intensity = CLAMP(p_film_grain_intensity, 0.0f, 2.0f);
+	env->post_process.film_grain_texel_size = CLAMP(p_film_grain_texel_size, 0.25f, 8.0f);
+	env->post_process.tonemap_sharpen = CLAMP(p_tonemap_sharpen, 0.0f, 2.0f);
+}
+
+void RendererEnvironmentStorage::environment_set_tonemap_filmic_params(RID p_env, float p_slope, float p_toe, float p_shoulder, float p_black_clip, float p_white_clip, float p_blue_correct, float p_expand_gamut) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->post_process.filmic_slope = CLAMP(p_slope, 0.1f, 3.0f);
+	env->post_process.filmic_toe = CLAMP(p_toe, 0.0f, 1.0f);
+	env->post_process.filmic_shoulder = CLAMP(p_shoulder, 0.0f, 1.0f);
+	env->post_process.filmic_black_clip = CLAMP(p_black_clip, 0.0f, 0.5f);
+	env->post_process.filmic_white_clip = CLAMP(p_white_clip, 0.0f, 0.5f);
+	env->post_process.filmic_blue_correct = CLAMP(p_blue_correct, 0.0f, 1.0f);
+	env->post_process.filmic_expand_gamut = CLAMP(p_expand_gamut, 0.0f, 1.0f);
+}
+
+void RendererEnvironmentStorage::environment_set_white_balance(RID p_env, bool p_enable, float p_temperature, float p_tint) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->post_process.white_balance_enabled = p_enable;
+	env->post_process.white_balance_temperature = CLAMP(p_temperature, 1500.0f, 15000.0f);
+	env->post_process.white_balance_tint = CLAMP(p_tint, -1.0f, 1.0f);
+}
+
+void RendererEnvironmentStorage::environment_set_color_grading(RID p_env, bool p_enable, float p_shadows_max, float p_highlights_min) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->post_process.color_grading_enabled = p_enable;
+	env->post_process.color_grading_shadows_max = MAX(p_shadows_max, 0.01f);
+	env->post_process.color_grading_highlights_min = MAX(p_highlights_min, 0.05f);
+}
+
+void RendererEnvironmentStorage::environment_set_color_grading_range(RID p_env, int p_range, const Color &p_saturation, const Color &p_contrast, const Color &p_gamma, const Color &p_gain, const Color &p_offset) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	ERR_FAIL_INDEX(p_range, 4);
+	Environment::ColorGradeRange &r = env->post_process.color_grading_ranges[p_range];
+	r.saturation = p_saturation;
+	r.contrast = p_contrast;
+	r.gamma = p_gamma;
+	r.gain = p_gain;
+	r.offset = p_offset;
+}
+
+const RendererEnvironmentStorage::PostProcessData &RendererEnvironmentStorage::environment_get_post_process(RID p_env) const {
+	static const PostProcessData default_data;
+	const Environment *env = environment_owner.get_or_null(p_env);
+	if (env == nullptr) {
+		return default_data;
+	}
+	return env->post_process;
 }
