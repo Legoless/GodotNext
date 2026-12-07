@@ -70,7 +70,7 @@ public:
 		Size2i screen_size;
 		Projection inv_projection; // GodotNext: nextgi_view_math. NextGIView::inv_projection(): depth texture to view space.
 		float depth_threshold = 0.05f; // Plane-distance falloff as a fraction of probe depth.
-		float normal_power = 8.0f;
+		float normal_power = 4.0f;
 		uint32_t probe_stride = 4;
 		uint32_t probe_extent = 16;
 	};
@@ -98,7 +98,7 @@ public:
 		Vector3 camera_pos;
 		Vector3 prev_camera_pos;
 		float depth_tolerance = 0.1f; // Fraction of the stored distance.
-		float normal_tolerance = 0.9f; // Minimum dot product with the reprojected guide.
+		float normal_tolerance = 0.75f; // Minimum dot product with the reprojected tile guide.
 		uint32_t history_cap = 16; // 0 makes the pass a pass-through (DLSS-RR bypass hook).
 		bool velocity_enabled = false;
 		uint32_t probe_stride = 4;

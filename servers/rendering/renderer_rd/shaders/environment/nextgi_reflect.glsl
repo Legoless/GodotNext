@@ -181,6 +181,32 @@ void mark_write_debug(ivec2 p_pixel, float p_hit_distance) {
 	}
 }
 
+// Depth- and angle-gated 5-tap tile normal matching nextgi_gather_body_inc.glsl's screen-probe guide.
+vec3 mark_probe_tile_normal(ivec2 p_anchor, ivec2 p_full_size, vec3 p_center_world, mat3 p_view_to_world) {
+	vec3 center_n = nextgi_view_world_normal(p_view_to_world, texelFetch(normal_roughness_tex, p_anchor, 0).xyz);
+	float center_dist = max(length(p_center_world - mark_params.camera_pos_radius.xyz), 0.05);
+	float max_dist_err = 0.05 * center_dist;
+	vec3 accum = center_n * 2.0;
+	const ivec2 tap_offsets[4] = ivec2[4](ivec2(-4, -4), ivec2(4, -4), ivec2(-4, 4), ivec2(4, 4));
+	for (int t = 0; t < 4; t++) {
+		ivec2 q = clamp(p_anchor + tap_offsets[t], ivec2(0), p_full_size - ivec2(1));
+		float q_depth = texelFetch(depth_tex, q, 0).r;
+		if (q_depth <= 0.0) {
+			continue;
+		}
+		vec3 q_world = nextgi_view_reconstruct(mark_params.inv_view_proj, (vec2(q) + 0.5) / mark_params.screen_size_origin.xy, q_depth);
+		float q_dist = length(q_world - mark_params.camera_pos_radius.xyz);
+		if (abs(q_dist - center_dist) > max_dist_err) {
+			continue;
+		}
+		vec3 q_n = nextgi_view_world_normal(p_view_to_world, texelFetch(normal_roughness_tex, q, 0).xyz);
+		if (dot(q_n, q_n) > 1e-6 && dot(center_n, q_n) > 0.35) {
+			accum += q_n;
+		}
+	}
+	return dot(accum, accum) > 1e-6 ? normalize(accum) : center_n;
+}
+
 // GodotNext: nextgi_rough_from_probes (#312). Shade rough reflection pixels from the denoised
 // screen-probe means using 2x2 depth/normal interpolation and a 3x3 ring fallback.
 bool mark_sample_rough_probes(vec2 p_full, ivec2 p_full_size, vec3 p_world, vec3 p_normal, mat3 p_view_to_world, out vec3 r_irradiance) {
@@ -210,10 +236,10 @@ bool mark_sample_rough_probes(vec2 p_full, ivec2 p_full_size, vec3 p_world, vec3
 				continue;
 			}
 			vec3 p_world_anchor = nextgi_view_reconstruct(mark_params.inv_view_proj, (vec2(p_anchor) + 0.5) / mark_params.screen_size_origin.xy, p_depth);
-			vec3 p_normal_anchor = nextgi_view_world_normal(p_view_to_world, texelFetch(normal_roughness_tex, p_anchor, 0).xyz);
-			float plane_dist = abs(dot(p_world_anchor - p_world, p_normal));
+			vec3 p_normal_anchor = mark_probe_tile_normal(p_anchor, p_full_size, p_world_anchor, p_view_to_world);
+			float plane_dist = min(abs(dot(p_world_anchor - p_world, p_normal)), abs(dot(p_world_anchor - p_world, p_normal_anchor)));
 			float depth_weight = 1.0 / (1.0 + (plane_dist / (0.05 * view_dist)) + abs(view_dist - probe.a) * 0.5);
-			float normal_weight = pow(max(dot(p_normal, p_normal_anchor), 0.0), 4.0);
+			float normal_weight = pow(max(dot(p_normal, p_normal_anchor), 0.0), 2.0);
 			float w = bilinear * depth_weight * normal_weight;
 			accum += probe.rgb * w;
 			weight += w;

@@ -51,6 +51,41 @@ vec2 nextgi_denoise_probe_uv(ivec2 p_probe) {
 	return (vec2(anchor) + 0.5) / vec2(params.screen_size);
 }
 
+// Depth- and angle-gated 5-tap tile normal (view space) matching the gather's 16x16 probe guide.
+// Smooths high-frequency normal-map spikes on rocky terrain while preserving 90-degree corners
+// and depth silhouettes (flat walls return the exact anchor normal).
+vec3 nextgi_denoise_spatial_probe_normal(ivec2 p_probe, float p_center_depth, vec3 p_center_view_pos) {
+	ivec2 anchor = min(p_probe * int(params.probe_extent) + int(params.probe_extent) / 2, params.screen_size - ivec2(1));
+	vec2 uv = (vec2(anchor) + 0.5) / vec2(params.screen_size);
+	vec3 raw_c = textureLod(normal_roughness_tex, uv, 0.0).xyz * 2.0 - 1.0;
+	vec3 center_n = length(raw_c) > 1e-5 ? normalize(raw_c) : vec3(0.0, 0.0, 1.0);
+	float center_z = max(abs(p_center_view_pos.z), 0.05);
+	float max_z_err = 0.05 * center_z;
+	vec3 accum = center_n * 2.0;
+	const ivec2 tap_offsets[4] = ivec2[4](ivec2(-4, -4), ivec2(4, -4), ivec2(-4, 4), ivec2(4, 4));
+	for (int t = 0; t < 4; t++) {
+		ivec2 q = clamp(anchor + tap_offsets[t], ivec2(0), params.screen_size - ivec2(1));
+		vec2 q_uv = (vec2(q) + 0.5) / vec2(params.screen_size);
+		float q_depth = textureLod(depth_tex, q_uv, 0.0).r;
+		if (q_depth <= 0.0) {
+			continue;
+		}
+		float q_z = abs(nextgi_denoise_view_position(q_uv, q_depth).z);
+		if (abs(q_z - center_z) > max_z_err) {
+			continue;
+		}
+		vec3 raw_q = textureLod(normal_roughness_tex, q_uv, 0.0).xyz * 2.0 - 1.0;
+		if (dot(raw_q, raw_q) <= 1e-10) {
+			continue;
+		}
+		vec3 q_n = normalize(raw_q);
+		if (dot(center_n, q_n) > 0.35) {
+			accum += q_n;
+		}
+	}
+	return dot(accum, accum) > 1e-6 ? normalize(accum) : center_n;
+}
+
 const ivec2 NEXTGI_DENOISE_KERNEL[9] = {
 	ivec2(-1, -1), ivec2(0, -1), ivec2(1, -1),
 	ivec2(-1, 0), ivec2(0, 0), ivec2(1, 0),
@@ -75,8 +110,8 @@ void main() {
 		imageStore(probe_radiance_out, texel, vec4(0.0));
 		return;
 	}
-	vec3 normal = normalize(textureLod(normal_roughness_tex, uv, 0.0).xyz * 2.0 - 1.0);
 	vec3 view_pos = nextgi_denoise_view_position(uv, depth);
+	vec3 normal = nextgi_denoise_spatial_probe_normal(probe, depth, view_pos);
 	float probe_depth = max(abs(view_pos.z), 1e-4);
 
 	float hit = max(center.a, 1e-3);
@@ -96,10 +131,10 @@ void main() {
 		if (q_depth <= 0.0 || q_radiance.a <= 0.0) {
 			continue;
 		}
-		vec3 q_normal = normalize(textureLod(normal_roughness_tex, q_uv, 0.0).xyz * 2.0 - 1.0);
 		vec3 q_pos = nextgi_denoise_view_position(q_uv, q_depth);
+		vec3 q_normal = nextgi_denoise_spatial_probe_normal(q_probe, q_depth, q_pos);
 
-		float plane_distance = abs(dot(q_pos - view_pos, normal));
+		float plane_distance = min(abs(dot(q_pos - view_pos, normal)), abs(dot(q_pos - view_pos, q_normal)));
 		float w_depth = exp(-plane_distance / (params.depth_threshold * probe_depth));
 		float w_normal = pow(max(dot(normal, q_normal), 0.0), params.normal_power);
 		float w_hit = exp(-abs(log(max(q_radiance.a, 1e-3) / hit)));
@@ -163,6 +198,38 @@ vec2 nextgi_denoise_probe_uv(ivec2 p_probe) {
 	return (vec2(anchor) + 0.5) / vec2(params.screen_size);
 }
 
+// Depth- and angle-gated 5-tap tile normal (view space) matching MODE_PROBE_SPATIAL and the gather.
+vec3 nextgi_denoise_temporal_probe_normal(ivec2 p_probe, float p_center_dist) {
+	ivec2 anchor = min(p_probe * int(params.probe_extent) + int(params.probe_extent) / 2, params.screen_size - ivec2(1));
+	vec2 uv = (vec2(anchor) + 0.5) / vec2(params.screen_size);
+	vec3 raw_c = textureLod(normal_roughness_tex, uv, 0.0).xyz * 2.0 - 1.0;
+	vec3 center_n = length(raw_c) > 1e-5 ? normalize(raw_c) : vec3(0.0, 0.0, 1.0);
+	float max_dist_err = 0.05 * max(p_center_dist, 0.05);
+	vec3 accum = center_n * 2.0;
+	const ivec2 tap_offsets[4] = ivec2[4](ivec2(-4, -4), ivec2(4, -4), ivec2(-4, 4), ivec2(4, 4));
+	for (int t = 0; t < 4; t++) {
+		ivec2 q = clamp(anchor + tap_offsets[t], ivec2(0), params.screen_size - ivec2(1));
+		vec2 q_uv = (vec2(q) + 0.5) / vec2(params.screen_size);
+		float q_depth = textureLod(depth_tex, q_uv, 0.0).r;
+		if (q_depth <= 0.0) {
+			continue;
+		}
+		float q_dist = length(nextgi_denoise_world_position(q_uv, q_depth) - temporal.camera_pos.xyz);
+		if (abs(q_dist - p_center_dist) > max_dist_err) {
+			continue;
+		}
+		vec3 raw_q = textureLod(normal_roughness_tex, q_uv, 0.0).xyz * 2.0 - 1.0;
+		if (dot(raw_q, raw_q) <= 1e-10) {
+			continue;
+		}
+		vec3 q_n = normalize(raw_q);
+		if (dot(center_n, q_n) > 0.35) {
+			accum += q_n;
+		}
+	}
+	return dot(accum, accum) > 1e-6 ? normalize(accum) : center_n;
+}
+
 void main() {
 	ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
 	if (any(greaterThanEqual(texel, params.probe_size))) {
@@ -192,62 +259,95 @@ void main() {
 		return;
 	}
 	vec4 nr_sample = textureLod(normal_roughness_tex, uv, 0.0);
-	vec3 raw_n = nr_sample.xyz * 2.0 - 1.0;
-	vec3 normal = length(raw_n) > 1e-5 ? normalize(raw_n) : vec3(0.0, 0.0, 1.0);
 	vec3 world = nextgi_denoise_world_position(uv, depth);
 	float distance_to_camera = length(world - temporal.camera_pos.xyz);
+	vec3 normal = nextgi_denoise_temporal_probe_normal(probe, distance_to_camera);
 
 	// Reproject: dynamic texels follow the prepass velocity (guarding the (-1, -1) unwritten sentinel),
-	// static ones use the previous view-projection.
+	// static ones use the previous view-projection. Bilinearly filter the 2x2 previous probe footprint
+	// gated by depth and tile-normal compatibility so smooth camera motion over craggy surfaces
+	// accumulates cleanly without integer-tile popping or false resets, while true disocclusions reset.
 	bool have_prev = false;
-	ivec2 prev_probe = probe;
+	vec2 prev_pixel = vec2(0.0);
 	ivec2 anchor = min(probe * int(params.probe_extent) + int(params.probe_extent) / 2, params.screen_size - ivec2(1));
 	if (params.velocity_enabled != 0u && nr_sample.a > 0.5) {
 		vec2 motion = textureLod(velocity_tex, uv, 0.0).xy;
 		if (!(abs(motion.x + 1.0) < 1e-4 && abs(motion.y + 1.0) < 1e-4)) {
-			prev_probe = ivec2((vec2(anchor) + motion * vec2(params.screen_size)) / float(params.probe_extent));
+			prev_pixel = (vec2(anchor) + 0.5) + motion * vec2(params.screen_size);
 			have_prev = true;
 		}
 	}
 	if (!have_prev) {
 		vec3 prev_uv_depth = nextgi_view_project(temporal.prev_view_proj, world);
 		if (prev_uv_depth.z >= 0.0) {
-			vec2 prev_pixel = prev_uv_depth.xy * vec2(params.screen_size);
-			prev_probe = ivec2(prev_pixel / float(params.probe_extent));
+			prev_pixel = prev_uv_depth.xy * vec2(params.screen_size);
 			have_prev = true;
 		}
 	}
 
 	bool reset = reset_mask.data[probe_index] != 0u;
-	if (!have_prev || prev_probe.x < 0 || prev_probe.y < 0 || prev_probe.x >= probe_count.x || prev_probe.y >= probe_count.y) {
+	if (!have_prev || prev_pixel.x < 0.0 || prev_pixel.y < 0.0 || prev_pixel.x >= float(params.screen_size.x) || prev_pixel.y >= float(params.screen_size.y)) {
 		reset = true;
-		prev_probe = probe;
 	}
 
-	ivec2 prev_texel = prev_probe * stride + ray;
-	vec4 history = textureLod(probe_history, (vec2(prev_texel) + 0.5) / vec2(params.probe_size), 0.0);
-
-	// Depth rejection: the history's stored distance is from the camera that wrote it.
 	float previous_distance = length(world - temporal.prev_camera_pos.xyz);
-	if (history.a <= 0.0 || abs(previous_distance - history.a) > params.depth_tolerance * history.a) {
-		reset = true;
-	}
-
-	// Normal rejection: compare against the previous frame's stored probe normal so disoccluded
-	// pixels behind moving foreground stems reject stale occluder radiance.
-	vec4 prev_n_sample = texelFetch(prev_probe_normal_tex, prev_probe, 0);
-	if (prev_n_sample.a > 0.5) {
-		vec3 prev_raw = prev_n_sample.xyz * 2.0 - 1.0;
-		vec3 prev_normal = length(prev_raw) > 1e-5 ? normalize(prev_raw) : vec3(0.0, 0.0, 1.0);
-		if (dot(normal, prev_normal) < params.normal_tolerance) {
-			reset = true;
-		}
-	}
-
-	// Double-buffered history length prevents cross-workgroup read/write races when reprojecting.
+	vec4 history = vec4(0.0);
 	uint history_length = 0u;
 	if (!reset) {
-		history_length = min(imageLoad(history_length_prev, prev_probe).r + 1u, params.history_cap);
+		float half_extent = float(int(params.probe_extent) / 2) + 0.5;
+		vec2 prev_probe_f = (prev_pixel - vec2(half_extent)) / float(params.probe_extent);
+		ivec2 base_probe = ivec2(floor(prev_probe_f));
+		vec2 frac_probe = clamp(prev_probe_f - vec2(base_probe), vec2(0.0), vec2(1.0));
+		vec3 hist_accum = vec3(0.0);
+		float hist_len_accum = 0.0;
+		float hist_weight_sum = 0.0;
+		float valid_bw = 0.0;
+		for (int oy = 0; oy <= 1; oy++) {
+			for (int ox = 0; ox <= 1; ox++) {
+				ivec2 c_probe = base_probe + ivec2(ox, oy);
+				if (c_probe.x < 0 || c_probe.y < 0 || c_probe.x >= probe_count.x || c_probe.y >= probe_count.y) {
+					continue;
+				}
+				float bw = (ox == 0 ? (1.0 - frac_probe.x) : frac_probe.x) * (oy == 0 ? (1.0 - frac_probe.y) : frac_probe.y);
+				if (bw <= 1e-4) {
+					continue;
+				}
+				ivec2 c_texel = c_probe * stride + ray;
+				vec4 c_hist = texelFetch(probe_history, c_texel, 0);
+				// Depth rejection: the history's stored distance is from the camera that wrote it.
+				float max_d_err = params.depth_tolerance * max(c_hist.a, 1e-4);
+				if (c_hist.a <= 0.0 || abs(previous_distance - c_hist.a) > max_d_err) {
+					continue;
+				}
+				// Normal rejection: compare against the previous frame's stored probe tile normal so
+				// disoccluded pixels behind moving foreground stems reject stale occluder radiance.
+				float nw = 1.0;
+				vec4 prev_n_sample = texelFetch(prev_probe_normal_tex, c_probe, 0);
+				if (prev_n_sample.a > 0.5) {
+					vec3 prev_raw = prev_n_sample.xyz * 2.0 - 1.0;
+					vec3 prev_normal = length(prev_raw) > 1e-5 ? normalize(prev_raw) : vec3(0.0, 0.0, 1.0);
+					float ndot = dot(normal, prev_normal);
+					if (ndot < params.normal_tolerance) {
+						continue;
+					}
+					nw = pow(clamp(ndot, 0.0, 1.0), 2.0);
+				}
+				float dw = 1.0 - clamp(abs(previous_distance - c_hist.a) / max(max_d_err, 1e-4), 0.0, 1.0);
+				float w = bw * (0.25 + 0.75 * dw) * nw;
+				hist_accum += c_hist.rgb * w;
+				hist_len_accum += float(imageLoad(history_length_prev, c_probe).r) * w;
+				hist_weight_sum += w;
+				valid_bw += bw;
+			}
+		}
+		if (hist_weight_sum > 1e-5 && valid_bw >= 0.5) {
+			history.rgb = hist_accum / hist_weight_sum;
+			history.a = previous_distance;
+			// Double-buffered history length prevents cross-workgroup read/write races when reprojecting.
+			history_length = min(uint(floor(hist_len_accum / hist_weight_sum + 0.5)) + 1u, params.history_cap);
+		} else {
+			reset = true;
+		}
 	}
 
 	// Clamp the history to the depth- and normal-compatible 3x3 neighbourhood's mean +/- 2.5 sigma
@@ -255,6 +355,7 @@ void main() {
 	vec3 mean = vec3(0.0);
 	vec3 mean_sq = vec3(0.0);
 	float count = 0.0;
+	float clamp_normal_tol = max(params.normal_tolerance - 0.15, 0.5);
 	for (int y = -1; y <= 1; y++) {
 		for (int x = -1; x <= 1; x++) {
 			ivec2 q_probe = probe + ivec2(x, y);
@@ -267,13 +368,13 @@ void main() {
 				if (q_depth <= 0.0) {
 					continue;
 				}
-				vec3 q_normal = normalize(textureLod(normal_roughness_tex, q_uv, 0.0).xyz * 2.0 - 1.0);
-				if (dot(normal, q_normal) < params.normal_tolerance) {
-					continue;
-				}
 				vec3 q_world = nextgi_denoise_world_position(q_uv, q_depth);
 				float q_dist = length(q_world - temporal.camera_pos.xyz);
 				if (abs(q_dist - distance_to_camera) > params.depth_tolerance * max(distance_to_camera, 1e-4)) {
+					continue;
+				}
+				vec3 q_normal = nextgi_denoise_temporal_probe_normal(q_probe, q_dist);
+				if (dot(normal, q_normal) < clamp_normal_tol) {
 					continue;
 				}
 			}
@@ -289,7 +390,10 @@ void main() {
 		mean /= count;
 		vec3 variance = max(mean_sq / count - mean * mean, vec3(0.0));
 		debug_sigma = sqrt(variance);
-		vec3 clamped = clamp(history.rgb, mean - 2.5 * debug_sigma, mean + 2.5 * debug_sigma);
+		// Avoid collapsing valid temporal history to current when no 3x3 neighbor shares the
+		// probe's exact facet orientation (count == 1 -> variance == 0).
+		vec3 clamp_half = count >= 2.0 ? (2.5 * debug_sigma) : max(0.25 * mean, vec3(0.02));
+		vec3 clamped = clamp(history.rgb, mean - clamp_half, mean + clamp_half);
 		// With a history cap of 0 the pass is a pass-through, for the DLSS-RR bypass hook (#206).
 		float weight = params.history_cap == 0u ? 1.0 : 1.0 / float(history_length + 1u);
 		out_rgb = reset ? current.rgb : mix(clamped, current.rgb, weight);
