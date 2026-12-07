@@ -47,8 +47,9 @@ vec3 nextgeo_voxel_decode_oct16(uint p_oct16) {
 	return len > 1e-8 ? (n / len) : vec3(0.0, 1.0, 0.0);
 }
 
-// Frame-stable deterministic stochastic coverage hash (bit-exact with nextgeo_voxels.h).
-bool nextgeo_voxel_coverage_pass(ivec2 p_pixel, uint p_record_idx, uint p_brick_word, uint p_voxel_idx, uint p_coverage_u8) {
+// Stochastic coverage hash (bit-exact with nextgeo_voxels.h).
+// p_frame == 0u stays strictly frame-stable; p_frame > 0u rotates dither for TAA/TSR/DLSS.
+bool nextgeo_voxel_coverage_pass(ivec2 p_pixel, uint p_record_idx, uint p_brick_word, uint p_voxel_idx, uint p_coverage_u8, uint p_frame) {
 	if (p_coverage_u8 >= 255u) {
 		return true;
 	}
@@ -59,10 +60,17 @@ bool nextgeo_voxel_coverage_pass(ivec2 p_pixel, uint p_record_idx, uint p_brick_
 	h ^= p_record_idx * 2246822519u;
 	h ^= p_brick_word * 3266489917u;
 	h ^= p_voxel_idx * 1597334677u;
+	if (p_frame != 0u) {
+		h ^= (p_frame & 63u) * 2654435761u;
+	}
 	h ^= h >> 13u;
 	h *= 1274126177u;
 	h ^= h >> 16u;
 	return (h % 255u) < p_coverage_u8;
+}
+
+bool nextgeo_voxel_coverage_pass(ivec2 p_pixel, uint p_record_idx, uint p_brick_word, uint p_voxel_idx, uint p_coverage_u8) {
+	return nextgeo_voxel_coverage_pass(p_pixel, p_record_idx, p_brick_word, p_voxel_idx, p_coverage_u8, 0u);
 }
 
 void nextgeo_voxel_tangent_basis(vec3 p_normal, out vec3 r_tangent, out vec3 r_binormal) {

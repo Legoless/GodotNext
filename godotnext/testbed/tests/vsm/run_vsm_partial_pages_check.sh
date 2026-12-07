@@ -37,6 +37,7 @@ set -uo pipefail
 export GODOTNEXT_BACKGROUND="${GODOTNEXT_BACKGROUND:-1}"
 
 CULL_CAPACITY=16
+RETRY_ABSORB_CAPACITY=32
 PAIR_CAPACITY=4096
 DEFER_SLICE=8
 DEFER_PAIR_CAPACITY=64
@@ -66,13 +67,28 @@ fi
 mkdir -p "$work"
 
 status=0
-for run_kind in nanite non_nanite deferred; do
+for run_kind in nanite nanite_retry nanite_retry_off non_nanite deferred; do
 	log="$work/vsm_partial_pages_$run_kind.log"
 	case $run_kind in
 	nanite)
-		env -u GODOT_DEV_VSM_DIRTY_PAGE_SLICE -u GODOT_DEV_VSM_PAIR_CAPACITY GODOT_DEV_VSM=1 GODOT_DEV_VSM_CULL_CAPACITY=$CULL_CAPACITY "$@" res://tests/vsm/nanite.tscn -- --shadows=vsm --cull-capacity=$CULL_CAPACITY >"$log" 2>&1
+		env -u GODOT_DEV_VSM_DIRTY_PAGE_SLICE -u GODOT_DEV_VSM_PAIR_CAPACITY -u GODOT_DEV_VSM_RETRY_ROUNDS GODOT_DEV_VSM=1 GODOT_DEV_VSM_CULL_CAPACITY=$CULL_CAPACITY "$@" res://tests/vsm/nanite.tscn -- --shadows=vsm --cull-capacity=$CULL_CAPACITY >"$log" 2>&1
 		rc=$?
 		override_line=$(grep -c "GODOT_DEV_VSM_CULL_CAPACITY is set: the NextGeo shadow cull holds at most $CULL_CAPACITY nodes, groups and clusters per list" "$log")
+		;;
+	nanite_retry)
+		env -u GODOT_DEV_VSM_DIRTY_PAGE_SLICE -u GODOT_DEV_VSM_PAIR_CAPACITY -u GODOT_DEV_VSM_RETRY_ROUNDS GODOT_DEV_VSM=1 GODOT_DEV_VSM_CULL_CAPACITY=$RETRY_ABSORB_CAPACITY "$@" res://tests/vsm/nanite.tscn -- --shadows=vsm --cull-capacity=$RETRY_ABSORB_CAPACITY --expect-retry-absorb=true >"$log" 2>&1
+		rc=$?
+		override_line=$(grep -c "GODOT_DEV_VSM_CULL_CAPACITY is set: the NextGeo shadow cull holds at most $RETRY_ABSORB_CAPACITY nodes, groups and clusters per list" "$log")
+		;;
+	nanite_retry_off)
+		env -u GODOT_DEV_VSM_DIRTY_PAGE_SLICE -u GODOT_DEV_VSM_PAIR_CAPACITY GODOT_DEV_VSM=1 GODOT_DEV_VSM_CULL_CAPACITY=$RETRY_ABSORB_CAPACITY GODOT_DEV_VSM_RETRY_ROUNDS=0 "$@" res://tests/vsm/nanite.tscn -- --shadows=vsm --cull-capacity=$RETRY_ABSORB_CAPACITY >"$log" 2>&1
+		rc=$?
+		cap_line=$(grep -c "GODOT_DEV_VSM_CULL_CAPACITY is set: the NextGeo shadow cull holds at most $RETRY_ABSORB_CAPACITY nodes, groups and clusters per list" "$log")
+		retry_line=$(grep -c "GODOT_DEV_VSM_RETRY_ROUNDS is set: NextGeo shadow overflow recovery runs at most 0 retry rounds per chain" "$log")
+		override_line=0
+		if [[ $cap_line -eq 1 && $retry_line -eq 1 ]]; then
+			override_line=1
+		fi
 		;;
 	non_nanite)
 		env -u GODOT_DEV_VSM_CULL_CAPACITY -u GODOT_DEV_VSM_DIRTY_PAGE_SLICE GODOT_DEV_VSM=1 GODOT_DEV_VSM_PAIR_CAPACITY=$PAIR_CAPACITY "$@" res://tests/vsm/non_nanite.tscn -- --expect-active=true --overflow=true >"$log" 2>&1

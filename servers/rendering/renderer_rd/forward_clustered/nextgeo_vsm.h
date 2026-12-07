@@ -83,6 +83,31 @@ static_assert(NEXTGEO_VSM_CLUSTER_CAPACITY <= (1u << 21), "VSM cluster capacity 
 static constexpr uint32_t NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX = 4096u;
 static constexpr uint32_t NEXTGEO_VSM_DIRTY_PAGE_SLICE_MIN = 1u;
 
+// GodotNext: vsm_overflow_retry (#336). GPU-driven retry rounds after a chain's cull overflows so
+// dropped pages finish with exact depth in the same view instead of shading lit for a frame.
+static constexpr uint32_t NEXTGEO_VSM_RETRY_ROUNDS_MAX = 2u;
+static constexpr uint32_t NEXTGEO_VSM_RETRY_ROUNDS_DEFAULT = 2u;
+static constexpr uint32_t NEXTGEO_VSM_RETRY_BLOCK_COUNT = NEXTGEO_VSM_RETRY_ROUNDS_MAX + 1u;
+static constexpr uint32_t NEXTGEO_VSM_RETRY_MASK_WORDS = NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX / 32u; // 128 words = 4096 bits.
+static constexpr uint32_t NEXTGEO_VSM_RETRY_HDR_ACTIVE = 0u;
+static constexpr uint32_t NEXTGEO_VSM_RETRY_HDR_D_BEGIN = 1u;
+static constexpr uint32_t NEXTGEO_VSM_RETRY_HDR_SLICE = 2u;
+static constexpr uint32_t NEXTGEO_VSM_RETRY_HDR_Z_BASE = 3u;
+static constexpr uint32_t NEXTGEO_VSM_RETRY_HDR_Z_COUNT = 4u;
+static constexpr uint32_t NEXTGEO_VSM_RETRY_HDR_K = 5u;
+static constexpr uint32_t NEXTGEO_VSM_RETRY_HDR_PENDING = 6u;
+static constexpr uint32_t NEXTGEO_VSM_RETRY_HDR_RESIDUAL_PAGES = 7u;
+static constexpr uint32_t NEXTGEO_VSM_RETRY_HDR_ROUNDS_ACTIVE = 8u;
+static constexpr uint32_t NEXTGEO_VSM_RETRY_HDR_RETRY_PAGES_ACCUM = 9u;
+static constexpr uint32_t NEXTGEO_VSM_RETRY_HDR_RETRY_OVF_ACCUM = 10u;
+static constexpr uint32_t NEXTGEO_VSM_RETRY_HDR_WORDS = 12u;
+static constexpr uint32_t NEXTGEO_VSM_RETRY_S_BASE = NEXTGEO_VSM_RETRY_HDR_WORDS; // 12..139
+static constexpr uint32_t NEXTGEO_VSM_RETRY_F_BASE = NEXTGEO_VSM_RETRY_S_BASE + NEXTGEO_VSM_RETRY_MASK_WORDS; // 140..267
+static constexpr uint32_t NEXTGEO_VSM_RETRY_P_BASE = NEXTGEO_VSM_RETRY_F_BASE + NEXTGEO_VSM_RETRY_MASK_WORDS; // 268..395
+static constexpr uint32_t NEXTGEO_VSM_RETRY_WORDS = NEXTGEO_VSM_RETRY_P_BASE + NEXTGEO_VSM_RETRY_MASK_WORDS; // 396
+static_assert(NEXTGEO_VSM_RETRY_MASK_WORDS == 128u, "Retry bitmasks must cover all 4096 slice pages.");
+static_assert((NEXTGEO_VSM_RETRY_WORDS & 3u) == 0u, "Retry region must be 16-byte aligned.");
+
 enum NextGeoVSMChain : uint32_t {
 	NEXTGEO_VSM_CHAIN_DIRECTIONAL = 0u,
 	NEXTGEO_VSM_CHAIN_LOCAL = 1u,
@@ -138,13 +163,15 @@ struct NextGeoVSMParams {
 	// GodotNext: vsm_dirty_slice_order (#335). GODOT_DEV_VSM_DIRTY_PAGE_SLICE (debug builds): VSM_SETUP caps each
 	// chain's dirty-page slice to it; 0 leaves the slice as it adapts. Appended, so no earlier offset moves.
 	uint32_t dirty_page_slice_cap = 0u;
-	uint32_t pad0 = 0u;
+	// GodotNext: vsm_overflow_retry (#336). Up to NEXTGEO_VSM_RETRY_ROUNDS_MAX GPU retry rounds after round 0 overflows.
+	uint32_t retry_rounds = 0u;
 	uint32_t pad1 = 0u;
 	uint32_t pad2 = 0u;
 };
 static_assert(sizeof(NextGeoVSMParams) == 368, "NextGeoVSMParams must match GLSL std430 layout (368 bytes).");
 static_assert(offsetof(NextGeoVSMParams, bin_features) == 80, "bin_features must stay at byte 80.");
 static_assert(offsetof(NextGeoVSMParams, dirty_page_slice_cap) == 352, "dirty_page_slice_cap must follow bin_features at byte 352.");
+static_assert(offsetof(NextGeoVSMParams, retry_rounds) == 356, "retry_rounds must stay at byte 356.");
 
 struct NextGeoVSMCounters {
 	uint32_t dirty_pages = 0u; // 0
@@ -188,11 +215,17 @@ struct NextGeoVSMCounters {
 	// rendered first, and the partial markers VSM_DEFER cleared (nextgeo_vsm_defer_slice_pages()).
 	uint32_t partial_pages = 0u; // 35
 	uint32_t partial_deferred = 0u; // 36
-	uint32_t pad0 = 0u; // 37
-	uint32_t pad1 = 0u; // 38
-	uint32_t pad2 = 0u; // 39
+	// GodotNext: vsm_overflow_retry (#336). Written by COMMIT (main block) and zeroed by VSM_SETUP(0).
+	uint32_t retry_rounds_active = 0u; // 37
+	uint32_t retry_pages = 0u; // 38
+	uint32_t retry_overflow = 0u; // 39
 };
 static_assert(sizeof(NextGeoVSMCounters) == 160, "NextGeoVSMCounters must match GLSL layout (160 bytes).");
+static constexpr uint32_t NEXTGEO_VSM_COUNTER_BUFFER_BYTES = sizeof(NextGeoVSMCounters) + NEXTGEO_VSM_RETRY_WORDS * sizeof(uint32_t);
+static_assert(NEXTGEO_VSM_COUNTER_BUFFER_BYTES == 1744u, "VSM counter+retry block must stay 1744 bytes.");
+static_assert(offsetof(NextGeoVSMCounters, retry_rounds_active) == 37 * sizeof(uint32_t), "retry_rounds_active word index must stay 37.");
+static_assert(offsetof(NextGeoVSMCounters, retry_pages) == 38 * sizeof(uint32_t), "retry_pages word index must stay 38.");
+static_assert(offsetof(NextGeoVSMCounters, retry_overflow) == 39 * sizeof(uint32_t), "retry_overflow word index must stay 39.");
 static_assert(offsetof(NextGeoVSMCounters, cluster_count) == 11 * sizeof(uint32_t), "cluster_count word index must stay 11.");
 static_assert(offsetof(NextGeoVSMCounters, sw_clusters) == 12 * sizeof(uint32_t), "sw_clusters word index must stay 12.");
 static_assert(offsetof(NextGeoVSMCounters, sw_writes) == 20 * sizeof(uint32_t), "sw_writes word index must stay 20.");
@@ -217,23 +250,58 @@ static constexpr uint32_t NEXTGEO_VSM_COUNTER_HIZ_PAGES_BUILT = 22u;
 static constexpr uint32_t NEXTGEO_VSM_COUNTER_VOXEL_BRICKS = 29u;
 static constexpr uint32_t NEXTGEO_VSM_COUNTER_VOXEL_WRITES = 30u;
 
-// Matches cluster_cull.glsl VSM_SETUP adaptive dirty-page slice state machine.
-// GodotNext: vsm_dirty_slice_order (#335). p_cap > 0 caps the result, as vsm_params.dirty_page_slice_cap does after
-// the state machine; 0 leaves it unchanged.
-inline uint32_t nextgeo_vsm_next_dirty_page_slice(uint32_t p_prev_slice, uint32_t p_prev_dirty_pages, uint32_t p_prev_overflow, bool p_prev_light_load = false, uint32_t p_cap = 0u) {
+// Matches cluster_cull.glsl VSM_SETUP adaptive dirty-page slice state machine (AIMD).
+// GodotNext: vsm_dirty_slice_order (#335), vsm_overflow_retry (#336).
+// - p_prev_residual_overflow == UINT32_MAX treats every p_prev_overflow as unabsorbed (retry_rounds == 0).
+// - When retry rounds absorb a round-0 overflow (p_prev_overflow > 0 && residual == 0), hold prev_slice.
+// - When draining cleanly (dirty > slice): grow +50% on light load (<=25%), +25% on moderate load (<=50%), else hold.
+// - When all dirty pages fit cleanly (dirty <= slice): double on light load (incl. dirty == 0), grow +25% on moderate
+//   load (<=50%), and hold above 50% so busy frames do not blow the slice back up to 4096.
+inline uint32_t nextgeo_vsm_next_dirty_page_slice(uint32_t p_prev_slice, uint32_t p_prev_dirty_pages, uint32_t p_prev_overflow, bool p_prev_light_load = false, uint32_t p_cap = 0u, bool p_prev_under_half = false, uint32_t p_prev_residual_overflow = UINT32_MAX) {
 	const uint32_t prev_slice = (p_prev_slice == 0u)
 			? NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX
 			: CLAMP(p_prev_slice, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MIN, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
+	const uint32_t residual = (p_prev_residual_overflow == UINT32_MAX) ? p_prev_overflow : p_prev_residual_overflow;
+	const bool light = p_prev_light_load || p_prev_dirty_pages == 0u;
+	const bool under_half = p_prev_under_half || light;
 	uint32_t next_slice;
-	if (p_prev_overflow > 0u) {
+	if (residual > 0u) {
 		const uint32_t active_prev = MIN(prev_slice, MAX(p_prev_dirty_pages, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MIN));
 		next_slice = MAX(active_prev >> 1u, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MIN);
-	} else if (p_prev_dirty_pages > prev_slice && !p_prev_light_load) {
+	} else if (p_prev_overflow > 0u) {
 		next_slice = prev_slice;
+	} else if (p_prev_dirty_pages > prev_slice) {
+		if (light) {
+			next_slice = MIN(prev_slice + MAX(prev_slice >> 1u, 1u), NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
+		} else if (under_half) {
+			next_slice = MIN(prev_slice + MAX(prev_slice >> 2u, 1u), NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
+		} else {
+			next_slice = prev_slice;
+		}
 	} else {
-		next_slice = MIN(prev_slice << 1u, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
+		if (light) {
+			next_slice = MIN(prev_slice << 1u, NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
+		} else if (under_half) {
+			next_slice = MIN(prev_slice + MAX(prev_slice >> 2u, 1u), NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
+		} else {
+			next_slice = prev_slice;
+		}
 	}
 	return p_cap > 0u ? MIN(next_slice, p_cap) : next_slice;
+}
+
+// GodotNext: vsm_overflow_retry (#336). GODOT_DEV_VSM_RETRY_ROUNDS: 0..NEXTGEO_VSM_RETRY_ROUNDS_MAX overrides
+// rendering/lights_and_shadows/virtual_shadows/nanite_retry_rounds in debug builds. Returns -1 when unset or invalid.
+inline int32_t nextgeo_vsm_parse_retry_rounds(const String &p_value) {
+	const String value = p_value.strip_edges();
+	if (value.is_empty() || value.length() > 4 || !value.is_valid_int()) {
+		return -1;
+	}
+	const int64_t requested = value.to_int();
+	if (requested < 0 || requested > int64_t(NEXTGEO_VSM_RETRY_ROUNDS_MAX)) {
+		return -1;
+	}
+	return int32_t(requested);
 }
 
 // GodotNext: vsm_dirty_slice_order (#335). GODOT_DEV_VSM_DIRTY_PAGE_SLICE: a whole number from
@@ -335,6 +403,7 @@ inline void nextgeo_vsm_collect_dirty_maps(const uint32_t *p_dirty_counts, const
 // Tracks the learned safe directional dirty-page slice for dense Nanite scenes so kept
 // DIRTY_STATIC invalidations are budgeted before MODE_CLEAR (preserving cached layer-0 depth)
 // instead of clearing thousands of pages to unshadowed 0u and deferring them post-clear.
+// The budget covers every dirty page: new and forced (scrolled) pages use it first (vsm_scroll_budget).
 // Returns 0 (unlimited) when the scene has never overflowed VSM Nanite queues.
 // GodotNext: vsm_dirty_slice_order (#335). p_slice_cap > 0 (GODOT_DEV_VSM_DIRTY_PAGE_SLICE) stands for
 // NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX: a slice held at the cap is not learned, so the cap alone never enables the #212
@@ -778,12 +847,24 @@ inline uint32_t nextgeo_vsm_defer_slice_pages(const RendererVirtualShadowMapStor
 	return redraw_marks;
 }
 
-inline void nextgeo_vsm_seed_aabb_masked(const Vector3 &p_min, const Vector3 &p_max, uint32_t p_map, const RendererVirtualShadowMapStorage::MapData &p_md, uint32_t p_d_offset, uint32_t p_map_d_end, uint32_t p_req_dirty, const RendererVirtualShadowMapStorage::DirtyPageRecord *p_dirty, const uint32_t *p_page_table, const uint32_t *p_dirty_mask, const uint32_t *p_dirty_index, uint32_t p_pool_pages, uint32_t p_grid_width, LocalVector<uint32_t> &r_dirty_indices, bool p_force_mask_walk = false, float p_min_caster_texels = 0.0f) {
+inline void nextgeo_vsm_seed_aabb_masked(const Vector3 &p_min, const Vector3 &p_max, uint32_t p_map, const RendererVirtualShadowMapStorage::MapData &p_md, uint32_t p_d_offset, uint32_t p_map_d_end, uint32_t p_req_dirty, const RendererVirtualShadowMapStorage::DirtyPageRecord *p_dirty, const uint32_t *p_page_table, const uint32_t *p_dirty_mask, const uint32_t *p_dirty_index, uint32_t p_pool_pages, uint32_t p_grid_width, LocalVector<uint32_t> &r_dirty_indices, bool p_force_mask_walk = false, float p_min_caster_texels = 0.0f, const uint32_t *p_retry_s_mask = nullptr, uint32_t p_d_begin = 0u) {
 	using VSM = RendererVirtualShadowMapStorage;
 	r_dirty_indices.clear();
 	if (p_dirty == nullptr || p_page_table == nullptr || p_dirty_mask == nullptr || p_dirty_index == nullptr || p_grid_width == 0u || p_d_offset >= p_map_d_end || p_md.kind >= uint32_t(VSM::MAP_KIND_MAX)) {
 		return;
 	}
+	auto emit_dirty = [&](uint32_t p_d) {
+		if (p_retry_s_mask != nullptr) {
+			if (p_d < p_d_begin) {
+				return;
+			}
+			const uint32_t rel = p_d - p_d_begin;
+			if (rel >= NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX || (p_retry_s_mask[rel >> 5u] & (1u << (rel & 31u))) == 0u) {
+				return;
+			}
+		}
+		r_dirty_indices.push_back(p_d);
+	};
 	if (!(p_max.x >= p_min.x && p_max.y >= p_min.y && p_max.z >= p_min.z)) {
 		return;
 	}
@@ -921,7 +1002,7 @@ inline void nextgeo_vsm_seed_aabb_masked(const Vector3 &p_min, const Vector3 &p_
 					continue;
 				}
 				if (dir_confirm(mip, (rec.packed_page >> 8u) & 0xFFu, (rec.packed_page >> 16u) & 0xFFu)) {
-					r_dirty_indices.push_back(d);
+					emit_dirty(d);
 				}
 			}
 			return;
@@ -949,7 +1030,7 @@ inline void nextgeo_vsm_seed_aabb_masked(const Vector3 &p_min, const Vector3 &p_
 						return;
 					}
 					if (dir_confirm(mip, p_sx, sy)) {
-						r_dirty_indices.push_back(d);
+						emit_dirty(d);
 					}
 				};
 				if (side > 32u) {
@@ -1040,7 +1121,7 @@ inline void nextgeo_vsm_seed_aabb_masked(const Vector3 &p_min, const Vector3 &p_
 				continue;
 			}
 			if (local_confirm(mip, (rec.packed_page >> 8u) & 0xFFu, (rec.packed_page >> 16u) & 0xFFu)) {
-				r_dirty_indices.push_back(d);
+				emit_dirty(d);
 			}
 		}
 		return;
@@ -1109,7 +1190,7 @@ inline void nextgeo_vsm_seed_aabb_masked(const Vector3 &p_min, const Vector3 &p_
 				continue;
 			}
 			if (local_confirm(mip, (rec.packed_page >> 8u) & 0xFFu, (rec.packed_page >> 16u) & 0xFFu)) {
-				r_dirty_indices.push_back(d);
+				emit_dirty(d);
 			}
 		}
 		return;
@@ -1133,7 +1214,7 @@ inline void nextgeo_vsm_seed_aabb_masked(const Vector3 &p_min, const Vector3 &p_
 					return;
 				}
 				if (local_confirm(mip, p_sx, sy)) {
-					r_dirty_indices.push_back(d);
+					emit_dirty(d);
 				}
 			};
 			if (side > 32u) {
@@ -1165,6 +1246,407 @@ inline void nextgeo_vsm_seed_aabb_masked(const Vector3 &p_min, const Vector3 &p_
 			}
 		}
 	}
+}
+
+// GodotNext: vsm_overflow_retry (#336). CPU twins for GPU retry rounds (matches cluster_cull.glsl
+// VSM_SETUP round 1..R, COMMIT round R+1, and vsm_ng_mark_overflow).
+struct NextGeoVSMRetryBlock {
+	NextGeoVSMCounters counters;
+	uint32_t retry[NEXTGEO_VSM_RETRY_WORDS] = {};
+};
+static_assert(sizeof(NextGeoVSMRetryBlock) == NEXTGEO_VSM_COUNTER_BUFFER_BYTES, "NextGeoVSMRetryBlock must match GPU counter+retry buffer size.");
+
+inline uint32_t nextgeo_vsm_popcount32(uint32_t p_v) {
+	p_v = p_v - ((p_v >> 1u) & 0x55555555u);
+	p_v = (p_v & 0x33333333u) + ((p_v >> 2u) & 0x33333333u);
+	return (((p_v + (p_v >> 4u)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24u;
+}
+
+inline uint32_t nextgeo_vsm_lsb32(uint32_t p_bits) {
+#if defined(__GNUC__) || defined(__clang__)
+	return uint32_t(__builtin_ctz(p_bits));
+#else
+	uint32_t b = 0u;
+	while (((p_bits >> b) & 1u) == 0u) {
+		b++;
+	}
+	return b;
+#endif
+}
+
+inline uint32_t nextgeo_vsm_msb32(uint32_t p_bits) {
+#if defined(__GNUC__) || defined(__clang__)
+	return 31u - uint32_t(__builtin_clz(p_bits));
+#else
+	uint32_t b = 31u;
+	while (((p_bits >> b) & 1u) == 0u) {
+		b--;
+	}
+	return b;
+#endif
+}
+
+inline void nextgeo_vsm_retry_clear_per_view_counters(NextGeoVSMCounters &r_c) {
+	r_c.seeded_pairs = 0u;
+	for (uint32_t lvl = 0u; lvl < 8u; lvl++) {
+		r_c.bvh_level_counts[lvl] = 0u;
+	}
+	r_c.group_count = 0u;
+	r_c.cluster_count = 0u;
+	r_c.sw_clusters = 0u;
+	r_c.hw_clusters = 0u;
+	r_c.prog_sw_clusters = 0u;
+	r_c.prog_hw_clusters = 0u;
+	r_c.hiz_culled_nodes = 0u;
+	r_c.hiz_culled_clusters = 0u;
+	r_c.overflow = 0u;
+	r_c.redraw_marks = 0u;
+	r_c.sw_writes = 0u;
+	r_c.sink = 0u;
+	r_c.hiz_pages_built = 0u;
+	r_c.static_clusters = 0u;
+	r_c.dynamic_clusters = 0u;
+	r_c.always_layer0_clusters = 0u;
+	r_c.distance_fixed_clusters = 0u;
+	r_c.vertex_offset_distance_fixed = 0u;
+	r_c.vertex_offset_clamped = 0u;
+	r_c.voxel_bricks = 0u;
+	r_c.voxel_writes = 0u;
+	r_c.partial_pages = 0u;
+	r_c.partial_deferred = 0u;
+	r_c.retry_rounds_active = 0u;
+	r_c.retry_pages = 0u;
+	r_c.retry_overflow = 0u;
+}
+
+inline void nextgeo_vsm_retry_note_overflow(NextGeoVSMRetryBlock &r_block, uint32_t p_retry_rounds, const RendererVirtualShadowMapStorage::DirtyPageRecord &p_rec, uint32_t p_dirty_idx, uint32_t p_table_maps, uint32_t *r_page_table) {
+	using VSM = RendererVirtualShadowMapStorage;
+	r_block.counters.overflow++;
+	if (p_retry_rounds > 0u) {
+		const uint32_t d_begin = r_block.retry[NEXTGEO_VSM_RETRY_HDR_D_BEGIN];
+		if (p_dirty_idx >= d_begin) {
+			const uint32_t rel = p_dirty_idx - d_begin;
+			if (rel < NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX) {
+				r_block.retry[NEXTGEO_VSM_RETRY_F_BASE + (rel >> 5u)] |= (1u << (rel & 31u));
+			}
+		}
+		return;
+	}
+	const uint32_t mip = p_rec.packed_page & 0xFFu;
+	if (r_page_table == nullptr || p_rec.map >= p_table_maps || mip >= VSM::MIP_COUNT) {
+		return;
+	}
+	const uint32_t sx = (p_rec.packed_page >> 8u) & 0xFFu;
+	const uint32_t sy = (p_rec.packed_page >> 16u) & 0xFFu;
+	uint32_t &entry = r_page_table[VSM::entry_index(p_rec.map, mip, sx, sy)];
+	if (VSM::entry_mark_partial(entry)) {
+		r_block.counters.partial_pages++;
+	}
+	r_block.counters.redraw_marks++;
+}
+
+inline uint32_t nextgeo_vsm_retry_min_ratio_q8(const NextGeoVSMCounters &p_prev, uint32_t p_node_cap, uint32_t p_group_cap, uint32_t p_cluster_cap, uint32_t p_voxel_cap) {
+	auto ratio_q8 = [](uint32_t p_demand, uint32_t p_cap) -> uint32_t {
+		if (p_cap == 0u || p_demand <= p_cap) {
+			return 256u;
+		}
+		const uint32_t capped = MIN(p_cap, 0x00FFFFFFu);
+		return (capped << 8u) / p_demand;
+	};
+	uint32_t mr = 256u;
+	mr = MIN(mr, ratio_q8(p_prev.seeded_pairs, p_node_cap));
+	for (uint32_t lvl = 0u; lvl < 8u; lvl++) {
+		mr = MIN(mr, ratio_q8(p_prev.bvh_level_counts[lvl], p_node_cap));
+	}
+	mr = MIN(mr, ratio_q8(p_prev.group_count, p_group_cap));
+	mr = MIN(mr, ratio_q8(p_prev.cluster_count, p_cluster_cap));
+	if (p_voxel_cap > 0u) {
+		mr = MIN(mr, ratio_q8(p_prev.voxel_bricks, p_voxel_cap));
+	}
+	return mr;
+}
+
+inline uint32_t nextgeo_vsm_retry_max_util_q8(const NextGeoVSMCounters &p_prev, uint32_t p_node_cap, uint32_t p_group_cap, uint32_t p_cluster_cap, uint32_t p_voxel_cap) {
+	auto util_q8 = [](uint32_t p_count, uint32_t p_cap) -> uint32_t {
+		if (p_cap == 0u) {
+			return 0u;
+		}
+		const uint32_t clamped = MIN(p_count, p_cap);
+		return (MIN(clamped, 0x00FFFFFFu) << 8u) / p_cap;
+	};
+	uint32_t mu = util_q8(p_prev.seeded_pairs, p_node_cap);
+	for (uint32_t lvl = 0u; lvl < 8u; lvl++) {
+		mu = MAX(mu, util_q8(p_prev.bvh_level_counts[lvl], p_node_cap));
+	}
+	mu = MAX(mu, util_q8(p_prev.group_count, p_group_cap));
+	mu = MAX(mu, util_q8(p_prev.cluster_count, p_cluster_cap));
+	if (p_voxel_cap > 0u) {
+		mu = MAX(mu, util_q8(p_prev.voxel_bricks, p_voxel_cap));
+	}
+	return mu;
+}
+
+// Mirrors VSM_SETUP when push.round in 1..retry_rounds. Returns true when this retry round is active
+// (z_count > 0 and K_r > 0), populating r_cur's S/P/F masks, headers, and map z-range.
+inline bool nextgeo_vsm_retry_setup(
+		uint32_t p_round,
+		const NextGeoVSMRetryBlock &p_prev,
+		NextGeoVSMRetryBlock &r_cur,
+		const RendererVirtualShadowMapStorage::DirtyPageRecord *p_dirty,
+		const uint32_t *p_dirty_maps,
+		const uint32_t *p_dirty_offsets,
+		uint32_t p_table_maps,
+		uint32_t p_map_begin,
+		uint32_t p_map_count,
+		uint32_t p_node_cap,
+		uint32_t p_group_cap,
+		uint32_t p_cluster_cap,
+		uint32_t p_voxel_cap) {
+	using VSM = RendererVirtualShadowMapStorage;
+	const uint32_t prev_active = p_prev.retry[NEXTGEO_VSM_RETRY_HDR_ACTIVE];
+	const uint32_t prev_rounds_active = (p_round == 1u) ? 0u : p_prev.retry[NEXTGEO_VSM_RETRY_HDR_ROUNDS_ACTIVE];
+	const uint32_t prev_pages_accum = (p_round == 1u) ? 0u : p_prev.retry[NEXTGEO_VSM_RETRY_HDR_RETRY_PAGES_ACCUM];
+	const uint32_t prev_ovf_accum = (p_round == 1u) ? 0u : (p_prev.retry[NEXTGEO_VSM_RETRY_HDR_RETRY_OVF_ACCUM] + (prev_active != 0u ? p_prev.counters.overflow : 0u));
+
+	auto deactivate = [&]() -> bool {
+		if (r_cur.retry[NEXTGEO_VSM_RETRY_HDR_ACTIVE] != 0u) {
+			nextgeo_vsm_retry_clear_per_view_counters(r_cur.counters);
+		}
+		r_cur.retry[NEXTGEO_VSM_RETRY_HDR_ACTIVE] = 0u;
+		r_cur.retry[NEXTGEO_VSM_RETRY_HDR_Z_BASE] = 0u;
+		r_cur.retry[NEXTGEO_VSM_RETRY_HDR_Z_COUNT] = 0u;
+		r_cur.retry[NEXTGEO_VSM_RETRY_HDR_K] = 0u;
+		r_cur.retry[NEXTGEO_VSM_RETRY_HDR_PENDING] = 0u;
+		r_cur.retry[NEXTGEO_VSM_RETRY_HDR_ROUNDS_ACTIVE] = prev_rounds_active;
+		r_cur.retry[NEXTGEO_VSM_RETRY_HDR_RETRY_PAGES_ACCUM] = prev_pages_accum;
+		r_cur.retry[NEXTGEO_VSM_RETRY_HDR_RETRY_OVF_ACCUM] = prev_ovf_accum;
+		return false;
+	};
+
+	if (prev_active == 0u) {
+		return deactivate();
+	}
+
+	const uint32_t d_begin = p_prev.retry[NEXTGEO_VSM_RETRY_HDR_D_BEGIN];
+	const uint32_t active_pages = MIN(p_prev.retry[NEXTGEO_VSM_RETRY_HDR_SLICE], NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
+	const uint32_t word_count = (active_pages + 31u) >> 5u;
+
+	uint32_t pending_count = 0u;
+	bool prev_failed_any = false;
+	for (uint32_t w = 0u; w < NEXTGEO_VSM_RETRY_MASK_WORDS; w++) {
+		uint32_t pw = 0u;
+		if (w < word_count) {
+			const uint32_t fw = p_prev.retry[NEXTGEO_VSM_RETRY_F_BASE + w];
+			if (fw != 0u) {
+				prev_failed_any = true;
+			}
+			if (p_round == 1u) {
+				pw = fw;
+			} else {
+				pw = (p_prev.retry[NEXTGEO_VSM_RETRY_P_BASE + w] & ~p_prev.retry[NEXTGEO_VSM_RETRY_S_BASE + w]) | fw;
+			}
+			const uint32_t rem_bits = active_pages - (w << 5u);
+			if (rem_bits < 32u) {
+				pw &= (1u << rem_bits) - 1u;
+			}
+		}
+		r_cur.retry[NEXTGEO_VSM_RETRY_P_BASE + w] = pw;
+		r_cur.retry[NEXTGEO_VSM_RETRY_S_BASE + w] = 0u;
+		r_cur.retry[NEXTGEO_VSM_RETRY_F_BASE + w] = 0u;
+		if (pw != 0u) {
+			pending_count += nextgeo_vsm_popcount32(pw);
+		}
+	}
+	if (pending_count == 0u) {
+		return deactivate();
+	}
+
+	// Compute page quota K_r:
+	// - Round 1 uses a 0.5x split factor because atomic arrival order marks 94-100% of active pages partial on even
+	//   tiny overflows and break-on-overflow understates true cluster/voxel demand.
+	// - Subsequent rounds halve on repeated overflow or scale to ~85% (218/256) of observed peak utilization on success.
+	uint32_t k = pending_count;
+	if (p_round == 1u) {
+		const uint32_t mr = nextgeo_vsm_retry_min_ratio_q8(p_prev.counters, p_node_cap, p_group_cap, p_cluster_cap, p_voxel_cap);
+		const uint32_t est = MAX((active_pages * mr) >> 9u, 1u);
+		k = MIN(pending_count, est);
+	} else {
+		const uint32_t prev_k = MAX(p_prev.retry[NEXTGEO_VSM_RETRY_HDR_K], 1u);
+		if (prev_failed_any || p_prev.counters.overflow > 0u) {
+			const uint32_t mr = nextgeo_vsm_retry_min_ratio_q8(p_prev.counters, p_node_cap, p_group_cap, p_cluster_cap, p_voxel_cap);
+			const uint32_t est = MAX(MIN(prev_k >> 1u, (prev_k * mr) >> 9u), 1u);
+			k = MIN(pending_count, est);
+		} else {
+			const uint32_t mu = nextgeo_vsm_retry_max_util_q8(p_prev.counters, p_node_cap, p_group_cap, p_cluster_cap, p_voxel_cap);
+			if (mu > 0u) {
+				const uint32_t est = MAX((prev_k * 218u) / mu, 1u);
+				k = MIN(pending_count, est);
+			}
+		}
+	}
+
+	uint32_t selected = 0u;
+	uint32_t first_i = NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX;
+	uint32_t last_i = 0u;
+	if (pending_count <= k) {
+		for (uint32_t w = 0u; w < word_count; w++) {
+			const uint32_t pw = r_cur.retry[NEXTGEO_VSM_RETRY_P_BASE + w];
+			r_cur.retry[NEXTGEO_VSM_RETRY_S_BASE + w] = pw;
+			if (pw != 0u) {
+				const uint32_t lo_bit = (w << 5u) + nextgeo_vsm_lsb32(pw);
+				const uint32_t hi_bit = (w << 5u) + nextgeo_vsm_msb32(pw);
+				first_i = MIN(first_i, lo_bit);
+				last_i = MAX(last_i, hi_bit);
+			}
+		}
+		selected = pending_count;
+	} else {
+		// Pass 1: VSM_ENTRY_COARSE fallback pages first (zero-VRAM fallback protection for directional resident mips
+		// 4-6 and local root pages).
+		if (p_dirty != nullptr) {
+			for (uint32_t w = 0u; w < word_count && selected < k; w++) {
+				uint32_t bits = r_cur.retry[NEXTGEO_VSM_RETRY_P_BASE + w];
+				while (bits != 0u && selected < k) {
+					const uint32_t b = nextgeo_vsm_lsb32(bits);
+					bits &= bits - 1u;
+					const uint32_t i = (w << 5u) + b;
+					if ((p_dirty[d_begin + i].flags & VSM::ENTRY_COARSE) != 0u) {
+						r_cur.retry[NEXTGEO_VSM_RETRY_S_BASE + w] |= (1u << b);
+						first_i = MIN(first_i, i);
+						last_i = MAX(last_i, i);
+						selected++;
+					}
+				}
+			}
+		}
+		// Pass 2: remaining pending pages in dirty-index order (coarsest clipmap levels first).
+		for (uint32_t w = 0u; w < word_count && selected < k; w++) {
+			uint32_t bits = r_cur.retry[NEXTGEO_VSM_RETRY_P_BASE + w] & ~r_cur.retry[NEXTGEO_VSM_RETRY_S_BASE + w];
+			while (bits != 0u && selected < k) {
+				const uint32_t b = nextgeo_vsm_lsb32(bits);
+				bits &= bits - 1u;
+				const uint32_t i = (w << 5u) + b;
+				r_cur.retry[NEXTGEO_VSM_RETRY_S_BASE + w] |= (1u << b);
+				first_i = MIN(first_i, i);
+				last_i = MAX(last_i, i);
+				selected++;
+			}
+		}
+	}
+
+	if (selected == 0u || first_i > last_i) {
+		return deactivate();
+	}
+
+	const uint32_t z_first_end = nextgeo_vsm_count_active_dirty_maps(p_dirty_maps, p_dirty_offsets, p_table_maps, p_map_begin, p_map_count, active_pages, d_begin + first_i + 1u);
+	const uint32_t z_last_end = nextgeo_vsm_count_active_dirty_maps(p_dirty_maps, p_dirty_offsets, p_table_maps, p_map_begin, p_map_count, active_pages, d_begin + last_i + 1u);
+	const uint32_t z_base = z_first_end > 0u ? (z_first_end - 1u) : 0u;
+	const uint32_t z_count = z_last_end > z_base ? (z_last_end - z_base) : 0u;
+	if (z_count == 0u) {
+		return deactivate();
+	}
+
+	nextgeo_vsm_retry_clear_per_view_counters(r_cur.counters);
+	r_cur.counters.dirty_pages = p_prev.counters.dirty_pages;
+	r_cur.counters.dirty_page_slice = p_prev.counters.dirty_page_slice;
+	r_cur.retry[NEXTGEO_VSM_RETRY_HDR_ACTIVE] = 1u;
+	r_cur.retry[NEXTGEO_VSM_RETRY_HDR_D_BEGIN] = d_begin;
+	r_cur.retry[NEXTGEO_VSM_RETRY_HDR_SLICE] = active_pages;
+	r_cur.retry[NEXTGEO_VSM_RETRY_HDR_Z_BASE] = z_base;
+	r_cur.retry[NEXTGEO_VSM_RETRY_HDR_Z_COUNT] = z_count;
+	r_cur.retry[NEXTGEO_VSM_RETRY_HDR_K] = selected;
+	r_cur.retry[NEXTGEO_VSM_RETRY_HDR_PENDING] = pending_count;
+	r_cur.retry[NEXTGEO_VSM_RETRY_HDR_ROUNDS_ACTIVE] = prev_rounds_active + 1u;
+	r_cur.retry[NEXTGEO_VSM_RETRY_HDR_RETRY_PAGES_ACCUM] = prev_pages_accum + selected;
+	r_cur.retry[NEXTGEO_VSM_RETRY_HDR_RETRY_OVF_ACCUM] = prev_ovf_accum;
+	return true;
+}
+
+// GodotNext: vsm_lod_coupling. Quantized hysteresis coupling of VSM max_texel_error to the main
+// view's effective pixel error (max_pixel_error * adaptive_error_scale) so dense backed-off scenes
+// do not cast 1-texel fine shadows onto coarse main-view silhouettes (self-shadow acne) or waste
+// VSM cluster budget refining invisible silhouettes. Returns exact 1.0 on default (MPE=1, scale=1)
+// views and steps cleanly among {1, 2, 4} with hysteresis so cached VSM pages never thrash.
+inline float nextgeo_vsm_coupled_max_texel_error(float p_prev_vsm_error, float p_main_effective_error) {
+	const float cur = p_prev_vsm_error >= 3.0f ? 4.0f : (p_prev_vsm_error >= 1.5f ? 2.0f : NEXTGEO_VSM_DEFAULT_MAX_TEXEL_ERROR);
+	const float eff = std::isfinite(p_main_effective_error) ? MAX(p_main_effective_error, NEXTGEO_VSM_DEFAULT_MAX_TEXEL_ERROR) : NEXTGEO_VSM_DEFAULT_MAX_TEXEL_ERROR;
+	if (cur <= 1.0f) {
+		if (eff >= 4.4f) {
+			return 4.0f;
+		}
+		if (eff >= 2.2f) {
+			return 2.0f;
+		}
+		return 1.0f;
+	}
+	if (cur <= 2.0f) {
+		if (eff >= 4.4f) {
+			return 4.0f;
+		}
+		if (eff <= 1.5f) {
+			return 1.0f;
+		}
+		return 2.0f;
+	}
+	if (eff <= 1.5f) {
+		return 1.0f;
+	}
+	if (eff <= 3.0f) {
+		return 2.0f;
+	}
+	return 4.0f;
+}
+
+// Mirrors VSM_SETUP COMMIT (push.round == retry_rounds + 1). Marks (P_R \ S_R) U F_R as partial in r_page_table,
+// counts first marks into r_main.counters.partial_pages, records residual pages for next view's slice rule,
+// and publishes retry telemetry into r_main.counters.
+inline uint32_t nextgeo_vsm_retry_commit(
+		const NextGeoVSMRetryBlock &p_last,
+		NextGeoVSMRetryBlock &r_main,
+		const RendererVirtualShadowMapStorage::DirtyPageRecord *p_dirty,
+		uint32_t p_table_maps,
+		uint32_t *r_page_table) {
+	using VSM = RendererVirtualShadowMapStorage;
+	const uint32_t last_active = p_last.retry[NEXTGEO_VSM_RETRY_HDR_ACTIVE];
+	r_main.counters.retry_rounds_active = p_last.retry[NEXTGEO_VSM_RETRY_HDR_ROUNDS_ACTIVE];
+	r_main.counters.retry_pages = p_last.retry[NEXTGEO_VSM_RETRY_HDR_RETRY_PAGES_ACCUM];
+	r_main.counters.retry_overflow = p_last.retry[NEXTGEO_VSM_RETRY_HDR_RETRY_OVF_ACCUM] + (last_active != 0u ? p_last.counters.overflow : 0u);
+	if (last_active == 0u) {
+		r_main.retry[NEXTGEO_VSM_RETRY_HDR_RESIDUAL_PAGES] = 0u;
+		return 0u;
+	}
+	const uint32_t d_begin = p_last.retry[NEXTGEO_VSM_RETRY_HDR_D_BEGIN];
+	const uint32_t active_pages = MIN(p_last.retry[NEXTGEO_VSM_RETRY_HDR_SLICE], NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
+	const uint32_t word_count = (active_pages + 31u) >> 5u;
+	uint32_t residual = 0u;
+	for (uint32_t w = 0u; w < word_count; w++) {
+		uint32_t rem = (p_last.retry[NEXTGEO_VSM_RETRY_P_BASE + w] & ~p_last.retry[NEXTGEO_VSM_RETRY_S_BASE + w]) | p_last.retry[NEXTGEO_VSM_RETRY_F_BASE + w];
+		const uint32_t rem_bits = active_pages - (w << 5u);
+		if (rem_bits < 32u) {
+			rem &= (1u << rem_bits) - 1u;
+		}
+		while (rem != 0u) {
+			const uint32_t b = nextgeo_vsm_lsb32(rem);
+			rem &= rem - 1u;
+			const uint32_t dirty_idx = d_begin + (w << 5u) + b;
+			residual++;
+			if (p_dirty != nullptr && r_page_table != nullptr) {
+				const VSM::DirtyPageRecord &rec = p_dirty[dirty_idx];
+				const uint32_t mip = rec.packed_page & 0xFFu;
+				if (rec.map < p_table_maps && mip < VSM::MIP_COUNT) {
+					const uint32_t sx = (rec.packed_page >> 8u) & 0xFFu;
+					const uint32_t sy = (rec.packed_page >> 16u) & 0xFFu;
+					uint32_t &entry = r_page_table[VSM::entry_index(rec.map, mip, sx, sy)];
+					if (VSM::entry_mark_partial(entry)) {
+						r_main.counters.partial_pages++;
+					}
+					r_main.counters.redraw_marks++;
+				}
+			}
+		}
+	}
+	r_main.retry[NEXTGEO_VSM_RETRY_HDR_RESIDUAL_PAGES] = residual;
+	return residual;
 }
 
 } // namespace RendererRD

@@ -1108,10 +1108,10 @@ bool NextGeoCut::_draw_hybrid_phase(uint32_t p_phase, uint32_t p_list_base, cons
 		vox_u.push_back(RD::Uniform(vis64_type, 6, p_raster.vis64));
 		const RID vset = uniform_set_cache->get_cache_vec(vshader, 0, vox_u);
 		if (vset.is_valid()) {
-			const uint32_t phase_cap = RendererRD::NEXTGEO_VOXEL_BRICK_CAPACITY / 2u;
-			const uint32_t voxel_list_base = p_phase == 0u ? 0u : phase_cap;
+			const uint32_t phase_cap = p_phase == 0u ? RendererRD::NEXTGEO_VOXEL_PHASE1_BRICK_CAPACITY : RendererRD::NEXTGEO_VOXEL_PHASE2_BRICK_CAPACITY;
+			const uint32_t voxel_list_base = p_phase == 0u ? 0u : RendererRD::NEXTGEO_VOXEL_PHASE1_BRICK_CAPACITY;
 			const uint32_t vflags = p_stats ? 2u : 0u;
-			const uint32_t vpush[8] = { voxel_list_base, p_phase, vflags, phase_cap, uint32_t(size.x), uint32_t(size.y), 0u, 0u };
+			const uint32_t vpush[8] = { voxel_list_base, p_phase, vflags, phase_cap, uint32_t(size.x), uint32_t(size.y), p_raster.voxel_temporal_seed, 0u };
 			RD::ComputeListID vlist = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(vlist, voxel_pipelines[storage]);
 			rd->compute_list_bind_uniform_set(vlist, vset, 0);
@@ -2872,6 +2872,7 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 		if (p_is_main_view) {
 			adaptive_error_scale = 1.0f;
 			adaptive_calm_frames = 0;
+			vsm_coupled_max_texel_error = RendererRD::NEXTGEO_VSM_DEFAULT_MAX_TEXEL_ERROR;
 		}
 		return false;
 	}
@@ -3043,6 +3044,9 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 	cut.camera[1] = p_camera.y;
 	cut.camera[2] = p_camera.z;
 	cut.camera[3] = p_max_pixel_error * (p_is_main_view ? adaptive_error_scale : 1.0f);
+	if (p_is_main_view) {
+		vsm_coupled_max_texel_error = RendererRD::nextgeo_vsm_coupled_max_texel_error(vsm_coupled_max_texel_error, cut.camera[3]);
+	}
 	cut.view[0] = float(p_internal_size.x);
 	cut.view[1] = float(p_internal_size.y);
 	cut.view[2] = 0.001f;
@@ -3827,16 +3831,18 @@ bool NextGeoCut::_ensure_vsm() {
 	vsm_empty_fb = rd->framebuffer_create_empty(Size2i(RendererVirtualShadowMapStorage::PAGE_SIZE, RendererVirtualShadowMapStorage::PAGE_SIZE));
 	for (uint32_t chain = 0; chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT; chain++) {
 		vsm_params_buffer[chain] = _storage(sizeof(RendererRD::NextGeoVSMParams));
-		vsm_counters[chain] = _storage(sizeof(RendererRD::NextGeoVSMCounters));
 		vsm_clusters[chain] = _storage(RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY * 4u * sizeof(uint32_t));
-		// Words 0..3: VSM_SEED dispatch; words 4..7: VSM_DEFER dispatch (#317).
-		vsm_seed_args[chain] = rd->storage_buffer_create(8u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
-		vsm_bvh_args[chain][0] = rd->storage_buffer_create(8u * 4u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
-		vsm_bvh_args[chain][1] = rd->storage_buffer_create(8u * 4u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
-		vsm_group_args[chain] = rd->storage_buffer_create(4u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
-		// Words 0..3: SW dispatch; words 4..7: HW VS draw; words 8..11: HW mesh-task dispatch (#154).
-		vsm_raster_args[chain] = rd->storage_buffer_create(12u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
-		vsm_raster_counts[chain] = rd->storage_buffer_create(4u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+		for (uint32_t round = 0; round < RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT; round++) {
+			vsm_counters[chain][round] = _storage(RendererRD::NEXTGEO_VSM_COUNTER_BUFFER_BYTES);
+			// Words 0..3: VSM_SEED dispatch; words 4..7: VSM_DEFER (round 0) or bin PREFIX (retry rounds).
+			vsm_seed_args[chain][round] = rd->storage_buffer_create(8u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+			vsm_bvh_args[chain][round][0] = rd->storage_buffer_create(8u * 4u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+			vsm_bvh_args[chain][round][1] = rd->storage_buffer_create(8u * 4u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+			vsm_group_args[chain][round] = rd->storage_buffer_create(4u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+			// Words 0..3: SW dispatch; words 4..7: HW VS draw; words 8..11: HW mesh-task dispatch (#154).
+			vsm_raster_args[chain][round] = rd->storage_buffer_create(12u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+			vsm_raster_counts[chain][round] = rd->storage_buffer_create(4u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+		}
 	}
 	for (int ring = 0; ring < 3; ring++) {
 		// GodotNext: vsm_dirty_slice_order (#335). Then the view's MAP_STATE_DIRTY_COUNT row, up to TABLE_MAX_MAPS words.
@@ -3852,10 +3858,13 @@ bool NextGeoCut::_ensure_vsm() {
 
 	bool chains_ok = true;
 	for (uint32_t chain = 0; chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT; chain++) {
-		chains_ok = chains_ok && vsm_params_buffer[chain].is_valid() &&
-				vsm_counters[chain].is_valid() && vsm_clusters[chain].is_valid() &&
-				vsm_seed_args[chain].is_valid() && vsm_bvh_args[chain][0].is_valid() && vsm_bvh_args[chain][1].is_valid() &&
-				vsm_group_args[chain].is_valid() && vsm_raster_args[chain].is_valid() && vsm_raster_counts[chain].is_valid();
+		chains_ok = chains_ok && vsm_params_buffer[chain].is_valid() && vsm_clusters[chain].is_valid();
+		for (uint32_t round = 0; round < RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT; round++) {
+			chains_ok = chains_ok &&
+					vsm_counters[chain][round].is_valid() &&
+					vsm_seed_args[chain][round].is_valid() && vsm_bvh_args[chain][round][0].is_valid() && vsm_bvh_args[chain][round][1].is_valid() &&
+					vsm_group_args[chain][round].is_valid() && vsm_raster_args[chain][round].is_valid() && vsm_raster_counts[chain][round].is_valid();
+		}
 	}
 	const bool ok = vsm_setup_pipeline.is_valid() && vsm_defer_pipeline.is_valid() && vsm_seed_pipeline.is_valid() && vsm_bvh_pipeline.is_valid() && vsm_leaf_pipeline.is_valid() &&
 			vsm_sw_pipeline.is_valid() && vsm_hiz_build_pipeline.is_valid() && vsm_mark_dynamic_pipeline.is_valid() &&
@@ -3867,9 +3876,11 @@ bool NextGeoCut::_ensure_vsm() {
 		vsm_failed = true;
 		return false;
 	}
-	// Initialize VSM counters once so VSM_SETUP's persistent adaptive dirty_page_slice starts cleanly at 0.
+	// Initialize VSM counters and retry blocks once so VSM_SETUP's persistent adaptive dirty_page_slice starts cleanly at 0.
 	for (uint32_t chain = 0; chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT; chain++) {
-		rd->buffer_clear(vsm_counters[chain], 0, sizeof(RendererRD::NextGeoVSMCounters));
+		for (uint32_t round = 0; round < RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT; round++) {
+			rd->buffer_clear(vsm_counters[chain][round], 0, RendererRD::NEXTGEO_VSM_COUNTER_BUFFER_BYTES);
+		}
 	}
 	// GodotNext: nextgeo_mesh_raster (#154, plan §21.4 contract N9). Build VSM HW task/mesh variant
 	// only on mesh-capable devices; non-mesh devices keep the VS VSM HW path without errors.
@@ -3880,10 +3891,14 @@ bool NextGeoCut::_ensure_vsm() {
 			vsm_hw_mesh_shader.initialize(Vector<String>({ base_defines + vsm_defines }));
 		}
 		vsm_hw_mesh_version = vsm_hw_mesh_shader.version_create();
+		bool hw_count_ok = vsm_hw_mesh_version.is_valid();
 		for (uint32_t chain = 0; chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT; chain++) {
-			vsm_hw_count_buf[chain] = _storage(16u);
+			for (uint32_t round = 0; round < RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT; round++) {
+				vsm_hw_count_buf[chain][round] = _storage(16u);
+				hw_count_ok = hw_count_ok && vsm_hw_count_buf[chain][round].is_valid();
+			}
 		}
-		if (vsm_hw_mesh_version.is_valid() && vsm_hw_count_buf[0].is_valid() && vsm_hw_count_buf[1].is_valid()) {
+		if (hw_count_ok) {
 			const RID hw_mesh_sh = vsm_hw_mesh_shader.version_get_shader(vsm_hw_mesh_version, 0);
 			if (hw_mesh_sh.is_valid()) {
 				RD::PipelineRasterizationState hw_mesh_raster_state;
@@ -3992,7 +4007,7 @@ void NextGeoCut::_dispatch_vsm_hiz_build(RID p_pool_texture, RID p_dirty_buffer,
 	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, p_pool_texture));
 	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, vsm_hiz_texture));
 	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, vsm_hiz_owner));
-	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, vsm_counters[0]));
+	u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, vsm_counters[0][0]));
 	const RID set = uniform_set_cache->get_cache_vec(hiz_sh, 0, u);
 	if (set.is_null()) {
 		invalidate_vsm_hiz();
@@ -4032,14 +4047,16 @@ bool NextGeoCut::_ensure_vsm_bins(RenderingDevice *p_rd) {
 		return false;
 	}
 	for (uint32_t chain = 0; chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT; chain++) {
-		if (vsm_bin_state[chain].is_null()) {
-			vsm_bin_state[chain] = _storage(RendererRD::NEXTGEO_RASTER_BIN_STATE_WORDS * sizeof(uint32_t));
-		}
-		if (vsm_bin_args[chain].is_null()) {
-			vsm_bin_args[chain] = p_rd->storage_buffer_create(RendererRD::NEXTGEO_RASTER_BIN_ARGS_WORDS * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
-		}
-		if (vsm_bin_hw_counts[chain].is_null()) {
-			vsm_bin_hw_counts[chain] = p_rd->storage_buffer_create(RendererRD::NEXTGEO_RASTER_BIN_HW_COUNTS_WORDS * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+		for (uint32_t round = 0; round < RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT; round++) {
+			if (vsm_bin_state[chain][round].is_null()) {
+				vsm_bin_state[chain][round] = _storage(RendererRD::NEXTGEO_RASTER_BIN_STATE_WORDS * sizeof(uint32_t));
+			}
+			if (vsm_bin_args[chain][round].is_null()) {
+				vsm_bin_args[chain][round] = p_rd->storage_buffer_create(RendererRD::NEXTGEO_RASTER_BIN_ARGS_WORDS * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+			}
+			if (vsm_bin_hw_counts[chain][round].is_null()) {
+				vsm_bin_hw_counts[chain][round] = p_rd->storage_buffer_create(RendererRD::NEXTGEO_RASTER_BIN_HW_COUNTS_WORDS * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+			}
 		}
 	}
 	if (vsm_bin_draw_count.is_null()) {
@@ -4057,7 +4074,9 @@ bool NextGeoCut::_ensure_vsm_bins(RenderingDevice *p_rd) {
 	}
 	bool bin_chains_ok = true;
 	for (uint32_t chain = 0; chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT; chain++) {
-		bin_chains_ok = bin_chains_ok && vsm_bin_state[chain].is_valid() && vsm_bin_args[chain].is_valid() && vsm_bin_hw_counts[chain].is_valid();
+		for (uint32_t round = 0; round < RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT; round++) {
+			bin_chains_ok = bin_chains_ok && vsm_bin_state[chain][round].is_valid() && vsm_bin_args[chain][round].is_valid() && vsm_bin_hw_counts[chain][round].is_valid();
+		}
 	}
 	vsm_bins_ready = bin_chains_ok && vsm_bin_draw_count.is_valid() && vsm_bin_append.is_valid() && vsm_bin_lists.is_valid();
 	return vsm_bins_ready;
@@ -4087,16 +4106,16 @@ RID NextGeoCut::_vsm_bin_render_pipeline(RID p_shader, RD::FramebufferFormatID p
 	return pipeline;
 }
 
-void NextGeoCut::_compact_vsm_bins(uint32_t p_chain) {
+void NextGeoCut::_compact_vsm_bins(uint32_t p_chain, uint32_t p_round) {
 	RenderingDevice *rd = RD::get_singleton();
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	const RID prefix = raster_bin_compact_shader.version_get_shader(raster_bin_compact_version, 0);
 	const RID scatter = raster_bin_compact_shader.version_get_shader(raster_bin_compact_version, 1);
-	RD::Uniform u_state(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, vsm_bin_state[p_chain]);
+	RD::Uniform u_state(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, vsm_bin_state[p_chain][p_round]);
 	RD::Uniform u_append(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, vsm_bin_append);
 	RD::Uniform u_lists(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, vsm_bin_lists);
-	RD::Uniform u_args(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, vsm_bin_args[p_chain]);
-	RD::Uniform u_hw_counts(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, vsm_bin_hw_counts[p_chain]);
+	RD::Uniform u_args(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, vsm_bin_args[p_chain][p_round]);
+	RD::Uniform u_hw_counts(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, vsm_bin_hw_counts[p_chain][p_round]);
 	const RID prefix_set = uniform_set_cache->get_cache(prefix, 0, u_state, u_append, u_lists, u_args, u_hw_counts);
 	const RID scatter_set = uniform_set_cache->get_cache(scatter, 0, u_state, u_append, u_lists);
 	if (prefix_set.is_null() || scatter_set.is_null()) {
@@ -4107,14 +4126,19 @@ void NextGeoCut::_compact_vsm_bins(uint32_t p_chain) {
 	rd->compute_list_bind_compute_pipeline(list, raster_bin_prefix_pipeline);
 	rd->compute_list_bind_uniform_set(list, prefix_set, 0);
 	rd->compute_list_set_push_constant(list, push, sizeof(push));
-	rd->compute_list_dispatch(list, 1u, 1u, 1u);
+	if (p_round == 0u) {
+		rd->compute_list_dispatch(list, 1u, 1u, 1u);
+	} else {
+		// GodotNext: vsm_overflow_retry (#336). Retry rounds dispatch PREFIX indirectly (0 groups on clean frames).
+		rd->compute_list_dispatch_indirect(list, vsm_seed_args[p_chain][p_round], 4u * sizeof(uint32_t));
+	}
 	rd->compute_list_end();
 
 	list = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(list, raster_bin_scatter_pipeline);
 	rd->compute_list_bind_uniform_set(list, scatter_set, 0);
 	rd->compute_list_set_push_constant(list, push, sizeof(push));
-	rd->compute_list_dispatch_indirect(list, vsm_bin_args[p_chain], RendererRD::nextgeo_raster_bin_scatter_args_word(0u) * sizeof(uint32_t));
+	rd->compute_list_dispatch_indirect(list, vsm_bin_args[p_chain][p_round], RendererRD::nextgeo_raster_bin_scatter_args_word(0u) * sizeof(uint32_t));
 	rd->compute_list_end();
 }
 
@@ -4132,12 +4156,16 @@ bool NextGeoCut::_ensure_vsm_tessellation(RenderingDevice *p_rd) {
 	if (vsm_tess_hw_patches.is_null()) {
 		vsm_tess_hw_patches = _storage(RendererRD::NEXTGEO_TESS_VSM_PATCH_CAPACITY * sizeof(uint32_t));
 	}
+	bool tess_chains_ok = true;
 	for (uint32_t chain = 0; chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT; chain++) {
-		if (vsm_tess_state[chain].is_null()) {
-			vsm_tess_state[chain] = _storage(sizeof(RendererRD::NextGeoTessState));
-		}
-		if (vsm_tess_hw_args[chain].is_null()) {
-			vsm_tess_hw_args[chain] = p_rd->storage_buffer_create(RendererVirtualMeshStorage::RASTER_BIN_PROGRAMMABLE_MAX * 4u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+		for (uint32_t round = 0; round < RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT; round++) {
+			if (vsm_tess_state[chain][round].is_null()) {
+				vsm_tess_state[chain][round] = _storage(sizeof(RendererRD::NextGeoTessState));
+			}
+			if (vsm_tess_hw_args[chain][round].is_null()) {
+				vsm_tess_hw_args[chain][round] = p_rd->storage_buffer_create(RendererVirtualMeshStorage::RASTER_BIN_PROGRAMMABLE_MAX * 4u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+			}
+			tess_chains_ok = tess_chains_ok && vsm_tess_state[chain][round].is_valid() && vsm_tess_hw_args[chain][round].is_valid();
 		}
 	}
 	for (int ring = 0; ring < 3; ring++) {
@@ -4147,8 +4175,7 @@ bool NextGeoCut::_ensure_vsm_tessellation(RenderingDevice *p_rd) {
 		vsm_tess_stats_ring_pending[ring] = false;
 	}
 	vsm_tess_ready = vsm_tess_diced_patches.is_valid() && vsm_tess_hw_patches.is_valid() &&
-			vsm_tess_state[0].is_valid() && vsm_tess_state[1].is_valid() &&
-			vsm_tess_hw_args[0].is_valid() && vsm_tess_hw_args[1].is_valid() &&
+			tess_chains_ok &&
 			vsm_tess_stats_ring[0].is_valid() && vsm_tess_stats_ring[1].is_valid() && vsm_tess_stats_ring[2].is_valid();
 	if (!vsm_tess_ready) {
 		_free_vsm_tessellation_resources();
@@ -4162,10 +4189,20 @@ void NextGeoCut::_free_vsm_tessellation_resources() {
 		vsm_tess_stats_ring_pending[ring] = false;
 	}
 	if (rd != nullptr) {
-		for (RID *buf : { &vsm_tess_diced_patches, &vsm_tess_hw_patches, &vsm_tess_state[0], &vsm_tess_state[1], &vsm_tess_hw_args[0], &vsm_tess_hw_args[1], &vsm_tess_stats_ring[0], &vsm_tess_stats_ring[1], &vsm_tess_stats_ring[2] }) {
+		for (RID *buf : { &vsm_tess_diced_patches, &vsm_tess_hw_patches, &vsm_tess_stats_ring[0], &vsm_tess_stats_ring[1], &vsm_tess_stats_ring[2] }) {
 			if (buf->is_valid()) {
 				rd->free_rid(*buf);
 				*buf = RID();
+			}
+		}
+		for (uint32_t chain = 0; chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT; chain++) {
+			for (uint32_t round = 0; round < RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT; round++) {
+				for (RID *buf : { &vsm_tess_state[chain][round], &vsm_tess_hw_args[chain][round] }) {
+					if (buf->is_valid()) {
+						rd->free_rid(*buf);
+						*buf = RID();
+					}
+				}
 			}
 		}
 	}
@@ -4204,12 +4241,16 @@ bool NextGeoCut::_ensure_vsm_voxels(RenderingDevice *p_rd) {
 	if (vsm_voxel_bricks.is_null()) {
 		vsm_voxel_bricks = _storage(RendererRD::NEXTGEO_VSM_VOXEL_BRICK_CAPACITY * 4u * sizeof(uint32_t));
 	}
+	bool voxel_args_ok = true;
 	for (uint32_t chain = 0; chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT; chain++) {
-		if (vsm_voxel_args[chain].is_null()) {
-			vsm_voxel_args[chain] = p_rd->storage_buffer_create(4u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+		for (uint32_t round = 0; round < RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT; round++) {
+			if (vsm_voxel_args[chain][round].is_null()) {
+				vsm_voxel_args[chain][round] = p_rd->storage_buffer_create(4u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
+			}
+			voxel_args_ok = voxel_args_ok && vsm_voxel_args[chain][round].is_valid();
 		}
 	}
-	vsm_voxels_ready = vsm_voxel_pipeline.is_valid() && vsm_voxel_bricks.is_valid() && vsm_voxel_args[0].is_valid() && vsm_voxel_args[1].is_valid();
+	vsm_voxels_ready = vsm_voxel_pipeline.is_valid() && vsm_voxel_bricks.is_valid() && voxel_args_ok;
 	if (!vsm_voxels_ready) {
 		_free_vsm_voxel_resources();
 	}
@@ -4224,10 +4265,16 @@ void NextGeoCut::_free_vsm_voxel_resources() {
 		vsm_voxel_version = RID();
 	}
 	if (rd != nullptr) {
-		for (RID *buf : { &vsm_voxel_bricks, &vsm_voxel_args[0], &vsm_voxel_args[1] }) {
-			if (buf->is_valid()) {
-				rd->free_rid(*buf);
-				*buf = RID();
+		if (vsm_voxel_bricks.is_valid()) {
+			rd->free_rid(vsm_voxel_bricks);
+			vsm_voxel_bricks = RID();
+		}
+		for (uint32_t chain = 0; chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT; chain++) {
+			for (uint32_t round = 0; round < RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT; round++) {
+				if (vsm_voxel_args[chain][round].is_valid()) {
+					rd->free_rid(vsm_voxel_args[chain][round]);
+					vsm_voxel_args[chain][round] = RID();
+				}
 			}
 		}
 	}
@@ -4270,12 +4317,12 @@ void NextGeoCut::_publish_vsm_tess_stats(const PackedByteArray &p_data, uint32_t
 
 void NextGeoCut::_request_vsm_tess_stats(uint32_t p_ring_slot) {
 	RenderingDevice *rd = RD::get_singleton();
-	if (rd == nullptr || p_ring_slot >= 3u || vsm_tess_stats_ring_pending[p_ring_slot] || vsm_tess_stats_ring[p_ring_slot].is_null() || vsm_tess_state[0].is_null() || vsm_tess_state[1].is_null()) {
+	if (rd == nullptr || p_ring_slot >= 3u || vsm_tess_stats_ring_pending[p_ring_slot] || vsm_tess_stats_ring[p_ring_slot].is_null() || vsm_tess_state[0][0].is_null() || vsm_tess_state[1][0].is_null()) {
 		return;
 	}
 	const uint32_t one = RendererRD::NEXTGEO_TESS_STATS_WORDS * sizeof(uint32_t);
-	rd->buffer_copy(vsm_tess_state[0], vsm_tess_stats_ring[p_ring_slot], 0, 0, one);
-	rd->buffer_copy(vsm_tess_state[1], vsm_tess_stats_ring[p_ring_slot], 0, one, one);
+	rd->buffer_copy(vsm_tess_state[0][0], vsm_tess_stats_ring[p_ring_slot], 0, 0, one);
+	rd->buffer_copy(vsm_tess_state[1][0], vsm_tess_stats_ring[p_ring_slot], 0, one, one);
 	uint64_t token = 0;
 	{
 		MutexLock lock(s_page_req_registry_mutex);
@@ -4292,7 +4339,7 @@ void NextGeoCut::_request_vsm_tess_stats(uint32_t p_ring_slot) {
 	}
 }
 
-void NextGeoCut::_draw_vsm_bins(uint32_t p_chain, const NextGeoVSMInputs &p_inputs, bool p_chain_tess) {
+void NextGeoCut::_draw_vsm_bins(uint32_t p_chain, uint32_t p_round, const NextGeoVSMInputs &p_inputs, bool p_chain_tess) {
 	RenderingDevice *rd = RD::get_singleton();
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	const RID page_buf = RSG::virtual_mesh_storage->get_page_buffer().is_valid() ? RSG::virtual_mesh_storage->get_page_buffer() : dummy_page_buf;
@@ -4321,9 +4368,9 @@ void NextGeoCut::_draw_vsm_bins(uint32_t p_chain, const NextGeoVSMInputs &p_inpu
 
 	LocalVector<RD::Uniform> bin_uniforms;
 	bin_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, vsm_bin_lists));
-	bin_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, vsm_bin_state[p_chain]));
+	bin_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, vsm_bin_state[p_chain][p_round]));
 	bin_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, p_inputs.pool_texture));
-	bin_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, vsm_counters[p_chain]));
+	bin_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, vsm_counters[p_chain][p_round]));
 
 	struct BinPush {
 		uint32_t list_base;
@@ -4386,8 +4433,8 @@ void NextGeoCut::_draw_vsm_bins(uint32_t p_chain, const NextGeoVSMInputs &p_inpu
 		tess_dice_bin_uniforms = bin_uniforms;
 		tess_dice_bin_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, vsm_tess_diced_patches));
 		tess_dice_bin_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, vsm_tess_hw_patches));
-		tess_dice_bin_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, vsm_tess_state[p_chain]));
-		tess_dice_bin_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, vsm_tess_hw_args[p_chain]));
+		tess_dice_bin_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, vsm_tess_state[p_chain][p_round]));
+		tess_dice_bin_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, vsm_tess_hw_args[p_chain][p_round]));
 
 		tess_hw_bin_uniforms = bin_uniforms;
 		tess_hw_bin_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, vsm_tess_diced_patches));
@@ -4469,7 +4516,7 @@ void NextGeoCut::_draw_vsm_bins(uint32_t p_chain, const NextGeoVSMInputs &p_inpu
 					}
 				}
 				rd->compute_list_set_push_constant(list, &push, sizeof(push));
-				rd->compute_list_dispatch_indirect(list, vsm_bin_args[p_chain], RendererRD::nextgeo_raster_bin_args_word(0u, program.bin, RendererRD::NEXTGEO_RASTER_BIN_KIND_SW) * sizeof(uint32_t));
+				rd->compute_list_dispatch_indirect(list, vsm_bin_args[p_chain][p_round], RendererRD::nextgeo_raster_bin_args_word(0u, program.bin, RendererRD::NEXTGEO_RASTER_BIN_KIND_SW) * sizeof(uint32_t));
 				vsm_tess_dispatches_last_frame++;
 				tess_bin_idx++;
 				continue;
@@ -4490,7 +4537,7 @@ void NextGeoCut::_draw_vsm_bins(uint32_t p_chain, const NextGeoVSMInputs &p_inpu
 				}
 			}
 			rd->compute_list_set_push_constant(list, &push, sizeof(push));
-			rd->compute_list_dispatch_indirect(list, vsm_bin_args[p_chain], RendererRD::nextgeo_raster_bin_args_word(0u, program.bin, RendererRD::NEXTGEO_RASTER_BIN_KIND_SW) * sizeof(uint32_t));
+			rd->compute_list_dispatch_indirect(list, vsm_bin_args[p_chain][p_round], RendererRD::nextgeo_raster_bin_args_word(0u, program.bin, RendererRD::NEXTGEO_RASTER_BIN_KIND_SW) * sizeof(uint32_t));
 		}
 		rd->compute_list_end();
 	}
@@ -4517,9 +4564,9 @@ void NextGeoCut::_draw_vsm_bins(uint32_t p_chain, const NextGeoVSMInputs &p_inpu
 				}
 				rd->draw_list_set_push_constant(dl, &push, sizeof(push));
 				if (rd->has_feature(RD::SUPPORTS_DRAW_INDIRECT_COUNT) && vsm_bin_draw_count.is_valid()) {
-					rd->draw_list_draw_indirect_count(dl, false, vsm_tess_hw_args[p_chain], bslot * 16u, vsm_bin_draw_count, 0u, 1u, 0u);
+					rd->draw_list_draw_indirect_count(dl, false, vsm_tess_hw_args[p_chain][p_round], bslot * 16u, vsm_bin_draw_count, 0u, 1u, 0u);
 				} else {
-					rd->draw_list_draw_indirect(dl, false, vsm_tess_hw_args[p_chain], bslot * 16u, 1u, 0u);
+					rd->draw_list_draw_indirect(dl, false, vsm_tess_hw_args[p_chain][p_round], bslot * 16u, 1u, 0u);
 				}
 				tess_bin_idx++;
 				continue;
@@ -4543,16 +4590,16 @@ void NextGeoCut::_draw_vsm_bins(uint32_t p_chain, const NextGeoVSMInputs &p_inpu
 			}
 			rd->draw_list_set_push_constant(dl, &push, sizeof(push));
 			if (use_mesh) {
-				rd->draw_list_draw_mesh_tasks_indirect_count(dl, vsm_bin_args[p_chain], RendererRD::nextgeo_raster_bin_hw_mesh_args_word(0u, program.bin) * sizeof(uint32_t), vsm_bin_hw_counts[p_chain], RendererRD::nextgeo_raster_bin_hw_count_word(0u, program.bin) * sizeof(uint32_t), 1u, 0u);
+				rd->draw_list_draw_mesh_tasks_indirect_count(dl, vsm_bin_args[p_chain][p_round], RendererRD::nextgeo_raster_bin_hw_mesh_args_word(0u, program.bin) * sizeof(uint32_t), vsm_bin_hw_counts[p_chain][p_round], RendererRD::nextgeo_raster_bin_hw_count_word(0u, program.bin) * sizeof(uint32_t), 1u, 0u);
 			} else {
 				// firstInstance = 0 in vsm_bin_args (written by raster_bin_compact PREFIX).
 				// GodotNext: vsm_max_storage_buffer_range (#306). Use indirect-count draw when supported
 				// (matching vsm_hw_pipeline) so software drivers (llvmpipe) execute the HW bin draw reliably.
 				const uint32_t args_offset = RendererRD::nextgeo_raster_bin_args_word(0u, program.bin, RendererRD::NEXTGEO_RASTER_BIN_KIND_HW) * sizeof(uint32_t);
 				if (rd->has_feature(RD::SUPPORTS_DRAW_INDIRECT_COUNT) && vsm_bin_draw_count.is_valid()) {
-					rd->draw_list_draw_indirect_count(dl, false, vsm_bin_args[p_chain], args_offset, vsm_bin_draw_count, 0u, 1u, 0u);
+					rd->draw_list_draw_indirect_count(dl, false, vsm_bin_args[p_chain][p_round], args_offset, vsm_bin_draw_count, 0u, 1u, 0u);
 				} else {
-					rd->draw_list_draw_indirect(dl, false, vsm_bin_args[p_chain], args_offset, 1u, 0u);
+					rd->draw_list_draw_indirect(dl, false, vsm_bin_args[p_chain][p_round], args_offset, 1u, 0u);
 				}
 			}
 		}
@@ -4627,8 +4674,8 @@ void NextGeoCut::_request_vsm_stats(uint32_t p_ring_slot, RID p_map_state_buffer
 		return;
 	}
 	const uint32_t one = uint32_t(sizeof(RendererRD::NextGeoVSMCounters));
-	rd->buffer_copy(vsm_counters[0], vsm_counters_ring[p_ring_slot], 0, 0, one);
-	rd->buffer_copy(vsm_counters[1], vsm_counters_ring[p_ring_slot], 0, one, one);
+	rd->buffer_copy(vsm_counters[0][0], vsm_counters_ring[p_ring_slot], 0, 0, one);
+	rd->buffer_copy(vsm_counters[1][0], vsm_counters_ring[p_ring_slot], 0, one, one);
 	// GodotNext: vsm_dirty_slice_order (#335). The view's MAP_STATE_DIRTY_COUNT row (a transfer read after every pass
 	// of the view that reads the map state), with its maps' identities packed now: the readback names the same maps.
 	const uint32_t maps = (p_map_state_buffer.is_valid() && p_map_data != nullptr) ? MIN(p_table_maps, RendererVirtualShadowMapStorage::TABLE_MAX_MAPS) : 0u;
@@ -4673,7 +4720,7 @@ void NextGeoCut::mark_vsm_dynamic_test(RID p_page_table, uint32_t p_table_maps, 
 	const RID sh = vsm_sw_shader.version_get_shader(vsm_sw_version, 2);
 	RD::Uniform u_table(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, p_page_table);
 	RD::Uniform u_owner(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, vsm_hiz_owner);
-	RD::Uniform u_cnt(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, vsm_counters[0]);
+	RD::Uniform u_cnt(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, vsm_counters[0][0]);
 	const RID set = uniform_set_cache->get_cache(sh, 0, u_table, u_owner, u_cnt);
 	if (set.is_null()) {
 		return;
@@ -4807,13 +4854,13 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 	const RID hw_sh = use_mesh_hw ? vsm_hw_mesh_shader.version_get_shader(vsm_hw_mesh_version, 0) : vsm_hw_shader.version_get_shader(vsm_hw_version, 0);
 	const RID sw_sh = vsm_sw_shader.version_get_shader(vsm_sw_version, 0);
 
-	auto push_common_vsm_uniforms = [&](LocalVector<RD::Uniform> &r_u, uint32_t p_chain, RID p_nodes_in) {
+	auto push_common_vsm_uniforms = [&](LocalVector<RD::Uniform> &r_u, uint32_t p_chain, uint32_t p_round, RID p_nodes_in) {
 		r_u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, records_buf));
 		r_u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, meshes_buf));
 		r_u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, dag_buf));
 		r_u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, vsm_params_buffer[p_chain]));
 		r_u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, residency_buf));
-		r_u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, vsm_counters[p_chain]));
+		r_u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, vsm_counters[p_chain][p_round]));
 		r_u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, p_inputs.map_data_buffer));
 		r_u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, vsm_map_meta_buffer));
 		r_u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, p_inputs.dirty_buffer));
@@ -4880,11 +4927,26 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 			}
 		}
 	}
+	// GodotNext: vsm_overflow_retry (#336). Debug builds can override nanite_retry_rounds with
+	// GODOT_DEV_VSM_RETRY_ROUNDS (0..2), read once per process, for A/B checks.
+	if (!vsm_retry_rounds_env_read) {
+		vsm_retry_rounds_env_read = true;
+		const String value = OS::get_singleton() != nullptr ? OS::get_singleton()->get_environment("GODOT_DEV_VSM_RETRY_ROUNDS").strip_edges() : String();
+		if (!value.is_empty()) {
+			vsm_retry_rounds_override = RendererRD::nextgeo_vsm_parse_retry_rounds(value);
+			if (vsm_retry_rounds_override >= 0) {
+				print_line(vformat("VSM: GODOT_DEV_VSM_RETRY_ROUNDS is set: NextGeo shadow overflow recovery runs at most %d retry rounds per chain.", vsm_retry_rounds_override));
+			} else {
+				WARN_PRINT(vformat("GODOT_DEV_VSM_RETRY_ROUNDS=%s is not a whole number from 0 to %d; it is ignored.", value, RendererRD::NEXTGEO_VSM_RETRY_ROUNDS_MAX));
+			}
+		}
+	}
 #endif
 	// GodotNext: vsm_partial_pages (#336). The capacities the cull fills its lists to; the constants without the override.
 	const uint32_t vsm_node_capacity = RendererRD::nextgeo_vsm_cull_capacity(RendererRD::NEXTGEO_VSM_NODE_CAPACITY, vsm_cull_capacity_override);
 	const uint32_t vsm_group_capacity = RendererRD::nextgeo_vsm_cull_capacity(RendererRD::NEXTGEO_VSM_GROUP_CAPACITY, vsm_cull_capacity_override);
 	const uint32_t vsm_cluster_capacity = get_vsm_cluster_capacity();
+	const uint32_t active_retry_rounds = MIN(vsm_retry_rounds_override >= 0 ? uint32_t(vsm_retry_rounds_override) : p_inputs.retry_rounds, RendererRD::NEXTGEO_VSM_RETRY_ROUNDS_MAX);
 
 	// GodotNext: vsm_page_management (#320). Upload per-chain params and initialize per-chain
 	// indirect/state buffers ONCE before the chain loop so no CPU buffer updates/clears split the
@@ -4929,30 +4991,35 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 			vp.bin_features[66] = RendererRD::NEXTGEO_VSM_VOXEL_BRICK_CAPACITY;
 		}
 		vp.dirty_page_slice_cap = vsm_dirty_page_slice_cap; // GodotNext: vsm_dirty_slice_order (#335). 0: no cap.
+		vp.retry_rounds = active_retry_rounds;
 		rd->buffer_update(vsm_params_buffer[chain], 0, sizeof(vp), &vp);
-		rd->buffer_update(vsm_seed_args[chain], 0, sizeof(seed_init), seed_init);
-		if (vsm_tess_ready && vsm_tess_state[chain].is_valid()) {
-			rd->buffer_clear(vsm_tess_state[chain], 0, sizeof(RendererRD::NextGeoTessState));
+		for (uint32_t round = 0u; round <= active_retry_rounds; round++) {
+			rd->buffer_update(vsm_seed_args[chain][round], 0, sizeof(seed_init), seed_init);
+			if (vsm_tess_ready && vsm_tess_state[chain][round].is_valid()) {
+				rd->buffer_clear(vsm_tess_state[chain][round], 0, sizeof(RendererRD::NextGeoTessState));
+			}
 		}
 		if (!p_inputs.has_chain_maps[chain]) {
 			continue;
 		}
-		rd->buffer_update(vsm_bvh_args[chain][0], 0, sizeof(bvh_init), bvh_init);
-		rd->buffer_update(vsm_bvh_args[chain][1], 0, sizeof(bvh_init), bvh_init);
-		rd->buffer_update(vsm_group_args[chain], 0, sizeof(group_init), group_init);
-		rd->buffer_update(vsm_raster_args[chain], 0, sizeof(raster_args_init), raster_args_init);
-		rd->buffer_update(vsm_raster_counts[chain], 0, sizeof(raster_counts_init), raster_counts_init);
-		if (vsm_voxels_active && vsm_voxel_args[chain].is_valid()) {
-			const uint32_t vsm_voxel_args_init[4] = { 0u, 0u, 1u, 0u };
-			rd->buffer_update(vsm_voxel_args[chain], 0, sizeof(vsm_voxel_args_init), vsm_voxel_args_init);
-		}
-		if (use_bins) {
-			rd->buffer_clear(vsm_bin_state[chain], 0, RendererRD::NEXTGEO_RASTER_BIN_STATE_WORDS * sizeof(uint32_t));
-			rd->buffer_clear(vsm_bin_args[chain], 0, RendererRD::NEXTGEO_RASTER_BIN_ARGS_WORDS * sizeof(uint32_t));
-			rd->buffer_clear(vsm_bin_hw_counts[chain], 0, RendererRD::NEXTGEO_RASTER_BIN_HW_COUNTS_WORDS * sizeof(uint32_t));
-		}
-		if (chain_tess && vsm_tess_ready && vsm_tess_hw_args[chain].is_valid()) {
-			rd->buffer_update(vsm_tess_hw_args[chain], 0, sizeof(tess_hw_args_init), tess_hw_args_init);
+		for (uint32_t round = 0u; round <= active_retry_rounds; round++) {
+			rd->buffer_update(vsm_bvh_args[chain][round][0], 0, sizeof(bvh_init), bvh_init);
+			rd->buffer_update(vsm_bvh_args[chain][round][1], 0, sizeof(bvh_init), bvh_init);
+			rd->buffer_update(vsm_group_args[chain][round], 0, sizeof(group_init), group_init);
+			rd->buffer_update(vsm_raster_args[chain][round], 0, sizeof(raster_args_init), raster_args_init);
+			rd->buffer_update(vsm_raster_counts[chain][round], 0, sizeof(raster_counts_init), raster_counts_init);
+			if (vsm_voxels_active && vsm_voxel_args[chain][round].is_valid()) {
+				const uint32_t vsm_voxel_args_init[4] = { 0u, 0u, 1u, 0u };
+				rd->buffer_update(vsm_voxel_args[chain][round], 0, sizeof(vsm_voxel_args_init), vsm_voxel_args_init);
+			}
+			if (use_bins) {
+				rd->buffer_clear(vsm_bin_state[chain][round], 0, RendererRD::NEXTGEO_RASTER_BIN_STATE_WORDS * sizeof(uint32_t));
+				rd->buffer_clear(vsm_bin_args[chain][round], 0, RendererRD::NEXTGEO_RASTER_BIN_ARGS_WORDS * sizeof(uint32_t));
+				rd->buffer_clear(vsm_bin_hw_counts[chain][round], 0, RendererRD::NEXTGEO_RASTER_BIN_HW_COUNTS_WORDS * sizeof(uint32_t));
+			}
+			if (chain_tess && vsm_tess_ready && vsm_tess_hw_args[chain][round].is_valid()) {
+				rd->buffer_update(vsm_tess_hw_args[chain][round], 0, sizeof(tess_hw_args_init), tess_hw_args_init);
+			}
 		}
 	}
 
@@ -4961,20 +5028,20 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 	// Chain 0: all directional maps; Chain 1: all local maps (1 indirect dispatch chain each).
 	for (uint32_t chain = 0; chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT; chain++) {
 		const bool chain_tess = vsm_tess_active && (chain == 0u ? p_inputs.tessellation_directional : p_inputs.tessellation_local);
-		const RID bin_state_buf = (use_bins && vsm_bin_state[chain].is_valid()) ? vsm_bin_state[chain] : dummy_rw_buf;
 		// GodotNext: timing_attribution (#310). Per-chain VSM Nanite detail timestamps behind the profile flag.
 		RENDER_TIMESTAMP_DETAIL(chain == 0u ? "VSM Nanite Raster: Dir Seed" : "VSM Nanite Raster: Local Seed");
 
-		// 1. VSM_SETUP: always runs (1 thread) to update adaptive dirty_page_slice and zero per-frame counters
-		// (0..30), adds to the #335 run totals (32..34), then builds indirect dispatch grids for VSM_SEED and VSM_DEFER.
+		// 1. VSM_SETUP (round 0): always runs (1 thread) to update adaptive dirty_page_slice and zero per-frame
+		// counters (0..30), adds to the #335 run totals (32..34), then builds indirect dispatch grids for VSM_SEED and VSM_DEFER.
 		{
 			LocalVector<RD::Uniform> u;
-			push_common_vsm_uniforms(u, chain, vsm_nodes_b);
+			push_common_vsm_uniforms(u, chain, 0u, vsm_nodes_b);
 			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, vsm_nodes_a));
 			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, vsm_groups));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, vsm_seed_args[chain]));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, vsm_group_args[chain]));
+			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, vsm_seed_args[chain][0]));
+			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, vsm_group_args[chain][0]));
 			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, p_inputs.map_state_buffer));
+			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, dummy_page_buf));
 			const RID set = uniform_set_cache->get_cache_vec(setup_sh, 0, u);
 			if (set.is_null()) {
 				continue;
@@ -4996,11 +5063,11 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 		// 1b. VSM_DEFER (#317): mark dirty pages past the adaptive slice as scrolled, 1 thread per deferred page.
 		{
 			LocalVector<RD::Uniform> u;
-			push_common_vsm_uniforms(u, chain, vsm_nodes_b);
+			push_common_vsm_uniforms(u, chain, 0u, vsm_nodes_b);
 			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, vsm_nodes_a));
 			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, vsm_groups));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, vsm_bvh_args[chain][0]));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, vsm_group_args[chain]));
+			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, vsm_bvh_args[chain][0][0]));
+			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, vsm_group_args[chain][0]));
 			const RID set = uniform_set_cache->get_cache_vec(defer_sh, 0, u);
 			if (set.is_null()) {
 				continue;
@@ -5010,230 +5077,307 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 			rd->compute_list_bind_compute_pipeline(list, vsm_defer_pipeline);
 			rd->compute_list_bind_uniform_set(list, set, 0);
 			rd->compute_list_set_push_constant(list, push, sizeof(push));
-			rd->compute_list_dispatch_indirect(list, vsm_seed_args[chain], 4u * sizeof(uint32_t));
+			rd->compute_list_dispatch_indirect(list, vsm_seed_args[chain][0], 4u * sizeof(uint32_t));
 			rd->compute_list_end();
 		}
 
-		// 2. VSM_SEED (#317): walk each instance's per-map page footprint against the dirty-page mask -> vsm_nodes_a + vsm_bvh_args[chain][0].
-		{
-			LocalVector<RD::Uniform> u;
-			push_common_vsm_uniforms(u, chain, vsm_nodes_b);
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, vsm_nodes_a));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, vsm_groups));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, vsm_bvh_args[chain][0]));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, vsm_group_args[chain]));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, p_inputs.map_state_buffer));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, p_inputs.dirty_mask_buffer));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, p_inputs.dirty_index_buffer));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 27, wind_params_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 28, wind_meshes_buf));
-			const RID set = uniform_set_cache->get_cache_vec(seed_sh, 0, u);
-			if (set.is_null()) {
-				continue;
-			}
-			const uint32_t push[4] = { 0u, 0u, 0u, 0u };
-			RD::ComputeListID list = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(list, vsm_seed_pipeline);
-			rd->compute_list_bind_uniform_set(list, set, 0);
-			rd->compute_list_set_push_constant(list, push, sizeof(push));
-			rd->compute_list_dispatch_indirect(list, vsm_seed_args[chain], 0u);
-			rd->compute_list_end();
-		}
+		// Steps 2..8 for a single cull + raster round (round 0 = full slice; rounds 1..active_retry_rounds = GPU-driven retry subset).
+		auto record_round = [&](uint32_t p_round) -> bool {
+			const RID bin_state_buf = (use_bins && vsm_bin_state[chain][p_round].is_valid()) ? vsm_bin_state[chain][p_round] : dummy_rw_buf;
 
-		// 3. VSM_BVH: level-synchronous indirect descent ping-ponging nodes & indirect args.
-		RENDER_TIMESTAMP_DETAIL(chain == 0u ? "VSM Nanite Raster: Dir BVH" : "VSM Nanite Raster: Local BVH");
-		for (uint32_t level = 0; level < max_levels; level++) {
-			const RID nodes_in = (level & 1u) == 0u ? vsm_nodes_a : vsm_nodes_b;
-			const RID nodes_out = (level & 1u) == 0u ? vsm_nodes_b : vsm_nodes_a;
-			const RID args_in = vsm_bvh_args[chain][level & 1u];
-			const RID args_out = vsm_bvh_args[chain][(level + 1u) & 1u];
-			LocalVector<RD::Uniform> u;
-			push_common_vsm_uniforms(u, chain, nodes_in);
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, nodes_out));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, vsm_groups));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, args_out));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, vsm_group_args[chain]));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 24, skin_inst_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, spline_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 27, wind_params_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 28, wind_meshes_buf));
-			const RID set = uniform_set_cache->get_cache_vec(bvh_sh, 0, u);
-			if (set.is_null()) {
-				break;
-			}
-			const uint32_t push[4] = { level, 0u, 0u, 0u };
-			RD::ComputeListID list = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(list, vsm_bvh_pipeline);
-			rd->compute_list_bind_uniform_set(list, set, 0);
-			rd->compute_list_set_push_constant(list, push, sizeof(push));
-			rd->compute_list_dispatch_indirect(list, args_in, level * 4u * sizeof(uint32_t));
-			rd->compute_list_end();
-		}
-
-		// 4. VSM_CLUSTER_CULL: leaf groups -> (cluster, page) pairs routed to HW/SW + programmable bins.
-		RENDER_TIMESTAMP_DETAIL(chain == 0u ? "VSM Nanite Raster: Dir Cluster Cull" : "VSM Nanite Raster: Local Cluster Cull");
-		{
-			LocalVector<RD::Uniform> u;
-			push_common_vsm_uniforms(u, chain, vsm_groups);
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, page_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, cluster_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, vsm_clusters[chain]));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, vsm_raster_args[chain]));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, vsm_raster_counts[chain]));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, vsm_raster_lists));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, bin_table_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 21, bin_append_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 22, bin_state_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 23, skin_palette_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 24, skin_inst_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 25, cluster_skin_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, spline_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 27, wind_params_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 28, wind_meshes_buf));
-			// GodotNext: nextgeo_voxels (#165). Bindings 29..30 (skipping 27..28 reserved for #152).
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 29, (vsm_voxels_active && vsm_voxel_bricks.is_valid()) ? vsm_voxel_bricks : dummy_rw_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 30, (vsm_voxels_active && vsm_voxel_args[chain].is_valid()) ? vsm_voxel_args[chain] : dummy_rw_buf));
-			// GodotNext: vsm_dynamic_layer_skip (#319). Per-physical-page dynamic-layer bitmask.
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 31, p_inputs.dynamic_mask_buffer));
-			const RID set = uniform_set_cache->get_cache_vec(leaf_sh, 0, u);
-			if (set.is_null()) {
-				continue;
-			}
-			const uint32_t push[4] = { 0u, 0u, 0u, 0u };
-			RD::ComputeListID list = rd->compute_list_begin();
-			rd->compute_list_bind_compute_pipeline(list, vsm_leaf_pipeline);
-			rd->compute_list_bind_uniform_set(list, set, 0);
-			rd->compute_list_set_push_constant(list, push, sizeof(push));
-			rd->compute_list_dispatch_indirect(list, vsm_group_args[chain], 0u);
-			rd->compute_list_end();
-		}
-
-		// 5. Fixed-function SW raster (compute indirect, 1 workgroup per cluster-page pair).
-		RENDER_TIMESTAMP_DETAIL(chain == 0u ? "VSM Nanite Raster: Dir SW Raster" : "VSM Nanite Raster: Local SW Raster");
-		{
-			LocalVector<RD::Uniform> u;
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, records_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, meshes_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, page_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, cluster_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, vsm_clusters[chain]));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, vsm_raster_lists));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, p_inputs.map_data_buffer));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, p_inputs.dirty_buffer));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, p_inputs.pool_texture));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, vsm_counters[chain]));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, spline_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, skin_palette_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, skin_inst_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, cluster_skin_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, wind_params_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, wind_meshes_buf));
-			const RID set = uniform_set_cache->get_cache_vec(sw_sh, 0, u);
-			if (set.is_valid()) {
-				const uint32_t push[4] = { vsm_cluster_capacity, p_inputs.count_sw_writes ? 1u : 0u, 0u, 0u };
+			// 2. VSM_SEED (#317): walk each instance's per-map page footprint against the dirty-page mask -> vsm_nodes_a + vsm_bvh_args[chain][p_round][0].
+			{
+				LocalVector<RD::Uniform> u;
+				push_common_vsm_uniforms(u, chain, p_round, vsm_nodes_b);
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, vsm_nodes_a));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, vsm_groups));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, vsm_bvh_args[chain][p_round][0]));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, vsm_group_args[chain][p_round]));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, p_inputs.map_state_buffer));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, p_inputs.dirty_mask_buffer));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, p_inputs.dirty_index_buffer));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 27, wind_params_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 28, wind_meshes_buf));
+				const RID set = uniform_set_cache->get_cache_vec(seed_sh, 0, u);
+				if (set.is_null()) {
+					return false;
+				}
+				const uint32_t push[4] = { 0u, p_round, 0u, 0u };
 				RD::ComputeListID list = rd->compute_list_begin();
-				rd->compute_list_bind_compute_pipeline(list, vsm_sw_pipeline);
+				rd->compute_list_bind_compute_pipeline(list, vsm_seed_pipeline);
 				rd->compute_list_bind_uniform_set(list, set, 0);
 				rd->compute_list_set_push_constant(list, push, sizeof(push));
-				rd->compute_list_dispatch_indirect(list, vsm_raster_args[chain], 0u);
+				rd->compute_list_dispatch_indirect(list, vsm_seed_args[chain][p_round], 0u);
 				rd->compute_list_end();
-				if (chain == 1u) {
-					local_raster_indirect_dispatches++;
-				}
 			}
-		}
 
-		// 6. Fixed-function HW raster (empty 64x64 FB, indirect-count draw #177 / mesh tasks #154).
-		RENDER_TIMESTAMP_DETAIL(chain == 0u ? "VSM Nanite Raster: Dir HW Raster" : "VSM Nanite Raster: Local HW Raster");
-		{
-			if (use_mesh_hw) {
-				// Copy hw_clusters (word 13) to a dedicated readonly buffer so vsm_counters stays
-				// fragment-only writable across Vulkan and D3D12.
-				rd->buffer_copy(vsm_counters[chain], vsm_hw_count_buf[chain], 13u * sizeof(uint32_t), 0u, sizeof(uint32_t));
+			// 3. VSM_BVH: level-synchronous indirect descent ping-ponging nodes & indirect args.
+			if (p_round == 0u) {
+				RENDER_TIMESTAMP_DETAIL(chain == 0u ? "VSM Nanite Raster: Dir BVH" : "VSM Nanite Raster: Local BVH");
 			}
-			const RID pipeline = (use_mesh_hw ? vsm_hw_mesh_pipeline : vsm_hw_pipeline).get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(vsm_empty_fb));
-			LocalVector<RD::Uniform> u;
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, records_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, meshes_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, page_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, cluster_buf));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, vsm_clusters[chain]));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, vsm_raster_lists));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, p_inputs.map_data_buffer));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, p_inputs.dirty_buffer));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, p_inputs.pool_texture));
-			u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, vsm_counters[chain]));
-			if (use_mesh_hw) {
-				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, vsm_hw_count_buf[chain]));
-				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, spline_buf));
-				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, skin_palette_buf));
-				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, skin_inst_buf));
-				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, cluster_skin_buf));
-				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, wind_params_buf));
-				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, wind_meshes_buf));
-			} else {
+			for (uint32_t level = 0; level < max_levels; level++) {
+				const RID nodes_in = (level & 1u) == 0u ? vsm_nodes_a : vsm_nodes_b;
+				const RID nodes_out = (level & 1u) == 0u ? vsm_nodes_b : vsm_nodes_a;
+				const RID args_in = vsm_bvh_args[chain][p_round][level & 1u];
+				const RID args_out = vsm_bvh_args[chain][p_round][(level + 1u) & 1u];
+				LocalVector<RD::Uniform> u;
+				push_common_vsm_uniforms(u, chain, p_round, nodes_in);
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, nodes_out));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, vsm_groups));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, args_out));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, vsm_group_args[chain][p_round]));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 24, skin_inst_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, spline_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 27, wind_params_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 28, wind_meshes_buf));
+				const RID set = uniform_set_cache->get_cache_vec(bvh_sh, 0, u);
+				if (set.is_null()) {
+					break;
+				}
+				const uint32_t push[4] = { level, p_round, 0u, 0u };
+				RD::ComputeListID list = rd->compute_list_begin();
+				rd->compute_list_bind_compute_pipeline(list, vsm_bvh_pipeline);
+				rd->compute_list_bind_uniform_set(list, set, 0);
+				rd->compute_list_set_push_constant(list, push, sizeof(push));
+				rd->compute_list_dispatch_indirect(list, args_in, level * 4u * sizeof(uint32_t));
+				rd->compute_list_end();
+			}
+
+			// 4. VSM_CLUSTER_CULL: leaf groups -> (cluster, page) pairs routed to HW/SW + programmable bins.
+			if (p_round == 0u) {
+				RENDER_TIMESTAMP_DETAIL(chain == 0u ? "VSM Nanite Raster: Dir Cluster Cull" : "VSM Nanite Raster: Local Cluster Cull");
+			}
+			{
+				LocalVector<RD::Uniform> u;
+				push_common_vsm_uniforms(u, chain, p_round, vsm_groups);
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, page_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, cluster_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, vsm_clusters[chain]));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, vsm_raster_args[chain][p_round]));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, vsm_raster_counts[chain][p_round]));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, vsm_raster_lists));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 20, bin_table_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 21, bin_append_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 22, bin_state_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 23, skin_palette_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 24, skin_inst_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 25, cluster_skin_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 26, spline_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 27, wind_params_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 28, wind_meshes_buf));
+				// GodotNext: nextgeo_voxels (#165). Bindings 29..30 (skipping 27..28 reserved for #152).
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 29, (vsm_voxels_active && vsm_voxel_bricks.is_valid()) ? vsm_voxel_bricks : dummy_rw_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 30, (vsm_voxels_active && vsm_voxel_args[chain][p_round].is_valid()) ? vsm_voxel_args[chain][p_round] : dummy_rw_buf));
+				// GodotNext: vsm_dynamic_layer_skip (#319). Per-physical-page dynamic-layer bitmask.
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 31, p_inputs.dynamic_mask_buffer));
+				const RID set = uniform_set_cache->get_cache_vec(leaf_sh, 0, u);
+				if (set.is_null()) {
+					return false;
+				}
+				const uint32_t push[4] = { 0u, p_round, 0u, 0u };
+				RD::ComputeListID list = rd->compute_list_begin();
+				rd->compute_list_bind_compute_pipeline(list, vsm_leaf_pipeline);
+				rd->compute_list_bind_uniform_set(list, set, 0);
+				rd->compute_list_set_push_constant(list, push, sizeof(push));
+				rd->compute_list_dispatch_indirect(list, vsm_group_args[chain][p_round], 0u);
+				rd->compute_list_end();
+			}
+
+			// 5. Fixed-function SW raster (compute indirect, 1 workgroup per cluster-page pair).
+			if (p_round == 0u) {
+				RENDER_TIMESTAMP_DETAIL(chain == 0u ? "VSM Nanite Raster: Dir SW Raster" : "VSM Nanite Raster: Local SW Raster");
+			}
+			{
+				LocalVector<RD::Uniform> u;
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, records_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, meshes_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, page_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, cluster_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, vsm_clusters[chain]));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, vsm_raster_lists));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, p_inputs.map_data_buffer));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, p_inputs.dirty_buffer));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, p_inputs.pool_texture));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, vsm_counters[chain][p_round]));
 				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, spline_buf));
 				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, skin_palette_buf));
 				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, skin_inst_buf));
 				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, cluster_skin_buf));
 				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, wind_params_buf));
 				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, wind_meshes_buf));
+				const RID set = uniform_set_cache->get_cache_vec(sw_sh, 0, u);
+				if (set.is_valid()) {
+					const uint32_t push[4] = { vsm_cluster_capacity, p_inputs.count_sw_writes ? 1u : 0u, 0u, 0u };
+					RD::ComputeListID list = rd->compute_list_begin();
+					rd->compute_list_bind_compute_pipeline(list, vsm_sw_pipeline);
+					rd->compute_list_bind_uniform_set(list, set, 0);
+					rd->compute_list_set_push_constant(list, push, sizeof(push));
+					rd->compute_list_dispatch_indirect(list, vsm_raster_args[chain][p_round], 0u);
+					rd->compute_list_end();
+					if (chain == 1u && p_round == 0u) {
+						local_raster_indirect_dispatches++;
+					}
+				}
 			}
-			const RID set = uniform_set_cache->get_cache_vec(hw_sh, 0, u);
-			if (pipeline.is_valid() && set.is_valid()) {
-				const uint32_t push[4] = { vsm_cluster_capacity, 0u, 0u, 0u };
-				RD::DrawListID dl = rd->draw_list_begin(vsm_empty_fb, RD::DRAW_DEFAULT_ALL);
-				rd->draw_list_bind_render_pipeline(dl, pipeline);
-				rd->draw_list_bind_uniform_set(dl, set, 0);
-				rd->draw_list_set_push_constant(dl, push, sizeof(push));
+
+			// 6. Fixed-function HW raster (empty 64x64 FB, indirect-count draw #177 / mesh tasks #154).
+			if (p_round == 0u) {
+				RENDER_TIMESTAMP_DETAIL(chain == 0u ? "VSM Nanite Raster: Dir HW Raster" : "VSM Nanite Raster: Local HW Raster");
+			}
+			{
 				if (use_mesh_hw) {
-					rd->draw_list_draw_mesh_tasks_indirect_count(dl, vsm_raster_args[chain], 8u * sizeof(uint32_t), vsm_raster_counts[chain], 0u, 1u, 0u);
-				} else if (use_indirect_count) {
-					rd->draw_list_draw_indirect_count(dl, false, vsm_raster_args[chain], 4u * sizeof(uint32_t), vsm_raster_counts[chain], 0u, 1u, 0u);
+					// Copy hw_clusters (word 13) to a dedicated readonly buffer so vsm_counters stays
+					// fragment-only writable across Vulkan and D3D12.
+					rd->buffer_copy(vsm_counters[chain][p_round], vsm_hw_count_buf[chain][p_round], 13u * sizeof(uint32_t), 0u, sizeof(uint32_t));
+				}
+				const RID pipeline = (use_mesh_hw ? vsm_hw_mesh_pipeline : vsm_hw_pipeline).get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(vsm_empty_fb));
+				LocalVector<RD::Uniform> u;
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, records_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, meshes_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, page_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, cluster_buf));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, vsm_clusters[chain]));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, vsm_raster_lists));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, p_inputs.map_data_buffer));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, p_inputs.dirty_buffer));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, p_inputs.pool_texture));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, vsm_counters[chain][p_round]));
+				if (use_mesh_hw) {
+					u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, vsm_hw_count_buf[chain][p_round]));
+					u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, spline_buf));
+					u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, skin_palette_buf));
+					u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, skin_inst_buf));
+					u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, cluster_skin_buf));
+					u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, wind_params_buf));
+					u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, wind_meshes_buf));
 				} else {
-					rd->draw_list_draw_indirect(dl, false, vsm_raster_args[chain], 4u * sizeof(uint32_t), 1u, 0u);
+					u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, spline_buf));
+					u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, skin_palette_buf));
+					u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, skin_inst_buf));
+					u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, cluster_skin_buf));
+					u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, wind_params_buf));
+					u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, wind_meshes_buf));
 				}
-				rd->draw_list_end();
-				if (chain == 1u) {
-					local_raster_indirect_dispatches++;
+				const RID set = uniform_set_cache->get_cache_vec(hw_sh, 0, u);
+				if (pipeline.is_valid() && set.is_valid()) {
+					const uint32_t push[4] = { vsm_cluster_capacity, 0u, 0u, 0u };
+					RD::DrawListID dl = rd->draw_list_begin(vsm_empty_fb, RD::DRAW_DEFAULT_ALL);
+					rd->draw_list_bind_render_pipeline(dl, pipeline);
+					rd->draw_list_bind_uniform_set(dl, set, 0);
+					rd->draw_list_set_push_constant(dl, push, sizeof(push));
+					if (use_mesh_hw) {
+						rd->draw_list_draw_mesh_tasks_indirect_count(dl, vsm_raster_args[chain][p_round], 8u * sizeof(uint32_t), vsm_raster_counts[chain][p_round], 0u, 1u, 0u);
+					} else if (use_indirect_count) {
+						rd->draw_list_draw_indirect_count(dl, false, vsm_raster_args[chain][p_round], 4u * sizeof(uint32_t), vsm_raster_counts[chain][p_round], 0u, 1u, 0u);
+					} else {
+						rd->draw_list_draw_indirect(dl, false, vsm_raster_args[chain][p_round], 4u * sizeof(uint32_t), 1u, 0u);
+					}
+					rd->draw_list_end();
+					if (chain == 1u && p_round == 0u) {
+						local_raster_indirect_dispatches++;
+					}
 				}
 			}
-		}
 
-		// 7. Programmable raster bins (Step 7, shared table with #155; tessellation #163 per chain).
-		if (use_bins) {
-			RENDER_TIMESTAMP_DETAIL(chain == 0u ? "VSM Nanite Raster: Dir Bins" : "VSM Nanite Raster: Local Bins");
-			_compact_vsm_bins(chain);
-			_draw_vsm_bins(chain, p_inputs, chain_tess);
-			if (chain == 1u) {
-				local_raster_indirect_dispatches += 2u * p_inputs.raster_bin_programs.size();
+			// 7. Programmable raster bins (Step 7, shared table with #155; tessellation #163 per chain).
+			if (use_bins) {
+				if (p_round == 0u) {
+					RENDER_TIMESTAMP_DETAIL(chain == 0u ? "VSM Nanite Raster: Dir Bins" : "VSM Nanite Raster: Local Bins");
+				}
+				_compact_vsm_bins(chain, p_round);
+				_draw_vsm_bins(chain, p_round, p_inputs, chain_tess);
+				if (chain == 1u && p_round == 0u) {
+					local_raster_indirect_dispatches += 2u * p_inputs.raster_bin_programs.size();
+				}
 			}
+
+			// 8. GodotNext: nextgeo_voxels (#165). Depth-only SW voxel brick splat into dirty VSM pages.
+			if (vsm_voxels_active && vsm_voxel_pipeline.is_valid() && vsm_voxel_bricks.is_valid() && vsm_voxel_args[chain][p_round].is_valid()) {
+				if (p_round == 0u) {
+					RENDER_TIMESTAMP_DETAIL(chain == 0u ? "VSM Nanite Raster: Dir Voxels" : "VSM Nanite Raster: Local Voxels");
+				}
+				const RID vox_sh = vsm_voxel_shader.version_get_shader(vsm_voxel_version, 0);
+				LocalVector<RD::Uniform> vu;
+				vu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, records_buf));
+				vu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, page_buf));
+				vu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, vsm_voxel_bricks));
+				vu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, p_inputs.map_data_buffer));
+				vu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_inputs.dirty_buffer));
+				vu.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, p_inputs.pool_texture));
+				vu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, vsm_counters[chain][p_round]));
+				const RID vset = uniform_set_cache->get_cache_vec(vox_sh, 0, vu);
+				if (vset.is_valid()) {
+					const uint32_t vpush[4] = { RendererRD::NEXTGEO_VSM_VOXEL_BRICK_CAPACITY, p_inputs.count_sw_writes ? 1u : 0u, 0u, 0u };
+					RD::ComputeListID vlist = rd->compute_list_begin();
+					rd->compute_list_bind_compute_pipeline(vlist, vsm_voxel_pipeline);
+					rd->compute_list_bind_uniform_set(vlist, vset, 0);
+					rd->compute_list_set_push_constant(vlist, vpush, sizeof(vpush));
+					rd->compute_list_dispatch_indirect(vlist, vsm_voxel_args[chain][p_round], 0u);
+					rd->compute_list_end();
+					if (p_round == 0u) {
+						vsm_voxel_dispatches_last_frame++;
+					}
+					if (chain == 1u && p_round == 0u) {
+						local_raster_indirect_dispatches++;
+					}
+				}
+			}
+			return true;
+		};
+
+		if (!record_round(0u)) {
+			continue;
 		}
 
-		// 8. GodotNext: nextgeo_voxels (#165). Depth-only SW voxel brick splat into dirty VSM pages.
-		if (vsm_voxels_active && vsm_voxel_pipeline.is_valid() && vsm_voxel_bricks.is_valid() && vsm_voxel_args[chain].is_valid()) {
-			RENDER_TIMESTAMP_DETAIL(chain == 0u ? "VSM Nanite Raster: Dir Voxels" : "VSM Nanite Raster: Local Voxels");
-			const RID vox_sh = vsm_voxel_shader.version_get_shader(vsm_voxel_version, 0);
-			LocalVector<RD::Uniform> vu;
-			vu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, records_buf));
-			vu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, page_buf));
-			vu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, vsm_voxel_bricks));
-			vu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, p_inputs.map_data_buffer));
-			vu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_inputs.dirty_buffer));
-			vu.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, p_inputs.pool_texture));
-			vu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, vsm_counters[chain]));
-			const RID vset = uniform_set_cache->get_cache_vec(vox_sh, 0, vu);
-			if (vset.is_valid()) {
-				const uint32_t vpush[4] = { RendererRD::NEXTGEO_VSM_VOXEL_BRICK_CAPACITY, p_inputs.count_sw_writes ? 1u : 0u, 0u, 0u };
-				RD::ComputeListID vlist = rd->compute_list_begin();
-				rd->compute_list_bind_compute_pipeline(vlist, vsm_voxel_pipeline);
-				rd->compute_list_bind_uniform_set(vlist, vset, 0);
-				rd->compute_list_set_push_constant(vlist, vpush, sizeof(vpush));
-				rd->compute_list_dispatch_indirect(vlist, vsm_voxel_args[chain], 0u);
+		// 9. GodotNext: vsm_overflow_retry (#336). GPU-driven retry rounds for pages whose casters were
+		// dropped by cull-queue overflow in round 0, followed by COMMIT to mark any residual incomplete pages.
+		if (active_retry_rounds > 0u) {
+			bool retries_ok = true;
+			for (uint32_t retry_round = 1u; retry_round <= active_retry_rounds; retry_round++) {
+				LocalVector<RD::Uniform> u;
+				push_common_vsm_uniforms(u, chain, retry_round, vsm_nodes_b);
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, vsm_nodes_a));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, vsm_groups));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, vsm_seed_args[chain][retry_round]));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, vsm_group_args[chain][retry_round]));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, p_inputs.map_state_buffer));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, vsm_counters[chain][retry_round - 1u]));
+				const RID set = uniform_set_cache->get_cache_vec(setup_sh, 0, u);
+				if (set.is_null()) {
+					retries_ok = false;
+					break;
+				}
+				const uint32_t push[4] = { 0u, retry_round, 0u, 0u };
+				RD::ComputeListID list = rd->compute_list_begin();
+				rd->compute_list_bind_compute_pipeline(list, vsm_setup_pipeline);
+				rd->compute_list_bind_uniform_set(list, set, 0);
+				rd->compute_list_set_push_constant(list, push, sizeof(push));
+				rd->compute_list_dispatch(list, 1u, 1u, 1u);
 				rd->compute_list_end();
-				vsm_voxel_dispatches_last_frame++;
-				if (chain == 1u) {
-					local_raster_indirect_dispatches++;
+
+				if (!record_round(retry_round)) {
+					retries_ok = false;
+					break;
+				}
+			}
+			if (retries_ok) {
+				LocalVector<RD::Uniform> u;
+				push_common_vsm_uniforms(u, chain, 0u, vsm_nodes_b);
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, vsm_nodes_a));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, vsm_groups));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 16, vsm_seed_args[chain][0]));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, vsm_group_args[chain][0]));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, p_inputs.map_state_buffer));
+				u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, vsm_counters[chain][active_retry_rounds]));
+				const RID set = uniform_set_cache->get_cache_vec(setup_sh, 0, u);
+				if (set.is_valid()) {
+					const uint32_t push[4] = { 0u, active_retry_rounds + 1u, 0u, 0u };
+					RD::ComputeListID list = rd->compute_list_begin();
+					rd->compute_list_bind_compute_pipeline(list, vsm_setup_pipeline);
+					rd->compute_list_bind_uniform_set(list, set, 0);
+					rd->compute_list_set_push_constant(list, push, sizeof(push));
+					rd->compute_list_dispatch(list, 1u, 1u, 1u);
+					rd->compute_list_end();
 				}
 			}
 		}
@@ -5289,6 +5433,8 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 		stats["dirty_page_slice_cap"] = int64_t(vsm_dirty_page_slice_cap);
 		// GodotNext: vsm_partial_pages (#336). 0 without GODOT_DEV_VSM_CULL_CAPACITY.
 		stats["cull_capacity_override"] = int64_t(vsm_cull_capacity_override);
+		// GodotNext: vsm_overflow_retry (#336). Configured GPU retry rounds for cull-overflow recovery.
+		stats["retry_rounds_configured"] = int64_t(active_retry_rounds);
 		stats["gpu_counters_valid"] = vsm_have_gpu_counters;
 		if (vsm_have_gpu_counters) {
 			const RendererRD::NextGeoVSMCounters &dc = vsm_last_gpu_counters[0];
@@ -5313,6 +5459,12 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 			// the markers VSM_DEFER cleared.
 			stats["partial_pages"] = int64_t(dc.partial_pages) + int64_t(lc.partial_pages);
 			stats["partial_deferred"] = int64_t(dc.partial_deferred) + int64_t(lc.partial_deferred);
+			// GodotNext: vsm_overflow_retry (#336). Active retry rounds, pages retried, and retry-round overflows.
+			stats["retry_rounds_active"] = int64_t(dc.retry_rounds_active) + int64_t(lc.retry_rounds_active);
+			stats["directional_retry_rounds_active"] = int64_t(dc.retry_rounds_active);
+			stats["local_retry_rounds_active"] = int64_t(lc.retry_rounds_active);
+			stats["retry_pages"] = int64_t(dc.retry_pages) + int64_t(lc.retry_pages);
+			stats["retry_overflow"] = int64_t(dc.retry_overflow) + int64_t(lc.retry_overflow);
 			stats["sink"] = int64_t(dc.sink | lc.sink);
 			// GodotNext: vsm_caching (#212).
 			stats["static_clusters"] = int64_t(dc.static_clusters + lc.static_clusters);
@@ -5403,23 +5555,29 @@ void NextGeoCut::_free_vsm_resources() {
 	}
 	for (RID *buf : {
 				 &vsm_params_buffer[0], &vsm_params_buffer[1], &vsm_map_meta_buffer,
-				 &vsm_counters[0], &vsm_counters[1],
 				 &vsm_counters_ring[0], &vsm_counters_ring[1], &vsm_counters_ring[2],
-				 &vsm_seed_args[0], &vsm_seed_args[1],
-				 &vsm_bvh_args[0][0], &vsm_bvh_args[0][1], &vsm_bvh_args[1][0], &vsm_bvh_args[1][1],
-				 &vsm_group_args[0], &vsm_group_args[1],
-				 &vsm_raster_args[0], &vsm_raster_args[1],
-				 &vsm_raster_counts[0], &vsm_raster_counts[1],
-				 &vsm_hw_count_buf[0], &vsm_hw_count_buf[1],
 				 &vsm_nodes_a, &vsm_nodes_b, &vsm_groups,
 				 &vsm_clusters[0], &vsm_clusters[1], &vsm_raster_lists, &vsm_hiz_owner,
-				 &vsm_bin_state[0], &vsm_bin_state[1],
-				 &vsm_bin_args[0], &vsm_bin_args[1], &vsm_bin_draw_count,
-				 &vsm_bin_hw_counts[0], &vsm_bin_hw_counts[1],
-				 &vsm_bin_append, &vsm_bin_lists, &vsm_bin_table_buffer }) {
+				 &vsm_bin_draw_count, &vsm_bin_append, &vsm_bin_lists, &vsm_bin_table_buffer }) {
 		if (buf->is_valid()) {
 			rd->free_rid(*buf);
 			*buf = RID();
+		}
+	}
+	for (uint32_t chain = 0; chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT; chain++) {
+		for (uint32_t round = 0; round < RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT; round++) {
+			for (RID *buf : {
+						 &vsm_counters[chain][round], &vsm_seed_args[chain][round],
+						 &vsm_bvh_args[chain][round][0], &vsm_bvh_args[chain][round][1],
+						 &vsm_group_args[chain][round], &vsm_raster_args[chain][round],
+						 &vsm_raster_counts[chain][round], &vsm_hw_count_buf[chain][round],
+						 &vsm_bin_state[chain][round], &vsm_bin_args[chain][round],
+						 &vsm_bin_hw_counts[chain][round] }) {
+				if (buf->is_valid()) {
+					rd->free_rid(*buf);
+					*buf = RID();
+				}
+			}
 		}
 	}
 	vsm_map_meta_capacity = 0;
@@ -5449,6 +5607,7 @@ void NextGeoCut::free_resources() {
 	}
 	adaptive_error_scale = 1.0f;
 	adaptive_calm_frames = 0;
+	vsm_coupled_max_texel_error = RendererRD::NEXTGEO_VSM_DEFAULT_MAX_TEXEL_ERROR;
 	shadow_active_view_count = 0;
 	shadow_capture_timestamps = false;
 	RenderingDevice *rd = RD::get_singleton();

@@ -365,8 +365,8 @@ String RendererVirtualShadowMapStorage::get_glsl_defines() {
 	defines += "#define VSM_MAX_DIRECTIONAL_LIGHTS " + itos(MAX_DIRECTIONAL_LIGHTS) + "u\n";
 	defines += "#define VSM_CLIPMAP_TEXEL0_EXPONENT (" + itos(CLIPMAP_TEXEL0_EXPONENT) + ")\n";
 	defines += "#define VSM_CLIPMAP_RESIDENT_MIP " + itos(CLIPMAP_RESIDENT_MIP) + "u\n";
-	const char *state_names[] = { "REQUESTS", "REQUESTS_DROPPED", "AVAILABLE", "CURSOR", "OVERFLOW", "NEW", "KEPT", "EVICTED", "ORPHANED", "STOLEN", "DIRTY", "DIRTY_DIRECTIONAL", "COARSE", "CACHED", "MAX_MAP_REQUESTS", "BIASED_MAPS", "RESIDENT", "RESIDENT_OVERFLOW", "SINK", "DIRTY_STATIC", "DIRTY_DYNAMIC", "DEFERRED_STATIC", "INVALIDATED_STATIC", "INVALIDATED_DYNAMIC", "DIRTY_MAPS_DIRECTIONAL", "DIRTY_MAPS_LOCAL" };
-	static_assert(sizeof(state_names) / sizeof(state_names[0]) == STATE_DIRTY_MAPS_LOCAL + 1, "One name per per-view counter.");
+	const char *state_names[] = { "REQUESTS", "REQUESTS_DROPPED", "AVAILABLE", "CURSOR", "OVERFLOW", "NEW", "KEPT", "EVICTED", "ORPHANED", "STOLEN", "DIRTY", "DIRTY_DIRECTIONAL", "COARSE", "CACHED", "MAX_MAP_REQUESTS", "BIASED_MAPS", "RESIDENT", "RESIDENT_OVERFLOW", "SINK", "DIRTY_STATIC", "DIRTY_DYNAMIC", "DEFERRED_STATIC", "INVALIDATED_STATIC", "INVALIDATED_DYNAMIC", "DIRTY_MAPS_DIRECTIONAL", "DIRTY_MAPS_LOCAL", "FORCED" };
+	static_assert(sizeof(state_names) / sizeof(state_names[0]) == STATE_FORCED + 1, "One name per per-view counter.");
 	for (uint32_t i = 0; i < sizeof(state_names) / sizeof(state_names[0]); i++) {
 		defines += "#define VSM_STATE_" + String(state_names[i]) + " " + itos(i) + "u\n";
 	}
@@ -1554,6 +1554,7 @@ RendererVirtualShadowMapStorage::AllocationCounts RendererVirtualShadowMapStorag
 				if (forced_dirty) {
 					entry |= ENTRY_DIRTY_MASK;
 					r_table[index] = entry;
+					counts.forced++;
 				}
 				if (p_deferred_budget > 0u && !forced_dirty && (entry & ENTRY_DIRTY_STATIC) != 0u) {
 					const uint32_t p = entry_page_y(entry) * p_grid_width + entry_page_x(entry);
@@ -1603,7 +1604,11 @@ RendererVirtualShadowMapStorage::AllocationCounts RendererVirtualShadowMapStorag
 	if (p_deferred_budget > 0u && !defer_candidates.is_empty()) {
 		uint32_t allow[DEFER_BUCKET_COUNT] = {};
 		uint32_t used[DEFER_BUCKET_COUNT] = {};
-		uint32_t remaining = p_deferred_budget;
+		// GodotNext: vsm_scroll_budget. New and forced pages always render, so they use the budget first and
+		// only what they leave goes to kept static pages. A clipmap scroll's burst of new pages then defers
+		// the static refreshes (they keep their cached depth) instead of overflowing the NextGeo shadow cull,
+		// whose overflow leaves pages partly drawn that shade lit for a frame (MODE_DEFER_SCAN on the GPU).
+		uint32_t remaining = p_deferred_budget - MIN(p_deferred_budget, counts.new_pages + counts.forced);
 		for (int32_t b = int32_t(DEFER_BUCKET_COUNT) - 1; b >= 0; b--) {
 			const uint32_t c = defer_bucket_counts[b];
 			const uint32_t take = MIN(c, remaining);

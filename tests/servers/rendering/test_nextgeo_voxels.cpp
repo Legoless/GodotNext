@@ -278,4 +278,36 @@ TEST_CASE("[NextGeo][Voxels] Experimental setting default off and VSM raster bin
 	CHECK(found_vsm_voxel);
 }
 
+TEST_CASE("[NextGeo][Voxels] Phase 80/20 capacity split, 24 px lattice cap, and temporal coverage hash") {
+	// 24 px brick cap -> <= 6 px/voxel, covered by voxel_raster.glsl's 6x6 circular disk splat.
+	CHECK_EQ(NEXTGEO_VOXEL_MAX_ADAPTIVE_SCREEN_THRESHOLD_PX, doctest::Approx(24.0f));
+	CHECK_EQ(nextgeo_voxel_effective_screen_threshold_px(10.0f), doctest::Approx(24.0f));
+	// 80/20 Phase-1/Phase-2 brick capacity split sums exactly to total capacity.
+	CHECK_EQ(NEXTGEO_VOXEL_PHASE1_BRICK_CAPACITY + NEXTGEO_VOXEL_PHASE2_BRICK_CAPACITY, NEXTGEO_VOXEL_BRICK_CAPACITY);
+	CHECK_GT(NEXTGEO_VOXEL_PHASE1_BRICK_CAPACITY, NEXTGEO_VOXEL_BRICK_CAPACITY / 2u);
+	CHECK_GT(NEXTGEO_VOXEL_PHASE2_BRICK_CAPACITY, 0u);
+
+	// p_frame == 0 is bit-identical to the default frame-stable overload; p_frame > 0 decorrelates
+	// across frames while preserving mean coverage within tolerance.
+	uint32_t pass_f0 = 0u;
+	uint32_t pass_f1 = 0u;
+	uint32_t diff_f0_f1 = 0u;
+	for (int32_t y = 0; y < 32; y++) {
+		for (int32_t x = 0; x < 32; x++) {
+			const bool d0 = nextgeo_voxel_coverage_pass(x, y, 7u, 1024u, 13u, 128u);
+			const bool f0 = nextgeo_voxel_coverage_pass(x, y, 7u, 1024u, 13u, 128u, 0u);
+			const bool f1 = nextgeo_voxel_coverage_pass(x, y, 7u, 1024u, 13u, 128u, 1u);
+			CHECK_EQ(d0, f0);
+			pass_f0 += f0 ? 1u : 0u;
+			pass_f1 += f1 ? 1u : 0u;
+			diff_f0_f1 += (f0 != f1) ? 1u : 0u;
+		}
+	}
+	CHECK_GT(pass_f0, 440u);
+	CHECK_LT(pass_f0, 590u);
+	CHECK_GT(pass_f1, 440u);
+	CHECK_LT(pass_f1, 590u);
+	CHECK_GT(diff_f0_f1, 350u);
+}
+
 } // namespace TestNextGeoVoxels

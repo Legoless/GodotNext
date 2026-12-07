@@ -172,7 +172,8 @@ void main() {
 					float px_scale = 0.5 * float(params.size.y) * abs(raster.proj[1][1]);
 					float diam_px = voxel_size * inst_scale * px_scale / (is_ortho ? 1.0 : max(clip.w, 1e-4));
 
-					// Match splat footprint to projected voxel diameter (bit-exact <= 2x2 at default MPE, circular disk <= 8x8 under backoff).
+					// Match splat footprint to projected voxel diameter (bit-exact <= 2x2 at default MPE,
+					// circular disk <= 6x6 covering NEXTGEO_VOXEL_MAX_ADAPTIVE_SCREEN_THRESHOLD_PX / 4 = 6 px/voxel).
 					ivec2 p0;
 					ivec2 p1;
 					bool use_disk = false;
@@ -184,7 +185,7 @@ void main() {
 						p0 = ivec2(floor(px_center - 0.5));
 						p1 = p0 + ivec2(1, 1);
 					} else {
-						int span = clamp(int(ceil(diam_px)), 2, 4);
+						int span = clamp(int(ceil(diam_px)), 2, 6);
 						p0 = ivec2(floor(px_center - 0.5 * float(span - 1)));
 						p1 = p0 + ivec2(span - 1, span - 1);
 						use_disk = true;
@@ -205,7 +206,7 @@ void main() {
 										continue;
 									}
 								}
-								if (nextgeo_voxel_coverage_pass(ivec2(px, py), record_idx, brick_word, v, coverage_u8)) {
+								if (nextgeo_voxel_coverage_pass(ivec2(px, py), record_idx, brick_word, v, coverage_u8, params.pad2.x)) {
 									vis64_max(ivec2(px, py), packed);
 									writes++;
 								}

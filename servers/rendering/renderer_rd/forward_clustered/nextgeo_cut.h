@@ -161,6 +161,8 @@ struct NextGeoVSMInputs {
 	float lod_bias = 1.0f;
 	float sw_max_edge_texels = RendererRD::NEXTGEO_VSM_DEFAULT_SW_MAX_EDGE_TEXELS;
 	float min_caster_texels = 0.0f;
+	// GodotNext: vsm_overflow_retry (#336). Bounded GPU retry rounds (0..2) for pages dropped by cull overflow.
+	uint32_t retry_rounds = RendererRD::NEXTGEO_VSM_RETRY_ROUNDS_DEFAULT;
 	bool hiz_enabled = true;
 	bool dynamic_layer_hook = false;
 	bool count_sw_writes = false;
@@ -231,6 +233,8 @@ struct NextGeoRasterInputs {
 	uint32_t tessellation_debug_max_patches = 0u;
 	// GodotNext: nextgeo_voxels (#165, plan §21.4 contract N10). Experimental sparse-brick voxel LOD.
 	bool voxels_enabled = false;
+	// Temporal dither seed (> 0 when TAA/TSR/DLSS temporal jitter is active; 0 when off for frame-stable captures).
+	uint32_t voxel_temporal_seed = 0u;
 };
 
 // GodotNext: nextgeo_gpu_cull (#76), nextgeo_visibility_raster (#83)
@@ -281,10 +285,11 @@ public:
 	void invalidate_vsm_hiz();
 	void mark_vsm_dynamic_test(RID p_page_table, uint32_t p_table_maps, uint32_t p_pool_pages);
 	RID get_vsm_clusters_buffer(uint32_t p_chain) const { return p_chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT ? vsm_clusters[p_chain] : RID(); }
-	RID get_vsm_counters_buffer(uint32_t p_chain) const { return p_chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT ? vsm_counters[p_chain] : RID(); }
+	RID get_vsm_counters_buffer(uint32_t p_chain) const { return p_chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT ? vsm_counters[p_chain][0] : RID(); }
 	// GodotNext: vsm_partial_pages (#336). The shadow cull's cluster capacity, which its cluster list holds.
 	uint32_t get_vsm_cluster_capacity() const { return RendererRD::nextgeo_vsm_cull_capacity(RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY, vsm_cull_capacity_override); }
 	uint32_t get_vsm_static_invalidation_budget() const { return RendererRD::nextgeo_vsm_static_invalidation_budget(vsm_learned_dir_slice, vsm_last_dir_redraw_marks); }
+	float get_vsm_coupled_max_texel_error() const { return vsm_coupled_max_texel_error; }
 	void begin_shadow_raster_timestamps();
 	void end_shadow_raster_timestamps();
 	void free_resources();
@@ -328,8 +333,8 @@ private:
 	bool _ensure_vsm_hiz(uint32_t p_pool_pages, uint32_t p_grid_width, uint64_t p_pool_reallocations);
 	void _dispatch_vsm_hiz_build(RID p_pool_texture, RID p_dirty_buffer, RID p_alloc_state_buffer, RID p_indirect_buffer, uint32_t p_table_maps, uint32_t p_pool_pages, uint32_t p_grid_width);
 	bool _ensure_vsm_bins(RenderingDevice *p_rd);
-	void _compact_vsm_bins(uint32_t p_chain);
-	void _draw_vsm_bins(uint32_t p_chain, const NextGeoVSMInputs &p_inputs, bool p_chain_tess);
+	void _compact_vsm_bins(uint32_t p_chain, uint32_t p_round);
+	void _draw_vsm_bins(uint32_t p_chain, uint32_t p_round, const NextGeoVSMInputs &p_inputs, bool p_chain_tess);
 	RID _vsm_bin_render_pipeline(RID p_shader, RD::FramebufferFormatID p_format);
 	void _free_vsm_resources();
 	// GodotNext: nextgeo_tessellation (#163). Lazy main-view and VSM tessellation buffers (0 allocated when off).
@@ -503,6 +508,7 @@ private:
 	bool stats_ring_publish[3] = { false, false, false };
 	float adaptive_error_scale = 1.0f;
 	uint32_t adaptive_calm_frames = 0;
+	float vsm_coupled_max_texel_error = RendererRD::NEXTGEO_VSM_DEFAULT_MAX_TEXEL_ERROR;
 
 	struct ShadowStatsMeta {
 		uint32_t view_count = 0;
@@ -542,7 +548,7 @@ private:
 	VsmRasterNextgeoMeshShaderRD vsm_hw_mesh_shader;
 	RID vsm_hw_mesh_version;
 	PipelineCacheRD vsm_hw_mesh_pipeline;
-	RID vsm_hw_count_buf[RendererRD::NEXTGEO_VSM_CHAIN_COUNT]; // Readonly copy of vsm_counters[chain].hw_clusters for VSM task stage.
+	RID vsm_hw_count_buf[RendererRD::NEXTGEO_VSM_CHAIN_COUNT][RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT]; // Readonly copy of vsm_counters[chain][round].hw_clusters for VSM task stage.
 	VsmRasterSwShaderRD vsm_sw_shader;
 	RID vsm_sw_version;
 	RID vsm_sw_pipeline;
@@ -554,18 +560,18 @@ private:
 	RID vsm_params_buffer[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
 	RID vsm_map_meta_buffer;
 	uint32_t vsm_map_meta_capacity = 0;
-	RID vsm_counters[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
+	RID vsm_counters[RendererRD::NEXTGEO_VSM_CHAIN_COUNT][RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT];
 	RID vsm_counters_ring[3]; // 2 * sizeof(NextGeoVSMCounters) per ring slot for async telemetry, then the dirty-count row below (#335).
 	uint32_t vsm_counters_ring_cursor = 0;
 	bool vsm_counters_ring_pending[3] = { false, false, false };
 	// GodotNext: vsm_dirty_slice_order (#335). After the counters, each ring slot holds the view's MAP_STATE_DIRTY_COUNT
 	// row (up to TABLE_MAX_MAPS words); these are its maps' packed identities (nextgeo_vsm_pack_map_identity()).
 	LocalVector<uint32_t> vsm_counters_ring_identities[3];
-	RID vsm_seed_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
-	RID vsm_bvh_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT][2]; // Ping-pong across BVH levels (zero render-graph dual-usage hazards).
-	RID vsm_group_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
-	RID vsm_raster_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
-	RID vsm_raster_counts[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
+	RID vsm_seed_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT][RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT];
+	RID vsm_bvh_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT][RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT][2]; // Ping-pong across BVH levels (zero render-graph dual-usage hazards).
+	RID vsm_group_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT][RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT];
+	RID vsm_raster_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT][RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT];
+	RID vsm_raster_counts[RendererRD::NEXTGEO_VSM_CHAIN_COUNT][RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT];
 	RID vsm_nodes_a;
 	RID vsm_nodes_b;
 	RID vsm_groups;
@@ -579,10 +585,10 @@ private:
 	uint64_t vsm_hiz_pool_reallocations = UINT64_MAX;
 	// VSM programmable raster bins (Step 7, reuses raster_bin_compact_shader with dedicated VSM buffers).
 	bool vsm_bins_ready = false;
-	RID vsm_bin_state[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
-	RID vsm_bin_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
+	RID vsm_bin_state[RendererRD::NEXTGEO_VSM_CHAIN_COUNT][RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT];
+	RID vsm_bin_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT][RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT];
 	RID vsm_bin_draw_count;
-	RID vsm_bin_hw_counts[RendererRD::NEXTGEO_VSM_CHAIN_COUNT]; // [phase][bin - 1] indirect-count words (0 or 1) for VSM mesh tasks (#154).
+	RID vsm_bin_hw_counts[RendererRD::NEXTGEO_VSM_CHAIN_COUNT][RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT]; // [phase][bin - 1] indirect-count words (0 or 1) for VSM mesh tasks (#154).
 	RID vsm_bin_append;
 	RID vsm_bin_lists;
 	RID vsm_bin_table_buffer;
@@ -600,6 +606,10 @@ private:
 	// shadow cull's node, group and cluster capacities (nextgeo_vsm_cull_capacity()).
 	uint32_t vsm_cull_capacity_override = 0;
 	bool vsm_cull_capacity_env_read = false;
+	// GodotNext: vsm_overflow_retry (#336). GODOT_DEV_VSM_RETRY_ROUNDS (builds with DEBUG_ENABLED): -1 (unset),
+	// or 0..NEXTGEO_VSM_RETRY_ROUNDS_MAX to override the project setting for A/B checks.
+	int32_t vsm_retry_rounds_override = -1;
+	bool vsm_retry_rounds_env_read = false;
 	uint32_t vsm_learned_dir_slice = 0;
 	uint32_t vsm_last_dir_redraw_marks = 0;
 	uint64_t vsm_dispatched_views = 0;
@@ -624,8 +634,8 @@ private:
 	uint32_t vsm_tess_dispatches_last_frame = 0;
 	RID vsm_tess_diced_patches;
 	RID vsm_tess_hw_patches;
-	RID vsm_tess_state[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
-	RID vsm_tess_hw_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
+	RID vsm_tess_state[RendererRD::NEXTGEO_VSM_CHAIN_COUNT][RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT];
+	RID vsm_tess_hw_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT][RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT];
 	RID vsm_tess_stats_ring[3];
 	uint32_t vsm_tess_stats_ring_cursor = 0;
 	bool vsm_tess_stats_ring_pending[3] = { false, false, false };
@@ -648,7 +658,7 @@ private:
 	RID vsm_voxel_version;
 	RID vsm_voxel_pipeline;
 	RID vsm_voxel_bricks;
-	RID vsm_voxel_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT];
+	RID vsm_voxel_args[RendererRD::NEXTGEO_VSM_CHAIN_COUNT][RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT];
 
 	// GodotNext: nextgeo_dynamic_wind (#296). Lazily allocated ONLY when dynamic_wind == true && Force Based.
 	RendererRD::NextGeoDynamicWindFloorLogger dynamic_wind_floor_logger;

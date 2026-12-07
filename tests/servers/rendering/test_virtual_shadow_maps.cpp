@@ -4331,22 +4331,35 @@ TEST_CASE("[VSM][NextGeo] Adaptive dirty-page slice backs off on overflow and ho
 	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(128u, 50u, 1u), 25u);
 	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(25u, 50u, 1u), 12u);
 
-	// Clean frame while still draining deferred pages holds the working slice when busy (no sawtooth re-overflow),
-	// and doubles when queue utilization is light (<= 25% of every queue) so a transient coarse-page spike
-	// cannot trap the slice at a tiny value (e.g. 2 pages/frame) while draining sparse fine pages.
+	// Clean frame while still draining deferred pages holds the working slice when busy (> 50% load),
+	// grows +25% on moderate load (<= 50%), and grows +50% on light load (<= 25%) so a transient coarse-page
+	// spike cannot trap the slice at a tiny value (e.g. 2 pages/frame) or livelock 64 <-> 128 on doubling.
 	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(32u, 200u, 0u), 32u);
 	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(25u, 40u, 0u), 25u);
 	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(2u, 2000u, 0u, false), 2u);
-	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(2u, 2000u, 0u, true), 4u);
-	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(64u, 2000u, 0u, true), 128u);
+	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(2u, 2000u, 0u, true), 3u);
+	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(64u, 2000u, 0u, true), 96u);
+	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(64u, 2000u, 0u, false, 0u, true), 80u);
+	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(6u, 2000u, 0u, false, 0u, true), 7u);
 	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(2u, 2000u, 1u, true), 1u);
 
-	// Once all remaining dirty pages fit inside the slice cleanly, recover smoothly back to MAX.
-	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(32u, 32u, 0u), 64u);
+	// Once all remaining dirty pages fit inside the slice cleanly:
+	// - busy (> 50% load) holds the working slice (never blows back up to 4096 on busy frames),
+	// - moderate (<= 50% load) grows +25%,
+	// - light load (<= 25% load or dirty == 0) doubles back toward MAX.
+	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(32u, 32u, 0u), 32u);
+	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(32u, 32u, 0u, false, 0u, true), 40u);
+	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(32u, 32u, 0u, true), 64u);
 	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(64u, 0u, 0u), 128u);
-	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(25u, 10u, 0u), 50u);
+	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(25u, 10u, 0u), 25u);
+	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(25u, 10u, 0u, true), 50u);
 	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(2048u, 0u, 0u), NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
 	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(3000u, 0u, 0u), NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
+
+	// Absorbed round-0 overflow (overflow > 0, residual == 0) holds the working slice instead of halving.
+	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(160u, 160u, 12u, false, 0u, false, 0u), 160u);
+	// Residual overflow (residual > 0) halves from active pages just like unrecovered overflow.
+	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(160u, 160u, 12u, false, 0u, false, 3u), 80u);
 
 	// Floor at 1 page/frame; clamping defends against corrupt/oversized input.
 	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(2u, 2u, 1u), 1u);
@@ -4624,10 +4637,11 @@ TEST_CASE("[VSM][NextGeo] Debug dirty-page slice cap, deferral counters and per-
 		}
 	}
 	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(0u, 0u, 0u, false, 48u), 48u);
-	// A clean capped chain stays at the cap; an overflow still halves below it, and light load climbs back to it.
+	// A clean capped chain stays at the cap; an overflow still halves below it, and light load climbs back (+50% per frame) to the cap.
 	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(48u, 400u, 0u, false, 48u), 48u);
 	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(48u, 400u, 1u, false, 48u), 24u);
-	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(24u, 400u, 0u, true, 48u), 48u);
+	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(24u, 400u, 0u, true, 48u), 36u);
+	CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(36u, 400u, 0u, true, 48u), 48u);
 
 	// Views of a capped chain never pass the cap and launch VSM_DEFER with every dirty page past it.
 	{
@@ -4676,11 +4690,15 @@ TEST_CASE("[VSM][NextGeo] Debug dirty-page slice cap, deferral counters and per-
 		REQUIRE_FALSE(cluster_src.is_empty());
 		const int overflow_total_add = cluster_src.find("vsm_counters.overflow_total += prev_overflow;");
 		const int deferred_total_add = cluster_src.find("vsm_counters.deferred_pages_total += launched_deferred_pages;");
-		const int overflow_zero = cluster_src.find("vsm_counters.overflow = 0u;");
+		const int zero_helper_def = cluster_src.find("void vsm_setup_zero_per_view_counters()");
+		const int zero_helper_call = cluster_src.find("vsm_setup_zero_per_view_counters();", overflow_total_add);
+		const int overflow_zero = cluster_src.find("vsm_counters.overflow = 0u;", zero_helper_def);
 		CHECK_GE(overflow_total_add, 0);
 		CHECK_GE(deferred_total_add, 0);
-		CHECK_GT(overflow_zero, overflow_total_add);
-		CHECK_GT(overflow_zero, deferred_total_add);
+		CHECK_GE(zero_helper_def, 0);
+		CHECK_GE(overflow_zero, zero_helper_def);
+		CHECK_GT(zero_helper_call, overflow_total_add);
+		CHECK_GT(zero_helper_call, deferred_total_add);
 		CHECK_FALSE(cluster_src.contains("vsm_counters.overflow_total = "));
 		CHECK_FALSE(cluster_src.contains("vsm_counters.deferred_pages_total = "));
 	}
@@ -4944,7 +4962,9 @@ TEST_CASE("[VSM][NextGeo] Partly rendered pages: the marker, its writers, its co
 								   "\t}\n"
 								   "}\n";
 		CHECK_EQ(cluster_src.count(nextgeo_site), 1);
-		CHECK_EQ(cluster_src.find(nextgeo_site) + nextgeo_site.length(), function_end(cluster_src, "void vsm_ng_mark_overflow(uvec4 rec) {"));
+		CHECK_EQ(cluster_src.find(nextgeo_site) + nextgeo_site.length(), function_end(cluster_src, "void vsm_ng_mark_partial_entry(uvec4 rec) {"));
+		CHECK(cluster_src.contains("void vsm_ng_mark_overflow(uvec4 rec, uint dirty_idx) {"));
+		CHECK_EQ(cluster_src.count("vsm_ng_mark_partial_entry("), 3); // Definition, retry==0 delegate, and COMMIT residual loop.
 		CHECK_EQ(cluster_src.count("vsm_counters.partial_pages, 1u"), 1);
 		CHECK_EQ(cull_src.count(pair_site), 1);
 		CHECK_EQ(cull_src.find(pair_site) + pair_site.length(), function_end(cull_src, "void vsm_write_pair("));
@@ -4996,6 +5016,320 @@ TEST_CASE("[VSM][NextGeo] Partly rendered pages: the marker, its writers, its co
 		CHECK_EQ(nextgeo_vsm_cull_capacity(capacity, 16u), 16u);
 		CHECK_EQ(nextgeo_vsm_cull_capacity(capacity, NEXTGEO_VSM_NODE_CAPACITY), capacity);
 	}
+}
+
+TEST_CASE("[VSM][NextGeo] GPU overflow retry rounds absorb bursts and prioritize COARSE fallback pages (#336)") {
+	using namespace RendererRD;
+
+	// Retry layout & env parser invariants.
+	CHECK_EQ(sizeof(NextGeoVSMRetryBlock), size_t(NEXTGEO_VSM_COUNTER_BUFFER_BYTES));
+	CHECK_EQ(offsetof(NextGeoVSMParams, retry_rounds), size_t(356));
+	CHECK_EQ(offsetof(NextGeoVSMCounters, retry_rounds_active), size_t(37u * sizeof(uint32_t)));
+	CHECK_EQ(offsetof(NextGeoVSMCounters, retry_pages), size_t(38u * sizeof(uint32_t)));
+	CHECK_EQ(offsetof(NextGeoVSMCounters, retry_overflow), size_t(39u * sizeof(uint32_t)));
+	CHECK_EQ(nextgeo_vsm_parse_retry_rounds("0"), 0);
+	CHECK_EQ(nextgeo_vsm_parse_retry_rounds("1"), 1);
+	CHECK_EQ(nextgeo_vsm_parse_retry_rounds("2"), 2);
+	CHECK_EQ(nextgeo_vsm_parse_retry_rounds(" 2 "), 2);
+	CHECK_EQ(nextgeo_vsm_parse_retry_rounds(""), -1);
+	CHECK_EQ(nextgeo_vsm_parse_retry_rounds("-1"), -1);
+	CHECK_EQ(nextgeo_vsm_parse_retry_rounds("3"), -1);
+	CHECK_EQ(nextgeo_vsm_parse_retry_rounds("abc"), -1);
+
+	// 1. Clean frame: zero retry rounds active, zero residual pages, zero partial marks.
+	{
+		LocalVector<VSM::DirtyPageRecord> dirty;
+		dirty.resize(64u);
+		const uint32_t dirty_maps[1] = { 0u };
+		const uint32_t dirty_offsets[1] = { 0u };
+		LocalVector<uint32_t> page_table;
+		page_table.resize_initialized(VSM::ENTRIES_PER_MAP);
+		NextGeoVSMRetryBlock r0 = {};
+		r0.counters.dirty_pages = 64u;
+		r0.counters.dirty_page_slice = 64u;
+		r0.counters.cluster_count = 500000u;
+		r0.retry[NEXTGEO_VSM_RETRY_HDR_ACTIVE] = 1u;
+		r0.retry[NEXTGEO_VSM_RETRY_HDR_D_BEGIN] = 0u;
+		r0.retry[NEXTGEO_VSM_RETRY_HDR_SLICE] = 64u;
+		NextGeoVSMRetryBlock r1 = {};
+		NextGeoVSMRetryBlock r2 = {};
+		CHECK_FALSE(nextgeo_vsm_retry_setup(1u, r0, r1, dirty.ptr(), dirty_maps, dirty_offsets, 1u, 0u, 1u, 1024u, 1024u, 1000000u, 0u));
+		CHECK_EQ(r1.retry[NEXTGEO_VSM_RETRY_HDR_ACTIVE], 0u);
+		CHECK_FALSE(nextgeo_vsm_retry_setup(2u, r1, r2, dirty.ptr(), dirty_maps, dirty_offsets, 1u, 0u, 1u, 1024u, 1024u, 1000000u, 0u));
+		const uint32_t residual = nextgeo_vsm_retry_commit(r2, r0, dirty.ptr(), 1u, page_table.ptr());
+		CHECK_EQ(residual, 0u);
+		CHECK_EQ(r0.counters.partial_pages, 0u);
+		CHECK_EQ(r0.counters.retry_rounds_active, 0u);
+		CHECK_EQ(r0.counters.retry_pages, 0u);
+		CHECK_EQ(r0.counters.retry_overflow, 0u);
+	}
+
+	// 2. Real-world valley_rift f93 pattern: 160 active pages, 159 fail due to 0.9% cluster overshoot
+	// (1,057,608 vs 1,048,576). Round 1 selects ~half (80 pages), finishes cleanly at ~50% utilization;
+	// Round 2 selects the remaining 79 pages using utilization-guided K2 and finishes cleanly -> 0 partial pages!
+	{
+		const uint32_t N = 160u;
+		const uint32_t cap = 1048576u;
+		LocalVector<VSM::DirtyPageRecord> dirty;
+		dirty.resize(N);
+		LocalVector<uint32_t> page_table;
+		page_table.resize_initialized(4u * VSM::ENTRIES_PER_MAP);
+		for (uint32_t i = 0u; i < N; i++) {
+			const uint32_t map = i / 40u;
+			const uint32_t sx = i % 40u;
+			dirty[i].map = map;
+			dirty[i].packed_page = sx << 8u;
+			dirty[i].flags = VSM::ENTRY_DIRTY_STATIC | (i < 16u ? VSM::ENTRY_COARSE : 0u);
+			page_table[VSM::entry_index(map, 0u, sx, 0u)] = VSM::entry_pack(i, 0u, VSM::ENTRY_ALLOCATED | VSM::ENTRY_DIRTY_STATIC);
+		}
+		const uint32_t dirty_maps[4] = { 0u, 1u, 2u, 3u };
+		const uint32_t dirty_offsets[4] = { 0u, 40u, 80u, 120u };
+
+		NextGeoVSMRetryBlock r0 = {};
+		r0.counters.dirty_pages = N;
+		r0.counters.dirty_page_slice = N;
+		r0.counters.cluster_count = 1057608u; // 0.9% over 1M
+		r0.counters.group_count = 200000u;
+		r0.counters.seeded_pairs = 50000u;
+		r0.retry[NEXTGEO_VSM_RETRY_HDR_ACTIVE] = 1u;
+		r0.retry[NEXTGEO_VSM_RETRY_HDR_D_BEGIN] = 0u;
+		r0.retry[NEXTGEO_VSM_RETRY_HDR_SLICE] = N;
+		for (uint32_t i = 1u; i < N; i++) {
+			nextgeo_vsm_retry_note_overflow(r0, 2u, dirty[i], i, 4u, page_table.ptr());
+		}
+
+		NextGeoVSMRetryBlock r1 = {};
+		REQUIRE(nextgeo_vsm_retry_setup(1u, r0, r1, dirty.ptr(), dirty_maps, dirty_offsets, 4u, 0u, 4u, NEXTGEO_VSM_NODE_CAPACITY, NEXTGEO_VSM_GROUP_CAPACITY, cap, 0u));
+		CHECK_EQ(r1.retry[NEXTGEO_VSM_RETRY_HDR_ACTIVE], 1u);
+		const uint32_t k1 = r1.retry[NEXTGEO_VSM_RETRY_HDR_K];
+		CHECK_GE(k1, 70u);
+		CHECK_LE(k1, 85u);
+		// Every COARSE page (1..15) must be selected in round 1.
+		for (uint32_t i = 1u; i < 16u; i++) {
+			CHECK((r1.retry[NEXTGEO_VSM_RETRY_S_BASE + (i >> 5u)] & (1u << (i & 31u))) != 0u);
+		}
+		// Simulate round 1 completing cleanly at proportional cluster load (~6610 clusters/page).
+		r1.counters.cluster_count = k1 * 6610u;
+		r1.counters.group_count = k1 * 1250u;
+		r1.counters.seeded_pairs = k1 * 312u;
+
+		NextGeoVSMRetryBlock r2 = {};
+		REQUIRE(nextgeo_vsm_retry_setup(2u, r1, r2, dirty.ptr(), dirty_maps, dirty_offsets, 4u, 0u, 4u, NEXTGEO_VSM_NODE_CAPACITY, NEXTGEO_VSM_GROUP_CAPACITY, cap, 0u));
+		const uint32_t k2 = r2.retry[NEXTGEO_VSM_RETRY_HDR_K];
+		// Remaining 159 - k1 pages must all fit in round 2!
+		CHECK_EQ(k2, (N - 1u) - k1);
+		r2.counters.cluster_count = k2 * 6610u;
+		r2.counters.group_count = k2 * 1250u;
+		r2.counters.seeded_pairs = k2 * 312u;
+
+		const uint32_t residual = nextgeo_vsm_retry_commit(r2, r0, dirty.ptr(), 4u, page_table.ptr());
+		CHECK_EQ(residual, 0u);
+		CHECK_EQ(r0.counters.partial_pages, 0u);
+		CHECK_EQ(r0.counters.retry_rounds_active, 2u);
+		CHECK_EQ(r0.counters.retry_pages, N - 1u);
+		CHECK_EQ(r0.counters.retry_overflow, 0u);
+		CHECK_EQ(r0.retry[NEXTGEO_VSM_RETRY_HDR_RESIDUAL_PAGES], 0u);
+	}
+
+	// 3. COARSE-first prioritization under extreme 4x overload: even when fine pages overflow and stay
+	// residual, COARSE fallback pages located at high dirty indices are still prioritized into S_1 and complete cleanly!
+	{
+		const uint32_t N = 200u;
+		const uint32_t cap = 1000u;
+		LocalVector<VSM::DirtyPageRecord> dirty;
+		dirty.resize(N);
+		for (uint32_t i = 0u; i < N; i++) {
+			dirty[i].map = i / 50u;
+			dirty[i].packed_page = (i % 50u) << 8u;
+			dirty[i].flags = VSM::ENTRY_DIRTY_STATIC | (i >= 190u ? VSM::ENTRY_COARSE : 0u);
+		}
+		const uint32_t dirty_maps[4] = { 0u, 1u, 2u, 3u };
+		const uint32_t dirty_offsets[4] = { 0u, 50u, 100u, 150u };
+
+		NextGeoVSMRetryBlock r0 = {};
+		r0.counters.dirty_pages = N;
+		r0.counters.dirty_page_slice = N;
+		r0.counters.cluster_count = 4000u; // 4x over cap
+		r0.retry[NEXTGEO_VSM_RETRY_HDR_ACTIVE] = 1u;
+		r0.retry[NEXTGEO_VSM_RETRY_HDR_D_BEGIN] = 0u;
+		r0.retry[NEXTGEO_VSM_RETRY_HDR_SLICE] = N;
+		for (uint32_t i = 0u; i < N; i++) {
+			nextgeo_vsm_retry_note_overflow(r0, 2u, dirty[i], i, 4u, nullptr);
+		}
+
+		NextGeoVSMRetryBlock r1 = {};
+		REQUIRE(nextgeo_vsm_retry_setup(1u, r0, r1, dirty.ptr(), dirty_maps, dirty_offsets, 4u, 0u, 4u, 10000u, 10000u, cap, 0u));
+		CHECK_EQ(r1.retry[NEXTGEO_VSM_RETRY_HDR_K], 25u); // (200 * 64) >> 9 = 25
+		// All 10 COARSE pages at indices 190..199 MUST be in S_1 despite being at the tail!
+		for (uint32_t i = 190u; i < 200u; i++) {
+			CHECK((r1.retry[NEXTGEO_VSM_RETRY_S_BASE + (i >> 5u)] & (1u << (i & 31u))) != 0u);
+		}
+		// z_base / z_count spans maps 0..3 because S_1 contains coarse pages in map 3 + fine pages in map 0.
+		CHECK_EQ(r1.retry[NEXTGEO_VSM_RETRY_HDR_Z_BASE], 0u);
+		CHECK_EQ(r1.retry[NEXTGEO_VSM_RETRY_HDR_Z_COUNT], 4u);
+	}
+
+	// 4. S-mask filtering in nextgeo_vsm_seed_aabb_masked() only emits selected dirty pages.
+	{
+		const Basis sun = Basis::from_euler(Vector3(Math::deg_to_rad(-60.0f), Math::deg_to_rad(15.0f), 0.0f));
+		const VSM::MapData clip0 = VSM::map_data_clipmap(sun, 0, Vector2i(0, 0), 100.0f);
+		LocalVector<uint32_t> page_table;
+		page_table.resize_initialized(VSM::ENTRIES_PER_MAP);
+		LocalVector<uint32_t> dirty_mask;
+		dirty_mask.resize_initialized(VSM::DIRTY_MASK_WORDS_PER_MAP);
+		LocalVector<uint32_t> dirty_index;
+		dirty_index.resize(64u);
+		for (uint32_t i = 0u; i < 64u; i++) {
+			dirty_index[i] = 0xFFFFFFFFu;
+		}
+		LocalVector<VSM::DirtyPageRecord> dirty;
+		const uint32_t d_begin = 10u;
+		dirty.resize(d_begin + 4u);
+		for (uint32_t i = 0u; i < 4u; i++) {
+			const uint32_t local = VSM::mip_entry_offset(0u) + i;
+			page_table[local] = VSM::entry_pack(i, 0u, VSM::ENTRY_ALLOCATED | VSM::ENTRY_DIRTY_STATIC);
+			dirty_mask[local >> 5u] |= (1u << (local & 31u));
+			dirty_index[i] = d_begin + i;
+			dirty[d_begin + i].map = 0u;
+			dirty[d_begin + i].packed_page = (i << 8u);
+			dirty[d_begin + i].phys_entry = page_table[local];
+			dirty[d_begin + i].flags = VSM::ENTRY_DIRTY_STATIC;
+		}
+		uint32_t s_mask[NEXTGEO_VSM_RETRY_MASK_WORDS] = {};
+		s_mask[0] = (1u << 1u) | (1u << 3u); // Only dirty indices d_begin+1 and d_begin+3.
+		LocalVector<uint32_t> emitted;
+		nextgeo_vsm_seed_aabb_masked(Vector3(-50.0f, -50.0f, -50.0f), Vector3(50.0f, 50.0f, 50.0f), 0u, clip0, d_begin, d_begin + 4u, VSM::ENTRY_DIRTY_STATIC,
+				dirty.ptr(), page_table.ptr(), dirty_mask.ptr(), dirty_index.ptr(), 64u, 64u, emitted, false, 0.0f, s_mask, d_begin);
+		CHECK_EQ(emitted.size(), 2u);
+		CHECK_EQ(emitted[0], d_begin + 1u);
+		CHECK_EQ(emitted[1], d_begin + 3u);
+	}
+
+	// 5. Randomized 1,000-seed simulation: verifies depth-max equivalence on every absorbed overflow
+	// (every page that is not marked partial in the page table receives the exact max depth of ALL its casters).
+	{
+		uint64_t rng = 0x5EED12349ABCDEF0ull;
+		auto next_u32 = [&]() -> uint32_t {
+			rng ^= rng << 13u;
+			rng ^= rng >> 7u;
+			rng ^= rng << 17u;
+			return uint32_t(rng);
+		};
+		uint32_t total_overflow_seeds = 0u;
+		uint32_t total_absorbed_seeds = 0u;
+		LocalVector<uint32_t> page_table;
+		page_table.resize_initialized(VSM::ENTRIES_PER_MAP);
+		const uint32_t dirty_maps[1] = { 0u };
+		const uint32_t dirty_offsets[1] = { 0u };
+		for (uint32_t seed = 0u; seed < 1000u; seed++) {
+			const uint32_t page_count = 8u + (next_u32() % 180u);
+			const uint32_t cap = 64u + (next_u32() % 400u);
+			LocalVector<VSM::DirtyPageRecord> dirty;
+			dirty.resize(page_count);
+			LocalVector<uint32_t> page_cost;
+			page_cost.resize(page_count);
+			LocalVector<uint32_t> ref_depth;
+			ref_depth.resize_initialized(page_count);
+			LocalVector<uint32_t> sim_depth;
+			sim_depth.resize_initialized(page_count);
+
+			for (uint32_t i = 0u; i < page_count; i++) {
+				const uint32_t sx = i & 63u;
+				const uint32_t sy = i >> 6u;
+				dirty[i].map = 0u;
+				dirty[i].packed_page = (sx << 8u) | (sy << 16u);
+				dirty[i].flags = VSM::ENTRY_DIRTY_STATIC | ((i < 4u) ? VSM::ENTRY_COARSE : 0u);
+				page_table[VSM::entry_index(0u, 0u, sx, sy)] = VSM::entry_pack(i, 0u, VSM::ENTRY_ALLOCATED | VSM::ENTRY_DIRTY_STATIC);
+				// Mix light and heavy pages; keep per-page cost well within cap so single pages fit.
+				page_cost[i] = 1u + (next_u32() % MAX(cap / 20u, 2u));
+				ref_depth[i] = 100u + page_cost[i] * 7u + (i & 31u);
+			}
+
+			auto run_round_sim = [&](NextGeoVSMRetryBlock &r_blk, bool p_filtered) {
+				uint32_t used = 0u;
+				// Interleave emitters across pages (simulating GPU atomic arrival order).
+				uint32_t max_steps = 0u;
+				for (uint32_t i = 0u; i < page_count; i++) {
+					max_steps = MAX(max_steps, page_cost[i]);
+				}
+				for (uint32_t step = 0u; step < max_steps; step++) {
+					for (uint32_t i = 0u; i < page_count; i++) {
+						if (step >= page_cost[i]) {
+							continue;
+						}
+						if (p_filtered && (r_blk.retry[NEXTGEO_VSM_RETRY_S_BASE + (i >> 5u)] & (1u << (i & 31u))) == 0u) {
+							continue;
+						}
+						const uint32_t slot = used++;
+						if (slot >= cap) {
+							nextgeo_vsm_retry_note_overflow(r_blk, 2u, dirty[i], i, 1u, page_table.ptr());
+						} else {
+							const uint32_t caster_depth = 100u + (step + 1u) * 7u + (i & 31u);
+							sim_depth[i] = MAX(sim_depth[i], caster_depth);
+						}
+					}
+				}
+				r_blk.counters.cluster_count = used;
+			};
+
+			NextGeoVSMRetryBlock r0 = {};
+			r0.counters.dirty_pages = page_count;
+			r0.counters.dirty_page_slice = page_count;
+			r0.retry[NEXTGEO_VSM_RETRY_HDR_ACTIVE] = 1u;
+			r0.retry[NEXTGEO_VSM_RETRY_HDR_D_BEGIN] = 0u;
+			r0.retry[NEXTGEO_VSM_RETRY_HDR_SLICE] = page_count;
+			run_round_sim(r0, false);
+			if (r0.counters.overflow > 0u) {
+				total_overflow_seeds++;
+			}
+
+			NextGeoVSMRetryBlock r1 = {};
+			if (nextgeo_vsm_retry_setup(1u, r0, r1, dirty.ptr(), dirty_maps, dirty_offsets, 1u, 0u, 1u, cap * 4u, cap * 4u, cap, 0u)) {
+				run_round_sim(r1, true);
+			}
+			NextGeoVSMRetryBlock r2 = {};
+			if (nextgeo_vsm_retry_setup(2u, r1, r2, dirty.ptr(), dirty_maps, dirty_offsets, 1u, 0u, 1u, cap * 4u, cap * 4u, cap, 0u)) {
+				run_round_sim(r2, true);
+			}
+			const uint32_t residual = nextgeo_vsm_retry_commit(r2, r0, dirty.ptr(), 1u, page_table.ptr());
+			CHECK_EQ(r0.counters.partial_pages, residual);
+			if (r0.counters.overflow > 0u && residual == 0u) {
+				total_absorbed_seeds++;
+			}
+			// Invariant: EVERY page not marked partial in COMMIT MUST have exact reference depth!
+			for (uint32_t i = 0u; i < page_count; i++) {
+				const uint32_t sx = i & 63u;
+				const uint32_t sy = i >> 6u;
+				const uint32_t entry = page_table[VSM::entry_index(0u, 0u, sx, sy)];
+				if (!VSM::entry_is_partial(entry)) {
+					CHECK_EQ(sim_depth[i], ref_depth[i]);
+				}
+			}
+		}
+		CHECK_GT(total_overflow_seeds, 200u);
+		CHECK_GT(total_absorbed_seeds, 50u);
+	}
+}
+
+TEST_CASE("[VSM][NextGeo] Quantized hysteresis coupling of VSM max_texel_error to main view LOD error") {
+	using namespace RendererRD;
+
+	// Default MPE=1.0, scale=1.0 stays exact 1.0 (zero change to default scenes and testbeds).
+	CHECK_EQ(nextgeo_vsm_coupled_max_texel_error(1.0f, 1.0f), doctest::Approx(1.0f));
+	CHECK_EQ(nextgeo_vsm_coupled_max_texel_error(1.0f, 2.0f), doctest::Approx(1.0f));
+	// Step up to 2.0 at >= 2.2 and hold across [1.51..4.39] (no cache thrashing).
+	CHECK_EQ(nextgeo_vsm_coupled_max_texel_error(1.0f, 2.25f), doctest::Approx(2.0f));
+	CHECK_EQ(nextgeo_vsm_coupled_max_texel_error(2.0f, 1.6f), doctest::Approx(2.0f));
+	CHECK_EQ(nextgeo_vsm_coupled_max_texel_error(2.0f, 4.0f), doctest::Approx(2.0f));
+	CHECK_EQ(nextgeo_vsm_coupled_max_texel_error(2.0f, 1.5f), doctest::Approx(1.0f));
+	// Step up to 4.0 at >= 4.4 (e.g. far_ridge adaptive backoff ~4.9) and hold across [3.01..inf].
+	CHECK_EQ(nextgeo_vsm_coupled_max_texel_error(2.0f, 4.9f), doctest::Approx(4.0f));
+	CHECK_EQ(nextgeo_vsm_coupled_max_texel_error(1.0f, 4.9f), doctest::Approx(4.0f));
+	CHECK_EQ(nextgeo_vsm_coupled_max_texel_error(4.0f, 3.2f), doctest::Approx(4.0f));
+	CHECK_EQ(nextgeo_vsm_coupled_max_texel_error(4.0f, 3.0f), doctest::Approx(2.0f));
+	CHECK_EQ(nextgeo_vsm_coupled_max_texel_error(4.0f, 1.0f), doctest::Approx(1.0f));
+	// Non-finite input safely falls back to 1.0.
+	CHECK_EQ(nextgeo_vsm_coupled_max_texel_error(4.0f, NAN), doctest::Approx(1.0f));
 }
 
 TEST_CASE("[VSM][NextGeo] Page-mip projected error matches P5 at mip 0 and scales by 2^mip (#217)") {
@@ -5855,7 +6189,8 @@ TEST_CASE("[VSM] Deferred invalidation budget: 0 renders every dirty static page
 		CHECK(counts.deferred_static == 0u);
 	}
 
-	// New pages and scrolled pages are never deferred, even with a budget of 1.
+	// New pages and scrolled pages are never deferred, even with a budget of 1. They use the budget first, so
+	// every kept static page waits (vsm_scroll_budget).
 	{
 		Run run;
 		run.frame(1, 1);
@@ -5864,10 +6199,101 @@ TEST_CASE("[VSM] Deferred invalidation budget: 0 renders every dirty static page
 		run.requests.push_back(8); // A new page.
 		VSM::AllocationCounts counts = run.frame(2, 1);
 		CHECK(counts.new_pages == 1u);
-		CHECK(counts.deferred_static == 5u); // Entries 0 to 4; entry 5 has the most coverage.
-		CHECK(counts.dirty_static == 3u); // Entry 5, the scrolled entry 6 and the new entry 8.
+		CHECK(counts.forced == 1u);
+		CHECK(counts.deferred_static == 6u); // Entries 0 to 5.
+		CHECK(counts.dirty_static == 2u); // The scrolled entry 6 and the new entry 8.
 		CHECK((run.table[6] & VSM::ENTRY_DIRTY_MASK) == 0);
 		CHECK((run.table[8] & VSM::ENTRY_ALLOCATED) != 0);
+	}
+}
+
+TEST_CASE("[VSM] Deferred invalidation budget: new and forced pages use the budget before kept static pages (vsm_scroll_budget)") {
+	using namespace TestVSMCaching;
+	// The same ten pool pages and coverage as the test above. A clipmap scroll in frame 2 forces entry 7
+	// (scrolled) and requests two new entries, 8 and 9, while entries 0 to 5 wait with a static invalidation.
+	struct Run {
+		LocalVector<uint32_t> table;
+		LocalVector<VSM::PageRecord> pages;
+		LocalVector<uint32_t> coverage;
+		LocalVector<uint32_t> requests;
+		Run() {
+			table.resize(VSM::ENTRIES_PER_MAP);
+			memset(table.ptr(), 0, table.size() * sizeof(uint32_t));
+			pages.resize(10);
+			coverage.resize(10);
+			memset(coverage.ptr(), 0, coverage.size() * sizeof(uint32_t));
+			for (uint32_t i = 0; i < 8; i++) {
+				requests.push_back(i);
+			}
+		}
+		VSM::AllocationCounts frame(uint32_t p_frame, uint32_t p_budget) {
+			for (uint32_t index : requests) {
+				table[index] |= VSM::ENTRY_REQUESTED;
+			}
+			const VSM::AllocationCounts counts = VSM::allocate_model(table.ptr(), table.size(), pages.ptr(), pages.size(), 4, requests.ptr(), requests.size(), p_frame, 30, 0, p_budget, coverage.ptr());
+			emit_requests(table, pages, 4, requests);
+			return counts;
+		}
+		void scroll_burst() {
+			for (uint32_t i = 0; i < 6; i++) {
+				table[i] |= VSM::ENTRY_DIRTY_STATIC;
+				const uint32_t entry = table[i];
+				coverage[VSM::entry_page_y(entry) * 4 + VSM::entry_page_x(entry)] = 1u << (i + 4);
+			}
+			table[7] |= VSM::ENTRY_SCROLLED;
+			requests.push_back(8);
+			requests.push_back(9);
+		}
+	};
+
+	// Budget 4: the three mandatory pages leave one static refresh, for entry 5 (the most coverage).
+	{
+		Run run;
+		run.frame(1, 4);
+		run.scroll_burst();
+		const VSM::AllocationCounts counts = run.frame(2, 4);
+		CHECK(counts.new_pages == 2u);
+		CHECK(counts.forced == 1u);
+		CHECK(counts.deferred_static == 5u);
+		CHECK(counts.dirty_static == 4u); // Entry 5, the scrolled entry 7 and the new entries 8 and 9.
+		CHECK((run.table[5] & VSM::ENTRY_DIRTY_STATIC) == 0);
+		for (uint32_t i = 0; i < 5; i++) {
+			CHECK_MESSAGE((run.table[i] & VSM::ENTRY_DIRTY_STATIC) != 0, "entry ", i, " keeps its cached depth");
+		}
+	}
+
+	// Budget 3: the mandatory pages use all of it; budget 2: they need more than it holds and still all render.
+	for (uint32_t budget : { 3u, 2u }) {
+		Run run;
+		run.frame(1, budget);
+		run.scroll_burst();
+		const VSM::AllocationCounts counts = run.frame(2, budget);
+		CHECK(counts.deferred_static == 6u);
+		CHECK(counts.dirty_static == 3u);
+		CHECK((run.table[7] & VSM::ENTRY_DIRTY_MASK) == 0);
+		CHECK((run.table[8] & VSM::ENTRY_ALLOCATED) != 0);
+		CHECK((run.table[9] & VSM::ENTRY_ALLOCATED) != 0);
+	}
+
+	// Budget 9: room for the mandatory pages and all six static refreshes.
+	{
+		Run run;
+		run.frame(1, 9);
+		run.scroll_burst();
+		const VSM::AllocationCounts counts = run.frame(2, 9);
+		CHECK(counts.deferred_static == 0u);
+		CHECK(counts.dirty_static == 9u);
+	}
+
+	// Budget 0 (unlimited): nothing is deferred, and the forced page is still counted.
+	{
+		Run run;
+		run.frame(1, 0);
+		run.scroll_burst();
+		const VSM::AllocationCounts counts = run.frame(2, 0);
+		CHECK(counts.forced == 1u);
+		CHECK(counts.deferred_static == 0u);
+		CHECK(counts.dirty_static == 9u);
 	}
 }
 

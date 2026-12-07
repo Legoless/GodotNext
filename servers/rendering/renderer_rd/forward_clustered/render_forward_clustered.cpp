@@ -6432,10 +6432,11 @@ void RenderForwardClustered::_vsm_raster_nanite(RenderDataRD *p_render_data) {
 	inputs.grid_width = uint32_t(RendererVirtualShadowMapStorage::pool_page_grid(pool_pages).x);
 	inputs.pool_reallocations = vsm->get_pool_reallocation_count();
 	inputs.camera_position = p_render_data->scene_data->cam_transform.origin;
-	inputs.max_texel_error = RendererRD::NEXTGEO_VSM_DEFAULT_MAX_TEXEL_ERROR;
+	inputs.max_texel_error = nextgeo_cut.get_vsm_coupled_max_texel_error();
 	inputs.lod_bias = 1.0f;
 	inputs.sw_max_edge_texels = float(_vsm_setting("nanite_sw_raster_max_edge_texels", double(RendererRD::NEXTGEO_VSM_DEFAULT_SW_MAX_EDGE_TEXELS)));
 	inputs.min_caster_texels = vsm->get_min_caster_texels();
+	inputs.retry_rounds = uint32_t(CLAMP(int(_vsm_setting("nanite_retry_rounds", int(RendererRD::NEXTGEO_VSM_RETRY_ROUNDS_DEFAULT))), 0, int(RendererRD::NEXTGEO_VSM_RETRY_ROUNDS_MAX)));
 	inputs.hiz_enabled = bool(_vsm_setting("nanite_hiz", true));
 	// GodotNext: vsm_caching (#212). Enable #217's static/dynamic layer routing in production frames.
 	inputs.dynamic_layer_hook = true;
@@ -8807,6 +8808,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 					raster_inputs.tessellation_debug_max_patches = uint32_t(MAX(int(GLOBAL_GET("rendering/nextgeo/tessellation/debug_max_patches")), 0));
 					// GodotNext: nextgeo_voxels (#165, plan §21.4 contract N10). Experimental sparse-brick voxel LOD.
 					raster_inputs.voxels_enabled = bool(GLOBAL_GET("rendering/nextgeo/experimental/voxels"));
+					const bool voxel_temporal_aa = scene_data->taa_jitter != Vector2() || scene_data->prev_taa_jitter != Vector2();
+					raster_inputs.voxel_temporal_seed = voxel_temporal_aa ? (uint32_t(scene_data->taa_frame_count) + 1u) : 0u;
 					// GodotNext: nextgeo_raster_bins (#155, plan §21.4 N3, N4). This frame's programmable bins:
 					// each bin's raster target and material parameters, and the scene environment.
 					if (nextgeo_programmable_view_active && nextgeo_raster_bins_used != 0u && !nextgeo_raster_bin_table.is_empty()) {

@@ -113,6 +113,7 @@ void fragment() {
 
 var _mode := "vsm"
 var _cull_capacity := 0
+var _expect_retry_absorb := false
 var _viewport: SubViewport
 var _camera: Camera3D
 var _floor: MeshInstance3D
@@ -146,8 +147,10 @@ func _ready() -> void:
 		ProjectSettings.set_setting("rendering/nextgeo/hw_raster_path", hw_raster_enum)
 	_result["shadows"] = _mode
 	_cull_capacity = int(SceneArgs.value("--cull-capacity", "0"))
+	_expect_retry_absorb = SceneArgs.value("--expect-retry-absorb", "false").strip_edges().to_lower() == "true"
 	if _cull_capacity > 0:
 		_result["cull_capacity"] = _cull_capacity
+		_result["expect_retry_absorb"] = _expect_retry_absorb
 	_result["hw_raster_path_arg"] = hw_raster_arg if hw_raster_arg != "" else "default"
 	_result["driver"] = RenderingServer.get_current_rendering_driver_name()
 	_result["device"] = RenderingServer.get_video_adapter_name()
@@ -974,8 +977,16 @@ func _run_cull_overflow() -> void:
 			_failures.append("%s: nanite.cull_capacity_override is %d, not the argument %d (is GODOT_DEV_VSM_CULL_CAPACITY set?)" % [label, int(n.get("cull_capacity_override", -1)), _cull_capacity])
 		if int(n.get("overflow", 0)) <= 0:
 			_failures.append("%s: the capped cull did not overflow (overflow=%d)" % [label, int(n.get("overflow", 0))])
-		if int(n.get("partial_pages", 0)) <= 0:
-			_failures.append("%s: the overflow marked no partly rendered page (partial_pages=%d)" % [label, int(n.get("partial_pages", 0))])
+		if _expect_retry_absorb:
+			if int(n.get("retry_rounds_active", 0)) <= 0:
+				_failures.append("%s: retry rounds did not activate on overflow (retry_rounds_active=%d)" % [label, int(n.get("retry_rounds_active", 0))])
+			if int(n.get("partial_pages", -1)) != 0:
+				_failures.append("%s: retry rounds failed to absorb overflow cleanly (partial_pages=%d)" % [label, int(n.get("partial_pages", -1))])
+			if int(case_out.lit_samples.get("lit", -1)) != 0:
+				_failures.append("%s: absorbed retry overflow left lit shadowed samples (lit=%d)" % [label, int(case_out.lit_samples.get("lit", -1))])
+		else:
+			if int(n.get("partial_pages", 0)) <= 0:
+				_failures.append("%s: the overflow marked no partly rendered page (partial_pages=%d)" % [label, int(n.get("partial_pages", 0))])
 		if int(n.get("sink", 0)) != 0:
 			_failures.append("%s: #277 atomic sink tripped (sink=%d)" % [label, int(n.get("sink", 0))])
 		# The NextGeo cull marks only pages inside the slice, which VSM_DEFER never defers, and nothing else casts here.
@@ -1013,6 +1024,9 @@ func _run_cull_overflow_case(p_kind: String) -> Dictionary:
 		"partial_pages": 0,
 		"partial_deferred": 0,
 		"redraw_marks": 0,
+		"retry_rounds_active": 0,
+		"retry_pages": 0,
+		"retry_overflow": 0,
 		"sink": 0,
 		"sampled_frames": 0,
 		"partial_frames": 0,
@@ -1023,7 +1037,7 @@ func _run_cull_overflow_case(p_kind: String) -> Dictionary:
 		peak["cull_capacity_override"] = int(n.get("cull_capacity_override", -1))
 		if bool(n.get("gpu_counters_valid", false)):
 			peak["gpu_counters_valid"] = true
-			for k in ["overflow", "partial_pages", "partial_deferred", "redraw_marks", "sink"]:
+			for k in ["overflow", "partial_pages", "partial_deferred", "redraw_marks", "retry_rounds_active", "retry_pages", "retry_overflow", "sink"]:
 				peak[k] = maxi(int(peak[k]), int(n.get(k, 0)))
 			peak["overflow_total"] = maxi(int(peak["overflow_total"]), int(n.get("overflow_total", 0)) + int(n.get("overflow", 0)))
 			# The read-back views (a few frames late, some skipped) that marked partly rendered pages.

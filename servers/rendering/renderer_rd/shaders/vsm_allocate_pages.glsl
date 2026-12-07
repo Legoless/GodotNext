@@ -318,6 +318,7 @@ void main() {
 		if (forced_dirty) {
 			entry |= VSM_ENTRY_DIRTY_MASK;
 			vsm_page_table.entries[index] = entry;
+			vsm_count(VSM_STATE_FORCED);
 		}
 		// GodotNext: vsm_caching (#212). Kept non-scrolled DIRTY_STATIC pages participate in the
 		// deferred invalidation budget ordered by screen pixel coverage (highest first).
@@ -376,7 +377,11 @@ void main() {
 	if (gl_GlobalInvocationID.x != 0u) {
 		return;
 	}
-	uint remaining = params.deferred_budget;
+	// GodotNext: vsm_scroll_budget. New and forced pages always render: they use the budget first, so a clipmap
+	// scroll defers the kept static refreshes instead of overflowing the NextGeo shadow cull
+	// (RendererVirtualShadowMapStorage::allocate_model() is the CPU model).
+	uint mandatory = state.data[VSM_STATE_NEW] + state.data[VSM_STATE_FORCED];
+	uint remaining = params.deferred_budget - min(params.deferred_budget, mandatory);
 	uint deferred_total = 0u;
 	for (int b = int(VSM_DEFER_BUCKET_COUNT) - 1; b >= 0; b--) {
 		uint c = state.data[VSM_STATE_DEFER_BUCKETS + uint(b)];

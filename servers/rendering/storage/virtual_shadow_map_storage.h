@@ -427,6 +427,8 @@ public:
 		// GodotNext: vsm_footprint_culling (#317). Active dirty-map counts written by MODE_MAPS.
 		STATE_DIRTY_MAPS_DIRECTIONAL, // Directional maps with DIRTY_COUNT > 0.
 		STATE_DIRTY_MAPS_LOCAL, // Local maps with DIRTY_COUNT > 0.
+		// GodotNext: vsm_scroll_budget. Kept requested entries forced dirty (scrolled or uncached).
+		STATE_FORCED,
 		STATE_VIEW_END = 32,
 		STATE_TOTAL_OVERFLOW = STATE_VIEW_END, // Requests left without a page since start.
 		STATE_OVERFLOW_VIEWS, // Views with overflow since start.
@@ -565,6 +567,8 @@ public:
 		uint32_t dirty_static = 0; // Requested entries whose static layer 0 must be rendered.
 		uint32_t dirty_dynamic = 0; // Requested entries whose dynamic layer 1 must be rendered.
 		uint32_t deferred_static = 0; // Kept DIRTY_STATIC entries deferred by deferred_invalidation_budget.
+		// GodotNext: vsm_scroll_budget. Kept requested entries forced dirty (scrolled or uncached).
+		uint32_t forced = 0;
 	};
 	// Whether an entry's page must be rendered after allocation.
 	static constexpr uint32_t ENTRY_DIRTY_MASK = ENTRY_DIRTY_STATIC | ENTRY_DIRTY_DYNAMIC;

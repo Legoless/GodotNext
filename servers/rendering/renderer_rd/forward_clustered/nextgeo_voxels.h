@@ -68,17 +68,22 @@ static constexpr float NEXTGEO_VOXEL_PROVISIONAL_ERROR_RATIO = 0.005f;
 static constexpr float NEXTGEO_VOXEL_TERMINAL_ERROR_FRACTION = 0.04f;
 static constexpr float NEXTGEO_VOXEL_ERROR_TO_SIZE_SCALE = 1.0f;
 static constexpr float NEXTGEO_VOXEL_PROVISIONAL_SCREEN_THRESHOLD_PX = 8.0f;
-static constexpr float NEXTGEO_VOXEL_MAX_ADAPTIVE_SCREEN_THRESHOLD_PX = 36.0f;
+static constexpr float NEXTGEO_VOXEL_MAX_ADAPTIVE_SCREEN_THRESHOLD_PX = 24.0f;
 
 // Scales the voxel swap threshold with effective pixel error (4.5x) so foliage groups that stop refining
 // under larger MPE or adaptive backoff do not fall into a dead zone between the triangle cut and voxel swap,
-// while capping at 36 px so close-up trees remain triangles.
+// while capping at 24 px (<= 6 px/voxel) so voxel_raster.glsl's <= 6x6 disk splat covers every brick cleanly
+// without screen-door lattice gaps and close-up trees remain triangles.
 inline float nextgeo_voxel_effective_screen_threshold_px(float p_effective_pixel_error) {
 	return CLAMP(p_effective_pixel_error * 4.5f, NEXTGEO_VOXEL_PROVISIONAL_SCREEN_THRESHOLD_PX, NEXTGEO_VOXEL_MAX_ADAPTIVE_SCREEN_THRESHOLD_PX);
 }
 
 // Runtime visible-brick list capacities (allocated lazily ONLY when rendering/nextgeo/experimental/voxels == true).
-static constexpr uint32_t NEXTGEO_VOXEL_BRICK_CAPACITY = 4194300u; // 4,194,300 bricks (2,097,150 per phase; 64 MiB; < NEXTGEO_VIS_VOXEL_MAX_COUNT)
+// Asymmetric 80/20 Phase-1/Phase-2 split matches real foliage visibility (most visible canopy enters Phase 1)
+// so dense distant forests do not exhaust Phase 1 at 2.1M bricks and spill back into cluster queues.
+static constexpr uint32_t NEXTGEO_VOXEL_BRICK_CAPACITY = 4194300u; // 4,194,300 bricks (64 MiB; < NEXTGEO_VIS_VOXEL_MAX_COUNT)
+static constexpr uint32_t NEXTGEO_VOXEL_PHASE1_BRICK_CAPACITY = (NEXTGEO_VOXEL_BRICK_CAPACITY * 4u) / 5u; // 3,355,440 bricks (80%)
+static constexpr uint32_t NEXTGEO_VOXEL_PHASE2_BRICK_CAPACITY = NEXTGEO_VOXEL_BRICK_CAPACITY - NEXTGEO_VOXEL_PHASE1_BRICK_CAPACITY; // 838,860 bricks (20%)
 static constexpr uint32_t NEXTGEO_VSM_VOXEL_BRICK_CAPACITY = 1u << 21u; // 2,097,152 VSM (brick, page) pairs (32 MiB)
 
 static_assert(NEXTGEO_VOXEL_BRICK_CAPACITY <= NEXTGEO_VIS_VOXEL_MAX_COUNT, "Visible voxel brick capacity must fit inside the reserved voxel visibility ID range.");
@@ -195,9 +200,12 @@ inline uint8_t nextgeo_voxel_unpack_surface_id(uint32_t p_word1) {
 	return uint8_t((p_word1 >> 24u) & 0xFFu);
 }
 
-// Frame-stable deterministic stochastic coverage hash (bit-exact with voxel_inc.glsl).
-// Zero temporal dependency -> 0.00 static-camera flicker.
-inline bool nextgeo_voxel_coverage_pass(int32_t p_px, int32_t p_py, uint32_t p_record_idx, uint32_t p_brick_word, uint32_t p_voxel_idx, uint32_t p_coverage_u8) {
+// Stochastic coverage hash (bit-exact with voxel_inc.glsl).
+// When p_frame == 0 (no temporal AA/upscaler active, or cached VSM shadows), hash is strictly
+// frame-stable (0.00 static-camera flicker). When p_frame > 0 (TAA/TSR/DLSS active), rotates the
+// dither pattern across frames so temporal accumulation resolves smooth translucent foliage instead
+// of locking into a static screen-door dot pattern.
+inline bool nextgeo_voxel_coverage_pass(int32_t p_px, int32_t p_py, uint32_t p_record_idx, uint32_t p_brick_word, uint32_t p_voxel_idx, uint32_t p_coverage_u8, uint32_t p_frame = 0u) {
 	if (p_coverage_u8 >= 255u) {
 		return true;
 	}
@@ -208,6 +216,9 @@ inline bool nextgeo_voxel_coverage_pass(int32_t p_px, int32_t p_py, uint32_t p_r
 	h ^= p_record_idx * 2246822519u;
 	h ^= p_brick_word * 3266489917u;
 	h ^= p_voxel_idx * 1597334677u;
+	if (p_frame != 0u) {
+		h ^= (p_frame & 63u) * 2654435761u;
+	}
 	h ^= h >> 13u;
 	h *= 1274126177u;
 	h ^= h >> 16u;

@@ -4353,6 +4353,9 @@ void RenderingServer::init() {
 		// GodotNext: vsm_fog_translucency (#215, plan §21.3 contract S6, GV-7). Forward translucent VSM quality:
 		// 0 = coarse (one tap on coarse pages, no SMRT), 1 = full SMRT.
 		GLOBAL_DEF(PropertyInfo(Variant::INT, VSM::SETTING_TRANSLUCENT_QUALITY, PROPERTY_HINT_ENUM, "Coarse,Full SMRT"), int(VSM::DEFAULT_TRANSLUCENT_QUALITY));
+		// GodotNext: vsm_overflow_retry (#336). Bounded GPU retry rounds (0..2) that re-cull and rasterize
+		// only dirty pages whose casters overflowed the NextGeo shadow cull queues in round 0.
+		GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/virtual_shadows/nanite_retry_rounds", PROPERTY_HINT_RANGE, "0,2,1"), 2);
 		// GodotNext: vsm_nanite (#217, plan §21.3 contract S4). Provisional SW/HW triangle-edge switch in
 		// shadow texels of the target page's mip (0 sends every cluster to HW; measured and tuned in PQ).
 		GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/virtual_shadows/nanite_sw_raster_max_edge_texels", PROPERTY_HINT_RANGE, "0,64,0.25,suffix:tx"), 8.0);

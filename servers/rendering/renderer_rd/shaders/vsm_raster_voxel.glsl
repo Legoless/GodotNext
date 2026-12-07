@@ -78,6 +78,9 @@ void main() {
 	uint brick_word = pair.y;
 	uint dirty_idx = pair.z;
 	int layer = int(pair.w & 1u);
+	if (brick_word == 0u) {
+		return;
+	}
 
 	NextGeoInstanceRecord record = instances.data[record_idx];
 	if ((record.flags & NEXTGEO_RECORD_VALID) == 0u || (record.flags & NEXTGEO_RECORD_CAST_SHADOW_MASK) == NEXTGEO_RECORD_CAST_SHADOW_OFF) {
@@ -129,7 +132,7 @@ void main() {
 			bool valid = false;
 			vec2 px_center = vec2(0.0);
 			float texel_size = md.texel_scale * float(1u << mip);
-			float inst_scale = max(record.world_aabb_min.w, 1e-6);
+			float inst_scale = max(abs(record.world_aabb_min.w), 1e-6);
 			float diam_tx = 1.0;
 
 			if (is_directional) {
@@ -146,12 +149,21 @@ void main() {
 			if (valid) {
 				ivec2 p0;
 				ivec2 p1;
+				bool use_disk = false;
+				float disk_r2 = 0.0;
 				if (diam_tx <= 1.0) {
 					p0 = ivec2(floor(px_center));
 					p1 = p0;
-				} else {
+				} else if (diam_tx <= 2.0) {
 					p0 = ivec2(floor(px_center - 0.5));
 					p1 = p0 + ivec2(1, 1);
+				} else {
+					int span = clamp(int(ceil(diam_tx)), 2, 4);
+					p0 = ivec2(floor(px_center - 0.5 * float(span - 1)));
+					p1 = p0 + ivec2(span - 1, span - 1);
+					use_disk = true;
+					float rad = 0.5 * float(span);
+					disk_r2 = rad * rad;
 				}
 				ivec2 page_max = ivec2(int(VSM_PAGE_SIZE) - 1);
 				p0 = max(p0, ivec2(0));
@@ -162,6 +174,12 @@ void main() {
 					if (packed_depth != 0u) {
 						for (int py = p0.y; py <= p1.y; py++) {
 							for (int px = p0.x; px <= p1.x; px++) {
+								if (use_disk) {
+									vec2 dp = (vec2(float(px), float(py)) + 0.5) - px_center;
+									if (dot(dp, dp) > disk_r2) {
+										continue;
+									}
+								}
 								if (nextgeo_voxel_coverage_pass(ivec2(px, py), record_idx, brick_word, v, coverage_u8)) {
 									// #277: every atomic's result is used.
 									if (imageAtomicMax(vsm_pool, ivec3(phys_origin + ivec2(px, py), layer), packed_depth) == 0xFFFFFFFFu) {

@@ -919,6 +919,8 @@ Dictionary VirtualShadowMapStorage::get_debug_info() const {
 			pages["dirty_static"] = int64_t(state[STATE_DIRTY_STATIC]);
 			pages["dirty_dynamic"] = int64_t(state[STATE_DIRTY_DYNAMIC]);
 			pages["deferred_static"] = int64_t(state[STATE_DEFERRED_STATIC]);
+			// GodotNext: vsm_scroll_budget.
+			pages["forced"] = int64_t(state[STATE_FORCED]);
 			pages["invalidated_static"] = int64_t(state[STATE_INVALIDATED_STATIC]);
 			pages["invalidated_dynamic"] = int64_t(state[STATE_INVALIDATED_DYNAMIC]);
 			pages["total_dirty_static"] = int64_t(state[STATE_TOTAL_DIRTY_STATIC]);
@@ -2935,6 +2937,7 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 		{ "dirty_static", model.dirty_static, state_after[STATE_DIRTY_STATIC] },
 		{ "dirty_dynamic", model.dirty_dynamic, state_after[STATE_DIRTY_DYNAMIC] },
 		{ "deferred_static", model.deferred_static, state_after[STATE_DEFERRED_STATIC] },
+		{ "forced", model.forced, state_after[STATE_FORCED] },
 		{ "coarse", model.coarse, state_after[STATE_COARSE] },
 		{ "resident_overflow", model.resident_overflow, state_after[STATE_RESIDENT_OVERFLOW] },
 	};
