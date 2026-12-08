@@ -152,14 +152,14 @@ struct StagedPagePriorityComparator {
 		if (p_a.visible != p_b.visible) {
 			return p_a.visible; // Visible first.
 		}
-		if (p_a.topo_depth != p_b.topo_depth) {
-			return p_a.topo_depth < p_b.topo_depth; // Breadth-first coarse-to-fine so midground meshes refine off root LOD before near leaf detail.
-		}
-		if (p_a.distance != p_b.distance) {
-			return p_a.distance < p_b.distance; // Front-to-back within each DAG tier.
-		}
 		if (p_a.px_error != p_b.px_error) {
 			return p_a.px_error > p_b.px_error; // Highest projected error first.
+		}
+		if (p_a.topo_depth != p_b.topo_depth) {
+			return p_a.topo_depth < p_b.topo_depth; // Coarser parents before finer children.
+		}
+		if (p_a.distance != p_b.distance) {
+			return p_a.distance < p_b.distance; // Front-to-back.
 		}
 		if (p_a.mesh != p_b.mesh) {
 			return p_a.mesh < p_b.mesh;
@@ -2383,6 +2383,81 @@ void RendererVirtualMeshStorage::_touch_page_slot(uint32_t p_slot) {
 	}
 }
 
+void RendererVirtualMeshStorage::_raise_page_slot_priority(uint32_t p_slot, float p_px_error) {
+	if (p_slot >= page_slots.size() || !page_slots[p_slot].occupied || !(p_px_error > 0.0f)) {
+		return;
+	}
+	// A request never lowers it below its decayed value. A child request reports the page's own cluster
+	// error, which is smaller than the error its eviction brings back (its parent cluster's), so taking it
+	// as is would let a page be evicted and reloaded every frame.
+	PageSlot &ps = page_slots[p_slot];
+	ps.priority = MAX(_page_slot_priority(ps), p_px_error);
+	ps.priority_frame = frame;
+}
+
+float RendererVirtualMeshStorage::_page_slot_priority(const PageSlot &p_slot) const {
+	if (!(p_slot.priority > 0.0f) || frame <= p_slot.priority_frame) {
+		return MAX(p_slot.priority, 0.0f);
+	}
+	const float age = float(frame - p_slot.priority_frame);
+	return p_slot.priority * Math::pow(0.5f, age / float(PAGE_PRIORITY_HALF_LIFE_FRAMES));
+}
+
+uint32_t RendererVirtualMeshStorage::_replace_page_slot_by_priority(const MeshInfo &p_info, uint32_t p_page_id, float p_px_error, PageReplacementQueue &r_queue) {
+	if (!(p_px_error > 0.0f)) {
+		return INVALID_PAGE_SLOT;
+	}
+	if (!r_queue.built) {
+		r_queue.built = true;
+		r_queue.cursor = 0;
+		r_queue.candidates.clear();
+		for (uint32_t s = 0; s < page_slots.size(); s++) {
+			const PageSlot &ps = page_slots[s];
+			if (!ps.occupied || ps.pinned) {
+				continue;
+			}
+			const MeshInfo *info = meshes.getptr(ps.mesh);
+			if (info == nullptr || (ps.page_id < info->resident_child_count.size() && info->resident_child_count[ps.page_id] > 0)) {
+				continue;
+			}
+			PageReplacementCandidate c;
+			c.priority = _page_slot_priority(ps);
+			c.slot = s;
+			c.mesh = ps.mesh;
+			c.page_id = ps.page_id;
+			r_queue.candidates.push_back(c);
+		}
+		r_queue.candidates.sort();
+	}
+
+	const float limit = p_px_error * PAGE_REPLACEMENT_PRIORITY_RATIO;
+	while (r_queue.cursor < r_queue.candidates.size()) {
+		const PageReplacementCandidate c = r_queue.candidates[r_queue.cursor];
+		if (!(c.priority < limit)) {
+			return INVALID_PAGE_SLOT; // Sorted ascending: no cheaper leaf remains.
+		}
+		r_queue.cursor++;
+		const PageSlot &ps = page_slots[c.slot];
+		if (!ps.occupied || ps.pinned || ps.mesh != c.mesh || ps.page_id != c.page_id || _page_slot_priority(ps) > c.priority) {
+			continue; // Reused or re-prioritized since the queue was built.
+		}
+		const MeshInfo *info = meshes.getptr(ps.mesh);
+		if (info == nullptr || (ps.page_id < info->resident_child_count.size() && info->resident_child_count[ps.page_id] > 0)) {
+			continue;
+		}
+		if (ps.mesh == p_info.mesh && p_page_id < p_info.page_parents.size() && p_info.page_parents[p_page_id].has(ps.page_id)) {
+			continue; // Never evict a parent of the incoming page.
+		}
+		if (_evict_slot(c.slot, true) && !free_page_slots.is_empty()) {
+			const uint32_t slot = free_page_slots[free_page_slots.size() - 1];
+			free_page_slots.remove_at(free_page_slots.size() - 1);
+			total_page_replacements++;
+			return slot;
+		}
+	}
+	return INVALID_PAGE_SLOT;
+}
+
 void RendererVirtualMeshStorage::_evict_all_non_pinned_leaf_first() {
 	bool progressed = true;
 	while (progressed) {
@@ -3081,6 +3156,9 @@ void RendererVirtualMeshStorage::submit_page_requests(const PageRequest *p_reque
 		const uint32_t slot = r_info.page_to_slot[p_page_id];
 		if (slot != INVALID_PAGE_SLOT) {
 			_touch_page_slot(slot);
+			if (p_visible) {
+				_raise_page_slot_priority(slot, p_px_error);
+			}
 			return;
 		}
 		const QueuedPageKey key = { r_info.mesh, p_page_id };
@@ -3613,7 +3691,7 @@ void RendererVirtualMeshStorage::_process_streaming_frame() {
 
 	// Mark resident ancestors of staged / pending / in-flight pages as used this frame
 	// so LRU eviction never drops an ancestor needed by an incoming child.
-	auto touch_ancestors = [&](const RID &p_mesh_rid, uint32_t p_page_id) {
+	auto touch_ancestors = [&](const RID &p_mesh_rid, uint32_t p_page_id, float p_px_error) {
 		const MeshInfo *info = meshes.getptr(p_mesh_rid);
 		if (info == nullptr || !info->page_dag_ready || p_page_id >= info->total_page_count) {
 			return;
@@ -3627,6 +3705,7 @@ void RendererVirtualMeshStorage::_process_streaming_frame() {
 			stack.remove_at(stack.size() - 1);
 			if (cur < info->page_to_slot.size() && info->page_to_slot[cur] != INVALID_PAGE_SLOT) {
 				_touch_page_slot(info->page_to_slot[cur]);
+				_raise_page_slot_priority(info->page_to_slot[cur], p_px_error);
 			}
 			if (cur < info->page_parents.size()) {
 				for (uint32_t parent_page : info->page_parents[cur]) {
@@ -3643,18 +3722,18 @@ void RendererVirtualMeshStorage::_process_streaming_frame() {
 		if (info != nullptr && sp.page_id < info->page_topo_depth.size()) {
 			sp.topo_depth = info->page_topo_depth[sp.page_id];
 		}
-		touch_ancestors(sp.mesh, sp.page_id);
+		touch_ancestors(sp.mesh, sp.page_id, sp.visible ? sp.px_error : 0.0f);
 	}
 	for (const KeyValue<QueuedPageKey, PrioritizedPageRequest> &E : pending_requests) {
-		touch_ancestors(E.key.mesh, E.key.page_id);
+		touch_ancestors(E.key.mesh, E.key.page_id, E.value.visible ? E.value.px_error : 0.0f);
 	}
 	for (const QueuedPageKey &key : in_flight_pages) {
-		touch_ancestors(key.mesh, key.page_id);
+		touch_ancestors(key.mesh, key.page_id, 0.0f);
 	}
 	for (const uint32_t &used_slot : pending_used_slots) {
 		if (used_slot < page_slots.size() && page_slots[used_slot].occupied) {
 			_touch_page_slot(used_slot);
-			touch_ancestors(page_slots[used_slot].mesh, page_slots[used_slot].page_id);
+			touch_ancestors(page_slots[used_slot].mesh, page_slots[used_slot].page_id, 0.0f);
 		}
 	}
 	pending_used_slots.clear();
@@ -3682,6 +3761,7 @@ void RendererVirtualMeshStorage::_process_streaming_frame() {
 
 		// Multi-pass scan so a newly uploaded parent unblocks a staged child in the same frame
 		// (as long as the per-frame KiB cap has budget remaining).
+		PageReplacementQueue replacement_queue;
 		bool uploaded_any = true;
 		while (uploaded_any && uploaded_bytes < budget_bytes) {
 			uploaded_any = false;
@@ -3721,11 +3801,18 @@ void RendererVirtualMeshStorage::_process_streaming_frame() {
 					break;
 				}
 
-				const uint32_t slot = _allocate_page_slot(false);
+				uint32_t slot = _allocate_page_slot(false);
+				if (slot == INVALID_PAGE_SLOT && sp.visible) {
+					// Every leaf is in use: replace one whose projected error is much smaller (pages are
+					// sorted by error, so once this fails no later page can replace either).
+					slot = _replace_page_slot_by_priority(*info, sp.page_id, sp.px_error, replacement_queue);
+				}
 				if (slot == INVALID_PAGE_SLOT) {
-					break; // Cache full of pinned or actively used pages.
+					break; // Cache full of pinned, actively used or higher-priority pages.
 				}
 				if (_install_page_in_slot(*info, sp.page_id, slot, sp.raw, false, true)) {
+					page_slots[slot].priority = sp.visible ? sp.px_error : 0.0f;
+					page_slots[slot].priority_frame = frame;
 					uploaded_bytes += page_bytes;
 					consumed[i] = 1u;
 					uploaded_any = true;

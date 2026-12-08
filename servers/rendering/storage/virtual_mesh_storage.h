@@ -901,6 +901,9 @@ public:
 	uint64_t get_non_main_view_request_count() const { return non_main_view_requests; }
 	uint64_t get_total_page_uploads() const { return total_page_uploads; }
 	uint64_t get_total_page_evictions() const { return total_page_evictions; }
+	uint64_t get_total_page_replacements() const { return total_page_replacements; }
+	// GodotNext: a resident page's replacement priority halves every this many frames between raises.
+	static constexpr uint32_t PAGE_PRIORITY_HALF_LIFE_FRAMES = 240;
 	uint64_t get_total_page_upload_bytes() const { return total_page_upload_bytes; }
 	uint32_t get_last_frame_upload_bytes() const { return last_frame_upload_bytes; }
 	uint32_t get_resident_page_count() const { return occupied_slot_count; }
@@ -1051,6 +1054,12 @@ protected:
 		RID mesh;
 		uint32_t page_id = UINT32_MAX;
 		uint64_t last_used_frame = 0;
+		// Projected pixel error the page fixes: the error of the coarser cluster drawn in its place if it is
+		// evicted. Set from the request that loaded it and raised by the requests that touch it; between
+		// raises it halves every PAGE_PRIORITY_HALF_LIFE_FRAMES (_page_slot_priority()), so a page whose
+		// error peaked as the camera passed cannot hold its slot for the rest of the shot.
+		float priority = 0.0f;
+		uint64_t priority_frame = 0;
 		uint32_t lru_prev = UINT32_MAX;
 		uint32_t lru_next = UINT32_MAX;
 		bool occupied = false;
@@ -1157,6 +1166,26 @@ protected:
 	void _lru_push_back(uint32_t p_slot);
 	void _touch_page_slot(uint32_t p_slot);
 	uint32_t _allocate_page_slot(bool p_pinned);
+	// GodotNext: a full arena replaces the lowest-priority leaf page with a visible page whose projected
+	// error is more than 1 / PAGE_REPLACEMENT_PRIORITY_RATIO times larger, even if that leaf was drawn.
+	struct PageReplacementCandidate {
+		float priority = 0.0f;
+		uint32_t slot = UINT32_MAX;
+		RID mesh;
+		uint32_t page_id = UINT32_MAX;
+		bool operator<(const PageReplacementCandidate &p_other) const {
+			return priority < p_other.priority || (priority == p_other.priority && slot < p_other.slot);
+		}
+	};
+	struct PageReplacementQueue {
+		LocalVector<PageReplacementCandidate> candidates;
+		uint32_t cursor = 0;
+		bool built = false;
+	};
+	static constexpr float PAGE_REPLACEMENT_PRIORITY_RATIO = 0.5f;
+	float _page_slot_priority(const PageSlot &p_slot) const;
+	void _raise_page_slot_priority(uint32_t p_slot, float p_px_error);
+	uint32_t _replace_page_slot_by_priority(const MeshInfo &p_info, uint32_t p_page_id, float p_px_error, PageReplacementQueue &r_queue);
 	void _free_mesh_page_slots(MeshInfo &r_info);
 	bool _evict_slot(uint32_t p_slot, bool p_record_event);
 	void _evict_all_non_pinned_leaf_first();
@@ -1319,6 +1348,7 @@ protected:
 	uint64_t non_main_view_requests = 0;
 	uint64_t total_page_uploads = 0;
 	uint64_t total_page_evictions = 0;
+	uint64_t total_page_replacements = 0;
 	uint64_t total_page_upload_bytes = 0;
 	uint32_t last_frame_upload_bytes = 0;
 	double last_page_upload_ms = 0.0;

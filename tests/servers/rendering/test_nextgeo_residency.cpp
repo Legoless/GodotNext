@@ -586,7 +586,7 @@ TEST_CASE("[NextGeo][Residency] Child-first LRU eviction over unused pages and p
 	CHECK_EQ(storage.get_total_page_evictions(), 2u);
 }
 
-TEST_CASE("[NextGeo][Residency] Priority ordering: visible > front-to-back distance > pixel error") {
+TEST_CASE("[NextGeo][Residency] Priority ordering: visible > projected pixel error > depth > distance") {
 	using namespace TestNextGeoResidency;
 
 	LocalVector<uint32_t> groups;
@@ -624,9 +624,9 @@ TEST_CASE("[NextGeo][Residency] Priority ordering: visible > front-to-back dista
 
 	const RendererVirtualMeshStorage::PageRequest reqs[4] = {
 		{ 0u, 1u, false, 1.0f, 500.0f }, // Invisible despite closest distance & largest error -> 4th.
-		{ 0u, 2u, true, 40.0f, 100.0f }, // Visible, far distance -> 3rd.
-		{ 0u, 3u, true, 10.0f, 3.0f }, // Visible, near distance, lower error -> 2nd.
-		{ 0u, 4u, true, 10.0f, 12.0f }, // Visible, near distance, higher error -> 1st.
+		{ 0u, 2u, true, 40.0f, 100.0f }, // Visible, far, but the largest projected error -> 1st.
+		{ 0u, 3u, true, 10.0f, 3.0f }, // Visible, near, smallest error -> 3rd.
+		{ 0u, 4u, true, 10.0f, 12.0f }, // Visible, near, larger error -> 2nd.
 	};
 	storage.submit_page_requests(reqs, 4u, true);
 
@@ -634,25 +634,25 @@ TEST_CASE("[NextGeo][Residency] Priority ordering: visible > front-to-back dista
 	storage.flush();
 	storage.wait_for_streaming_tasks();
 
-	// Frame 1 -> page 4.
+	// Frame 1 -> page 2: screen error, not distance, ranks visible pages.
+	storage.begin_frame();
+	storage.flush();
+	CHECK(storage.mesh_is_page_resident(mesh, 2u));
+	CHECK_FALSE(storage.mesh_is_page_resident(mesh, 4u));
+	CHECK_FALSE(storage.mesh_is_page_resident(mesh, 3u));
+	CHECK_FALSE(storage.mesh_is_page_resident(mesh, 1u));
+
+	// Frame 2 -> page 4.
 	storage.begin_frame();
 	storage.flush();
 	CHECK(storage.mesh_is_page_resident(mesh, 4u));
 	CHECK_FALSE(storage.mesh_is_page_resident(mesh, 3u));
-	CHECK_FALSE(storage.mesh_is_page_resident(mesh, 2u));
 	CHECK_FALSE(storage.mesh_is_page_resident(mesh, 1u));
 
-	// Frame 2 -> page 3.
+	// Frame 3 -> page 3.
 	storage.begin_frame();
 	storage.flush();
 	CHECK(storage.mesh_is_page_resident(mesh, 3u));
-	CHECK_FALSE(storage.mesh_is_page_resident(mesh, 2u));
-	CHECK_FALSE(storage.mesh_is_page_resident(mesh, 1u));
-
-	// Frame 3 -> page 2.
-	storage.begin_frame();
-	storage.flush();
-	CHECK(storage.mesh_is_page_resident(mesh, 2u));
 	CHECK_FALSE(storage.mesh_is_page_resident(mesh, 1u));
 
 	// Frame 4 -> page 1 (non-visible).
@@ -1070,7 +1070,7 @@ TEST_CASE("[NextGeo][Residency] High-throughput page streaming uploads full fram
 	CHECK_EQ(resident, PAGE_COUNT - 1u);
 }
 
-TEST_CASE("[NextGeo][Residency] Breadth-first topo_depth priority prevents near leaf detail from starving midground coarse boulders") {
+TEST_CASE("[NextGeo][Residency] Projected-error priority refines a midground boulder off its root before near low-error leaves") {
 	using namespace TestNextGeoResidency;
 
 	// Mesh A (near foreground): root 0 -> depth1 page 1 -> depth2 page 2 -> depth3 page 3.
@@ -1119,17 +1119,16 @@ TEST_CASE("[NextGeo][Residency] Breadth-first topo_depth priority prevents near 
 	storage.flush();
 	storage.wait_for_streaming_tasks();
 
-	// Frame 1: near mesh depth-1 page 1 (closest within depth 1).
-	storage.begin_frame();
-	storage.flush();
-	CHECK(storage.mesh_is_page_resident(near_mesh, 1u));
-	CHECK_FALSE(storage.mesh_is_page_resident(mid_mesh, 1u));
-	CHECK_FALSE(storage.mesh_is_page_resident(near_mesh, 2u));
-
-	// Frame 2: midground boulder depth-1 page 1 MUST load before near mesh depth-2/depth-3 leaves.
+	// Frame 1: the midground boulder's 60 px page loads before every 3 px page of the near mesh.
 	storage.begin_frame();
 	storage.flush();
 	CHECK(storage.mesh_is_page_resident(mid_mesh, 1u));
+	CHECK_FALSE(storage.mesh_is_page_resident(near_mesh, 1u));
+
+	// Frame 2: equal errors load coarser parents first: near mesh depth-1 page 1.
+	storage.begin_frame();
+	storage.flush();
+	CHECK(storage.mesh_is_page_resident(near_mesh, 1u));
 	CHECK_FALSE(storage.mesh_is_page_resident(near_mesh, 2u));
 
 	// Frame 3: near mesh depth-2 page 2.
@@ -1142,6 +1141,177 @@ TEST_CASE("[NextGeo][Residency] Breadth-first topo_depth priority prevents near 
 	storage.begin_frame();
 	storage.flush();
 	CHECK(storage.mesh_is_page_resident(near_mesh, 3u));
+}
+
+TEST_CASE("[NextGeo][Residency] A full arena replaces a drawn low-error leaf only for a page with over twice its error") {
+	using namespace TestNextGeoResidency;
+
+	// Mesh A: root 0 -> leaves 1 and 2. Mesh B: root 0 -> leaf 1.
+	auto make_fan_mesh = [](MockVirtualMeshStorage &r_storage, RID p_mesh, uint32_t p_pages) {
+		LocalVector<uint32_t> groups;
+		Vector<Vector<uint8_t>> pages;
+		LocalVector<LocalVector<uint32_t>> parents;
+		pages.resize(int(p_pages));
+		parents.resize(p_pages);
+		for (uint32_t p = 0; p < p_pages; p++) {
+			groups.push_back(p);
+			pages.write[int(p)] = p == 0u ? make_synthetic_raw_page(1) : make_synthetic_raw_page(-1, 0.0f);
+			if (p > 0u) {
+				parents[p].push_back(0u);
+			}
+		}
+		RenderingServerTypes::VirtualGeometryDesc desc;
+		desc.dag_header = make_synthetic_dag_header(groups);
+		desc.root_pages.push_back(pages[0]);
+		desc.eligible_surface_mask = 1u;
+		desc.vertex_layout = 1u;
+		desc.page_size = 256u;
+		desc.page_count = p_pages;
+		r_storage.mesh_set_in_memory_pages(p_mesh, pages);
+		r_storage.mesh_set_virtual_geometry(p_mesh, desc);
+		r_storage.mesh_set_page_parents(p_mesh, parents);
+	};
+
+	MockVirtualMeshStorage storage;
+	// 4 slots: 2 pinned roots and 2 slots for leaves.
+	storage.set_page_arena_bytes_override(4u * 256u);
+	storage.set_page_upload_bytes_per_frame_override(4096u);
+	const RID mesh_a = make_test_rid(8501);
+	const RID mesh_b = make_test_rid(8502);
+	make_fan_mesh(storage, mesh_a, 3u);
+	make_fan_mesh(storage, mesh_b, 2u);
+	CHECK_EQ(storage.get_page_slot_count(), 4u);
+	CHECK_EQ(storage.get_pinned_page_count(), 2u);
+
+	// Every slot is drawn every frame, so plain LRU eviction can never free one.
+	const uint32_t all_slots_used = 0xFu;
+	auto drawn_frame = [&]() {
+		storage.begin_frame();
+		storage.touch_used_page_slots(&all_slots_used, 1u);
+		storage.flush();
+	};
+
+	const RendererVirtualMeshStorage::PageRequest fill[2] = {
+		{ 0u, 1u, true, 5.0f, 4.0f }, // A.1 fixes 4 px.
+		{ 0u, 2u, true, 5.0f, 10.0f }, // A.2 fixes 10 px.
+	};
+	storage.submit_page_requests(fill, 2u, true);
+	drawn_frame();
+	storage.wait_for_streaming_tasks();
+	drawn_frame();
+	CHECK(storage.mesh_is_page_resident(mesh_a, 1u));
+	CHECK(storage.mesh_is_page_resident(mesh_a, 2u));
+	CHECK_EQ(storage.get_total_page_replacements(), 0u);
+
+	// B.1 at 6 px is less than twice A.1's 4 px: no replacement, so a near tie cannot thrash.
+	const RendererVirtualMeshStorage::PageRequest small = { 1u, 1u, true, 5.0f, 6.0f };
+	storage.submit_page_requests(&small, 1u, true);
+	drawn_frame();
+	storage.wait_for_streaming_tasks();
+	drawn_frame();
+	drawn_frame();
+	CHECK_FALSE(storage.mesh_is_page_resident(mesh_b, 1u));
+	CHECK(storage.mesh_is_page_resident(mesh_a, 1u));
+	CHECK(storage.mesh_is_page_resident(mesh_a, 2u));
+	CHECK_EQ(storage.get_total_page_replacements(), 0u);
+
+	// The GPU now asks for B.1 at 9 px, more than twice A.1's error: A.1 (the cheapest leaf) is replaced
+	// even though it was drawn this frame, and A.2 (10 px) stays.
+	const RendererVirtualMeshStorage::PageRequest large = { 1u, 1u, true, 5.0f, 9.0f };
+	storage.submit_page_requests(&large, 1u, true);
+	drawn_frame();
+	storage.wait_for_streaming_tasks();
+	drawn_frame();
+	CHECK(storage.mesh_is_page_resident(mesh_b, 1u));
+	CHECK_FALSE(storage.mesh_is_page_resident(mesh_a, 1u));
+	CHECK(storage.mesh_is_page_resident(mesh_a, 2u));
+	CHECK(storage.mesh_is_page_resident(mesh_a, 0u));
+	CHECK(storage.mesh_is_page_resident(mesh_b, 0u));
+	CHECK_EQ(storage.get_total_page_replacements(), 1u);
+	CHECK_EQ(storage.get_evictions_with_resident_child_count(), 0u);
+	CHECK_EQ(storage.get_child_resident_without_parent_count(), 0u);
+}
+
+TEST_CASE("[NextGeo][Residency] A drawn leaf's peak error decays, so a later smaller request can still replace it") {
+	using namespace TestNextGeoResidency;
+
+	// Mesh A: root 0 -> leaf 1. Mesh B: root 0 -> leaf 1. 3 slots: 2 pinned roots and one leaf slot.
+	auto make_pair_mesh = [](MockVirtualMeshStorage &r_storage, RID p_mesh) {
+		LocalVector<uint32_t> groups;
+		groups.push_back(0u);
+		groups.push_back(1u);
+		Vector<Vector<uint8_t>> pages;
+		pages.push_back(make_synthetic_raw_page(1));
+		pages.push_back(make_synthetic_raw_page(-1, 0.0f));
+		LocalVector<LocalVector<uint32_t>> parents;
+		parents.resize(2u);
+		parents[1].push_back(0u);
+		RenderingServerTypes::VirtualGeometryDesc desc;
+		desc.dag_header = make_synthetic_dag_header(groups);
+		desc.root_pages.push_back(pages[0]);
+		desc.eligible_surface_mask = 1u;
+		desc.vertex_layout = 1u;
+		desc.page_size = 256u;
+		desc.page_count = 2u;
+		r_storage.mesh_set_in_memory_pages(p_mesh, pages);
+		r_storage.mesh_set_virtual_geometry(p_mesh, desc);
+		r_storage.mesh_set_page_parents(p_mesh, parents);
+	};
+
+	MockVirtualMeshStorage storage;
+	storage.set_page_arena_bytes_override(3u * 256u);
+	storage.set_page_upload_bytes_per_frame_override(4096u);
+	const RID mesh_a = make_test_rid(8601);
+	const RID mesh_b = make_test_rid(8602);
+	make_pair_mesh(storage, mesh_a);
+	make_pair_mesh(storage, mesh_b);
+	CHECK_EQ(storage.get_page_slot_count(), 3u);
+	CHECK_EQ(storage.get_pinned_page_count(), 2u);
+
+	const uint32_t all_slots_used = 0x7u;
+	auto drawn_frame = [&]() {
+		storage.begin_frame();
+		storage.touch_used_page_slots(&all_slots_used, 1u);
+		storage.flush();
+	};
+
+	// A.1 loads while it fixes 100 px.
+	const RendererVirtualMeshStorage::PageRequest peak = { 0u, 1u, true, 5.0f, 100.0f };
+	storage.submit_page_requests(&peak, 1u, true);
+	drawn_frame();
+	storage.wait_for_streaming_tasks();
+	drawn_frame();
+	REQUIRE(storage.mesh_is_page_resident(mesh_a, 1u));
+
+	// From now on A.1 stays drawn and is only touched at 2 px, while the GPU keeps asking for B.1 at 9 px.
+	const RendererVirtualMeshStorage::PageRequest requests[2] = {
+		{ 0u, 1u, true, 5.0f, 2.0f },
+		{ 1u, 1u, true, 5.0f, 9.0f },
+	};
+	auto run_frames = [&](uint32_t p_frames) {
+		for (uint32_t i = 0; i < p_frames; i++) {
+			storage.submit_page_requests(requests, 2u, true);
+			drawn_frame();
+			storage.wait_for_streaming_tasks();
+		}
+	};
+
+	// After two half-lives A.1 still holds 25 px, more than twice 9 px: B.1 waits, and the 2 px touches
+	// did not drop A.1's priority to 2 px.
+	const uint32_t half_life = RendererVirtualMeshStorage::PAGE_PRIORITY_HALF_LIFE_FRAMES;
+	run_frames(2u * half_life);
+	CHECK(storage.mesh_is_page_resident(mesh_a, 1u));
+	CHECK_FALSE(storage.mesh_is_page_resident(mesh_b, 1u));
+	CHECK_EQ(storage.get_total_page_replacements(), 0u);
+
+	// After five half-lives in all it holds about 3 px, less than half of 9 px: B.1 replaces it.
+	run_frames(3u * half_life);
+	drawn_frame();
+	CHECK(storage.mesh_is_page_resident(mesh_b, 1u));
+	CHECK_FALSE(storage.mesh_is_page_resident(mesh_a, 1u));
+	CHECK_EQ(storage.get_total_page_replacements(), 1u);
+	CHECK_EQ(storage.get_evictions_with_resident_child_count(), 0u);
+	CHECK_EQ(storage.get_child_resident_without_parent_count(), 0u);
 }
 
 TEST_CASE("[NextGeo][Residency] Worker read batches scale with high upload budget above legacy 256-page cap") {

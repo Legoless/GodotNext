@@ -2296,6 +2296,7 @@ Dictionary RenderingServer::virtual_geometry_get_debug_stats(RID p_viewport) {
 		stats["non_main_view_requests"] = int64_t(RSG::virtual_mesh_storage->get_non_main_view_request_count());
 		stats["page_uploads"] = int64_t(RSG::virtual_mesh_storage->get_total_page_uploads());
 		stats["page_evictions"] = int64_t(RSG::virtual_mesh_storage->get_total_page_evictions());
+		stats["page_replacements"] = int64_t(RSG::virtual_mesh_storage->get_total_page_replacements());
 		stats["resident_pages"] = int64_t(RSG::virtual_mesh_storage->get_resident_page_count());
 		stats["pinned_pages"] = int64_t(RSG::virtual_mesh_storage->get_pinned_page_count());
 		stats["page_upload_ms"] = RSG::virtual_mesh_storage->get_last_page_upload_ms();
