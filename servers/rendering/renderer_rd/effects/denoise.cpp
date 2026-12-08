@@ -47,6 +47,7 @@ NextGIDenoise::NextGIDenoise(bool p_init_gi_shaders) {
 	shader_modes.push_back("\n#define MODE_PROBE_SPATIAL\n");
 	shader_modes.push_back("\n#define MODE_PROBE_TEMPORAL\n");
 	shader_modes.push_back("\n#define MODE_STABILIZE\n");
+	shader_modes.push_back("\n#define MODE_PROBE_NORMAL\n");
 	shader.initialize(shader_modes);
 	shader_version = shader.version_create();
 	Vector<String> specular_modes;
@@ -881,11 +882,53 @@ void NextGIDenoise::process_specular_upsample(const SpecularUpsampleParams &p_pa
 	RD::get_singleton()->compute_list_end();
 }
 
+void NextGIDenoise::process_probe_normals(const ProbeNormalParams &p_params) {
+	ERR_FAIL_COND_MSG(!p_params.depth.is_valid(), "NextGIDenoise: probe-normal depth is invalid.");
+	ERR_FAIL_COND_MSG(!p_params.normal_roughness.is_valid(), "NextGIDenoise: probe-normal guide is invalid.");
+	ERR_FAIL_COND_MSG(!p_params.probe_normal_out.is_valid(), "NextGIDenoise: probe-normal output is invalid.");
+	if (p_params.probe_count.width <= 0 || p_params.probe_count.height <= 0 || p_params.screen_size.width <= 0 || p_params.screen_size.height <= 0) {
+		return;
+	}
+
+	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
+	ERR_FAIL_NULL(uniform_set_cache);
+	MaterialStorage *material_storage = MaterialStorage::get_singleton();
+	ERR_FAIL_NULL(material_storage);
+
+	ProbeNormalPushConstant push_constant;
+	for (int i = 0; i < 16; i++) {
+		push_constant.inv_projection[i] = p_params.inv_projection.columns[i / 4][i % 4];
+	}
+	push_constant.screen_size[0] = p_params.screen_size.width;
+	push_constant.screen_size[1] = p_params.screen_size.height;
+	push_constant.probe_count[0] = p_params.probe_count.width;
+	push_constant.probe_count[1] = p_params.probe_count.height;
+	push_constant.probe_extent = p_params.probe_extent;
+
+	RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	RID pn_shader = shader.version_get_shader(shader_version, MODE_PROBE_NORMAL);
+
+	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_sampler, p_params.depth }));
+	RD::Uniform u_normal_roughness(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_sampler, p_params.normal_roughness }));
+	RD::Uniform u_probe_normal_out(RD::UNIFORM_TYPE_IMAGE, 2, Vector<RID>({ p_params.probe_normal_out }));
+
+	RID uniform_set = uniform_set_cache->get_cache(pn_shader, 0, u_depth, u_normal_roughness, u_probe_normal_out);
+	ERR_FAIL_COND_MSG(uniform_set.is_null(), "NextGIDenoise: could not build the probe-normal uniform set.");
+
+	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
+	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, pipelines[MODE_PROBE_NORMAL]);
+	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
+	RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(ProbeNormalPushConstant));
+	RD::get_singleton()->compute_list_dispatch(compute_list, p_params.probe_count.width, p_params.probe_count.height, 1);
+	RD::get_singleton()->compute_list_end();
+}
+
 void NextGIDenoise::process_diffuse(const DiffuseParams &p_params) {
 	ERR_FAIL_COND_MSG(!p_params.probe_radiance.is_valid(), "NextGIDenoise: probe radiance is invalid.");
 	ERR_FAIL_COND_MSG(!p_params.probe_radiance_out.is_valid(), "NextGIDenoise: probe radiance output is invalid.");
 	ERR_FAIL_COND_MSG(!p_params.depth.is_valid(), "NextGIDenoise: depth is invalid.");
 	ERR_FAIL_COND_MSG(!p_params.normal_roughness.is_valid(), "NextGIDenoise: normal-roughness guide is invalid.");
+	ERR_FAIL_COND_MSG(!p_params.probe_normal.is_valid(), "NextGIDenoise: probe normal texture is invalid.");
 	ERR_FAIL_COND_MSG(p_params.probe_radiance == p_params.probe_radiance_out, "NextGIDenoise: the spatial pass cannot read and write the same probe texture.");
 
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
@@ -907,14 +950,16 @@ void NextGIDenoise::process_diffuse(const DiffuseParams &p_params) {
 	push_constant.probe_extent = p_params.probe_extent;
 
 	RID default_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RID denoise_shader = shader.version_get_shader(shader_version, MODE_PROBE_SPATIAL);
 
 	RD::Uniform u_probe_radiance(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ default_sampler, p_params.probe_radiance }));
 	RD::Uniform u_probe_radiance_out(RD::UNIFORM_TYPE_IMAGE, 1, Vector<RID>({ p_params.probe_radiance_out }));
 	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ default_sampler, p_params.depth }));
 	RD::Uniform u_normal_roughness(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ default_sampler, p_params.normal_roughness }));
+	RD::Uniform u_probe_normal(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ nearest_sampler, p_params.probe_normal }));
 
-	RID uniform_set = uniform_set_cache->get_cache(denoise_shader, 0, u_probe_radiance, u_probe_radiance_out, u_depth, u_normal_roughness);
+	RID uniform_set = uniform_set_cache->get_cache(denoise_shader, 0, u_probe_radiance, u_probe_radiance_out, u_depth, u_normal_roughness, u_probe_normal);
 	ERR_FAIL_COND_MSG(uniform_set.is_null(), "NextGIDenoise: could not build the spatial uniform set.");
 
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
@@ -935,11 +980,11 @@ void NextGIDenoise::process_temporal(const TemporalParams &p_params) {
 	ERR_FAIL_COND_MSG(!p_params.history_length.is_valid(), "NextGIDenoise: history length is invalid.");
 	ERR_FAIL_COND_MSG(!p_params.history_length_prev.is_valid(), "NextGIDenoise: previous history length is invalid.");
 	ERR_FAIL_COND_MSG(!p_params.prev_probe_normal.is_valid(), "NextGIDenoise: previous probe normal is invalid.");
-	ERR_FAIL_COND_MSG(!p_params.probe_normal_out.is_valid(), "NextGIDenoise: probe normal output is invalid.");
+	ERR_FAIL_COND_MSG(!p_params.cur_probe_normal.is_valid(), "NextGIDenoise: current probe normal is invalid.");
 	ERR_FAIL_COND_MSG(!p_params.reset_mask.is_valid(), "NextGIDenoise: reset mask is invalid.");
 	ERR_FAIL_COND_MSG(p_params.probe_radiance == p_params.probe_radiance_out, "NextGIDenoise: the temporal pass cannot read and write the same probe texture.");
 	ERR_FAIL_COND_MSG(p_params.history_length == p_params.history_length_prev, "NextGIDenoise: the temporal pass cannot alias history_length input and output.");
-	ERR_FAIL_COND_MSG(p_params.prev_probe_normal == p_params.probe_normal_out, "NextGIDenoise: the temporal pass cannot alias probe normal input and output.");
+	ERR_FAIL_COND_MSG(p_params.prev_probe_normal == p_params.cur_probe_normal, "NextGIDenoise: the temporal pass cannot alias current and previous probe normals.");
 
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	ERR_FAIL_NULL(uniform_set_cache);
@@ -998,9 +1043,9 @@ void NextGIDenoise::process_temporal(const TemporalParams &p_params) {
 	RD::Uniform u_debug_rejected(RD::UNIFORM_TYPE_IMAGE, 11, Vector<RID>({ debug_rejected }));
 	RD::Uniform u_history_length_prev(RD::UNIFORM_TYPE_IMAGE, 12, Vector<RID>({ p_params.history_length_prev }));
 	RD::Uniform u_prev_probe_normal(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 13, Vector<RID>({ nearest_sampler, p_params.prev_probe_normal }));
-	RD::Uniform u_probe_normal_out(RD::UNIFORM_TYPE_IMAGE, 14, Vector<RID>({ p_params.probe_normal_out }));
+	RD::Uniform u_cur_probe_normal(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 14, Vector<RID>({ nearest_sampler, p_params.cur_probe_normal }));
 
-	RID uniform_set = uniform_set_cache->get_cache(denoise_shader, 0, u_probe_radiance, u_probe_radiance_out, u_probe_history, u_depth, u_normal_roughness, u_velocity, u_reset_mask, u_history_length, u_temporal_params, u_debug_variance, u_debug_history, u_debug_rejected, u_history_length_prev, u_prev_probe_normal, u_probe_normal_out);
+	RID uniform_set = uniform_set_cache->get_cache(denoise_shader, 0, u_probe_radiance, u_probe_radiance_out, u_probe_history, u_depth, u_normal_roughness, u_velocity, u_reset_mask, u_history_length, u_temporal_params, u_debug_variance, u_debug_history, u_debug_rejected, u_history_length_prev, u_prev_probe_normal, u_cur_probe_normal);
 	ERR_FAIL_COND_MSG(uniform_set.is_null(), "NextGIDenoise: could not build the temporal uniform set.");
 
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
@@ -1080,6 +1125,7 @@ String NextGIDenoise::build_shader_source(int p_variant) {
 	defines.push_back("\n#define MODE_PROBE_SPATIAL\n");
 	defines.push_back("\n#define MODE_PROBE_TEMPORAL\n");
 	defines.push_back("\n#define MODE_STABILIZE\n");
+	defines.push_back("\n#define MODE_PROBE_NORMAL\n");
 	shader_rd.initialize(defines);
 	const RID version = shader_rd.version_create(false);
 	ERR_FAIL_COND_V(!version.is_valid(), String());

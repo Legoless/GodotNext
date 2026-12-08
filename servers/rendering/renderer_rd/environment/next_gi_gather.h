@@ -222,6 +222,7 @@ class NextGIGather {
 	RID history_length_prev;
 	RID probe_normal_cur;
 	RID probe_normal_prev;
+	bool probe_normal_valid = false;
 	// GodotNext: nextgi_denoise_debug — per-view debug copies for the denoise views (#53).
 	RID debug_raw;
 	RID debug_variance;

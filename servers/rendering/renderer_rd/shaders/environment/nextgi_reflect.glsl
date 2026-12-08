@@ -156,6 +156,8 @@ layout(r16f, set = 0, binding = 18) restrict uniform image2D specular_hit_image;
 layout(rgba16f, set = 0, binding = 19) restrict uniform image2D specular_debug_image;
 // GodotNext: nextgi_rough_from_probes (#312) / nextgi_probe_mean (#313 Part B). Denoised per-probe mean irradiance (RGBA16F).
 layout(rgba16f, set = 0, binding = 20) uniform restrict readonly image2D probe_mean_image;
+// Precomputed 16x16 depth-gated tile-average probe normals (view space, encoded) from MODE_PROBE_NORMAL.
+layout(set = 0, binding = 21) uniform sampler2D probe_normal_tex;
 
 #define NEXTGI_SCREEN_HIZ_TEX hiz_tex
 #define NEXTGI_SCREEN_LAST_FRAME_TEX last_frame_tex
@@ -181,30 +183,19 @@ void mark_write_debug(ivec2 p_pixel, float p_hit_distance) {
 	}
 }
 
-// Depth- and angle-gated 5-tap tile normal matching nextgi_gather_body_inc.glsl's screen-probe guide.
-vec3 mark_probe_tile_normal(ivec2 p_anchor, ivec2 p_full_size, vec3 p_center_world, mat3 p_view_to_world) {
-	vec3 center_n = nextgi_view_world_normal(p_view_to_world, texelFetch(normal_roughness_tex, p_anchor, 0).xyz);
-	float center_dist = max(length(p_center_world - mark_params.camera_pos_radius.xyz), 0.05);
-	float max_dist_err = 0.05 * center_dist;
-	vec3 accum = center_n * 2.0;
-	const ivec2 tap_offsets[4] = ivec2[4](ivec2(-4, -4), ivec2(4, -4), ivec2(-4, 4), ivec2(4, 4));
-	for (int t = 0; t < 4; t++) {
-		ivec2 q = clamp(p_anchor + tap_offsets[t], ivec2(0), p_full_size - ivec2(1));
-		float q_depth = texelFetch(depth_tex, q, 0).r;
-		if (q_depth <= 0.0) {
-			continue;
-		}
-		vec3 q_world = nextgi_view_reconstruct(mark_params.inv_view_proj, (vec2(q) + 0.5) / mark_params.screen_size_origin.xy, q_depth);
-		float q_dist = length(q_world - mark_params.camera_pos_radius.xyz);
-		if (abs(q_dist - center_dist) > max_dist_err) {
-			continue;
-		}
-		vec3 q_n = nextgi_view_world_normal(p_view_to_world, texelFetch(normal_roughness_tex, q, 0).xyz);
-		if (dot(q_n, q_n) > 1e-6 && dot(center_n, q_n) > 0.35) {
-			accum += q_n;
+// Precomputed 16x16 depth-gated tile-average probe normal matching nextgi_gather_body_inc.glsl.
+vec3 mark_probe_tile_normal(ivec2 p_probe_id, ivec2 p_anchor, mat3 p_view_to_world) {
+	ivec2 pn_size = textureSize(probe_normal_tex, 0);
+	if (p_probe_id.x >= 0 && p_probe_id.y >= 0 && p_probe_id.x < pn_size.x && p_probe_id.y < pn_size.y) {
+		vec4 enc = texelFetch(probe_normal_tex, p_probe_id, 0);
+		if (enc.a > 0.5) {
+			vec3 wn = nextgi_view_world_normal(p_view_to_world, enc.xyz);
+			if (dot(wn, wn) > 1e-6) {
+				return wn;
+			}
 		}
 	}
-	return dot(accum, accum) > 1e-6 ? normalize(accum) : center_n;
+	return nextgi_view_world_normal(p_view_to_world, texelFetch(normal_roughness_tex, p_anchor, 0).xyz);
 }
 
 // GodotNext: nextgi_rough_from_probes (#312). Shade rough reflection pixels from the denoised
@@ -236,7 +227,7 @@ bool mark_sample_rough_probes(vec2 p_full, ivec2 p_full_size, vec3 p_world, vec3
 				continue;
 			}
 			vec3 p_world_anchor = nextgi_view_reconstruct(mark_params.inv_view_proj, (vec2(p_anchor) + 0.5) / mark_params.screen_size_origin.xy, p_depth);
-			vec3 p_normal_anchor = mark_probe_tile_normal(p_anchor, p_full_size, p_world_anchor, p_view_to_world);
+			vec3 p_normal_anchor = mark_probe_tile_normal(id, p_anchor, p_view_to_world);
 			float plane_dist = min(abs(dot(p_world_anchor - p_world, p_normal)), abs(dot(p_world_anchor - p_world, p_normal_anchor)));
 			float depth_weight = 1.0 / (1.0 + (plane_dist / (0.05 * view_dist)) + abs(view_dist - probe.a) * 0.5);
 			float normal_weight = pow(max(dot(p_normal, p_normal_anchor), 0.0), 2.0);
@@ -275,12 +266,18 @@ bool mark_sample_rough_probes(vec2 p_full, ivec2 p_full_size, vec3 p_world, vec3
 			}
 		}
 	}
-	if (weight > 1e-5) {
-		r_irradiance = accum / weight;
+	if (fallback_weight > 0.0) {
+		vec3 fb_irr = fallback_accum / fallback_weight;
+		if (weight > 1e-5) {
+			float normal_cov = smoothstep(0.0, 0.15, weight / fallback_weight);
+			r_irradiance = mix(fb_irr, accum / weight, normal_cov);
+		} else {
+			r_irradiance = fb_irr;
+		}
 		return true;
 	}
-	if (fallback_weight > 0.0) {
-		r_irradiance = fallback_accum / fallback_weight;
+	if (weight > 1e-5) {
+		r_irradiance = accum / weight;
 		return true;
 	}
 	r_irradiance = vec3(0.0);

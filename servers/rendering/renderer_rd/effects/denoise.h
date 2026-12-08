@@ -56,7 +56,18 @@ public:
 		MODE_PROBE_SPATIAL = 0, // 3x3 probe filter with depth, normal and hit-distance weights.
 		MODE_PROBE_TEMPORAL = 1, // Per-probe reprojection, history rejection, clamp and cap.
 		MODE_STABILIZE = 2, // Per-pixel, non-accumulating stabilizer after the upsample.
+		MODE_PROBE_NORMAL = 3, // Full 16x16 depth-gated tile-average probe normal pre-pass.
 		MODE_MAX,
+	};
+
+	struct ProbeNormalParams {
+		RID depth; // Full-resolution reverse-Z depth.
+		RID normal_roughness; // Full-resolution view-space normal-roughness guide.
+		RID probe_normal_out; // Probe-sized rgba8 output image written with encoded view-space tile normals.
+		Size2i screen_size;
+		Size2i probe_count;
+		Projection inv_projection;
+		uint32_t probe_extent = 16;
 	};
 
 	// One spatial pass. #53 step 2 asks for two iterations: call this twice with probe_radiance and
@@ -66,6 +77,7 @@ public:
 		RID probe_radiance_out; // Ray-texel destination; must differ from probe_radiance.
 		RID depth; // Full-resolution depth, reverse-Z.
 		RID normal_roughness; // Full-resolution normal (xyz, encoded) and roughness (w) guide.
+		RID probe_normal; // Probe-sized rgba8 texture holding precomputed 16x16 view-space tile normals.
 		Size2i probe_size; // Ray-texel grid, four texels per axis per probe.
 		Size2i screen_size;
 		Projection inv_projection; // GodotNext: nextgi_view_math. NextGIView::inv_projection(): depth texture to view space.
@@ -87,7 +99,7 @@ public:
 		RID history_length; // Probe-sized r8ui output image written this frame.
 		RID history_length_prev; // Probe-sized r8ui input image from previous frame (double-buffered).
 		RID prev_probe_normal; // Probe-sized rgba8 texture holding previous frame's encoded probe normal.
-		RID probe_normal_out; // Probe-sized rgba8 image written with current frame's encoded probe normal.
+		RID cur_probe_normal; // Probe-sized rgba8 texture holding current frame's encoded probe normal.
 		RID reset_mask; // Storage buffer of one uint per probe; non-zero resets the probe.
 		Size2i probe_size;
 		Size2i screen_size;
@@ -325,6 +337,7 @@ public:
 	void process_specular_spatial(const SpecularSpatialParams &p_params);
 	void process_specular_upsample(const SpecularUpsampleParams &p_params);
 
+	void process_probe_normals(const ProbeNormalParams &p_params);
 	void process_diffuse(const DiffuseParams &p_params);
 	void process_temporal(const TemporalParams &p_params);
 	void process_stabilize(const StabilizeParams &p_params);
@@ -350,6 +363,14 @@ public:
 	static String build_specular_shader_source(int p_variant = 0);
 
 private:
+	struct ProbeNormalPushConstant {
+		float inv_projection[16];
+		int32_t screen_size[2];
+		int32_t probe_count[2];
+		uint32_t probe_extent;
+		uint32_t pad[3] = {};
+	};
+
 	struct DiffusePushConstant {
 		float inv_projection[16];
 		int32_t probe_size[2];

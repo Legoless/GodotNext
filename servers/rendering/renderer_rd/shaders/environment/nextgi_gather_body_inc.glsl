@@ -426,37 +426,21 @@ vec3 nextgi_surface_normal(ivec2 pixel, float depth, vec3 world) {
 	return nextgi_geometric_normal(pixel, depth, world);
 }
 
-// Depth- and angle-gated 5-tap tile normal for a 16x16 screen probe anchor. Smooths out
-// high-frequency normal-map micro-spikes on rocky terrain while preserving 90-degree corners
-// and depth silhouettes (flat walls return the exact center normal).
-vec3 nextgi_probe_tile_normal(ivec2 anchor, float center_depth, vec3 center_world) {
-	vec3 center_n = nextgi_surface_normal(anchor, center_depth, center_world);
-	ivec2 size = ivec2(params.screen_jitter.xy);
-	if (textureSize(normal_roughness_tex, 0) != size) {
-		return center_n;
-	}
-	float center_dist = max(length(center_world - params.camera_pos.xyz), 0.05);
-	float max_dist_err = 0.05 * center_dist;
-	mat3 v2w = mat3(params.view_to_world[0].xyz, params.view_to_world[1].xyz, params.view_to_world[2].xyz);
-	vec3 accum = center_n * 2.0;
-	const ivec2 tap_offsets[4] = ivec2[4](ivec2(-4, -4), ivec2(4, -4), ivec2(-4, 4), ivec2(4, 4));
-	for (int t = 0; t < 4; t++) {
-		ivec2 q = clamp(anchor + tap_offsets[t], ivec2(0), size - ivec2(1));
-		float q_depth = texelFetch(depth_tex, q, 0).r;
-		if (q_depth <= 0.0) {
-			continue;
-		}
-		vec3 q_world = nextgi_unproject(vec2(q), q_depth);
-		float q_dist = length(q_world - params.camera_pos.xyz);
-		if (abs(q_dist - center_dist) > max_dist_err) {
-			continue;
-		}
-		vec3 q_n = nextgi_view_world_normal(v2w, texelFetch(normal_roughness_tex, q, 0).xyz);
-		if (dot(q_n, q_n) > 1e-6 && dot(center_n, q_n) > 0.35) {
-			accum += q_n;
+// Precomputed 16x16 depth-gated tile-average probe normal (world space) from MODE_PROBE_NORMAL.
+// Falls back to the anchor pixel's surface normal when probe_normal_tex is unpopulated.
+vec3 nextgi_probe_tile_normal(ivec2 probe_id, ivec2 anchor, float center_depth, vec3 center_world) {
+	ivec2 pn_size = textureSize(probe_normal_tex, 0);
+	if (probe_id.x >= 0 && probe_id.y >= 0 && probe_id.x < pn_size.x && probe_id.y < pn_size.y) {
+		vec4 enc = texelFetch(probe_normal_tex, probe_id, 0);
+		if (enc.a > 0.5) {
+			mat3 v2w = mat3(params.view_to_world[0].xyz, params.view_to_world[1].xyz, params.view_to_world[2].xyz);
+			vec3 wn = nextgi_view_world_normal(v2w, enc.xyz);
+			if (dot(wn, wn) > 1e-6) {
+				return wn;
+			}
 		}
 	}
-	return dot(accum, accum) > 1e-6 ? normalize(accum) : center_n;
+	return nextgi_surface_normal(anchor, center_depth, center_world);
 }
 
 vec3 nextgi_orient(vec3 normal, vec3 local_dir) {
@@ -709,11 +693,12 @@ void nextgi_anchor_main() {
 	float anchor_t = length(cam_to_world);
 	vec3 to_camera = anchor_t > 1e-5 ? (-cam_to_world / anchor_t) : vec3(0.0, 0.0, 1.0);
 	vec3 geo_normal = nextgi_geometric_normal(ipixel, depth, world);
-	vec3 tile_normal = nextgi_probe_tile_normal(ipixel, depth, world);
+	vec3 tile_normal = nextgi_probe_tile_normal(ivec2(probe), ipixel, depth, world);
 	NextGIHit anchor;
 	float origin_offset = params.max_origin_offset;
-	vec3 safe_dir = (dot(tile_normal, geo_normal) > 0.25 && dot(tile_normal, to_camera) > 0.1) ? tile_normal : geo_normal;
+	vec3 safe_dir = dot(tile_normal, to_camera) > 0.1 ? tile_normal : (dot(geo_normal, to_camera) > 0.1 ? geo_normal : to_camera);
 	vec3 origin_delta = safe_dir * origin_offset;
+	bool pulled = false;
 	if (nextgi_trace(params.camera_pos.xyz, -to_camera, anchor_t + 0.05, anchor)) {
 		NextGIInstanceRecord rec = records.data[anchor.custom_index];
 		origin_offset = rec.origin_offset;
@@ -746,6 +731,7 @@ void nextgi_anchor_main() {
 			float clear_step = min(eps / clear_cos, min(0.25, anchor_t * 0.5));
 			float pull = min(behind + clear_step, anchor_t * 0.95);
 			origin_delta = to_camera * pull;
+			pulled = true;
 		} else if (behind > max_pull) {
 			// A nearer foreground silhouette's coarse proxy clipped the camera ray: probe locally
 			// from world back toward the camera for burial inside the background surface's proxy.
@@ -756,9 +742,17 @@ void nextgi_anchor_main() {
 				float esc_eps = max(esc_rec.origin_offset, 0.005);
 				origin_offset = esc_rec.origin_offset;
 				origin_delta = to_camera * min(esc.t + esc_eps, anchor_t * 0.95);
-			} else {
-				origin_delta = safe_dir * origin_offset;
+				pulled = true;
 			}
+		}
+	}
+	if (!pulled) {
+		// Guard against stepping along safe_dir into an adjacent overhanging or crevice coarse
+		// RT proxy triangle: if a short step ray hits geometry, bias strictly along to_camera.
+		float cam_eps = min(0.005, anchor_t * 0.25);
+		NextGIHit step_hit;
+		if (nextgi_trace(world + to_camera * cam_eps, safe_dir, origin_offset * 1.5, step_hit)) {
+			origin_delta = to_camera * min(max(origin_offset, 0.005), anchor_t * 0.5);
 		} else {
 			origin_delta = safe_dir * origin_offset;
 		}
@@ -906,7 +900,7 @@ void nextgi_gather_main() {
 		return;
 	}
 	vec3 world = nextgi_unproject(vec2(ipixel), depth);
-	vec3 normal = nextgi_probe_tile_normal(ipixel, depth, world);
+	vec3 normal = nextgi_probe_tile_normal(ivec2(probe), ipixel, depth, world);
 #ifdef NEXTGI_TRACE_SDF
 	// GodotNext: ps_swrt_trace (#186 step 6). 1.5 voxels of the level that holds the surface.
 	vec3 origin = swrt_offset_origin(world, normal);
@@ -1137,7 +1131,7 @@ void nextgi_integrate_main() {
 				continue;
 			}
 			vec3 p_world = nextgi_unproject(vec2(p_anchor), p_depth);
-			vec3 p_normal = nextgi_probe_tile_normal(p_anchor, p_depth, p_world);
+			vec3 p_normal = nextgi_probe_tile_normal(id, p_anchor, p_depth, p_world);
 			float plane_dist = min(abs(dot(p_world - world, normal)), abs(dot(p_world - world, p_normal)));
 			float depth_weight = 1.0 / (1.0 + (plane_dist / (0.05 * view_dist)) + abs(view_dist - probe.a) * 0.5);
 			float normal_weight = pow(max(dot(normal, p_normal), 0.0), 2.0);
@@ -1185,8 +1179,25 @@ void nextgi_integrate_main() {
 			}
 		}
 	}
-	vec3 out_irr = weight > 1e-5 ? (accum / weight) : (fallback_weight > 0.0 ? (fallback_accum / fallback_weight) : vec3(0.0));
-	float out_confidence = weight > 1e-5 ? (conf_accum / weight) : (fallback_weight > 0.0 ? (fallback_conf / fallback_weight) : 0.0);
+	vec3 out_irr = vec3(0.0);
+	float out_confidence = 0.0;
+	if (fallback_weight > 0.0) {
+		vec3 fb_irr = fallback_accum / fallback_weight;
+		float fb_conf = fallback_conf / fallback_weight;
+		if (weight > 1e-5) {
+			// Smoothly blend normal-weighted probes with depth-only fallback when normal-matched
+			// coverage is tiny so a single far-corner probe cannot pop across 16px tile edges.
+			float normal_cov = smoothstep(0.0, 0.15, weight / fallback_weight);
+			out_irr = mix(fb_irr, accum / weight, normal_cov);
+			out_confidence = mix(fb_conf, conf_accum / weight, normal_cov);
+		} else {
+			out_irr = fb_irr;
+			out_confidence = fb_conf;
+		}
+	} else if (weight > 1e-5) {
+		out_irr = accum / weight;
+		out_confidence = conf_accum / weight;
+	}
 	// Cosine-weighted ray mean is already E / PI, matching scene_forward_clustered.glsl (ambient_light *= albedo.rgb)
 	// and nextgi_irradiance_field.glsl (Lumen Lite).
 	imageStore(ambient_image, pixel, vec4(out_irr, out_confidence));
@@ -1369,7 +1380,7 @@ bool nextgi_sample_rough_probes(vec2 p_full, vec3 p_world, vec3 p_normal, out ve
 				continue;
 			}
 			vec3 p_world_anchor = nextgi_unproject(vec2(p_anchor), p_depth);
-			vec3 p_normal_anchor = nextgi_probe_tile_normal(p_anchor, p_depth, p_world_anchor);
+			vec3 p_normal_anchor = nextgi_probe_tile_normal(id, p_anchor, p_depth, p_world_anchor);
 			float plane_dist = min(abs(dot(p_world_anchor - p_world, p_normal)), abs(dot(p_world_anchor - p_world, p_normal_anchor)));
 			float depth_weight = 1.0 / (1.0 + (plane_dist / (0.05 * view_dist)) + abs(view_dist - probe.a) * 0.5);
 			float normal_weight = pow(max(dot(p_normal, p_normal_anchor), 0.0), 2.0);
@@ -1408,12 +1419,18 @@ bool nextgi_sample_rough_probes(vec2 p_full, vec3 p_world, vec3 p_normal, out ve
 			}
 		}
 	}
-	if (weight > 1e-5) {
-		r_irradiance = accum / weight;
+	if (fallback_weight > 0.0) {
+		vec3 fb_irr = fallback_accum / fallback_weight;
+		if (weight > 1e-5) {
+			float normal_cov = smoothstep(0.0, 0.15, weight / fallback_weight);
+			r_irradiance = mix(fb_irr, accum / weight, normal_cov);
+		} else {
+			r_irradiance = fb_irr;
+		}
 		return true;
 	}
-	if (fallback_weight > 0.0) {
-		r_irradiance = fallback_accum / fallback_weight;
+	if (weight > 1e-5) {
+		r_irradiance = accum / weight;
 		return true;
 	}
 	r_irradiance = vec3(0.0);

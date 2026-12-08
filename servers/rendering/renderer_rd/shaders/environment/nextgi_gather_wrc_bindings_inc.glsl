@@ -24,6 +24,8 @@ layout(rgba16f, set = 0, binding = 33) uniform image2D reflection_image;
 // luminance in quarter units, summed with 32-bit integer atomics (order independent).
 // GodotNext: nextgi_blue_noise (#54). 64x64 RG8 void-and-cluster tile.
 layout(set = 0, binding = 38) uniform sampler2D blue_noise_tex;
+// Precomputed 16x16 depth-gated tile-average probe normals (view space, encoded) from MODE_PROBE_NORMAL.
+layout(set = 0, binding = 46) uniform sampler2D probe_normal_tex;
 layout(set = 0, binding = 37, std430) buffer NextGIClampTotals {
 	uint removed;
 	uint total;

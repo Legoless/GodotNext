@@ -936,7 +936,7 @@ bool NextGIHitLighting::_dispatch_mark(const ExecuteParams &p_params, uint32_t p
 	const RID hit_surf_buf = p_params.hit_materials->get_hit_surface_buffer().is_valid() ? p_params.hit_materials->get_hit_surface_buffer() : p_params.dummy_buffer;
 	const RID hit_mat_buf = p_params.hit_materials->get_material_table_buffer().is_valid() ? p_params.hit_materials->get_material_table_buffer() : p_params.dummy_buffer;
 
-	RD::Uniform mark_uniforms[21] = {
+	RD::Uniform mark_uniforms[22] = {
 		RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, p_params.rt_scene->get_tlas()),
 		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ p_params.sampler_nearest, p_params.depth })),
 		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ p_params.sampler_nearest, p_params.normal_roughness })),
@@ -958,11 +958,12 @@ bool NextGIHitLighting::_dispatch_mark(const ExecuteParams &p_params, uint32_t p
 		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 18, p_params.hit_distance_out.is_valid() ? p_params.hit_distance_out : p_params.reflection_out),
 		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, p_params.debug_out.is_valid() ? p_params.debug_out : p_params.reflection_out),
 		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 20, probe_mean_tex),
+		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 21, Vector<RID>({ p_params.sampler_nearest, p_params.probe_normal_tex.is_valid() ? p_params.probe_normal_tex : p_params.dummy_color })),
 	};
 	const bool detail_counters = GLOBAL_GET_CACHED(bool, "debug/settings/profiler/detail_timestamps") && _ensure_mark_detail_shader();
 	const RID active_mark_shader = detail_counters ? shaders->mark_detail_shader_rid : shaders->mark_shader_rid;
 	const RID active_mark_pipeline = detail_counters ? shaders->mark_detail_pipeline : shaders->mark_pipeline;
-	const RID mark_set = rd->uniform_set_create(VectorView<RD::Uniform>(mark_uniforms, 21), active_mark_shader, 0);
+	const RID mark_set = rd->uniform_set_create(VectorView<RD::Uniform>(mark_uniforms, 22), active_mark_shader, 0);
 	ERR_FAIL_COND_V(mark_set.is_null(), false);
 	rd->draw_command_begin_label("NextGI Hit Mark");
 	const RD::ComputeListID list = rd->compute_list_begin();

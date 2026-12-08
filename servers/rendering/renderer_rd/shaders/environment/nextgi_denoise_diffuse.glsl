@@ -17,8 +17,13 @@
 // MODE_PROBE_TEMPORAL: per-probe reprojection with the prepass velocity, history rejection and a
 // history cap, resetting inside the dirty regions.
 // MODE_STABILIZE: per-pixel, non-accumulating stabilizer after the upsample.
+// MODE_PROBE_NORMAL: 16x16 workgroup reduction computing each probe's depth-gated tile-average normal.
 
+#ifdef MODE_PROBE_NORMAL
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+#else
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+#endif
 
 // GodotNext: nextgi_view_math. One reconstruction for every NextGI pass.
 #include "nextgi_view_inc.glsl"
@@ -29,6 +34,7 @@ layout(set = 0, binding = 0) uniform sampler2D probe_radiance;
 layout(rgba16f, set = 0, binding = 1) uniform image2D probe_radiance_out;
 layout(set = 0, binding = 2) uniform sampler2D depth_tex;
 layout(set = 0, binding = 3) uniform sampler2D normal_roughness_tex;
+layout(set = 0, binding = 4) uniform sampler2D probe_normal_tex;
 
 layout(push_constant, std430) uniform Params {
 	mat4 inv_projection;
@@ -51,39 +57,22 @@ vec2 nextgi_denoise_probe_uv(ivec2 p_probe) {
 	return (vec2(anchor) + 0.5) / vec2(params.screen_size);
 }
 
-// Depth- and angle-gated 5-tap tile normal (view space) matching the gather's 16x16 probe guide.
-// Smooths high-frequency normal-map spikes on rocky terrain while preserving 90-degree corners
-// and depth silhouettes (flat walls return the exact anchor normal).
+// Precomputed 16x16 depth-gated tile-average normal (view space) from MODE_PROBE_NORMAL.
+// Falls back to the anchor texel normal when probe_normal_tex is unpopulated.
 vec3 nextgi_denoise_spatial_probe_normal(ivec2 p_probe, float p_center_depth, vec3 p_center_view_pos) {
-	ivec2 anchor = min(p_probe * int(params.probe_extent) + int(params.probe_extent) / 2, params.screen_size - ivec2(1));
-	vec2 uv = (vec2(anchor) + 0.5) / vec2(params.screen_size);
-	vec3 raw_c = textureLod(normal_roughness_tex, uv, 0.0).xyz * 2.0 - 1.0;
-	vec3 center_n = length(raw_c) > 1e-5 ? normalize(raw_c) : vec3(0.0, 0.0, 1.0);
-	float center_z = max(abs(p_center_view_pos.z), 0.05);
-	float max_z_err = 0.05 * center_z;
-	vec3 accum = center_n * 2.0;
-	const ivec2 tap_offsets[4] = ivec2[4](ivec2(-4, -4), ivec2(4, -4), ivec2(-4, 4), ivec2(4, 4));
-	for (int t = 0; t < 4; t++) {
-		ivec2 q = clamp(anchor + tap_offsets[t], ivec2(0), params.screen_size - ivec2(1));
-		vec2 q_uv = (vec2(q) + 0.5) / vec2(params.screen_size);
-		float q_depth = textureLod(depth_tex, q_uv, 0.0).r;
-		if (q_depth <= 0.0) {
-			continue;
-		}
-		float q_z = abs(nextgi_denoise_view_position(q_uv, q_depth).z);
-		if (abs(q_z - center_z) > max_z_err) {
-			continue;
-		}
-		vec3 raw_q = textureLod(normal_roughness_tex, q_uv, 0.0).xyz * 2.0 - 1.0;
-		if (dot(raw_q, raw_q) <= 1e-10) {
-			continue;
-		}
-		vec3 q_n = normalize(raw_q);
-		if (dot(center_n, q_n) > 0.35) {
-			accum += q_n;
+	ivec2 pn_size = textureSize(probe_normal_tex, 0);
+	if (p_probe.x >= 0 && p_probe.y >= 0 && p_probe.x < pn_size.x && p_probe.y < pn_size.y) {
+		vec4 enc = texelFetch(probe_normal_tex, p_probe, 0);
+		if (enc.a > 0.5) {
+			vec3 raw_pn = enc.xyz * 2.0 - 1.0;
+			if (dot(raw_pn, raw_pn) > 1e-10) {
+				return normalize(raw_pn);
+			}
 		}
 	}
-	return dot(accum, accum) > 1e-6 ? normalize(accum) : center_n;
+	vec2 uv = nextgi_denoise_probe_uv(p_probe);
+	vec3 raw_c = textureLod(normal_roughness_tex, uv, 0.0).xyz * 2.0 - 1.0;
+	return length(raw_c) > 1e-5 ? normalize(raw_c) : vec3(0.0, 0.0, 1.0);
 }
 
 const ivec2 NEXTGI_DENOISE_KERNEL[9] = {
@@ -166,7 +155,7 @@ layout(rgba16f, set = 0, binding = 10) uniform image2D debug_history_image;
 layout(rgba16f, set = 0, binding = 11) uniform image2D debug_rejected_image;
 layout(r8ui, set = 0, binding = 12) uniform readonly uimage2D history_length_prev;
 layout(set = 0, binding = 13) uniform sampler2D prev_probe_normal_tex;
-layout(rgba8, set = 0, binding = 14) uniform writeonly image2D probe_normal_out;
+layout(set = 0, binding = 14) uniform sampler2D cur_probe_normal_tex;
 
 layout(set = 0, binding = 8, std430) restrict readonly buffer NextGIDenoiseTemporalParams {
 	mat4 prev_view_proj;
@@ -198,36 +187,21 @@ vec2 nextgi_denoise_probe_uv(ivec2 p_probe) {
 	return (vec2(anchor) + 0.5) / vec2(params.screen_size);
 }
 
-// Depth- and angle-gated 5-tap tile normal (view space) matching MODE_PROBE_SPATIAL and the gather.
+// Precomputed 16x16 depth-gated tile-average normal (view space) matching MODE_PROBE_SPATIAL and the gather.
 vec3 nextgi_denoise_temporal_probe_normal(ivec2 p_probe, float p_center_dist) {
-	ivec2 anchor = min(p_probe * int(params.probe_extent) + int(params.probe_extent) / 2, params.screen_size - ivec2(1));
-	vec2 uv = (vec2(anchor) + 0.5) / vec2(params.screen_size);
-	vec3 raw_c = textureLod(normal_roughness_tex, uv, 0.0).xyz * 2.0 - 1.0;
-	vec3 center_n = length(raw_c) > 1e-5 ? normalize(raw_c) : vec3(0.0, 0.0, 1.0);
-	float max_dist_err = 0.05 * max(p_center_dist, 0.05);
-	vec3 accum = center_n * 2.0;
-	const ivec2 tap_offsets[4] = ivec2[4](ivec2(-4, -4), ivec2(4, -4), ivec2(-4, 4), ivec2(4, 4));
-	for (int t = 0; t < 4; t++) {
-		ivec2 q = clamp(anchor + tap_offsets[t], ivec2(0), params.screen_size - ivec2(1));
-		vec2 q_uv = (vec2(q) + 0.5) / vec2(params.screen_size);
-		float q_depth = textureLod(depth_tex, q_uv, 0.0).r;
-		if (q_depth <= 0.0) {
-			continue;
-		}
-		float q_dist = length(nextgi_denoise_world_position(q_uv, q_depth) - temporal.camera_pos.xyz);
-		if (abs(q_dist - p_center_dist) > max_dist_err) {
-			continue;
-		}
-		vec3 raw_q = textureLod(normal_roughness_tex, q_uv, 0.0).xyz * 2.0 - 1.0;
-		if (dot(raw_q, raw_q) <= 1e-10) {
-			continue;
-		}
-		vec3 q_n = normalize(raw_q);
-		if (dot(center_n, q_n) > 0.35) {
-			accum += q_n;
+	ivec2 pn_size = textureSize(cur_probe_normal_tex, 0);
+	if (p_probe.x >= 0 && p_probe.y >= 0 && p_probe.x < pn_size.x && p_probe.y < pn_size.y) {
+		vec4 enc = texelFetch(cur_probe_normal_tex, p_probe, 0);
+		if (enc.a > 0.5) {
+			vec3 raw_pn = enc.xyz * 2.0 - 1.0;
+			if (dot(raw_pn, raw_pn) > 1e-10) {
+				return normalize(raw_pn);
+			}
 		}
 	}
-	return dot(accum, accum) > 1e-6 ? normalize(accum) : center_n;
+	vec2 uv = nextgi_denoise_probe_uv(p_probe);
+	vec3 raw_c = textureLod(normal_roughness_tex, uv, 0.0).xyz * 2.0 - 1.0;
+	return length(raw_c) > 1e-5 ? normalize(raw_c) : vec3(0.0, 0.0, 1.0);
 }
 
 void main() {
@@ -254,7 +228,6 @@ void main() {
 		imageStore(probe_radiance_out, texel, vec4(0.0));
 		if (ray.x == 0 && ray.y == 0) {
 			imageStore(history_length_image, probe, uvec4(0u));
-			imageStore(probe_normal_out, probe, vec4(0.0));
 		}
 		return;
 	}
@@ -410,7 +383,6 @@ void main() {
 	imageStore(probe_radiance_out, texel, vec4(out_rgb, distance_to_camera));
 	if (ray.x == 0 && ray.y == 0) {
 		imageStore(history_length_image, probe, uvec4(min(history_length, 255u)));
-		imageStore(probe_normal_out, probe, vec4(normal * 0.5 + 0.5, 1.0));
 	}
 }
 
@@ -543,4 +515,89 @@ void main() {
 	imageStore(output_image, pixel, result);
 }
 
-#endif // MODE_STABILIZE
+#elif defined(MODE_PROBE_NORMAL)
+
+layout(set = 0, binding = 0) uniform sampler2D depth_tex;
+layout(set = 0, binding = 1) uniform sampler2D normal_roughness_tex;
+layout(rgba8, set = 0, binding = 2) uniform writeonly image2D probe_normal_out;
+
+layout(push_constant, std430) uniform Params {
+	mat4 inv_projection;
+	ivec2 screen_size;
+	ivec2 probe_count;
+	uint probe_extent;
+	uint pad0;
+	uint pad1;
+	uint pad2;
+}
+params;
+
+shared float sh_anchor_depth;
+shared float sh_anchor_dist;
+shared vec3 sh_anchor_n;
+shared vec3 sh_n[256];
+
+void main() {
+	ivec2 probe = ivec2(gl_WorkGroupID.xy);
+	if (any(greaterThanEqual(probe, params.probe_count))) {
+		return;
+	}
+	uint lx = gl_LocalInvocationID.x;
+	uint ly = gl_LocalInvocationID.y;
+	uint lid = ly * 16u + lx;
+	ivec2 max_coord = params.screen_size - ivec2(1);
+	if (lid == 0u) {
+		ivec2 anchor = min(probe * int(params.probe_extent) + int(params.probe_extent) / 2, max_coord);
+		float d = texelFetch(depth_tex, anchor, 0).r;
+		if (d <= 0.0 || textureSize(normal_roughness_tex, 0) != params.screen_size) {
+			sh_anchor_depth = 0.0;
+			sh_anchor_dist = 0.0;
+			sh_anchor_n = vec3(0.0, 0.0, 1.0);
+		} else {
+			sh_anchor_depth = d;
+			vec2 uv = (vec2(anchor) + 0.5) / vec2(params.screen_size);
+			sh_anchor_dist = max(length(nextgi_view_reconstruct(params.inv_projection, uv, d)), 0.05);
+			vec3 raw = texelFetch(normal_roughness_tex, anchor, 0).xyz * 2.0 - 1.0;
+			sh_anchor_n = dot(raw, raw) > 1e-10 ? normalize(raw) : vec3(0.0, 0.0, 1.0);
+		}
+	}
+	barrier();
+	if (sh_anchor_depth <= 0.0) {
+		if (lid == 0u) {
+			imageStore(probe_normal_out, probe, vec4(0.0));
+		}
+		return;
+	}
+
+	ivec2 px = probe * int(params.probe_extent) + ivec2(int(lx), int(ly));
+	vec3 contrib = vec3(0.0);
+	if (px.x < params.screen_size.x && px.y < params.screen_size.y) {
+		float q_depth = texelFetch(depth_tex, px, 0).r;
+		if (q_depth > 0.0) {
+			vec2 q_uv = (vec2(px) + 0.5) / vec2(params.screen_size);
+			float q_dist = length(nextgi_view_reconstruct(params.inv_projection, q_uv, q_depth));
+			if (abs(q_dist - sh_anchor_dist) <= 0.05 * sh_anchor_dist) {
+				vec3 raw_q = texelFetch(normal_roughness_tex, px, 0).xyz * 2.0 - 1.0;
+				if (dot(raw_q, raw_q) > 1e-10) {
+					vec2 d_px = vec2(int(lx) - int(params.probe_extent) / 2, int(ly) - int(params.probe_extent) / 2);
+					float gw = exp(-0.5 * dot(d_px, d_px) / 12.25);
+					contrib = normalize(raw_q) * gw;
+				}
+			}
+		}
+	}
+	sh_n[lid] = contrib;
+	for (uint s = 128u; s > 0u; s >>= 1u) {
+		barrier();
+		if (lid < s) {
+			sh_n[lid] += sh_n[lid + s];
+		}
+	}
+	if (lid == 0u) {
+		vec3 sum = sh_n[0];
+		vec3 avg_n = dot(sum, sum) > 1e-6 ? normalize(sum) : sh_anchor_n;
+		imageStore(probe_normal_out, probe, vec4(avg_n * 0.5 + 0.5, 1.0));
+	}
+}
+
+#endif // MODE_PROBE_NORMAL

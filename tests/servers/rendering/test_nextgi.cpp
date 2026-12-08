@@ -6846,14 +6846,18 @@ TEST_CASE("[NextGI][Gather] Reference hit-radiance and firefly clamp sanitize no
 TEST_CASE("[NextGI][Denoise] Diffuse temporal and stabilize passes reject disoccluded history") {
 	const String temporal = RendererRD::NextGIDenoise::build_shader_source(RendererRD::NextGIDenoise::MODE_PROBE_TEMPORAL);
 	const String stabilize = RendererRD::NextGIDenoise::build_shader_source(RendererRD::NextGIDenoise::MODE_STABILIZE);
+	const String probe_normal = RendererRD::NextGIDenoise::build_shader_source(RendererRD::NextGIDenoise::MODE_PROBE_NORMAL);
 	REQUIRE_FALSE(temporal.is_empty());
 	REQUIRE_FALSE(stabilize.is_empty());
+	REQUIRE_FALSE(probe_normal.is_empty());
 
-	// Temporal pass double-buffers history length, validates (-1,-1) velocity sentinel, and compares previous-frame probe normals.
+	// Temporal pass double-buffers history length, validates (-1,-1) velocity sentinel, and compares precomputed probe tile normals.
 	CHECK(temporal.contains("history_length_prev"));
 	CHECK(temporal.contains("prev_probe_normal_tex"));
-	CHECK(temporal.contains("probe_normal_out"));
+	CHECK(temporal.contains("cur_probe_normal_tex"));
 	CHECK(temporal.contains("abs(motion.x + 1.0) < 1e-4 && abs(motion.y + 1.0) < 1e-4"));
+	CHECK(probe_normal.contains("probe_normal_out"));
+	CHECK(probe_normal.contains("shared vec3 sh_n[256];"));
 
 	// Stabilizer reprojects previous output, validates the 2x2 depth footprint, and restricts the 3x3 clamp to compatible neighbors.
 	CHECK(stabilize.contains("prev_dist_tex"));
@@ -6866,31 +6870,50 @@ TEST_CASE("[NextGI][Gather] Anchor pass pulls buried screen-probe origins clear 
 	const String anchor_src = RendererRD::NextGIGather::build_shader_source(11);
 	const String gather_src = RendererRD::NextGIGather::build_shader_source(0);
 	const String hl_gi_src = RendererRD::NextGIGather::build_shader_source(7);
+	const String integrate_src = RendererRD::NextGIGather::build_shader_source(1);
 	REQUIRE_FALSE(anchor_src.is_empty());
 	REQUIRE_FALSE(gather_src.is_empty());
 	REQUIRE_FALSE(hl_gi_src.is_empty());
+	REQUIRE_FALSE(integrate_src.is_empty());
 
-	// MODE_ANCHOR pulls origins buried behind a coarse RT proxy along to_camera and publishes the offset via probe_mean_image.
+	// MODE_ANCHOR pulls origins buried behind a coarse RT proxy along to_camera, guards safe_dir
+	// against adjacent overhang/crevice hits, and publishes the offset via probe_mean_image.
 	CHECK(anchor_src.contains("float behind = anchor_t - anchor.t;"));
 	CHECK(anchor_src.contains("if (behind > 0.0 && behind <= max_pull)"));
+	CHECK(anchor_src.contains("if (nextgi_trace(world + to_camera * cam_eps, safe_dir, origin_offset * 1.5, step_hit))"));
 	CHECK(anchor_src.contains("imageStore(probe_mean_image, ivec2(probe), vec4(origin_delta, origin_offset));"));
 
-	// Both SRC and hit-lighting diffuse gather consume the anchor origin delta and tile-filtered probe normal.
+	// Both SRC and hit-lighting diffuse gather consume the anchor origin delta and precomputed 16x16 probe tile normal.
 	for (const String &src : { gather_src, hl_gi_src }) {
-		CHECK(src.contains("vec3 normal = nextgi_probe_tile_normal(ipixel, depth, world);"));
+		CHECK(src.contains("vec3 normal = nextgi_probe_tile_normal(ivec2(probe), ipixel, depth, world);"));
+		CHECK(src.contains("layout(set = 0, binding = 46) uniform sampler2D probe_normal_tex;"));
 		CHECK(src.contains("vec3 origin_delta = imageLoad(probe_mean_image, ivec2(probe)).xyz;"));
 		CHECK(src.contains("vec3 origin = world + origin_delta;"));
 	}
+
+	// Integration smoothly blends normal-weighted probes with depth-only fallback when normal coverage is low.
+	CHECK(integrate_src.contains("float normal_cov = smoothstep(0.0, 0.15, weight / fallback_weight);"));
 }
 
-TEST_CASE("[NextGI][Denoise] Diffuse probe denoiser uses depth-gated tile normals and 2x2 bilinear temporal reprojection") {
+TEST_CASE("[NextGI][Denoise] Diffuse probe denoiser uses 16x16 precomputed tile normals and 2x2 bilinear temporal reprojection") {
+	const String probe_normal = RendererRD::NextGIDenoise::build_shader_source(RendererRD::NextGIDenoise::MODE_PROBE_NORMAL);
 	const String spatial = RendererRD::NextGIDenoise::build_shader_source(RendererRD::NextGIDenoise::MODE_PROBE_SPATIAL);
 	const String temporal = RendererRD::NextGIDenoise::build_shader_source(RendererRD::NextGIDenoise::MODE_PROBE_TEMPORAL);
+	const String mark = RendererRD::NextGIHitLighting::build_mark_shader_source();
+	REQUIRE_FALSE(probe_normal.is_empty());
 	REQUIRE_FALSE(spatial.is_empty());
 	REQUIRE_FALSE(temporal.is_empty());
+	REQUIRE_FALSE(mark.is_empty());
 
+	CHECK(probe_normal.contains("layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;"));
+	CHECK(probe_normal.contains("if (abs(q_dist - sh_anchor_dist) <= 0.05 * sh_anchor_dist)"));
 	CHECK(spatial.contains("nextgi_denoise_spatial_probe_normal("));
+	CHECK(spatial.contains("texelFetch(probe_normal_tex, p_probe, 0)"));
 	CHECK(temporal.contains("nextgi_denoise_temporal_probe_normal("));
+	CHECK(temporal.contains("texelFetch(cur_probe_normal_tex, p_probe, 0)"));
+	CHECK(mark.contains("mark_probe_tile_normal("));
+	CHECK(mark.contains("texelFetch(probe_normal_tex, p_probe_id, 0)"));
+	CHECK(mark.contains("float normal_cov = smoothstep(0.0, 0.15, weight / fallback_weight);"));
 	CHECK(temporal.contains("vec2 prev_probe_f = (prev_pixel - vec2(half_extent)) / float(params.probe_extent);"));
 	CHECK(temporal.contains("hist_accum += c_hist.rgb * w;"));
 	CHECK(temporal.contains("vec3 clamp_half = count >= 2.0 ? (2.5 * debug_sigma) : max(0.25 * mean, vec3(0.02));"));

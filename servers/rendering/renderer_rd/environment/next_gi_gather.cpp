@@ -196,7 +196,7 @@ static HashMap<uint64_t, NextGIGather *> nextgi_gather_counter_registry;
 static uint64_t nextgi_gather_counter_next_token = 1;
 
 static constexpr int NEXTGI_GATHER_VARIANT_COUNT = 13;
-static constexpr uint32_t NEXTGI_GATHER_BASE_UNIFORM_COUNT = 39;
+static constexpr uint32_t NEXTGI_GATHER_BASE_UNIFORM_COUNT = 40;
 
 struct NextGIGather::ShaderState {
 	NextgiGatherShaderRD shader;
@@ -374,6 +374,7 @@ void NextGIGather::free_resources() {
 	history_length_prev = RID();
 	probe_normal_cur = RID();
 	probe_normal_prev = RID();
+	probe_normal_valid = false;
 	debug_raw = RID();
 	debug_variance = RID();
 	debug_history = RID();
@@ -712,6 +713,7 @@ bool NextGIGather::_ensure_targets(uint32_t p_screen_w, uint32_t p_screen_h) {
 		reset_mask_buffer = RID();
 	}
 	history_valid = false;
+	probe_normal_valid = false;
 	if (confidence_buffer.is_valid()) {
 		rd->free_rid(confidence_buffer);
 		confidence_buffer = RID();
@@ -759,7 +761,7 @@ bool NextGIGather::_ensure_targets(uint32_t p_screen_w, uint32_t p_screen_h) {
 	tf_normal.width = MAX(probes_x, 1u);
 	tf_normal.height = MAX(probes_y, 1u);
 	tf_normal.format = RD::DATA_FORMAT_R8G8B8A8_UNORM;
-	tf_normal.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+	tf_normal.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
 	probe_normal_cur = rd->texture_create(tf_normal, RD::TextureView());
 	ERR_FAIL_COND_V(probe_normal_cur.is_null(), false);
 	rd->texture_clear(probe_normal_cur, Color(0, 0, 0, 0), 0, 1, 0, 1);
@@ -1254,6 +1256,7 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 36, Vector<RID>({ specular_debug.is_valid() ? specular_debug : probe_image })),
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 37, clamp_totals_buffer.is_valid() ? clamp_totals_buffer : dummy_rw_buffer),
 		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 38, Vector<RID>({ sampler_nearest, blue_noise_texture.is_valid() ? blue_noise_texture : dummy_color })),
+		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 46, Vector<RID>({ sampler_nearest, probe_normal_cur.is_valid() ? probe_normal_cur : dummy_color })),
 		RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 39, far_tlas),
 	};
 	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();
@@ -1530,6 +1533,7 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 		// Combined GI+reflect mark runs before _denoise_probes() / MODE_PROBE_MEAN, so keep
 		// probe_mean_valid false until MODE_PROBE_MEAN completes below.
 		ep.probe_mean_image = probe_mean_image;
+		ep.probe_normal_tex = probe_normal_cur;
 		ep.probe_mean_valid = false;
 	}
 
@@ -1576,6 +1580,25 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 	};
 
 	if (p_diffuse) {
+		if (denoise != nullptr && probe_normal_cur.is_valid() && probe_normal_prev.is_valid() && last_depth.is_valid() && last_normal_roughness.is_valid() && probe_w > 0 && probe_h > 0) {
+			stamp_detail("Probe normals");
+			if (probe_normal_valid) {
+				const Vector3i pn_extent(probe_w, probe_h, 1);
+				rd->texture_copy(probe_normal_cur, probe_normal_prev, Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(pn_extent), 0, 0, 0, 0);
+			} else {
+				rd->texture_clear(probe_normal_prev, Color(0, 0, 0, 0), 0, 1, 0, 1);
+			}
+			NextGIDenoise::ProbeNormalParams pn_params;
+			pn_params.depth = last_depth;
+			pn_params.normal_roughness = last_normal_roughness;
+			pn_params.probe_normal_out = probe_normal_cur;
+			pn_params.screen_size = Size2i(last_screen_w, last_screen_h);
+			pn_params.probe_count = Size2i(probe_w, probe_h);
+			pn_params.inv_projection = last_inv_projection;
+			pn_params.probe_extent = 16;
+			denoise->process_probe_normals(pn_params);
+			probe_normal_valid = true;
+		}
 		const uint32_t ray_groups_x = MAX((probe_w * ray_stride + 7u) / 8u, 1u);
 		const uint32_t ray_groups_y = MAX((probe_h * ray_stride + 7u) / 8u, 1u);
 		if (!bound_swrt) {
@@ -1773,6 +1796,7 @@ void NextGIGather::_denoise_probes() {
 	params.probe_radiance_out = probe_scratch;
 	params.depth = last_depth;
 	params.normal_roughness = last_normal_roughness;
+	params.probe_normal = probe_normal_cur;
 	params.probe_size = mean_size;
 	params.screen_size = Size2i(last_screen_w, last_screen_h);
 	params.probe_stride = 1;
@@ -1788,7 +1812,6 @@ void NextGIGather::_denoise_probes() {
 	if (!history_valid) {
 		// First frame: the spatially filtered probe means seed the history and there is nothing to reproject.
 		rd->texture_clear(history_length_prev, Color(0, 0, 0, 0), 0, 1, 0, 1);
-		rd->texture_clear(probe_normal_prev, Color(0, 0, 0, 0), 0, 1, 0, 1);
 		rd->texture_copy(probe_mean_image, probe_history, Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(mean_extent), 0, 0, 0, 0);
 		history_valid = true;
 		return;
@@ -1804,7 +1827,7 @@ void NextGIGather::_denoise_probes() {
 	temporal.history_length = history_length;
 	temporal.history_length_prev = history_length_prev;
 	temporal.prev_probe_normal = probe_normal_prev;
-	temporal.probe_normal_out = probe_normal_cur;
+	temporal.cur_probe_normal = probe_normal_cur;
 	temporal.reset_mask = reset_mask_buffer;
 	temporal.probe_size = mean_size;
 	temporal.screen_size = Size2i(last_screen_w, last_screen_h);
@@ -1828,7 +1851,6 @@ void NextGIGather::_denoise_probes() {
 	rd->texture_copy(probe_scratch, probe_mean_image, Vector3(0, 0, 0), Vector3(0, 0, 0), Vector3(mean_extent), 0, 0, 0, 0);
 	SWAP(probe_history, probe_scratch);
 	SWAP(history_length, history_length_prev);
-	SWAP(probe_normal_cur, probe_normal_prev);
 }
 
 bool NextGIGather::_ensure_debug_textures() {

@@ -273,6 +273,7 @@ public:
 		RID reflect_counter_buffer;
 		// GodotNext: nextgi_rough_from_probes (#312). Denoised per-probe mean irradiance (RGBA32F).
 		RID probe_mean_image;
+		RID probe_normal_tex;
 		bool probe_mean_valid = false;
 
 		Size2i screen_size;
