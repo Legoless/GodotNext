@@ -434,6 +434,10 @@ vec3 hl_shade_surface(
 					atten = nextgi_hl_omni_attenuation(eval_dist, light.position_inv_range.w, light.spot_atten_radius.x);
 				}
 			}
+			// Weight the bounced contribution before the shadow budget and RIS selection.
+			if (p_diffuse_gi) {
+				atten *= light.indirect_energy;
+			}
 			float n_dot_l = dot(p_normal, to_light);
 			if (!(n_dot_l > 0.0) || !(atten > 0.0)) {
 				continue;

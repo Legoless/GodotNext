@@ -234,6 +234,7 @@ vec3 wc_eval_direct_diffuse(vec3 p_hit_pos, vec3 p_normal, vec3 p_diffuse_albedo
 				atten = nextgi_hl_omni_attenuation(dist, light.position_inv_range.w, light.spot_atten_radius.x);
 			}
 		}
+		atten *= light.indirect_energy;
 		float n_dot_l = dot(p_normal, to_light);
 		if (!(n_dot_l > 0.0) || !(atten > 0.0)) {
 			continue;

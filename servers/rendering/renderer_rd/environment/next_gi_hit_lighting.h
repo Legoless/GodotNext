@@ -199,8 +199,10 @@ struct NextGIHitLightGPU {
 	float position_inv_range[4] = {};
 	float direction_type[4] = {};
 	float spot_atten_radius[4] = {}; // attenuation, cos_spot, inv_spot_atten, source_radius.
-	uint32_t shadow_flags[4] = {}; // flags, #145 shadow light_mask_mode, caster_mask, pad.
+	uint32_t shadow_flags[3] = {}; // flags, #145 shadow light_mask_mode, caster_mask.
+	float indirect_energy = 1.0f; // Multiplier for direct light injected into diffuse GI.
 };
+static_assert(offsetof(NextGIHitLightGPU, indirect_energy) == 76);
 static_assert(sizeof(NextGIHitLightGPU) == 80, "NextGIHitLightGPU must be 80 bytes (nextgi_hit_lighting_common_inc.glsl).");
 
 // std430 GPU counters (64 bytes, matches nextgi_hit_lighting_common_inc.glsl).

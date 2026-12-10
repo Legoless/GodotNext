@@ -412,6 +412,18 @@ func _run() -> void:
 		"back_right_rgb": [back_right.r, back_right.g, back_right.b],
 	}
 
+	# Keep both lights and the mirror active. Only their diffuse bounce contribution is zero.
+	for child in get_children():
+		if child is SpotLight3D:
+			child.light_indirect_energy = 0.0
+	await _wait_frames(12)
+	await RenderingServer.frame_post_draw
+	var zero_energy := RenderingServer.nextgi_get_counters()
+	var zero_gi_shadows := int(zero_energy.get("hit_lighting_gi_shadow_rays", -1))
+	_check(int(zero_energy.get("hit_lighting_gi_rays", 0)) > 0, "Zero indirect energy: expected active diffuse hit shading")
+	_check(zero_gi_shadows == 0, "Zero indirect energy: expected no diffuse shadow rays, got %d" % zero_gi_shadows)
+	_summary["zero_indirect_energy_gi_shadow_rays"] = zero_gi_shadows
+
 	_summary["pass"] = _failures.is_empty()
 	_summary["failures"] = _failures
 	print("GODOTNEXT_RESULT " + JSON.stringify(_summary))

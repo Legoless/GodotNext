@@ -786,7 +786,7 @@ void nextgi_collect_direct_lights(RenderDataRD *p_render_data, NextGIRTScene *p_
 		gpu.shadow_flags[0] = (has_shadow ? uint32_t(NEXTGI_HL_LIGHT_FLAG_SHADOW) : 0u) | (p_static ? uint32_t(NEXTGI_HL_LIGHT_FLAG_STATIC) : 0u);
 		gpu.shadow_flags[1] = has_shadow ? p_rt_scene->get_shadow_light_mode(caster_mask) : 0u;
 		gpu.shadow_flags[2] = caster_mask & NEXTGI_SHADOW_LAYER_MASK;
-		gpu.shadow_flags[3] = 0u;
+		gpu.indirect_energy = RSG::light_storage->light_get_param(light, RSE::LIGHT_PARAM_INDIRECT_ENERGY);
 		r_lights.push_back(gpu);
 	};
 

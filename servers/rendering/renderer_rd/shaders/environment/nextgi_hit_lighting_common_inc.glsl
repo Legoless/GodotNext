@@ -103,7 +103,8 @@ struct NextGIHitLightGPU {
 	vec4 position_inv_range; // xyz world pos, w = 1/range (0 for directional)
 	vec4 direction_type; // xyz travel direction, w = float(0 directional, 1 omni, 2 spot)
 	vec4 spot_atten_radius; // x = attenuation, y = cos_spot, z = inv_spot_atten, w = source_radius
-	uvec4 shadow_flags; // x = flags, y = #145 shadow light_mask_mode, z = caster_mask, w = pad
+	uvec3 shadow_flags; // x = flags, y = #145 shadow light_mask_mode, z = caster_mask
+	float indirect_energy; // Same multiplier used by SRC relighting.
 };
 
 // GPU counters and #277-safe atomic sink (64 bytes, std430).

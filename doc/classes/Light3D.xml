@@ -107,7 +107,7 @@
 			Spatial scale applied when projecting world-space positions into this light's [member light_function] tile. For [DirectionalLight3D] and [AreaLight3D], [code]x[/code] and [code]y[/code] set the planar repeat size in meters; for [SpotLight3D], [code]x[/code] and [code]y[/code] scale the projected frustum UV; for [OmniLight3D], scales the local direction vector prior to octahedral mapping.
 		</member>
 		<member name="light_indirect_energy" type="float" setter="set_param" getter="get_param" default="1.0">
-			Secondary multiplier used with indirect light (light bounces). Used with [VoxelGI] and SDFGI (see [member Environment.sdfgi_enabled]).
+			Scales the energy this light contributes to bounced diffuse lighting in NextGI, [VoxelGI], and SDFGI (see [member Environment.sdfgi_enabled]).
 			[b]Note:[/b] This property is ignored if [member light_energy] is equal to [code]0.0[/code], as the light won't be present at all in the GI shader.
 		</member>
 		<member name="light_intensity_lumens" type="float" setter="set_param" getter="get_param">
