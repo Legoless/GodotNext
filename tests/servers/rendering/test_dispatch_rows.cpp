@@ -328,7 +328,10 @@ TEST_CASE("[DispatchRows] Every shader that runs as rows compiles with the row w
 		REQUIRE(vsm_cluster_sources.size() == 5u);
 		CHECK(vsm_cluster_sources[0].contains("uvec4(dispatch_rows_args(inst_groups), active_maps, 0u) : uvec4(0u, 1u, 1u, 0u);"));
 		CHECK(vsm_cluster_sources[1].contains("uint record_idx = " + group + ";"));
-		CHECK(vsm_cluster_sources[1].contains("uint dirty_map_slot = gl_WorkGroupID.z;"));
+		// Round zero addresses all active maps; retries launch just the selected range of Z layers.
+		CHECK(vsm_cluster_sources[0].contains("vsm_counters.retry[NEXTGEO_VSM_RETRY_HDR_Z_BASE] = z_base;"));
+		CHECK(vsm_cluster_sources[0].contains("uvec4(dispatch_rows_args(inst_groups), z_count, 0u)"));
+		CHECK(vsm_cluster_sources[1].contains("uint dirty_map_slot = gl_WorkGroupID.z + ((vsm_push.round > 0u) ? vsm_counters.retry[NEXTGEO_VSM_RETRY_HDR_Z_BASE] : 0u);"));
 		CHECK(_none_contain(vsm_cluster_sources, "gl_NumWorkGroups"));
 	}
 

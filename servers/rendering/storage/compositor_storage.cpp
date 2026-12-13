@@ -35,11 +35,18 @@
 RendererCompositorStorage *RendererCompositorStorage::singleton = nullptr;
 
 RendererCompositorStorage::RendererCompositorStorage() {
-	singleton = this;
+	// GodotNext: isolated_renderer_storage. The serving renderer owns the singleton.
+	// Isolated scene renderers own separate RID pools.
+	if (singleton == nullptr) {
+		singleton = this;
+	}
 }
 
 RendererCompositorStorage::~RendererCompositorStorage() {
-	singleton = nullptr;
+	// GodotNext: isolated_renderer_storage.
+	if (singleton == this) {
+		singleton = nullptr;
+	}
 }
 
 // Compositor effect

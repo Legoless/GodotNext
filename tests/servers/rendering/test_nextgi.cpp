@@ -449,6 +449,36 @@ TEST_CASE("[NextGI][Denoise] RR hook override parses the documented keys") {
 
 namespace TestNextGI {
 
+TEST_CASE("[Rendering] Auxiliary scene renderers preserve the serving renderer's RID stores") {
+	RenderingServer *rs = RenderingServer::get_singleton();
+	RendererEnvironmentStorage *environments = RendererEnvironmentStorage::get_singleton();
+	RendererCompositorStorage *compositors = RendererCompositorStorage::get_singleton();
+	REQUIRE(rs != nullptr);
+	REQUIRE(environments != nullptr);
+	REQUIRE(compositors != nullptr);
+	const RID live_env = rs->environment_create();
+	const RID live_compositor = rs->compositor_create();
+	rs->sync();
+	{
+		RasterizerSceneDummy auxiliary;
+		const RID local_env = auxiliary.environment_allocate();
+		auxiliary.environment_initialize(local_env);
+		CHECK(auxiliary.is_environment(local_env));
+		CHECK_FALSE(auxiliary.is_environment(live_env));
+		CHECK_FALSE(environments->is_environment(local_env));
+		CHECK_FALSE(auxiliary.is_compositor(live_compositor));
+		CHECK(RendererEnvironmentStorage::get_singleton() == environments);
+		CHECK(RendererCompositorStorage::get_singleton() == compositors);
+		auxiliary.environment_free(local_env);
+	}
+	CHECK(RendererEnvironmentStorage::get_singleton() == environments);
+	CHECK(RendererCompositorStorage::get_singleton() == compositors);
+	CHECK(environments->is_environment(live_env));
+	CHECK(compositors->is_compositor(live_compositor));
+	rs->free_rid(live_env);
+	rs->free_rid(live_compositor);
+}
+
 // GodotNext: ps_tier_rule (#187). A renderer without NextGI never replaces SDFGI, so an
 // Environment with nextgi_enabled keeps its own SDFGI setting (§21.2 L1: NextGI is fully off).
 TEST_CASE("[NextGI] Without NextGI, an Environment with nextgi_enabled keeps its own SDFGI") {

@@ -75,12 +75,21 @@ String init(const String &p_test, const String &p_copy_target = String()) {
 	return old_resource_path;
 }
 
-TEST_CASE("[SceneTree][DDSSaver] Save DDS - Save valid image with mipmap" * doctest::skip(true)) {
+// GodotNext: dds_tests_without_compressor. A 4x4 BC3 block with opaque alpha and a constant RGB565 color. Supply encoded
+// blocks directly so these DDS round trips can run without a texture compressor.
+static Vector<uint8_t> solid_dxt5_block(uint16_t p_rgb565) {
+	const uint8_t lo = uint8_t(p_rgb565);
+	const uint8_t hi = uint8_t(p_rgb565 >> 8);
+	return { 255, 255, 0, 0, 0, 0, 0, 0, lo, hi, lo, hi, 0, 0, 0, 0 };
+}
+
+TEST_CASE("[SceneTree][DDSSaver] Save DDS - Save valid image with mipmap") {
 	String old_resource_path = init("save_dds_valid_image_with_mipmap");
-	Ref<Image> image = Image::create_empty(4, 4, false, Image::FORMAT_RGBA8);
-	image->fill(Color(1, 0, 0)); // Fill with red color
-	image->generate_mipmaps();
-	image->compress_from_channels(Image::COMPRESS_S3TC, Image::USED_CHANNELS_RGBA);
+	// GodotNext: dds_tests_without_compressor. Each size takes one BC3 block. Distinct colors exercise the order of the stored mips.
+	Vector<uint8_t> levels = solid_dxt5_block(0xf800); // 4x4 red
+	levels.append_array(solid_dxt5_block(0x07e0)); // 2x2 green
+	levels.append_array(solid_dxt5_block(0x001f)); // 1x1 blue
+	Ref<Image> image = Image::create_from_data(4, 4, true, Image::FORMAT_DXT5, levels);
 	Error err = save_dds("res://valid_image_with_mipmap.dds", image);
 	CHECK(err == OK);
 
@@ -90,6 +99,9 @@ TEST_CASE("[SceneTree][DDSSaver] Save DDS - Save valid image with mipmap" * doct
 	CHECK(err == OK);
 	err = loaded_image->load_dds_from_buffer(buffer);
 	CHECK(err == OK);
+	CHECK(loaded_image->get_format() == Image::FORMAT_DXT5);
+	CHECK(loaded_image->get_mipmap_count() == 2);
+	CHECK(loaded_image->get_data() == levels);
 	Dictionary metrics = image->compute_image_metrics(loaded_image, false);
 	CHECK(metrics.size() > 0);
 	CHECK_MESSAGE(metrics.has("root_mean_squared"), "Metrics dictionary contains 'root_mean_squared'.");
@@ -98,17 +110,15 @@ TEST_CASE("[SceneTree][DDSSaver] Save DDS - Save valid image with mipmap" * doct
 	TestProjectSettingsInternalsAccessor::resource_path() = old_resource_path;
 }
 
-TEST_CASE("[SceneTree][DDSSaver] Save DDS - Save valid image with BPTC and S3TC compression" * doctest::skip(true)) {
+TEST_CASE("[SceneTree][DDSSaver] Save DDS - Save valid image with BPTC and S3TC compression") {
 	String old_resource_path = init("save_dds_valid_image_bptc_s3tc");
-	Ref<Image> image_bptc = Image::create_empty(4, 4, false, Image::FORMAT_RGBA8);
-	image_bptc->fill(Color(0, 0, 1)); // Fill with blue color
-	image_bptc->compress_from_channels(Image::COMPRESS_BPTC, Image::USED_CHANNELS_RGBA);
+	// GodotNext: dds_tests_without_compressor. BC7 mode 6 with blue endpoints and all indices selecting endpoint zero.
+	const Vector<uint8_t> blue_bc7 = { 0x40, 0x00, 0x00, 0x00, 0xf8, 0xff, 0xff, 0x7f, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+	Ref<Image> image_bptc = Image::create_from_data(4, 4, false, Image::FORMAT_BPTC_RGBA, blue_bc7);
 	Error err_bptc = image_bptc->save_dds("res://valid_image_bptc.dds");
 	CHECK(err_bptc == OK);
 
-	Ref<Image> image_s3tc = Image::create_empty(4, 4, false, Image::FORMAT_RGBA8);
-	image_s3tc->fill(Color(1, 1, 1)); // Fill with white color
-	image_s3tc->compress_from_channels(Image::COMPRESS_S3TC, Image::USED_CHANNELS_RGBA);
+	Ref<Image> image_s3tc = Image::create_from_data(4, 4, false, Image::FORMAT_DXT5, solid_dxt5_block(0xffff));
 	Error err_s3tc = image_s3tc->save_dds("res://valid_image_s3tc_combined.dds");
 	CHECK(err_s3tc == OK);
 
@@ -119,6 +129,8 @@ TEST_CASE("[SceneTree][DDSSaver] Save DDS - Save valid image with BPTC and S3TC 
 	CHECK(err_bptc == OK);
 	err_bptc = loaded_image_bptc->load_dds_from_buffer(buffer_bptc);
 	CHECK(err_bptc == OK);
+	CHECK(loaded_image_bptc->get_format() == Image::FORMAT_BPTC_RGBA);
+	CHECK(loaded_image_bptc->get_data() == image_bptc->get_data());
 	Dictionary metrics_bptc = image_bptc->compute_image_metrics(loaded_image_bptc, false);
 	CHECK(metrics_bptc.size() > 0);
 	CHECK_MESSAGE(metrics_bptc.has("root_mean_squared"), "Metrics dictionary contains 'root_mean_squared' for BPTC.");
@@ -132,6 +144,8 @@ TEST_CASE("[SceneTree][DDSSaver] Save DDS - Save valid image with BPTC and S3TC 
 	CHECK(err_s3tc == OK);
 	err_s3tc = loaded_image_s3tc->load_dds_from_buffer(buffer_s3tc);
 	CHECK(err_s3tc == OK);
+	CHECK(loaded_image_s3tc->get_format() == Image::FORMAT_DXT5);
+	CHECK(loaded_image_s3tc->get_data() == image_s3tc->get_data());
 	Dictionary metrics_s3tc = image_s3tc->compute_image_metrics(loaded_image_s3tc, false);
 	CHECK(metrics_s3tc.size() > 0);
 	CHECK_MESSAGE(metrics_s3tc.has("root_mean_squared"), "Metrics dictionary contains 'root_mean_squared' for S3TC.");
