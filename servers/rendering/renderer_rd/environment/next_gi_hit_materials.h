@@ -112,6 +112,8 @@ enum {
 	// GodotNext: nextgi_hit_lighting_gi (#128). The hit-lighting raygen shades the diffuse GI hit slice
 	// (1 shadowed light per hit) and writes hit-lit radiance into probe_image bound at slot 52.
 	NEXTGI_HIT_PARAMS_GI_LIGHTING = 4,
+	// Return the actual hit geometry and triangle for Stage-2 SRC lookup.
+	NEXTGI_HIT_PARAMS_GEOMETRY_IDS = 8,
 };
 
 // Who needs the attribute stream and the hit groups. Hit lighting (#129) sets NEXTGI_HIT_CONSUMER_HIT_LIGHTING

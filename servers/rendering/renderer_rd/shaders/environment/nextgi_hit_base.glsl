@@ -303,7 +303,7 @@ layout(location = 0) rayPayloadInEXT NextGIHitPayload payload;
 void main() {
 	NextGIInstanceRecord rec;
 	if (!nextgi_hit_fetch_record(uint(gl_InstanceCustomIndexEXT), uint(gl_GeometryIndexEXT), rec)) {
-		payload = nextgi_hit_unrecorded_payload(gl_WorldRayDirectionEXT, gl_HitTEXT, hit_record.shader_slot, uint(gl_InstanceCustomIndexEXT));
+		payload = nextgi_hit_unrecorded_payload(gl_WorldRayDirectionEXT, gl_HitTEXT, hit_record.shader_slot, uint(gl_InstanceCustomIndexEXT), uvec2(gl_GeometryIndexEXT, gl_PrimitiveID));
 		return;
 	}
 	uint surface_index = rec.surface_base + gl_GeometryIndexEXT;
@@ -339,5 +339,5 @@ void main() {
 		packed_rm_ao = roughness_u8 | (metallic_u8 << 8u) | (255u << 16u);
 	}
 	payload.shading = uvec4(packed_albedo, packSnorm2x16(nextgi_hit_oct_encode(normal)), packed_rm_ao | (flags << 24u), packed_emission);
-	payload.hit = uvec4(floatBitsToUint(gl_HitTEXT), hs.material_id, hit_record.shader_slot, uint(gl_InstanceCustomIndexEXT));
+	payload.hit = uvec4(floatBitsToUint(gl_HitTEXT), nextgi_hit_result_ids(hs.material_id, hit_record.shader_slot, uint(gl_GeometryIndexEXT), uint(gl_PrimitiveID)), uint(gl_InstanceCustomIndexEXT));
 }

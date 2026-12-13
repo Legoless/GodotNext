@@ -35,6 +35,7 @@
 #include "servers/rendering/renderer_rd/environment/next_gi.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_gather.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_hit_lighting.h"
+#include "servers/rendering/renderer_rd/environment/next_gi_hit_materials.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_shadow_policy.h"
 #include "servers/rendering/rendering_server.h"
 
@@ -650,6 +651,22 @@ TEST_CASE("[NextGI][HitLighting] A light's source radius reads a sun's LIGHT_PAR
 	}
 	CHECK_EQ(nextgi_hit_light_source_radius(false, -1.0f), 0.0f);
 	CHECK_EQ(nextgi_hit_light_source_radius(false, 45.0f), 45.0f);
+}
+
+TEST_CASE("[NextGI][HitLighting] Hit lighting and the gather select Stage-2 cards by the hit triangle's cluster group") {
+	// Both paths share nextgi_src_card_range(): a bounded binary search for the group's first card,
+	// then at most 6 candidates. Hit lighting used to scan only the first 24 cards of the set.
+	const String hit_source = RendererRD::NextGIHitMaterials::build_hit_lighting_shader_source();
+	REQUIRE_FALSE(hit_source.is_empty());
+	CHECK(hit_source.contains("uvec3 nextgi_src_card_range(NextGICardSet p_set, NextGISurfaceRecord p_surface, uint p_primitive, uint p_chunk) {"));
+	CHECK(hit_source.contains("uvec3 range = nextgi_src_card_range(card_set, surface, p_hit_ids.y, rec.arena_chunk);"));
+	CHECK(hit_source.contains("for (uint step = 0u; lo < hi && step < 20u; step++) {"));
+	CHECK(hit_source.contains("return uvec3(lo, min(lo + 6u, p_set.card_count), target);"));
+	CHECK_FALSE(hit_source.contains("min(card_set.card_count, 24u)"));
+
+	const String gather_source = RendererRD::NextGIGather::build_shader_source(0);
+	REQUIRE_FALSE(gather_source.is_empty());
+	CHECK(gather_source.contains("uvec3 range = nextgi_src_card_range(card_set, surface, hit.primitive, rec.arena_chunk);"));
 }
 
 } // namespace TestNextGIHitLighting

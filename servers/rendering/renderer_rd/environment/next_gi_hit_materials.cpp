@@ -2559,7 +2559,7 @@ bool NextGIHitMaterials::trace_hit_lighting(NextGIRTScene *p_rt_scene, const Nex
 	push.time = p_trace.time;
 	push.record_count = in.record_count;
 	push.material_count = in.material_index_count;
-	push.flags = p_trace.gi_pass ? uint32_t(NEXTGI_HIT_PARAMS_GI_LIGHTING) : 0u;
+	push.flags = NEXTGI_HIT_PARAMS_GEOMETRY_IDS | (p_trace.gi_pass ? uint32_t(NEXTGI_HIT_PARAMS_GI_LIGHTING) : 0u);
 
 	const char *label = p_trace.gi_pass ? "NextGI Hit Lighting GI" : "NextGI Hit Lighting";
 	rd->draw_command_begin_label(Span<char>(label, strlen(label)));

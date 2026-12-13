@@ -238,73 +238,7 @@ vec3 hl_miss_radiance(vec3 p_end_pos, vec3 p_dir) {
 	return hit_light_params.ambient_color_sky.rgb;
 }
 
-// D6 SRC indirect irradiance lookup at a hit point. Returns true when a valid covered SRC card texel is found.
-bool hl_src_indirect_lookup(uint p_custom_index, vec3 p_world_pos, vec3 p_world_normal, out vec3 r_irradiance) {
-	r_irradiance = vec3(0.0);
-	if ((hit_light_params.counts1.w & NEXTGI_HL_PARAM_FLAG_SRC_INDIRECT) == 0u || p_custom_index >= hit_params.record_count) {
-		return false;
-	}
-	NextGIInstanceRecord rec = hit_records.data[p_custom_index];
-	if (rec.card_set == 0xFFFFFFFFu || rec.page_table == 0xFFFFFFFFu || (rec.page_table & 0x80000000u) != 0u) {
-		return false;
-	}
-	mat3 basis = mat3(
-			vec3(rec.object_to_world[0], rec.object_to_world[4], rec.object_to_world[8]),
-			vec3(rec.object_to_world[1], rec.object_to_world[5], rec.object_to_world[9]),
-			vec3(rec.object_to_world[2], rec.object_to_world[6], rec.object_to_world[10]));
-	float det = determinant(basis);
-	if (abs(det) < 1e-8) {
-		return false;
-	}
-	vec3 origin = vec3(rec.object_to_world[3], rec.object_to_world[7], rec.object_to_world[11]);
-	vec3 object_pos = inverse(basis) * (p_world_pos - origin);
-	vec3 object_normal = normalize(transpose(basis) * p_world_normal);
-
-	NextGICardSet card_set = hit_light_card_sets.data[rec.card_set];
-	uint count = min(card_set.card_count, 24u);
-	float best_align = -2.0;
-	vec3 best_irr = vec3(0.0);
-	bool found = false;
-	for (uint i = 0u; i < count; i++) {
-		NextGICard card = hit_check_cards.data[card_set.first_card + i];
-		vec3 rel = object_pos - card.origin.xyz;
-		float u = dot(rel, card.axis_u.xyz);
-		float v = dot(rel, card.axis_v.xyz);
-		if (abs(u) > card.axis_u.w || abs(v) > card.axis_v.w) {
-			continue;
-		}
-		float depth = -dot(rel, card.axis_n.xyz);
-		float align = dot(object_normal, card.axis_n.xyz);
-		vec2 card_size = max(vec2(card.atlas_rect.zw), vec2(1.0));
-		vec2 texel = vec2((u / max(card.axis_u.w, 1e-5)) * 0.5 + 0.5, (v / max(card.axis_v.w, 1e-5)) * 0.5 + 0.5) * card_size;
-		ivec2 mat_coord = ivec2(card.atlas_rect.xy) + ivec2(clamp(texel, vec2(0.0), card_size - 1.0));
-		float card_depth = texelFetch(hit_check_depth, mat_coord, 0).r;
-		if (!(card_depth > 0.0 && abs(card_depth - depth) <= 2.0 * max(card_set.texel_size, 0.02))) {
-			continue;
-		}
-		uint page_index = rec.page_table + i;
-		if (page_index >= hit_light_params.counts1.z) {
-			continue;
-		}
-		uvec2 page = hit_light_page_rects.data[page_index];
-		if (page.y == 0u) {
-			continue;
-		}
-		uvec2 page_origin = uvec2(page.x & 0xFFFFu, page.x >> 16u);
-		uvec2 page_size = max(uvec2(page.y & 0xFFFFu, page.y >> 16u), uvec2(1u));
-		ivec2 rad_coord = ivec2(page_origin) + ivec2(clamp(texel / card_size * vec2(page_size), vec2(0.0), vec2(page_size) - 1.0));
-		if (align > best_align) {
-			best_align = align;
-			best_irr = texelFetch(hit_light_src_indirect, rad_coord / 8, 0).rgb;
-			found = true;
-		}
-	}
-	if (found) {
-		r_irradiance = best_irr;
-		return true;
-	}
-	return false;
-}
+#include "nextgi_hit_src_indirect_inc.glsl"
 
 // GodotNext: nextgi_world_cache (#294). Sparse World Cache lookup when World Cache replaces SRC.
 bool hl_world_cache_lookup(vec3 p_world_pos, vec3 p_world_normal, out vec3 r_radiance) {
@@ -374,7 +308,7 @@ vec3 hl_shade_surface(
 		float p_metallic,
 		float p_ao,
 		vec3 p_emission,
-		uint p_custom_index,
+		uvec3 p_hit_ids, // geometry, primitive, instance
 		float p_hit_eps,
 		ivec2 p_pixel,
 		uint p_bounce,
@@ -516,7 +450,7 @@ vec3 hl_shade_surface(
 	vec3 diffuse_color = p_albedo * (1.0 - p_metallic);
 	vec3 indirect = vec3(0.0);
 	vec3 src_irr;
-	if (hl_src_indirect_lookup(p_custom_index, p_hit_pos, p_normal, src_irr) && max(src_irr.r, max(src_irr.g, src_irr.b)) > 0.0) {
+	if (hl_src_indirect_lookup(p_hit_ids, p_hit_pos, p_normal, src_irr) && max(src_irr.r, max(src_irr.g, src_irr.b)) > 0.0) {
 		indirect = (diffuse_color * (1.0 / NEXTGI_HL_PI)) * src_irr * p_ao;
 	} else {
 		bool wrc_ok = false;
@@ -619,7 +553,7 @@ void main() {
 					metallic,
 					ao,
 					emission,
-					hit_custom,
+					payload.hit.yzw,
 					hit_eps,
 					pixel,
 					0u,
@@ -698,7 +632,7 @@ void main() {
 					(hit_records.data[hit_custom].rt_flags & NEXTGI_HL_RT_FLAG_TRANSLUCENT) != 0u;
 
 			if (hit_is_translucent && translucent_skips < NEXTGI_HL_MAX_TRANSLUCENT_SKIPS) {
-				vec3 layer_rad = hl_shade_surface(hit_pos, -ray_dir, albedo, normal, roughness, metallic, ao, emission, hit_custom, hit_eps, pixel, bounce, false, NEXTGI_HL_MAX_SHADOWED_LIGHTS, false);
+				vec3 layer_rad = hl_shade_surface(hit_pos, -ray_dir, albedo, normal, roughness, metallic, ao, emission, payload.hit.yzw, hit_eps, pixel, bounce, false, NEXTGI_HL_MAX_SHADOWED_LIGHTS, false);
 				accum_radiance += throughput * layer_rad * clamp(opacity, 0.0, 1.0);
 				throughput *= nextgi_hl_translucent_transmittance(albedo, opacity);
 				translucent_skips++;
@@ -736,7 +670,7 @@ void main() {
 			}
 
 			bool will_bounce = (bounce + 1u < max_bounces) && (roughness < NEXTGI_HL_MIRROR_ROUGHNESS);
-			vec3 surf_rad = hl_shade_surface(hit_pos, -ray_dir, albedo, normal, roughness, metallic, ao, emission, hit_custom, hit_eps, pixel, bounce, !will_bounce && roughness < 0.25, NEXTGI_HL_MAX_SHADOWED_LIGHTS, false);
+			vec3 surf_rad = hl_shade_surface(hit_pos, -ray_dir, albedo, normal, roughness, metallic, ao, emission, payload.hit.yzw, hit_eps, pixel, bounce, !will_bounce && roughness < 0.25, NEXTGI_HL_MAX_SHADOWED_LIGHTS, false);
 			accum_radiance += throughput * surf_rad;
 
 			if (will_bounce) {

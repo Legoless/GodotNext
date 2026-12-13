@@ -199,6 +199,12 @@ vec3 nextgi_src_resolve_coarse_radiance(NextGIInstanceRecord rec, NextGICardSet 
 	return vec3(0.0);
 }
 
+#define NEXTGI_SRC_GROUP_WORD(chunk, offset) nextgi_chunk_uint(chunk, offset)
+#define NEXTGI_SRC_CARD_TAG(index) cards.data[index].origin.w
+#include "nextgi_src_card_range_inc.glsl"
+#undef NEXTGI_SRC_GROUP_WORD
+#undef NEXTGI_SRC_CARD_TAG
+
 // D6. uncovered is set when only the best-axis card, without the depth test, qualified.
 bool nextgi_src_lookup(NextGIHit hit, out vec3 radiance, out bool uncovered) {
 	radiance = vec3(0.0);
@@ -226,21 +232,7 @@ bool nextgi_src_lookup(NextGIHit hit, out vec3 radiance, out bool uncovered) {
 	NextGICardSet card_set = card_sets.data[rec.card_set];
 	if ((surface.flags & 2u) != 0u) {
 		// GodotNext: nextgi_nextgeo (#77). Stage-2 cards keyed by proxy-cut cluster group + dominant axis.
-		uint group_byte = (surface.flags & ~15u) + hit.primitive * 2u;
-		uint word = nextgi_chunk_uint(rec.arena_chunk, group_byte & ~3u);
-		uint hit_group = ((group_byte & 2u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
-		uint target_tag = hit_group + 1u;
-		uint lo = 0u;
-		uint hi = card_set.card_count;
-		for (uint bstep = 0u; bstep < 20u && lo < hi; bstep++) {
-			uint mid = (lo + hi) >> 1u;
-			uint mid_tag = uint(cards.data[card_set.first_card + mid].origin.w + 0.5);
-			if (mid_tag < target_tag) {
-				lo = mid + 1u;
-			} else {
-				hi = mid;
-			}
-		}
+		uvec3 range = nextgi_src_card_range(card_set, surface, hit.primitive, rec.arena_chunk);
 		float best_align = 0.0;
 		vec3 best = vec3(0.0);
 		uint best_card_index = 0u;
@@ -252,10 +244,9 @@ bool nextgi_src_lookup(NextGIHit hit, out vec3 radiance, out bool uncovered) {
 		float best_card_depth = 0.0;
 		float best_depth_tol = 0.0;
 		bool found = false;
-		for (uint k = 0u; k < 6u && (lo + k) < card_set.card_count; k++) {
-			uint i = lo + k;
+		for (uint i = range.x; i < range.y; i++) {
 			NextGICard card = cards.data[card_set.first_card + i];
-			if (uint(card.origin.w + 0.5) != target_tag) {
+			if (uint(card.origin.w + 0.5) != range.z) {
 				break;
 			}
 			float align = dot(face_normal, card.axis_n.xyz);

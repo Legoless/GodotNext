@@ -378,10 +378,12 @@ hit_params;
 // GodotNext: nextgi_hit_lighting_gi (#128). The hit-lighting raygen shades the diffuse GI hit slice
 // (1 shadowed light per hit) and writes hit-lit radiance into probe_image bound at slot 52.
 #define NEXTGI_HIT_PARAMS_GI_LIGHTING 4u
+#define NEXTGI_HIT_PARAMS_GEOMETRY_IDS 8u
 
 // The payload (32 bytes): shading = (albedo RGBA8 with the opacity in alpha, octahedral normal
 // 2x snorm16, roughness | metallic << 8 | ao << 16 | flags << 24, emission R11G11B10F); hit = (t, material
-// index, the group record's shader slot, instance custom index). The caller passes the ray cone in hit.xy
+// index, the group record's shader slot, instance custom index). Hit lighting requests (geometry index,
+// primitive index) in hit.yz instead, to address the actual triangle's SRC cards. The caller passes the ray cone in hit.xy
 // (width at the origin, spread angle per unit length), which the hit shaders read before they write. No
 // member is called "material": the material stages define that name for the material code.
 struct NextGIHitPayload {
@@ -488,12 +490,16 @@ bool nextgi_hit_fetch_record(uint p_custom_index, uint p_geometry_index, out Nex
 	return p_geometry_index < r_record.surface_count && r_record.arena_chunk < NEXTGI_HIT_ARENA_CHUNKS;
 }
 
+uvec2 nextgi_hit_result_ids(uint p_material, uint p_shader_slot, uint p_geometry, uint p_primitive) {
+	return (hit_params.flags & NEXTGI_HIT_PARAMS_GEOMETRY_IDS) != 0u ? uvec2(p_geometry, p_primitive) : uvec2(p_material, p_shader_slot);
+}
+
 // The payload of a hit without records: a fallback hit facing the ray, with no material.
-NextGIHitPayload nextgi_hit_unrecorded_payload(vec3 p_ray_dir, float p_t, uint p_shader_slot, uint p_custom_index) {
+NextGIHitPayload nextgi_hit_unrecorded_payload(vec3 p_ray_dir, float p_t, uint p_shader_slot, uint p_custom_index, uvec2 p_triangle) {
 	NextGIHitPayload p;
 	uint flags = NEXTGI_HIT_PAYLOAD_HIT | NEXTGI_HIT_PAYLOAD_FALLBACK | NEXTGI_HIT_PAYLOAD_FRONT_FACE;
 	p.shading = uvec4(packUnorm4x8(vec4(0.5, 0.5, 0.5, 1.0)), packSnorm2x16(nextgi_hit_oct_encode(-p_ray_dir)), 255u | (255u << 16u) | (flags << 24u), 0u);
-	p.hit = uvec4(floatBitsToUint(p_t), 0xFFFFFFFFu, p_shader_slot, p_custom_index);
+	p.hit = uvec4(floatBitsToUint(p_t), nextgi_hit_result_ids(0xFFFFFFFFu, p_shader_slot, p_triangle.x, p_triangle.y), p_custom_index);
 	return p;
 }
 
