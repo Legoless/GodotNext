@@ -21,6 +21,8 @@ The RTX 4080 SUPER machine also has an Intel UHD 770, which is not a test device
 
 ## Using the RTX 4080 SUPER machine
 
+The machine is shared with another project's UE automation: never stop, clean up or touch processes or files that aren't GodotNext's own there. Before a job, check `docs/handoff.md` for whether the machine is in use, and don't start work on it while the handoff lists it as out of use.
+
 1. It's reached over SSH through Tailscale, using the host alias in your own `~/.ssh/config`. Check the connection first:
    ```
    tailscale status
