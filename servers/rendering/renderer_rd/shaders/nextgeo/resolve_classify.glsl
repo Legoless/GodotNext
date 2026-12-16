@@ -161,7 +161,7 @@ void main() {
 		if (vis_id != 0xFFFFFFFFu) {
 			uint vis_cluster = vis_id >> 7u;
 			if (nextgeo_vis_is_voxel(vis_cluster)) {
-				uint brick_idx = nextgeo_vis_voxel_brick_index(vis_cluster);
+				uint brick_idx = nextgeo_vis_voxel_brick_from_id(vis_id);
 				uint voxel_idx = vis_id & 0x3Fu;
 				uvec4 brick_entry = visible_voxel_bricks.data[brick_idx];
 				NextGeoInstanceRecord record = records.data[brick_entry.x];

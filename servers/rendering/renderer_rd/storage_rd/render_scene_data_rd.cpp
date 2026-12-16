@@ -67,6 +67,19 @@ Projection RenderSceneDataRD::get_view_projection(uint32_t p_view) const {
 	return correction * view_projection[p_view];
 }
 
+RenderSceneDataRD::FogParameters RenderSceneDataRD::get_fog_parameters(const RendererSceneRender &p_renderer, RID p_environment) const {
+	// Forward shading and reflection hits both blend linear radiance. A zero
+	// depth end follows this camera's far plane, including after a view change.
+	FogParameters fog;
+	fog.light_color = p_renderer.environment_get_fog_light_color(p_environment).srgb_to_linear();
+	fog.light_energy = p_renderer.environment_get_fog_light_energy(p_environment);
+	const float end = p_renderer.environment_get_fog_depth_end(p_environment);
+	fog.depth_end = end > 0.0f ? end : z_far;
+	fog.depth_begin = MIN(p_renderer.environment_get_fog_depth_begin(p_environment), fog.depth_end - 0.001f);
+	fog.depth_curve = p_renderer.environment_get_fog_depth_curve(p_environment);
+	return fog;
+}
+
 RID RenderSceneDataRD::create_uniform_buffer() {
 	return RD::get_singleton()->uniform_buffer_create(sizeof(UBODATA));
 }
@@ -225,16 +238,13 @@ void RenderSceneDataRD::update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw 
 		ubo.fog_height_density = render_scene_render->environment_get_fog_height_density(p_env);
 		ubo.fog_aerial_perspective = render_scene_render->environment_get_fog_aerial_perspective(p_env);
 
-		ubo.fog_depth_curve = render_scene_render->environment_get_fog_depth_curve(p_env);
-		ubo.fog_depth_end = render_scene_render->environment_get_fog_depth_end(p_env) > 0.0 ? render_scene_render->environment_get_fog_depth_end(p_env) : ubo.z_far;
-		ubo.fog_depth_begin = MIN(render_scene_render->environment_get_fog_depth_begin(p_env), ubo.fog_depth_end - 0.001);
-
-		Color fog_color = render_scene_render->environment_get_fog_light_color(p_env).srgb_to_linear();
-		float fog_energy = render_scene_render->environment_get_fog_light_energy(p_env);
-
-		ubo.fog_light_color[0] = fog_color.r * fog_energy;
-		ubo.fog_light_color[1] = fog_color.g * fog_energy;
-		ubo.fog_light_color[2] = fog_color.b * fog_energy;
+		const FogParameters fog = get_fog_parameters(*render_scene_render, p_env);
+		ubo.fog_depth_curve = fog.depth_curve;
+		ubo.fog_depth_end = fog.depth_end;
+		ubo.fog_depth_begin = fog.depth_begin;
+		ubo.fog_light_color[0] = fog.light_color.r * fog.light_energy;
+		ubo.fog_light_color[1] = fog.light_color.g * fog.light_energy;
+		ubo.fog_light_color[2] = fog.light_color.b * fog.light_energy;
 
 		ubo.fog_sun_scatter = render_scene_render->environment_get_fog_sun_scatter(p_env);
 	} else {

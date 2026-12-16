@@ -60,12 +60,13 @@ static void write_u32_le(uint8_t *p_dst, uint32_t p_val) {
 	p_dst[3] = uint8_t((p_val >> 24u) & 0xFFu);
 }
 
-TEST_CASE("[NextGeo][Voxels] Reserved 25-bit VIS_VOXEL_BASE ID encoding and disjointness (#165)") {
+TEST_CASE("[NextGeo][Voxels] Reserved voxel IDs are distinct from clusters, patches and background (#165)") {
 	CHECK_EQ(RendererVirtualMeshStorage::VIS_VOXEL_BASE, NEXTGEO_VIS_VOXEL_BASE);
 	CHECK_EQ(RendererVirtualMeshStorage::VIS_VOXEL_MASK, NEXTGEO_VIS_VOXEL_MASK);
 	CHECK_EQ(NEXTGEO_VIS_VOXEL_BASE, 0x01C00000u);
 	CHECK_EQ(NEXTGEO_VIS_VOXEL_INDEX_MASK, 0x003FFFFFu);
-	CHECK_EQ(NEXTGEO_VIS_VOXEL_MAX_COUNT, 0x003FFFFFu);
+	CHECK_EQ(NEXTGEO_VIS_VOXEL_BANK_SIZE, 0x003FFFFFu);
+	CHECK_EQ(NEXTGEO_VIS_VOXEL_MAX_COUNT, 2u * 0x003FFFFFu);
 	CHECK_LT(NEXTGEO_VOXEL_BRICK_CAPACITY, NEXTGEO_VIS_VOXEL_MAX_COUNT);
 	CHECK_GE(NEXTGEO_VOXEL_BRICK_CAPACITY, 1u << 21u);
 	CHECK_GE(NEXTGEO_VSM_VOXEL_BRICK_CAPACITY, 1u << 20u);
@@ -79,6 +80,9 @@ TEST_CASE("[NextGeo][Voxels] Reserved 25-bit VIS_VOXEL_BASE ID encoding and disj
 		42u,
 		65535u,
 		NEXTGEO_VOXEL_BRICK_CAPACITY - 1u,
+		NEXTGEO_VIS_VOXEL_BANK_SIZE - 1u,
+		NEXTGEO_VIS_VOXEL_BANK_SIZE,
+		NEXTGEO_VIS_VOXEL_BANK_SIZE + 1u,
 		NEXTGEO_VIS_VOXEL_MAX_COUNT - 1u,
 	};
 	const uint32_t voxel_samples[] = { 0u, 1u, 15u, 31u, 32u, 62u, 63u };
@@ -91,11 +95,51 @@ TEST_CASE("[NextGeo][Voxels] Reserved 25-bit VIS_VOXEL_BASE ID encoding and disj
 			CHECK(nextgeo_visibility_cluster_is_voxel(vis_cluster));
 			CHECK_FALSE(nextgeo_visibility_cluster_is_normal(vis_cluster));
 			CHECK_FALSE(nextgeo_visibility_cluster_is_patch(vis_cluster));
-			CHECK_EQ(nextgeo_unpack_voxel_brick_index(vis_cluster), brick_idx);
+			CHECK_EQ(nextgeo_unpack_voxel_brick_from_id(vis_id), brick_idx);
 			CHECK_EQ(nextgeo_unpack_voxel_index(vis_id), voxel_idx);
-			CHECK_EQ(tri_slot, voxel_idx);
+			CHECK_EQ(tri_slot, voxel_idx | (brick_idx < NEXTGEO_VIS_VOXEL_BANK_SIZE ? 0u : 64u));
 		}
 	}
+}
+
+TEST_CASE("[NextGeo][Voxels] Full visibility IDs keep both banks of visible bricks distinct") {
+	// Each brick has only 64 possible elements. The seventh bit can select
+	// another brick without taking a single cluster ID from triangles or patches.
+	constexpr uint32_t bank = 0x003FFFFFu;
+	for (uint32_t index : { 0u, 1u, 2516577u, bank - 1u }) {
+		for (uint32_t voxel : { 0u, 31u, 63u }) {
+			const uint32_t first = nextgeo_pack_voxel_visibility_id(index, voxel);
+			const uint32_t second = nextgeo_pack_voxel_visibility_id(index + bank, voxel);
+			CHECK_EQ(first, ((NEXTGEO_VIS_VOXEL_BASE | index) << 7u) | voxel);
+			CHECK_EQ(second, first | 64u);
+			CHECK_NE(second, NEXTGEO_VISIBILITY_BACKGROUND);
+			CHECK_EQ(nextgeo_unpack_voxel_index(second), voxel);
+		}
+	}
+	CHECK_EQ(nextgeo_pack_voxel_visibility_id(2u * bank, 0), NEXTGEO_VISIBILITY_BACKGROUND);
+	CHECK_EQ(nextgeo_pack_voxel_visibility_id(bank, 64), NEXTGEO_VISIBILITY_BACKGROUND);
+}
+
+TEST_CASE("[NextGeo][Voxels] Main-view allocation and phase offsets stay in the visibility range") {
+	for (uint32_t mib : { 0u, 128u, 512u, 1024u }) {
+		const uint32_t slots = nextgeo_voxel_capacity_for_arena(mib << 20u);
+		CHECK_EQ(slots, NEXTGEO_VOXEL_BRICK_CAPACITY);
+		CHECK_EQ(nextgeo_voxel_phase1_capacity(slots), NEXTGEO_VOXEL_PHASE1_BRICK_CAPACITY);
+		CHECK_EQ(slots - nextgeo_voxel_phase1_capacity(slots), NEXTGEO_VOXEL_PHASE2_BRICK_CAPACITY);
+	}
+	for (uint32_t mib : { 1025u, 1536u, 2047u, 4095u }) {
+		const uint32_t slots = nextgeo_voxel_capacity_for_arena(mib << 20u);
+		const uint32_t first = nextgeo_voxel_phase1_capacity(slots);
+		CHECK_GT(slots, NEXTGEO_VOXEL_BRICK_CAPACITY);
+		CHECK_LT(slots * sizeof(NextGeoVisibleVoxelBrick), size_t(128u << 20u));
+		CHECK_EQ(first, (slots - first) * 4u);
+		for (uint32_t i : { first - 1u, first, slots - 1u }) {
+			const uint32_t id = nextgeo_pack_voxel_visibility_id(i, 63u);
+			CHECK_NE(id, NEXTGEO_VISIBILITY_BACKGROUND);
+			CHECK_EQ(nextgeo_unpack_voxel_brick_from_id(id), i);
+		}
+	}
+	CHECK_GT(nextgeo_voxel_phase1_capacity(nextgeo_voxel_capacity_for_arena(2047u << 20u)), NEXTGEO_VIS_VOXEL_BANK_SIZE);
 }
 
 TEST_CASE("[NextGeo][Voxels] Brick packing, oct16 normal, fp16 UV, occupancy rank, and coverage hash (#165)") {

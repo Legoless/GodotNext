@@ -8,11 +8,17 @@
 
 #VERSION_DEFINES
 
+#if defined(NEXTGI_USE_ARENA_TABLE) && !defined(MODE_COMPOSITE)
+#extension GL_EXT_nonuniform_qualifier : require
+#define NEXTGI_ARENA_TABLE
+#endif
+
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) uniform accelerationStructureEXT nextgi_tlas;
 #define NEXTGI_TLAS nextgi_tlas
 #include "nextgi_rt_inc.glsl"
+#include "nextgi_sky_inc.glsl"
 
 layout(rgba32f, set = 0, binding = 1) restrict uniform image2D accumulation;
 layout(rgba16f, set = 0, binding = 2) restrict uniform image2D color_image;
@@ -77,15 +83,9 @@ layout(set = 0, binding = 11, std430) readonly buffer NextGIRefParamsBuffer {
 }
 ref_params;
 
-vec2 nextgi_ref_vec3_to_oct(vec3 p_n) {
-	vec3 n = p_n / max(abs(p_n.x) + abs(p_n.y) + abs(p_n.z), 1e-6);
-	vec2 oct = n.z >= 0.0 ? n.xy : (1.0 - abs(n.yx)) * mix(vec2(-1.0), vec2(1.0), greaterThanEqual(n.xy, vec2(0.0)));
-	return oct * 0.5 + 0.5;
-}
-
 vec3 nextgi_ref_sky(vec3 p_dir) {
 	if (ref_params.sky_color.a > 0.0) {
-		return max(textureLod(sky_tex, nextgi_ref_vec3_to_oct(normalize(p_dir)), 0.0).rgb * ref_params.sky_color.a, vec3(0.0));
+		return max(textureLod(sky_tex, NEXTGI_SKY_UV(sky_tex, p_dir), 0.0).rgb * ref_params.sky_color.a, vec3(0.0));
 	}
 	return ref_params.sky_color.rgb;
 }

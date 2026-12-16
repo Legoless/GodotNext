@@ -89,8 +89,8 @@ uint32_t nextgi_hit_mode_consumers(uint32_t p_consumers, NextGIHitMode p_mode) {
 	return p_consumers;
 }
 
-bool nextgi_hit_geometry_uses_material(bool p_material_groups, bool p_has_stream, uint32_t p_attribute_chunk, uint32_t p_arena_chunk) {
-	return p_material_groups && p_has_stream && p_attribute_chunk < NEXTGI_HIT_ARENA_CHUNKS && p_arena_chunk < NEXTGI_HIT_ARENA_CHUNKS;
+bool nextgi_hit_geometry_uses_material(bool p_material_groups, bool p_has_stream, uint32_t p_attribute_chunk, uint32_t p_arena_chunk, uint32_t p_bound_chunks) {
+	return p_material_groups && nextgi_hit_can_request_stream(p_has_stream, p_arena_chunk, p_bound_chunks) && p_attribute_chunk < p_bound_chunks;
 }
 
 NextGIHitAvailability nextgi_hit_setting_availability(uint32_t p_consumers, NextGIHitMode p_mode) {
@@ -289,14 +289,20 @@ bool nextgi_hit_pack_arrays(const Array &p_arrays, uint32_t p_vertex_count, Vect
 // GodotNext: nextgi_nextgeo_alpha_shadows (#303).
 bool nextgi_hit_pack_proxy_uvs(const float *p_uvs, uint32_t p_vertex_count, const float *p_positions, const uint32_t *p_indices, uint32_t p_index_count, Vector<uint8_t> &r_stream) {
 	r_stream.clear();
-	if (p_uvs == nullptr || p_vertex_count == 0) {
+	if (p_uvs == nullptr || p_vertex_count == 0 || p_vertex_count > (UINT32_MAX - NEXTGI_HIT_ATTRIBUTE_HEADER) / sizeof(NextGIHitAttributes)) {
 		return false;
 	}
 	NextGIHitStreamHeader header;
-	Vector2 lo(p_uvs[0], p_uvs[1]);
+	auto uv_at = [p_uvs](uint32_t p_index) {
+		return Vector2(p_uvs[uint64_t(p_index) * 2u], p_uvs[uint64_t(p_index) * 2u + 1u]);
+	};
+	Vector2 lo = uv_at(0);
 	Vector2 hi = lo;
-	for (uint32_t i = 1; i < p_vertex_count; i++) {
-		const Vector2 uv(p_uvs[uint64_t(i) * 2u + 0], p_uvs[uint64_t(i) * 2u + 1]);
+	for (uint32_t i = 0; i < p_vertex_count; i++) {
+		const Vector2 uv = uv_at(i);
+		if (!uv.is_finite()) {
+			return false;
+		}
 		lo = lo.min(uv);
 		hi = hi.max(uv);
 	}
@@ -305,9 +311,14 @@ bool nextgi_hit_pack_proxy_uvs(const float *p_uvs, uint32_t p_vertex_count, cons
 	header.uv_extent[0] = hi.x - lo.x;
 	header.uv_extent[1] = hi.y - lo.y;
 
-	LocalVector<Vector3> normals;
+	struct VertexFrame {
+		Vector3 normal;
+		Vector3 tangent;
+		Vector3 bitangent;
+	};
+	LocalVector<VertexFrame> frames;
 	if (p_positions != nullptr && p_indices != nullptr && p_index_count >= 3u) {
-		normals.resize_initialized(p_vertex_count);
+		frames.resize_initialized(p_vertex_count);
 		const uint32_t tri_count = p_index_count / 3u;
 		for (uint32_t t = 0; t < tri_count; t++) {
 			const uint32_t ia = p_indices[uint64_t(t) * 3u + 0];
@@ -321,9 +332,23 @@ bool nextgi_hit_pack_proxy_uvs(const float *p_uvs, uint32_t p_vertex_count, cons
 			const Vector3 c(p_positions[uint64_t(ic) * 3u + 0], p_positions[uint64_t(ic) * 3u + 1], p_positions[uint64_t(ic) * 3u + 2]);
 			// Godot front faces wind clockwise: (c - a) x (b - a) points outward.
 			const Vector3 fn = (c - a).cross(b - a);
-			normals[ia] += fn;
-			normals[ib] += fn;
-			normals[ic] += fn;
+			frames[ia].normal += fn;
+			frames[ib].normal += fn;
+			frames[ic].normal += fn;
+			// Recover the UV frame for normal-mapped material hits. Accumulate
+			// area-weighted derivatives so mirrored charts retain their handedness.
+			const Vector2 ab = uv_at(ib) - uv_at(ia);
+			const Vector2 ac = uv_at(ic) - uv_at(ia);
+			const real_t determinant = ab.cross(ac);
+			if (Math::abs(determinant) > 1e-12f) {
+				const real_t weight = fn.length() / determinant;
+				const Vector3 tangent = ((b - a) * ac.y - (c - a) * ab.y) * weight;
+				const Vector3 bitangent = ((c - a) * ab.x - (b - a) * ac.x) * weight;
+				for (uint32_t vertex : { ia, ib, ic }) {
+					frames[vertex].tangent += tangent;
+					frames[vertex].bitangent += bitangent;
+				}
+			}
 		}
 	}
 
@@ -331,9 +356,20 @@ bool nextgi_hit_pack_proxy_uvs(const float *p_uvs, uint32_t p_vertex_count, cons
 	memcpy(r_stream.ptrw(), &header, sizeof(header));
 	NextGIHitAttributes *out = reinterpret_cast<NextGIHitAttributes *>(r_stream.ptrw() + NEXTGI_HIT_ATTRIBUTE_HEADER);
 	for (uint32_t i = 0; i < p_vertex_count; i++) {
-		const Vector3 normal = (!normals.is_empty() && normals[i].length_squared() > 1e-12f) ? normals[i].normalized() : Vector3(0, 0, 1);
-		const Vector2 uv(p_uvs[uint64_t(i) * 2u + 0], p_uvs[uint64_t(i) * 2u + 1]);
-		nextgi_hit_pack_vertex(header, normal, Vector3(1, 0, 0), 1.0f, uv, Vector2(), Color(1, 1, 1, 1), out[i]);
+		Vector3 normal(0, 0, 1);
+		Vector3 tangent(1, 0, 0);
+		float sign = 1.0f;
+		if (!frames.is_empty() && frames[i].normal.length_squared() > 1e-12f) {
+			const VertexFrame &frame = frames[i];
+			normal = frame.normal.normalized();
+			tangent = frame.tangent - normal * normal.dot(frame.tangent);
+			if (tangent.length_squared() > 1e-12f) {
+				sign = normal.cross(tangent).dot(frame.bitangent) < 0.0f ? -1.0f : 1.0f;
+			} else {
+				tangent = normal.get_any_perpendicular();
+			}
+		}
+		nextgi_hit_pack_vertex(header, normal, tangent, sign, uv_at(i), Vector2(), Color(1, 1, 1, 1), out[i]);
 	}
 	return true;
 }
@@ -739,12 +775,15 @@ NextGIHitIneligible nextgi_hit_classify(const NextGIHitShaderSource &p_source) {
 uint32_t nextgi_hit_element_inputs(const NextGIHitShaderSource &p_source) {
 	const String code = p_source.globals + "\n" + p_source.vertex_code + "\n" + p_source.fragment_code;
 	uint32_t inputs = 0;
-	// SceneShaderForwardClustered's renames of COLOR and INSTANCE_CUSTOM.
+	// SceneShaderForwardClustered's renames of COLOR, UV2 and INSTANCE_CUSTOM.
 	if (_nextgi_hit_uses_token(code, "color_interp")) {
 		inputs |= NEXTGI_HIT_READS_COLOR;
 	}
 	if (_nextgi_hit_uses_token(code, "instance_custom")) {
 		inputs |= NEXTGI_HIT_READS_INSTANCE_CUSTOM;
+	}
+	if (_nextgi_hit_uses_token(code, "uv2_interp")) {
+		inputs |= NEXTGI_HIT_READS_UV2;
 	}
 	return inputs;
 }
@@ -1919,7 +1958,7 @@ static void _nextgi_hit_fill_simplified_surface(RID p_material, uint32_t &r_pack
 	nextgi_hit_pack_simplified_surface(albedo_linear, emission_linear, roughness, metallic, r_packed_albedo, r_packed_emission, r_flags);
 }
 
-void NextGIHitMaterials::add_geometry(RenderGeometryInstance *p_instance, RID p_mesh, uint32_t p_surface, uint32_t p_arena_chunk, bool p_has_stream, uint32_t p_attribute_chunk, uint32_t p_attribute_offset, bool p_multimesh_element) {
+void NextGIHitMaterials::add_geometry(RenderGeometryInstance *p_instance, RID p_mesh, uint32_t p_surface, uint32_t p_arena_chunk, bool p_has_stream, uint32_t p_attribute_chunk, uint32_t p_attribute_offset, bool p_multimesh_element, bool p_static_proxy) {
 	Internal &in = *internal;
 	RenderGeometryInstanceBase *instance = static_cast<RenderGeometryInstanceBase *>(p_instance);
 
@@ -1937,7 +1976,8 @@ void NextGIHitMaterials::add_geometry(RenderGeometryInstance *p_instance, RID p_
 
 	Internal::SurfaceRecord record;
 	uint32_t group = 0;
-	if (nextgi_hit_geometry_uses_material(in.material_groups, p_has_stream, p_attribute_chunk, p_arena_chunk)) {
+	const uint32_t chunk_count = MeshStorage::get_singleton() != nullptr ? MeshStorage::get_singleton()->mesh_nextgi_rt_get_chunk_count() : 0u;
+	if (nextgi_hit_geometry_uses_material(in.material_groups, p_has_stream, p_attribute_chunk, p_arena_chunk, chunk_count)) {
 		if (material_rid.is_null()) {
 			// No material anywhere: the rasterizer draws the scene shader's default material.
 			material_rid = RendererSceneRenderImplementation::SceneShaderForwardClustered::get_default_material_for_nextgi();
@@ -1948,7 +1988,8 @@ void NextGIHitMaterials::add_geometry(RenderGeometryInstance *p_instance, RID p_
 		const Material *material = material_rid.is_valid() ? _get_material(material_rid, in.frame) : nullptr;
 		if (material != nullptr && material->reason == NEXTGI_HIT_ELIGIBLE && material->ready_for_hits) {
 			record.material = material->index;
-			if (material->shader != nullptr && material->shader->state == HitShader::STATE_LINKED) {
+			// A static proxy has UV0 and a tangent frame, but no authored UV2 or vertex color.
+			if (material->shader != nullptr && material->shader->state == HitShader::STATE_LINKED && !(p_static_proxy && nextgi_hit_proxy_needs_fallback(material->shader->inputs))) {
 				group = material->shader->group;
 				// The records carry no MultiMesh element color or custom data: an element whose material reads one
 				// its MultiMesh stores uses the fallback group.
@@ -2191,6 +2232,8 @@ void NextGIHitMaterials::run_check(NextGIRTScene *p_rt_scene, NextGISRC *p_src, 
 	}
 
 	RenderingDevice *rd = RD::get_singleton();
+	const RID chunk_set = MeshStorage::get_singleton()->mesh_nextgi_rt_get_chunk_set(in.base_shader_rid, 3);
+	ERR_FAIL_COND(chunk_set.is_null());
 	const uint32_t material_count = MIN(in.material_index_count, uint32_t(NEXTGI_HIT_CHECK_MAX_MATERIALS));
 	Vector<uint8_t> zeroed;
 	zeroed.resize_initialized((NEXTGI_HIT_CHECK_COUNTERS + MAX(material_count, 1u)) * sizeof(uint32_t));
@@ -2250,6 +2293,7 @@ void NextGIHitMaterials::run_check(NextGIRTScene *p_rt_scene, NextGISRC *p_src, 
 		rd->raytracing_list_bind_uniform_set(list, scene_set, 0);
 		rd->raytracing_list_bind_uniform_set(list, in.texture_table_set, 1);
 		rd->raytracing_list_bind_uniform_set(list, in.params_table_set, 2);
+		rd->raytracing_list_bind_uniform_set(list, chunk_set, 3);
 		rd->raytracing_list_set_push_constant(list, &push, sizeof(push));
 		rd->raytracing_list_trace_rays(list, 0, in.hit_sbt, samples, 1, 1);
 		rd->raytracing_list_end();
@@ -2347,6 +2391,8 @@ bool NextGIHitMaterials::trace_path_tracer(NextGIRTScene *p_rt_scene, const Next
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 59, p_trace.projector_atlas.is_valid() ? p_trace.projector_atlas : black));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 60, p_trace.sky_octmap.is_valid() ? p_trace.sky_octmap : black));
 	_nextgi_hit_append_world_cache_dummies(in.dummy_buffer, black, uniforms);
+	const RID chunk_set = MeshStorage::get_singleton()->mesh_nextgi_rt_get_chunk_set(in.base_shader_rid, 3);
+	ERR_FAIL_COND_V(chunk_set.is_null(), false);
 	const RID scene_set = rd->uniform_set_create(uniforms, in.base_shader_rid, 0);
 	ERR_FAIL_COND_V(scene_set.is_null(), false);
 
@@ -2373,6 +2419,7 @@ bool NextGIHitMaterials::trace_path_tracer(NextGIRTScene *p_rt_scene, const Next
 	rd->raytracing_list_bind_uniform_set(list, scene_set, 0);
 	rd->raytracing_list_bind_uniform_set(list, in.texture_table_set, 1);
 	rd->raytracing_list_bind_uniform_set(list, in.params_table_set, 2);
+	rd->raytracing_list_bind_uniform_set(list, chunk_set, 3);
 	rd->raytracing_list_set_push_constant(list, &push, sizeof(push));
 	rd->raytracing_list_trace_rays(list, NEXTGI_HIT_RAYGEN_PATH_TRACER, in.hit_sbt, p_trace.width, p_trace.height, 1);
 	rd->raytracing_list_end();
@@ -2415,6 +2462,8 @@ bool NextGIHitMaterials::trace_shadow_retrace(NextGIRTScene *p_rt_scene, RID p_r
 	_nextgi_hit_append_hit_lighting_dummies(in.dummy_buffer, check_black, in.dummy_rgba16f_image, in.dummy_r16f_image, uniforms);
 	_nextgi_hit_append_pt_extra_dummies(in.dummy_buffer, check_black, check_white_array, uniforms);
 	_nextgi_hit_append_world_cache_dummies(in.dummy_buffer, check_black, uniforms);
+	const RID chunk_set = MeshStorage::get_singleton()->mesh_nextgi_rt_get_chunk_set(in.base_shader_rid, 3);
+	ERR_FAIL_COND_V(chunk_set.is_null(), false);
 	const RID scene_set = rd->uniform_set_create(uniforms, in.base_shader_rid, 0);
 	ERR_FAIL_COND_V(scene_set.is_null(), false);
 
@@ -2443,6 +2492,7 @@ bool NextGIHitMaterials::trace_shadow_retrace(NextGIRTScene *p_rt_scene, RID p_r
 	rd->raytracing_list_bind_uniform_set(list, scene_set, 0);
 	rd->raytracing_list_bind_uniform_set(list, in.texture_table_set, 1);
 	rd->raytracing_list_bind_uniform_set(list, in.params_table_set, 2);
+	rd->raytracing_list_bind_uniform_set(list, chunk_set, 3);
 	rd->raytracing_list_set_push_constant(list, &push, sizeof(push));
 	rd->raytracing_list_trace_rays(list, NEXTGI_HIT_RAYGEN_CHECK, in.hit_sbt, p_capacity, 1, 1);
 	rd->raytracing_list_end();
@@ -2541,6 +2591,8 @@ bool NextGIHitMaterials::trace_hit_lighting(NextGIRTScene *p_rt_scene, const Nex
 	// GodotNext: nextgi_world_cache (#294). Bind real World Cache buffers when active for indirect fallback.
 	_nextgi_hit_append_world_cache_dummies(in.dummy_buffer, black, uniforms, p_trace.wc_keys, p_trace.wc_radiance);
 
+	const RID chunk_set = MeshStorage::get_singleton()->mesh_nextgi_rt_get_chunk_set(in.base_shader_rid, 3);
+	ERR_FAIL_COND_V(chunk_set.is_null(), false);
 	const RID scene_set = rd->uniform_set_create(uniforms, in.base_shader_rid, 0);
 	ERR_FAIL_COND_V(scene_set.is_null(), false);
 
@@ -2568,6 +2620,7 @@ bool NextGIHitMaterials::trace_hit_lighting(NextGIRTScene *p_rt_scene, const Nex
 	rd->raytracing_list_bind_uniform_set(list, scene_set, 0);
 	rd->raytracing_list_bind_uniform_set(list, in.texture_table_set, 1);
 	rd->raytracing_list_bind_uniform_set(list, in.params_table_set, 2);
+	rd->raytracing_list_bind_uniform_set(list, chunk_set, 3);
 	rd->raytracing_list_set_push_constant(list, &push, sizeof(push));
 	if (p_trace.indirect_buffer.is_valid() && rd->has_feature(RD::SUPPORTS_RAYTRACING_TRACE_RAYS_INDIRECT)) {
 		rd->raytracing_list_trace_rays_indirect(list, NEXTGI_HIT_RAYGEN_HIT_LIGHTING, in.hit_sbt, p_trace.indirect_buffer, p_trace.indirect_offset);
@@ -2653,6 +2706,8 @@ bool NextGIHitMaterials::trace_world_cache(NextGIRTScene *p_rt_scene, const Next
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 66, p_trace.depth));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 67, p_trace.normal_roughness));
 
+	const RID chunk_set = MeshStorage::get_singleton()->mesh_nextgi_rt_get_chunk_set(in.base_shader_rid, 3);
+	ERR_FAIL_COND_V(chunk_set.is_null(), false);
 	const RID scene_set = rd->uniform_set_create(uniforms, in.base_shader_rid, 0);
 	ERR_FAIL_COND_V(scene_set.is_null(), false);
 
@@ -2678,6 +2733,7 @@ bool NextGIHitMaterials::trace_world_cache(NextGIRTScene *p_rt_scene, const Next
 	rd->raytracing_list_bind_uniform_set(list, scene_set, 0);
 	rd->raytracing_list_bind_uniform_set(list, in.texture_table_set, 1);
 	rd->raytracing_list_bind_uniform_set(list, in.params_table_set, 2);
+	rd->raytracing_list_bind_uniform_set(list, chunk_set, 3);
 	rd->raytracing_list_set_push_constant(list, &push, sizeof(push));
 	rd->raytracing_list_trace_rays(list, NEXTGI_HIT_RAYGEN_WORLD_CACHE, in.hit_sbt, p_trace.grid_w, p_trace.grid_h, 1);
 	rd->raytracing_list_end();

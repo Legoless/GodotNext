@@ -35,6 +35,7 @@ TEST_FORCE_LINK(test_virtual_mesh_storage)
 #include "servers/rendering/storage/virtual_mesh_storage.h"
 
 #include <cstddef>
+#include <limits>
 
 namespace {
 
@@ -222,6 +223,46 @@ TEST_CASE("[NextGeo][Records] Allocate, free and one-frame reuse") {
 	CHECK_EQ(storage.get_record_capacity(), uint32_t(RendererVirtualMeshStorage::INITIAL_RECORD_CAPACITY));
 }
 
+TEST_CASE("[NextGeo][Records] A stationary instance can change detail without changing motion or bounds") {
+	TestVirtualMeshStorage storage;
+	const RID mesh = RID::from_uint64(11);
+	storage.mesh_set_virtual_geometry(mesh, _desc(0x1));
+	const uint32_t record = storage.instance_record_allocate(RID::from_uint64(12), mesh);
+	REQUIRE_NE(record, UINT32_MAX);
+	CHECK_EQ(storage.get_record(record).world_aabb_max[3], 1.0f);
+	storage.instance_record_set_transform(record, _transform(1.0f), _aabb(1.0f), true);
+	storage.flush();
+	CHECK_EQ(storage.get_record(record).world_aabb_max[3], 1.0f);
+	storage.begin_frame();
+	storage.flush();
+	storage.begin_frame();
+	const int quiet = storage.record_upload_calls;
+	const RendererVirtualMeshStorage::Record original = storage.get_record(record);
+	storage.instance_record_set_lod_bias(record, 4.0f);
+	storage.flush();
+	CHECK_EQ(storage.record_upload_calls, quiet + 1);
+	CHECK_EQ(storage.get_record(record).world_aabb_max[3], 4.0f);
+	CHECK_EQ(storage.get_record(record).world_aabb_min[3], original.world_aabb_min[3]);
+	CHECK_EQ(storage.get_record(record).prev_transform[0][3], original.prev_transform[0][3]);
+	CHECK_EQ(storage.get_record(record).world_aabb_max[0], original.world_aabb_max[0]);
+	// As for other record updates, the first clean frame refreshes history.
+	storage.begin_frame();
+	storage.flush();
+	CHECK_EQ(storage.record_upload_calls, quiet + 2);
+	CHECK_EQ(storage.get_record(record).world_aabb_max[3], 4.0f);
+	storage.begin_frame();
+	storage.instance_record_set_lod_bias(record, 4.0f);
+	storage.flush();
+	CHECK_EQ(storage.record_upload_calls, quiet + 2);
+	storage.instance_record_set_lod_bias(record, 0.0f);
+	CHECK_EQ(storage.get_record(record).world_aabb_max[3], 0.0f);
+	storage.instance_record_set_lod_bias(record, std::numeric_limits<float>::quiet_NaN());
+	CHECK_EQ(storage.get_record(record).world_aabb_max[3], 1.0f);
+	storage.instance_record_set_transform(record, _transform(2.0f), _aabb(2.0f), true, false, 0.25f);
+	CHECK_EQ(storage.get_record(record).world_aabb_max[3], 0.25f);
+	storage.instance_record_free(record);
+}
+
 TEST_CASE("[NextGeo][Records] Previous-frame transform history") {
 	TestVirtualMeshStorage storage;
 	const RID mesh = RID::from_uint64(11);
@@ -331,6 +372,39 @@ TEST_CASE("[NextGeo][Records] Dirty runs and RT fields") {
 	storage.mesh_set_virtual_geometry(mesh, _desc(0x1));
 	CHECK(storage.mesh_has_virtual_geometry(mesh));
 	CHECK_EQ(storage.get_mesh_record(mesh).surface_count, uint32_t(1));
+}
+
+TEST_CASE("[NextGeo][Records] Stripping to a coarse surface keeps the full virtual bounds for culling") {
+	TestVirtualMeshStorage storage;
+	const RID mesh = RID::from_uint64(5005);
+	const RID other = RID::from_uint64(5006);
+	const AABB coarse(Vector3(-0.5, 0, -0.5), Vector3(1, 0.75, 1));
+	const AABB full(Vector3(-1, -1, -1), Vector3(2, 2, 2));
+	CHECK_EQ(storage.mesh_get_culling_aabb(mesh, coarse), coarse);
+	RenderingServerTypes::VirtualGeometryDesc desc = _desc(1);
+	desc.dag_header = _test_dag();
+	storage.mesh_set_virtual_geometry(other, desc); // Nonzero base offset for the tested mesh.
+	desc.stripped_to_coarse = true;
+	storage.mesh_set_virtual_geometry(mesh, desc);
+	CHECK_EQ(storage.mesh_get_culling_aabb(mesh, coarse), full);
+	CHECK_EQ(storage.mesh_get_culling_aabb(mesh, AABB()), full);
+	// A conventional surface in the same mesh can extend beyond the virtual part.
+	const AABB mixed(Vector3(0, 0, 0), Vector3(2, 3, 1));
+	CHECK_EQ(storage.mesh_get_culling_aabb(mesh, mixed), full.merge(mixed));
+	CHECK_EQ(storage.mesh_get_culling_aabb(other, coarse), coarse);
+	storage.mesh_clear_virtual_geometry(mesh, RenderingServerTypes::VIRTUAL_GEOMETRY_CLEAR_NONE);
+	CHECK_EQ(storage.mesh_get_culling_aabb(mesh, coarse), coarse);
+
+	// Invalid or absent root bounds cannot replace an otherwise usable fallback.
+	const int root_min = 8 + 2 * 60 + 20;
+	for (float invalid : { 2.0f, float(NAN) }) {
+		memcpy(desc.dag_header.ptrw() + root_min, &invalid, sizeof(float));
+		storage.mesh_set_virtual_geometry(mesh, desc);
+		CHECK_EQ(storage.mesh_get_culling_aabb(mesh, coarse), coarse);
+	}
+	desc.dag_header.resize(8);
+	storage.mesh_set_virtual_geometry(mesh, desc);
+	CHECK_EQ(storage.mesh_get_culling_aabb(mesh, coarse), coarse);
 }
 
 TEST_CASE("[NextGeo][Records] DAG offsets and BVH level count") {

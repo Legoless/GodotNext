@@ -49,8 +49,8 @@
 //       * Offline group error ratio: NEXTGEO_VOXEL_PROVISIONAL_ERROR_RATIO
 //       * Runtime brick projected screen size V: NEXTGEO_VOXEL_PROVISIONAL_SCREEN_THRESHOLD_PX (8 px -> <= 2 px/voxel)
 //   - SW-only compute splat into vis64 using reserved 25-bit visibility cluster range
-//     [NEXTGEO_VIS_VOXEL_BASE .. NEXTGEO_VIS_VOXEL_BASE + NEXTGEO_VIS_VOXEL_MAX_COUNT - 1]
-//     with 6-bit voxel index [0..63] in the 7-bit element slot.
+//     [NEXTGEO_VIS_VOXEL_BASE .. NEXTGEO_VIS_VOXEL_BASE + NEXTGEO_VIS_VOXEL_BANK_SIZE - 1]
+//     with a bank selector and a 6-bit voxel index [0..63] in the 7-bit element slot.
 //   - Deterministic frame-stable stochastic coverage hash (zero static-camera flicker).
 // Keep in sync with shaders/nextgeo/voxel_inc.glsl, voxel_raster.glsl, and vsm_raster_voxel.glsl.
 namespace RendererRD {
@@ -78,6 +78,13 @@ inline float nextgeo_voxel_effective_screen_threshold_px(float p_effective_pixel
 	return CLAMP(p_effective_pixel_error * 4.5f, NEXTGEO_VOXEL_PROVISIONAL_SCREEN_THRESHOLD_PX, NEXTGEO_VOXEL_MAX_ADAPTIVE_SCREEN_THRESHOLD_PX);
 }
 
+// voxel_raster.glsl sizes its disks with the vertical projection scale. The
+// conservative corner stretch used to route triangle edges does not apply to
+// these disks. Return the largest world-space brick at unit view depth.
+inline float nextgeo_voxel_brick_limit(float p_effective_pixel_error, float p_vertical_scale) {
+	return p_vertical_scale > 0.0f ? nextgeo_voxel_effective_screen_threshold_px(p_effective_pixel_error) / p_vertical_scale : 0.0f;
+}
+
 // Runtime visible-brick list capacities (allocated lazily ONLY when rendering/nextgeo/experimental/voxels == true).
 // Asymmetric 80/20 Phase-1/Phase-2 split matches real foliage visibility (most visible canopy enters Phase 1)
 // so dense distant forests do not exhaust Phase 1 at 2.1M bricks and spill back into cluster queues.
@@ -86,11 +93,23 @@ static constexpr uint32_t NEXTGEO_VOXEL_PHASE1_BRICK_CAPACITY = (NEXTGEO_VOXEL_B
 static constexpr uint32_t NEXTGEO_VOXEL_PHASE2_BRICK_CAPACITY = NEXTGEO_VOXEL_BRICK_CAPACITY - NEXTGEO_VOXEL_PHASE1_BRICK_CAPACITY; // 838,860 bricks (20%)
 static constexpr uint32_t NEXTGEO_VSM_VOXEL_BRICK_CAPACITY = 1u << 21u; // 2,097,152 VSM (brick, page) pairs (32 MiB)
 
-static_assert(NEXTGEO_VOXEL_BRICK_CAPACITY <= NEXTGEO_VIS_VOXEL_MAX_COUNT, "Visible voxel brick capacity must fit inside the reserved voxel visibility ID range.");
+static_assert(2u * NEXTGEO_VOXEL_BRICK_CAPACITY <= NEXTGEO_VIS_VOXEL_MAX_COUNT, "Visible voxel brick capacity must fit inside the reserved voxel visibility ID range.");
 static_assert(NEXTGEO_VOXEL_BRICK_VOXELS == 64u, "Voxel brick must be 4^3 = 64 voxels to fit in 6-bit visibility element slot.");
 
+// Keep the original list through 1 GiB. Above that, allow one 16-byte entry
+// per 256 bytes of device-clamped geometry, up to two banks (under 128 MiB).
+// Round down to a multiple of five so both phases have exact integral limits.
+inline uint32_t nextgeo_voxel_capacity_for_arena(uint32_t p_arena_bytes) {
+	const uint32_t slots = CLAMP(p_arena_bytes >> 8u, NEXTGEO_VOXEL_BRICK_CAPACITY, 2u * NEXTGEO_VOXEL_BRICK_CAPACITY);
+	return slots - slots % 5u;
+}
+
+inline constexpr uint32_t nextgeo_voxel_phase1_capacity(uint32_t p_slots) {
+	return (p_slots * 4u) / 5u; // Matches cluster_cull.glsl.
+}
+
 // 16-byte compact visible voxel brick record (uvec4, std430).
-// Main view: x = record_idx, y = brick_word_offset (in global page_buffer), z = group_idx, w = brick_meta.
+// Main view: x = record_idx, y = brick_word_offset (in global page_buffer), z = group_idx, w = brick_meta + triangle fade.
 // VSM view:  x = record_idx, y = brick_word_offset (in global page_buffer), z = dirty_idx, w = (layer & 1) | (meta << 8).
 struct NextGeoVisibleVoxelBrick {
 	uint32_t record_idx = 0u;
@@ -108,6 +127,24 @@ static constexpr uint32_t NEXTGEO_VOXEL_BRICK_FLAG_UNIFORM_SURFACE = 1u << 24u;
 
 inline uint32_t nextgeo_voxel_pack_brick_meta(uint32_t p_occupied_count, uint32_t p_dominant_surface, bool p_uniform_surface) {
 	return (p_occupied_count & 0xFFu) | ((p_dominant_surface & 0xFFFFu) << 8u) | (p_uniform_surface ? NEXTGEO_VOXEL_BRICK_FLAG_UNIFORM_SURFACE : 0u);
+}
+
+// Main-view visibility only. Stored brick headers and VSM work items use the
+// original metadata. Match voxel_inc.glsl and cluster_cull.glsl.
+static constexpr uint32_t NEXTGEO_VOXEL_FADE_SHIFT = 25u;
+static constexpr uint32_t NEXTGEO_VOXEL_FADE_MAX = 127u;
+
+inline uint32_t nextgeo_voxel_triangle_fade(float p_width, float p_limit) {
+	if (!(p_width < p_limit) || !(p_limit > 0.0f)) {
+		return NEXTGEO_VOXEL_FADE_MAX;
+	}
+	const float t = CLAMP(8.0f * (p_width / p_limit) - 7.0f, 0.0f, 1.0f);
+	return uint32_t(t * float(NEXTGEO_VOXEL_FADE_MAX) + 0.5f);
+}
+
+inline uint32_t nextgeo_voxel_fade_coverage(uint32_t p_meta) {
+	const uint32_t fade = p_meta >> NEXTGEO_VOXEL_FADE_SHIFT;
+	return 255u - (fade * 255u + 63u) / NEXTGEO_VOXEL_FADE_MAX;
 }
 
 inline uint32_t nextgeo_voxel_popcount32(uint32_t p_v) {

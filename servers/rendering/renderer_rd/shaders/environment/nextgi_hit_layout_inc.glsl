@@ -43,8 +43,8 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_samplerless_texture_functions : require
 
-#include "nextgi_records_inc.glsl"
 #include "nextgi_hit_lighting_common_inc.glsl"
+#include "nextgi_records_inc.glsl"
 #include "nextgi_world_cache_common_inc.glsl"
 
 // GodotNext: nextgi_world_cache (#294, #286). Bit 1 of NextGIHitSurface.flags: when bit 0 (attribute stream)
@@ -427,25 +427,21 @@ struct NextGIHitPayload {
 #define NEXTGI_HIT_CHECK_DISCARD_COVERED_COUNTER 19u
 #define NEXTGI_HIT_CHECK_MATERIALS_BASE 32u
 
-// The arena chunks bound below (NEXTGI_HIT_ARENA_CHUNKS).
-#define NEXTGI_HIT_ARENA_CHUNKS 4u
+// The hit pipeline already uses sets 1 and 2 for material resources.
+#define NEXTGI_ARENA_TABLE
+#define NEXTGI_ARENA_TABLE_SET 3
+#define chunk0 hit_chunk0
+#define chunk1 hit_chunk1
+#define chunk2 hit_chunk2
+#define chunk3 hit_chunk3
+#include "nextgi_arena_inc.glsl"
+#undef chunk0
+#undef chunk1
+#undef chunk2
+#undef chunk3
 
 uint nextgi_hit_chunk_uint(uint chunk, uint byte_offset) {
-	uint word = byte_offset >> 2u;
-	if (chunk == 0u) {
-		return hit_chunk0.data[word];
-	}
-	if (chunk == 1u) {
-		return hit_chunk1.data[word];
-	}
-	if (chunk == 2u) {
-		return hit_chunk2.data[word];
-	}
-	return hit_chunk3.data[word];
-}
-
-vec3 nextgi_hit_chunk_vec3(uint chunk, uint byte_offset) {
-	return vec3(uintBitsToFloat(nextgi_hit_chunk_uint(chunk, byte_offset)), uintBitsToFloat(nextgi_hit_chunk_uint(chunk, byte_offset + 4u)), uintBitsToFloat(nextgi_hit_chunk_uint(chunk, byte_offset + 8u)));
+	return nextgi_arena_uint(chunk, byte_offset);
 }
 
 vec2 nextgi_hit_oct_encode(vec3 n) {
@@ -487,7 +483,7 @@ bool nextgi_hit_fetch_record(uint p_custom_index, uint p_geometry_index, out Nex
 		return false;
 	}
 	r_record = hit_records.data[p_custom_index];
-	return p_geometry_index < r_record.surface_count && r_record.arena_chunk < NEXTGI_HIT_ARENA_CHUNKS;
+	return p_geometry_index < r_record.surface_count && nextgi_arena_has_chunk(r_record.arena_chunk);
 }
 
 uvec2 nextgi_hit_result_ids(uint p_material, uint p_shader_slot, uint p_geometry, uint p_primitive) {

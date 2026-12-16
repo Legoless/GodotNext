@@ -108,7 +108,7 @@ public:
 		float transform[3][4] = { { 1.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 1.0f, 0.0f } };
 		float prev_transform[3][4] = { { 1.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f, 0.0f }, { 0.0f, 0.0f, 1.0f, 0.0f } };
 		float world_aabb_min[4] = { 0.0f, 0.0f, 0.0f, 0.0f }; // w = max scale.
-		float world_aabb_max[4] = { 0.0f, 0.0f, 0.0f, 0.0f }; // w = lod_bias.
+		float world_aabb_max[4] = { 0.0f, 0.0f, 0.0f, 1.0f }; // w = lod_bias.
 		float prev_world_aabb_min[4] = { 0.0f, 0.0f, 0.0f, 0.0f }; // w = programmable_raster_distance (#153).
 		float prev_world_aabb_max[4] = { 0.0f, 0.0f, 0.0f, 0.0f }; // w = displacement_bound (#150).
 		uint32_t virtual_mesh = UINT32_MAX;
@@ -587,6 +587,7 @@ public:
 		// DAG buffer; the mesh record's offsets are relative to its base.
 		uint32_t dag_offset = 0;
 		uint32_t dag_size = 0;
+		AABB stripped_mesh_bounds; // BVH root in mesh space, independent of streamed page residency.
 		// GodotNext: nextgeo_visibility_raster (#83) / nextgeo_residency (#78).
 		uint32_t cluster_table_offset = 0;
 		uint32_t cluster_table_size = 0;
@@ -647,6 +648,7 @@ public:
 	// mesh's eligible_surface_mask (index < 32).
 	bool mesh_surface_is_virtual(RID p_mesh, uint32_t p_surface) const;
 	bool mesh_is_stripped_to_coarse(RID p_mesh) const;
+	AABB mesh_get_culling_aabb(RID p_mesh, const AABB &p_surface_aabb) const;
 	// GodotNext: nextgeo_skinned_runtime (#160). True when the mesh's VGD stores 4- or 8-influence skinning data.
 	bool mesh_is_skinned_virtual_geometry(RID p_mesh) const;
 	// GodotNext: nextgeo_product_surface (#157). True when the mesh's VGD stores sparse voxel bricks.
@@ -689,7 +691,8 @@ public:
 	// Instance records.
 	uint32_t instance_record_allocate(RID p_instance, RID p_mesh);
 	void instance_record_free(uint32_t p_record);
-	void instance_record_set_transform(uint32_t p_record, const Transform3D &p_transform, const AABB &p_world_aabb, bool p_visible, bool p_teleport = false, float p_lod_bias = 0.0f);
+	void instance_record_set_transform(uint32_t p_record, const Transform3D &p_transform, const AABB &p_world_aabb, bool p_visible, bool p_teleport = false, float p_lod_bias = 1.0f);
+	void instance_record_set_lod_bias(uint32_t p_record, float p_lod_bias);
 	void instance_record_set_state(uint32_t p_record, uint32_t p_flags);
 	void instance_record_set_layer_mask(uint32_t p_record, uint32_t p_layer_mask);
 	// GodotNext: nextgeo_displacement (#150, plan §21.4 N11). Per-instance max displacement magnitude in meters.
@@ -900,6 +903,7 @@ public:
 	uint64_t get_evictions_with_resident_child_count() const { return evictions_with_resident_child; }
 	uint64_t get_non_main_view_request_count() const { return non_main_view_requests; }
 	uint64_t get_total_page_uploads() const { return total_page_uploads; }
+	bool has_pending_page_work() const { return !pending_requests.is_empty() || !active_batches.is_empty() || !staged_pages.is_empty(); }
 	uint64_t get_total_page_evictions() const { return total_page_evictions; }
 	uint64_t get_total_page_replacements() const { return total_page_replacements; }
 	// GodotNext: a resident page's replacement priority halves every this many frames between raises.

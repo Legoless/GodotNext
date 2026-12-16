@@ -95,7 +95,7 @@ layout(set = 0, binding = 11, std430) buffer restrict readonly DebugParams {
 	mat4 view;
 	mat4 view_proj;
 	vec4 camera; // xyz, w = max_pixel_error
-	vec4 view_info; // x = width, y = height, z = z_near, w = lod_bias
+	vec4 view_info; // xy = viewport size, z = z_near, w = projected pixel scale including LOD bias
 	vec4 raster_forward; // xyz = camera_forward, w = z_near
 	vec4 raster_params; // x = sw_raster_max_edge_px, y = px_scale, z = is_orthogonal, w = 0
 	uvec4 debug_flags; // x = flags (bit0=hybrid, bit1=mesh_hw, bit2=foliage_wind, bit3=shading_compute), y = raster_bin_table_words, z = shading_bucket_bins_count, w = wind_mesh_count
@@ -290,15 +290,16 @@ float projected_error(NextGeoInstanceRecord p_record, vec4 p_lod_sphere, float p
 		return dbg.camera.w + 1.0;
 	}
 	float scale = abs(p_record.world_aabb_min.w);
+	float error_scale = scale * p_record.world_aabb_max.w;
 	if (push_params.is_orthogonal != 0u) {
-		return p_max_parent_error * scale * dbg.view_info.x * dbg.view_info.w;
+		return p_max_parent_error * error_scale * dbg.view_info.w;
 	}
 	vec3 center = instance_point(p_record, p_lod_sphere.xyz);
 	// GodotNext: nextgeo_displacement (#150). Inflate sphere radius by the instance's displacement bound.
 	float disp_bound = max(p_record.prev_world_aabb_max.w, 0.0);
 	float radius = (p_lod_sphere.w + disp_bound) * scale;
 	float dist = max(length(center - dbg.camera.xyz) - radius, max(dbg.view_info.z, 1e-4));
-	return p_max_parent_error * scale * 0.5 * dbg.view_info.y * abs(dbg.proj[1][1]) / dist * dbg.view_info.w;
+	return p_max_parent_error * error_scale * dbg.view_info.w / dist;
 }
 
 // GodotNext: nextgeo_product_surface (#157). Shared helpers for the 8 Nanite visualization modes.
@@ -472,7 +473,7 @@ void main() {
 	uint raw_vis_cluster = vis_id >> 7u;
 	uint raw_tri_idx = vis_id & 0x7Fu;
 	if (nextgeo_vis_is_voxel(raw_vis_cluster)) {
-		uint brick_idx = nextgeo_vis_voxel_brick_index(raw_vis_cluster);
+		uint brick_idx = nextgeo_vis_voxel_brick_from_id(vis_id);
 		uint voxel_idx = raw_tri_idx & 0x3Fu;
 		uvec4 brick_entry = visible_voxel_bricks.data[brick_idx];
 		if (brick_entry.x >= push_params.record_count) {

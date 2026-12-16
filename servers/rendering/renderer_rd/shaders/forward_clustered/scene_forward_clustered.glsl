@@ -4841,7 +4841,7 @@ void main() {
 	vec3 _ng_dbary_dy = vec3(0.0);
 
 	if (_ng_is_voxel) {
-		uint _ng_brick_idx = nextgeo_vis_voxel_brick_index(_ng_vis_cluster);
+		uint _ng_brick_idx = nextgeo_vis_voxel_brick_from_id(_ng_vis_id);
 		uint _ng_voxel_idx = _ng_vis_id & 0x3Fu;
 		uvec4 _ng_brick_entry = nextgeo_visible_voxel_bricks.data[_ng_brick_idx];
 		NextGeoInstanceRecord _ng_record = nextgeo_records.data[_ng_brick_entry.x];
@@ -4991,14 +4991,17 @@ void main() {
 #CODE : RESOLVE_VERTEX_STORE
 		}
 
+		SceneData scene_data = scene_data_block.data;
 		float _ng_inv_w = abs(_ng_vox_clip.w) > 1e-6 ? (1.0 / _ng_vox_clip.w) : 1.0;
-		_ng_front_facing = true;
+		// A splat has no triangle winding. Use its transformed surface normal
+		// for FRONT_FACING and the same two-sided normal flip as triangles.
+		vec3 _ng_vox_to_eye = abs(projection_matrix[2][3]) > 1e-4 ? -vertex_interp : vec3(0.0, 0.0, 1.0);
+		_ng_front_facing = dot(_ng_vox_cur_mats.modelview_normal * _ng_vox_nrm, _ng_vox_to_eye) >= 0.0;
 		_ng_fragcoord = vec4(NEXTGEO_FRAG_COORD.xy, _ng_vox_clip.z * _ng_inv_w, _ng_inv_w);
 		_ng_fragcoord_ddx = vec4(1.0, 0.0, 0.0, 0.0);
 		_ng_fragcoord_ddy = vec4(0.0, 1.0, 0.0, 0.0);
 
 		// Analytic derivatives derived from the projected voxel footprint.
-		SceneData scene_data = scene_data_block.data;
 		float _ng_z_view = max(-vertex_interp.z, 1e-4);
 		vec2 _ng_view_per_px = vec2(
 				2.0 * scene_data.screen_pixel_size.x / max(abs(projection_matrix[0][0]), 1e-6),

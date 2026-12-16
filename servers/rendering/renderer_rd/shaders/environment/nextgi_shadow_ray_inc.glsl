@@ -130,8 +130,7 @@ bool nextgi_shadow_retrace_append(vec3 p_origin, vec3 p_direction, float p_tmax,
 
 #ifdef NEXTGI_SHADOW_USE_HIT_LAYOUT
 // GodotNext: nextgi_hit_lighting (#129). Reuse the hit pipeline's arena chunks, linear repeating sampler, and
-// set 1 bindless texture table declared by nextgi_hit_layout_inc.glsl instead of re-declaring them.
-#define nextgi_shadow_chunk_uint nextgi_hit_chunk_uint
+// set 1 bindless texture table declared by nextgi_hit_layout_inc.glsl instead of redeclaring them.
 #define nextgi_shadow_alpha_sampler SAMPLER_LINEAR_REPEAT
 #define nextgi_shadow_alpha_textures hit_textures
 #else
@@ -159,17 +158,20 @@ layout(set = NEXTGI_SHADOW_SET, binding = NEXTGI_SHADOW_SAMPLER_BINDING) uniform
 
 layout(set = NEXTGI_SHADOW_TEXTURE_SET, binding = 0) uniform texture2D nextgi_shadow_alpha_textures[];
 
-uint nextgi_shadow_chunk_uint(uint p_chunk, uint p_byte) {
-	uint word = p_byte >> 2u;
-	if (p_chunk == 0u) {
-		return nextgi_shadow_chunk0.data[word];
-	} else if (p_chunk == 1u) {
-		return nextgi_shadow_chunk1.data[word];
-	} else if (p_chunk == 2u) {
-		return nextgi_shadow_chunk2.data[word];
-	}
-	return nextgi_shadow_chunk3.data[word];
-}
+// Inline rays bind the alpha texture array at set 1. Set 2 supplies the
+// geometry table that the material hit pipeline already binds at set 3.
+#include "nextgi_records_inc.glsl"
+#define NEXTGI_ARENA_TABLE
+#define NEXTGI_ARENA_TABLE_SET 2
+#define chunk0 nextgi_shadow_chunk0
+#define chunk1 nextgi_shadow_chunk1
+#define chunk2 nextgi_shadow_chunk2
+#define chunk3 nextgi_shadow_chunk3
+#include "nextgi_arena_inc.glsl"
+#undef chunk0
+#undef chunk1
+#undef chunk2
+#undef chunk3
 #endif // NEXTGI_SHADOW_USE_HIT_LAYOUT
 
 // BaseMaterial3D's alpha at the hit: the albedo texture's alpha at UV1 (scale and offset applied, the texture's
@@ -178,18 +180,10 @@ uint nextgi_shadow_chunk_uint(uint p_chunk, uint p_byte) {
 // linearly and repeats: a nearest filter reads the texel's center, and a material with repeat disabled clamps the
 // UV to the edge texels' centers (to the edge texels with a nearest filter), as its own sampler would.
 float nextgi_shadow_alpha_sample(NextGIShadowAlpha p_entry, uint p_primitive, vec2 p_bary) {
-	uint index_byte = p_entry.index.y + p_primitive * 12u;
-	uint i0 = nextgi_shadow_chunk_uint(p_entry.index.x, index_byte);
-	uint i1 = nextgi_shadow_chunk_uint(p_entry.index.x, index_byte + 4u);
-	uint i2 = nextgi_shadow_chunk_uint(p_entry.index.x, index_byte + 8u);
-	uint chunk = p_entry.info.z;
-	uint base = p_entry.info.w;
-	vec2 uv_min = vec2(uintBitsToFloat(nextgi_shadow_chunk_uint(chunk, base)), uintBitsToFloat(nextgi_shadow_chunk_uint(chunk, base + 4u)));
-	vec2 uv_extent = vec2(uintBitsToFloat(nextgi_shadow_chunk_uint(chunk, base + 8u)), uintBitsToFloat(nextgi_shadow_chunk_uint(chunk, base + 12u)));
-	vec2 uv0 = uv_min + unpackUnorm2x16(nextgi_shadow_chunk_uint(chunk, base + 32u + i0 * 20u + 8u)) * uv_extent;
-	vec2 uv1 = uv_min + unpackUnorm2x16(nextgi_shadow_chunk_uint(chunk, base + 32u + i1 * 20u + 8u)) * uv_extent;
-	vec2 uv2 = uv_min + unpackUnorm2x16(nextgi_shadow_chunk_uint(chunk, base + 32u + i2 * 20u + 8u)) * uv_extent;
-	vec2 uv = uv0 * (1.0 - p_bary.x - p_bary.y) + uv1 * p_bary.x + uv2 * p_bary.y;
+	vec2 uv;
+	if (!nextgi_arena_shadow_uv(p_entry.index, p_entry.info.zw, p_primitive, p_bary, uv)) {
+		return 1.0; // Keep invalid or unavailable casters opaque.
+	}
 	uv = uv * p_entry.uv_transform.xy + p_entry.uv_transform.zw;
 	if ((p_entry.info.x & (NEXTGI_SHADOW_ALPHA_NEAREST | NEXTGI_SHADOW_ALPHA_CLAMP)) != 0u) {
 		vec2 size = vec2(max(textureSize(sampler2D(nextgi_shadow_alpha_textures[nonuniformEXT(p_entry.info.y)], nextgi_shadow_alpha_sampler), 0), ivec2(1)));

@@ -75,7 +75,7 @@ static_assert(RendererVirtualShadowMapStorage::request_dispatch_groups(UINT32_MA
 // NextGeo's fixed-size one-dimensional passes stay within one dimension's limit without rows.
 static_assert((NextGeoCut::NODE_CAPACITY + 63u) / 64u <= DispatchRows::MAX_GROUPS_PER_DIMENSION);
 static_assert((NextGeoCut::GROUP_CAPACITY + 63u) / 64u <= DispatchRows::MAX_GROUPS_PER_DIMENSION);
-static_assert((NextGeoCut::PHASE2_CLUSTER_BASE + 63u) / 64u <= DispatchRows::MAX_GROUPS_PER_DIMENSION);
+static_assert((NextGeoCut::MAX_PHASE_CLUSTERS + 63u) / 64u <= DispatchRows::MAX_GROUPS_PER_DIMENSION);
 
 TEST_CASE("[DispatchRows] One-dimensional lists run as rows within 65,535 groups per dimension (#330)") {
 	const uint32_t row_widths[] = { 1u, 3u, 64u, 32768u, 65535u };

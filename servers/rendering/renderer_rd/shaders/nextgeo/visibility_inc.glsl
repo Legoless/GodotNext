@@ -12,8 +12,11 @@ const uint NEXTGEO_VIS_PATCH_INDEX_MASK = 0x003FFFFFu;
 const uint NEXTGEO_VIS_VOXEL_BASE = 0x01C00000u;
 const uint NEXTGEO_VIS_VOXEL_MASK = 0x01C00000u;
 const uint NEXTGEO_VIS_VOXEL_INDEX_MASK = 0x003FFFFFu;
-// Keep 0x01FFFFFFu unused so (0x01FFFFFFu << 7) | 127 = 0xFFFFFFFFu background sentinel is unreachable.
-const uint NEXTGEO_VIS_VOXEL_MAX_COUNT = 0x003FFFFFu;
+// Bit 6 is spare for a 4x4x4 brick. It selects a second bank without
+// changing any existing IDs or consuming the background sentinel.
+const uint NEXTGEO_VIS_VOXEL_BANK_SIZE = NEXTGEO_VIS_VOXEL_INDEX_MASK;
+const uint NEXTGEO_VIS_VOXEL_BANK_BIT = 0x40u;
+const uint NEXTGEO_VIS_VOXEL_MAX_COUNT = 2u * NEXTGEO_VIS_VOXEL_BANK_SIZE;
 
 bool nextgeo_vis_is_normal(uint p_vis_cluster) {
 	return p_vis_cluster <= NEXTGEO_VIS_NORMAL_MAX;
@@ -35,10 +38,13 @@ uint nextgeo_vis_pack_patch_id(uint p_patch_index, uint p_micro_tri) {
 	return ((NEXTGEO_VIS_PATCH_BASE | (p_patch_index & NEXTGEO_VIS_PATCH_INDEX_MASK)) << 7u) | (p_micro_tri & 0x7Fu);
 }
 
-uint nextgeo_vis_voxel_brick_index(uint p_vis_cluster) {
-	return p_vis_cluster & NEXTGEO_VIS_VOXEL_INDEX_MASK;
+uint nextgeo_vis_voxel_brick_from_id(uint p_vis_id) {
+	uint index = (p_vis_id >> 7u) & NEXTGEO_VIS_VOXEL_INDEX_MASK;
+	return index + ((p_vis_id & NEXTGEO_VIS_VOXEL_BANK_BIT) != 0u ? NEXTGEO_VIS_VOXEL_BANK_SIZE : 0u);
 }
 
 uint nextgeo_vis_pack_voxel_id(uint p_brick_index, uint p_voxel_index) {
-	return ((NEXTGEO_VIS_VOXEL_BASE | (p_brick_index & NEXTGEO_VIS_VOXEL_INDEX_MASK)) << 7u) | (p_voxel_index & 0x3Fu);
+	bool upper = p_brick_index >= NEXTGEO_VIS_VOXEL_BANK_SIZE;
+	uint index = upper ? p_brick_index - NEXTGEO_VIS_VOXEL_BANK_SIZE : p_brick_index;
+	return ((NEXTGEO_VIS_VOXEL_BASE | index) << 7u) | (upper ? NEXTGEO_VIS_VOXEL_BANK_BIT : 0u) | (p_voxel_index & 0x3Fu);
 }

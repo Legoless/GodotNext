@@ -146,7 +146,7 @@ bool NextGIReference::_ensure_shader() {
 	ERR_FAIL_NULL_V(next_gi, false);
 	ERR_FAIL_COND_V(!nextgi_reference_shader_allowed(next_gi->can_initialize_ray_query_shaders()), false);
 	shader = memnew(ShaderState);
-	shader->shader.initialize(get_shader_variant_defines());
+	shader->shader.initialize(get_shader_variant_defines(), MeshStorage::mesh_nextgi_rt_chunk_defines());
 	// GodotNext: shader_baker_ray_query
 	// Embedded so the shader baker bakes or skips the ray-query version per target (#40).
 	shader->version = shader->shader.version_create(true);
@@ -465,13 +465,23 @@ void NextGIReference::render(const RenderDataRD *p_render_data) {
 		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 13, reflection_distance),
 		sky_uniform,
 	};
-	uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, 15), shader->shader.version_get_shader(shader->version, 0), 0);
+	const RID accumulate_shader = shader->shader.version_get_shader(shader->version, 0);
+	RID chunk_set;
+	if (rd->has_feature(RD::SUPPORTS_BINDLESS)) {
+		ERR_FAIL_NULL(mesh_storage);
+		chunk_set = mesh_storage->mesh_nextgi_rt_get_chunk_set(accumulate_shader);
+		ERR_FAIL_COND(chunk_set.is_null());
+	}
+	uniform_set = rd->uniform_set_create(VectorView<RD::Uniform>(uniforms, 15), accumulate_shader, 0);
 	if (!uniform_set.is_valid()) {
 		return;
 	}
 	const RD::ComputeListID list = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(list, shader->accumulate);
 	rd->compute_list_bind_uniform_set(list, uniform_set, 0);
+	if (chunk_set.is_valid()) {
+		rd->compute_list_bind_uniform_set(list, chunk_set, 1);
+	}
 	rd->compute_list_dispatch(list, (width + 7) / 8, (height + 7) / 8, 1);
 	rd->compute_list_end();
 	samples += uint32_t(params.samples_per_pixel);

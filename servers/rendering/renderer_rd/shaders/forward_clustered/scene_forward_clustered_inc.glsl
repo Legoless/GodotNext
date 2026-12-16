@@ -40,6 +40,7 @@
 
 #include "../cluster_data_inc.glsl"
 #include "../decal_data_inc.glsl"
+#include "../environment/nextgi_wrc_grid_inc.glsl"
 #include "../oct_inc.glsl"
 #include "../scene_data_inc.glsl"
 
@@ -1038,14 +1039,7 @@ void megalights_translucency_volume(vec2 p_screen_uv, float p_linear_depth, vec3
 
 vec3 nextgi_wrc_translucency_sh(vec3 p_world) {
 	float distance = length(p_world - nextgi_wrc_fwd.camera.xyz);
-	float level = clamp(floor(log2(max(distance / 8.0, 1.0))), 0.0, 3.0);
-	float spacing = nextgi_wrc_fwd.origin_spacing.w * exp2(level);
-	ivec3 origin_cell = ivec3(floor(nextgi_wrc_fwd.origin_spacing.xyz / spacing));
-	vec3 level_origin = vec3(origin_cell) * spacing;
-	vec3 rel = (p_world - level_origin) / spacing + 7.5;
-	ivec3 logical_cell = clamp(ivec3(round(rel)), ivec3(0), ivec3(15));
-	ivec3 cell = (origin_cell + logical_cell) & ivec3(15);
-	cell.z += int(level) * 16;
+	ivec3 cell = nextgi_wrc_volume_cell(p_world, nextgi_wrc_fwd.origin_spacing, distance, false);
 	vec3 sh;
 	sh.r = texelFetch(sampler3D(nextgi_wrc_sh_r, SAMPLER_LINEAR_CLAMP), cell, 0).r;
 	sh.g = texelFetch(sampler3D(nextgi_wrc_sh_g, SAMPLER_LINEAR_CLAMP), cell, 0).r;

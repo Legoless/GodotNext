@@ -35,6 +35,7 @@
 #include "core/io/resource_format_ngm.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_rt_scene.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 // GodotNext: nextgi_hit_groups (#130)
 #include "servers/rendering/renderer_rd/environment/next_gi_hit_materials.h"
 #include "servers/rendering/renderer_viewport.h"
@@ -235,6 +236,7 @@ MeshStorage::~MeshStorage() {
 	RD::get_singleton()->free_rid(default_rt_arena_buffer);
 
 	// GodotNext: nextgi_rt_arena
+	_mesh_nextgi_rt_clear_chunk_table();
 	for (const NextGIRTChunk &chunk : nextgi_rt_chunks) {
 		if (chunk.buffer.is_valid()) {
 			RD::get_singleton()->free_rid(chunk.buffer);
@@ -738,6 +740,7 @@ RID MeshStorage::_mesh_nextgi_rt_ensure_chunk(uint32_t p_chunk) {
 }
 
 void MeshStorage::_mesh_nextgi_rt_rebuild_chunk_address_buffer() {
+	_mesh_nextgi_rt_clear_chunk_table();
 	Vector<uint8_t> data;
 	data.resize(int64_t(nextgi_rt_chunks.size()) * sizeof(uint64_t));
 	uint64_t *addresses = reinterpret_cast<uint64_t *>(data.ptrw());
@@ -958,8 +961,7 @@ void MeshStorage::_mesh_nextgi_free_proxy_attributes(Mesh *p_mesh) {
 	p_mesh->nextgi_proxy_attributes_requested = false;
 }
 
-// GodotNext: nextgi_nextgeo_alpha_shadows (#303). Packs VGD proxy UV0s (and smooth face-averaged normals) into
-// #130 attribute streams for alpha-tested NextGeo proxy parts only. Opaque NextGeo proxies allocate nothing.
+// Pack VGD proxy UV0 and tangent frames on demand for cutout shadows or full diffuse hit lighting.
 void MeshStorage::_mesh_nextgi_ensure_proxy_attributes(RID p_mesh_rid, Mesh *p_mesh) {
 	if (!nextgi_hit_attributes_enabled || !nextgi_rt_enabled || p_mesh == nullptr || !p_mesh->nextgi_proxy_uploaded || RD::get_singleton() == nullptr) {
 		return;
@@ -1078,6 +1080,7 @@ void MeshStorage::mesh_nextgi_set_hit_attributes(bool p_enabled) {
 		// A chunk only streams filled is released with them (the rest of the arena stays where it is).
 		const uint32_t chunk_count = nextgi_rt_allocator.release_trailing_free_chunks();
 		if (chunk_count < nextgi_rt_chunks.size()) {
+			_mesh_nextgi_rt_clear_chunk_table();
 			while (nextgi_rt_chunks.size() > chunk_count) {
 				const NextGIRTChunk &chunk = nextgi_rt_chunks[nextgi_rt_chunks.size() - 1];
 				if (chunk.buffer.is_valid()) {
@@ -1094,6 +1097,7 @@ void MeshStorage::_mesh_nextgi_release_empty_chunks() {
 	if (nextgi_rt_allocator.get_allocated_bytes() != 0) {
 		return;
 	}
+	_mesh_nextgi_rt_clear_chunk_table();
 	for (const NextGIRTChunk &chunk : nextgi_rt_chunks) {
 		if (chunk.buffer.is_valid()) {
 			RD::get_singleton()->free_rid(chunk.buffer);
@@ -1153,6 +1157,54 @@ void MeshStorage::_mesh_nextgi_rt_clear_parts(Mesh *p_mesh) {
 RID MeshStorage::mesh_nextgi_rt_get_chunk_buffer(uint32_t p_chunk) const {
 	ERR_FAIL_UNSIGNED_INDEX_V(p_chunk, nextgi_rt_chunks.size(), RID());
 	return nextgi_rt_chunks[p_chunk].buffer;
+}
+
+// SPIRV-Cross cannot dereference physical buffer addresses. Keep the four
+// direct bindings and use a read-only table for the rest of the D13 arena.
+String MeshStorage::mesh_nextgi_rt_chunk_defines() {
+	return RD::get_singleton()->has_feature(RD::SUPPORTS_BINDLESS) ? "#define NEXTGI_USE_ARENA_TABLE\n" : "";
+}
+
+void MeshStorage::_mesh_nextgi_rt_clear_chunk_table() {
+	if (nextgi_rt_chunk_table.is_valid()) {
+		RD::get_singleton()->free_rid(nextgi_rt_chunk_table);
+		nextgi_rt_chunk_table = RID();
+	}
+	if (nextgi_rt_chunk_header.is_valid()) {
+		RD::get_singleton()->free_rid(nextgi_rt_chunk_header);
+		nextgi_rt_chunk_header = RID();
+	}
+}
+
+RID MeshStorage::mesh_nextgi_rt_get_chunk_set(RID p_shader, uint32_t p_set) {
+	RD *rd = RD::get_singleton();
+	ERR_FAIL_COND_V(!rd->has_feature(RD::SUPPORTS_BINDLESS), RID());
+	if (nextgi_rt_chunk_table.is_null()) {
+		// Slot zero gives shaders the live chunk count, including direct bindings.
+		// Build once after all growth this frame. Slots stay dense until the
+		// arena changes size, at which point we invalidate the entire table.
+		constexpr uint32_t direct = 4;
+		const uint32_t count = nextgi_rt_chunks.size();
+		const uint32_t extra = count > direct ? count - direct : 0;
+		ERR_FAIL_COND_V(extra >= RDBindless::MIN_SLOTS, RID());
+		nextgi_rt_chunk_table = rd->bindless_table_create(RD::UNIFORM_TYPE_STORAGE_BUFFER, extra + 1);
+		ERR_FAIL_COND_V(nextgi_rt_chunk_table.is_null(), RID());
+		Vector<uint8_t> header;
+		header.resize_initialized(16);
+		memcpy(header.ptrw(), &count, sizeof(count));
+		nextgi_rt_chunk_header = rd->storage_buffer_create(header.size(), header);
+		if (nextgi_rt_chunk_header.is_null() || rd->bindless_table_allocate(nextgi_rt_chunk_table, nextgi_rt_chunk_header) != 0u) {
+			_mesh_nextgi_rt_clear_chunk_table();
+			ERR_FAIL_V_MSG(RID(), "Cannot bind the NextGI arena header.");
+		}
+		for (uint32_t i = direct; i < count; i++) {
+			if (rd->bindless_table_allocate(nextgi_rt_chunk_table, nextgi_rt_chunks[i].buffer) != i - direct + 1u) {
+				_mesh_nextgi_rt_clear_chunk_table();
+				ERR_FAIL_V_MSG(RID(), "Cannot bind the NextGI arena chunks in order.");
+			}
+		}
+	}
+	return UniformSetCacheRD::get_singleton()->get_cache(p_shader, p_set, RD::Uniform(RD::UNIFORM_TYPE_BINDLESS_TABLE, 0, nextgi_rt_chunk_table));
 }
 
 uint64_t MeshStorage::mesh_nextgi_rt_get_chunk_device_address(uint32_t p_chunk) const {
@@ -2384,7 +2436,7 @@ AABB MeshStorage::mesh_get_aabb(RID p_mesh, RID p_skeleton) {
 
 	// A mesh can be shared by multiple skeletons and we need to avoid using the AABB from a different skeleton.
 	if (!skeleton || skeleton->size == 0 || (mesh->skeleton_aabb_version == skeleton->version && mesh->skeleton_aabb_rid == p_skeleton)) {
-		return mesh->aabb;
+		return RSG::virtual_mesh_storage != nullptr ? RSG::virtual_mesh_storage->mesh_get_culling_aabb(p_mesh, mesh->aabb) : mesh->aabb;
 	}
 
 	AABB aabb;
@@ -4230,7 +4282,14 @@ bool MeshStorage::multimesh_get_nextgeo_info(RID p_multimesh, MultiMeshNextGeoIn
 	if (multimesh->mesh.is_valid()) {
 		const Mesh *mesh = mesh_owner.get_or_null(multimesh->mesh);
 		if (mesh != nullptr) {
-			r_info.mesh_local_aabb = mesh->custom_aabb != AABB() ? mesh->custom_aabb : mesh->aabb;
+			// GPU-expanded elements must use the same bounds as the CPU batch.
+			if (mesh->custom_aabb != AABB()) {
+				r_info.mesh_local_aabb = mesh->custom_aabb;
+			} else if (RSG::virtual_mesh_storage != nullptr) {
+				r_info.mesh_local_aabb = RSG::virtual_mesh_storage->mesh_get_culling_aabb(multimesh->mesh, mesh->aabb);
+			} else {
+				r_info.mesh_local_aabb = mesh->aabb;
+			}
 		}
 	}
 	r_info.eligible = multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D && !multimesh->indirect && multimesh->instances > 0 && multimesh->mesh.is_valid() && multimesh->buffer.is_valid();

@@ -334,6 +334,12 @@ bool WorkerThreadPool::_try_promote_low_priority_task() {
 		low_priority_task_queue.remove(low_priority_task_queue.first());
 		task_queue.add_last(&low_prio_task->task_elem);
 		low_priority_threads_used++;
+		// During shutdown, idle workers can go back to sleep without reporting
+		// idle while a low-priority task is still queued. Once the last one
+		// moves to the runnable queue, wake them to recheck the runlevel.
+		if (unlikely(runlevel == RUNLEVEL_PRE_EXIT_LANGUAGES && !low_priority_task_queue.first())) {
+			_notify_threads(nullptr, threads.size(), 0);
+		}
 		return true;
 	} else {
 		return false;

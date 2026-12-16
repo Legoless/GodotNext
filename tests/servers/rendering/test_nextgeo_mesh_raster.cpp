@@ -54,6 +54,7 @@ TEST_FORCE_LINK(test_nextgeo_mesh_raster)
 #endif
 #ifdef D3D12_ENABLED
 #include "drivers/d3d12/rendering_shader_container_d3d12.h"
+
 #include <windows.h>
 #endif
 
@@ -90,6 +91,58 @@ int64_t glsl_integer(const String &p_expr) {
 } // namespace TestNextGeoMeshRaster
 
 using namespace TestNextGeoMeshRaster;
+
+TEST_CASE("[NextGeo][MeshRaster] Main cut capacity respects the limiting indirect command for each path") {
+	const uint32_t original = NextGeoCut::PHASE2_CLUSTER_BASE;
+	CHECK_EQ(NextGeoCut::phase_capacity(0, false), original);
+	CHECK_EQ(NextGeoCut::phase_capacity(-1, false), original);
+	CHECK_EQ(NextGeoCut::phase_capacity(original, false), original);
+	CHECK_EQ(NextGeoCut::phase_capacity(original, true), original);
+	CHECK_EQ(NextGeoCut::phase_capacity(3000000, false), 3000000u);
+	const uint32_t wide = NextGeoCut::phase_capacity(INT64_MAX, false);
+	CHECK_EQ(wide, 4194240u);
+	CHECK_LE(Math::division_round_up(wide, 64u), 65535u); // Visibility hash and list scatter.
+	CHECK_LE(2u * wide - 1u, NEXTGEO_VIS_NORMAL_MAX);
+	CHECK_LT(2u * wide, 1u << NEXTGEO_RASTER_BIN_ENTRY_INDEX_BITS);
+	const uint32_t mesh = NextGeoCut::phase_capacity(wide, true);
+	CHECK_EQ(mesh, original);
+	CHECK_LE(nextgeo_mesh_task_groups(mesh), 65535u);
+	CHECK_GT(nextgeo_mesh_task_groups(wide), 65535u);
+}
+
+TEST_CASE("[NextGeo][MeshRaster][VSM] Large page arenas expand shadow lists within the mesh dispatch limit") {
+	CHECK_EQ(NextGeoCut::vsm_list_capacity_for_arena(0), NEXTGEO_VSM_CLUSTER_CAPACITY);
+	CHECK_EQ(NextGeoCut::vsm_list_capacity_for_arena(512u << 20), NEXTGEO_VSM_GROUP_CAPACITY);
+	CHECK_EQ(NextGeoCut::vsm_list_capacity_for_arena(1024u << 20), NEXTGEO_VSM_CLUSTER_CAPACITY);
+	CHECK_EQ(NextGeoCut::vsm_list_capacity_for_arena(1536u << 20), 1572864u);
+	const uint32_t large = NextGeoCut::vsm_list_capacity_for_arena(2047u << 20);
+	CHECK_EQ(large, NextGeoCut::PHASE2_CLUSTER_BASE);
+	CHECK_GT(large, NEXTGEO_VSM_GROUP_CAPACITY);
+	CHECK_LE(Math::division_round_up(large, 64u), 65535u); // One group cull lane per pair.
+	CHECK_EQ(NextGeoCut::vsm_list_capacity_for_arena(UINT32_MAX), large);
+	CHECK_LE(large, 1u << 21);
+	CHECK_LE(nextgeo_mesh_task_groups(large), 65535u);
+	CHECK_EQ(nextgeo_vsm_cull_capacity(large, 32u), 32u);
+	CHECK_EQ(nextgeo_vsm_cull_capacity(large, 0u), large);
+	CHECK_EQ(NextGeoCut::vsm_voxel_capacity_for_arena(0), NEXTGEO_VSM_VOXEL_BRICK_CAPACITY);
+	CHECK_EQ(NextGeoCut::vsm_voxel_capacity_for_arena(1024u << 20), NEXTGEO_VSM_VOXEL_BRICK_CAPACITY);
+	CHECK_EQ(NextGeoCut::vsm_voxel_capacity_for_arena(1536u << 20), 3145728u);
+	CHECK_EQ(NextGeoCut::vsm_voxel_capacity_for_arena(2047u << 20), 2u * large);
+	CHECK_LE(NextGeoCut::vsm_voxel_capacity_for_arena(UINT32_MAX), NEXTGEO_VOXEL_BRICK_CAPACITY);
+}
+
+TEST_CASE("[NextGeo][MeshRaster][VSM] Node pressure uses the busiest level or the initial seed count") {
+	NextGeoVSMCounters counters;
+	CHECK_EQ(nextgeo_vsm_peak_nodes(counters), 0u);
+	counters.seeded_pairs = 200;
+	counters.bvh_level_counts[0] = 100;
+	counters.bvh_level_counts[1] = 150;
+	CHECK_EQ(nextgeo_vsm_peak_nodes(counters), 200u);
+	counters.bvh_level_counts[7] = 400;
+	CHECK_EQ(nextgeo_vsm_peak_nodes(counters), 400u);
+	counters.bvh_level_counts[2] = 450;
+	CHECK_EQ(nextgeo_vsm_peak_nodes(counters), 450u);
+}
 
 TEST_CASE("[NextGeo][MeshRaster] Task workgroup count and payload sizing math") {
 	CHECK_EQ(NEXTGEO_MESH_TASK_GROUP_SIZE, 32u);

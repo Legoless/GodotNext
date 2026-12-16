@@ -2130,7 +2130,9 @@ void NextGIRelight::relight(RenderDataRD *p_render_data) {
 		cached_detail_counters = detail_counters;
 		shadow_alpha_key = alpha_key;
 	}
-	// Set 1 of variant 1: the alpha path's bindless texture table.
+	// Set 1 holds the textures and set 2 extends the directly bound chunks.
+	const RID shadow_arena_set = alpha_variant ? rt_scene->get_shadow_arena_set(shader_rid) : RID();
+	ERR_FAIL_COND(alpha_variant && shadow_arena_set.is_null());
 	if (alpha_variant) {
 		const RID table = rt_scene->ensure_shadow_texture_table();
 		if (shadow_texture_set.is_null() || shadow_texture_set_table != table || !rd->uniform_set_is_valid(shadow_texture_set)) {
@@ -2254,6 +2256,7 @@ void NextGIRelight::relight(RenderDataRD *p_render_data) {
 			rd->compute_list_bind_uniform_set(list, trace_set, 1);
 		} else if (alpha_variant) {
 			rd->compute_list_bind_uniform_set(list, shadow_texture_set, 1); // GodotNext: nextgi_shadow_policy (#145)
+			rd->compute_list_bind_uniform_set(list, shadow_arena_set, NextGIRTScene::SHADOW_ARENA_SET);
 		}
 		rd->compute_list_dispatch(list, (max_w + 7) / 8, (max_h + 7) / 8, gpu_pages.size());
 		rd->compute_list_end();
@@ -2289,6 +2292,7 @@ void NextGIRelight::relight(RenderDataRD *p_render_data) {
 		rd->compute_list_bind_uniform_set(list, far_uniform_set, 0);
 		if (alpha_variant) {
 			rd->compute_list_bind_uniform_set(list, shadow_texture_set, 1); // GodotNext: nextgi_shadow_policy (#145)
+			rd->compute_list_bind_uniform_set(list, shadow_arena_set, NextGIRTScene::SHADOW_ARENA_SET);
 		}
 		rd->compute_list_dispatch(list, (max_w + 7) / 8, (max_h + 7) / 8, far_gpu_pages.size());
 		rd->compute_list_end();

@@ -543,12 +543,17 @@ TEST_CASE("[NextGeo][Residency] Child-first LRU eviction over unused pages and p
 
 	// Stream Mesh A's parent 1 + leaf 2 into the 2 free slots.
 	RendererVirtualMeshStorage::PageRequest req_a2 = { 0u, 2u, true, 5.0f, 8.0f };
+	CHECK_FALSE(storage.has_pending_page_work());
 	storage.submit_page_requests(&req_a2, 1u, true);
+	CHECK(storage.has_pending_page_work());
 	storage.begin_frame();
 	storage.flush();
+	CHECK(storage.has_pending_page_work());
 	storage.wait_for_streaming_tasks();
+	CHECK(storage.has_pending_page_work()); // Read, but still waiting for upload.
 	storage.begin_frame();
 	storage.flush();
+	CHECK_FALSE(storage.has_pending_page_work());
 	CHECK(storage.mesh_is_page_resident(mesh_a, 1u));
 	CHECK(storage.mesh_is_page_resident(mesh_a, 2u));
 

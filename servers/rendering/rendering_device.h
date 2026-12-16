@@ -46,6 +46,7 @@
 #include "servers/rendering/rendering_device_driver.h"
 #include "servers/rendering/rendering_device_enums.h"
 #include "servers/rendering/rendering_device_graph.h"
+#include "servers/rendering/rendering_device_ray_query.h"
 
 class RDTextureFormat;
 class RDTextureView;
@@ -1228,7 +1229,7 @@ private:
 		HashMap<RID, RDG::ResourceUsage> untracked_usage;
 		LocalVector<SharedTexture> shared_textures_to_update;
 		LocalVector<RID> pending_clear_textures;
-		Vector<RID> acceleration_structures; // Used for validation.
+		Vector<RID> acceleration_structures; // Validation and instance descriptor lifetimes.
 		InvalidationCallback invalidated_callback = nullptr;
 		void *invalidated_callback_userdata = nullptr;
 
@@ -1505,12 +1506,12 @@ private:
 
 		struct InstanceBuffer {
 			RDD::BufferID driver_id;
-			uint64_t frame_used = 0;
-			uint32_t used_size = 0;
+			RDRayQuery::InstanceBufferUsage usage;
 			uint8_t *data_ptr = nullptr;
 		};
 
 		LocalVector<InstanceBuffer> instance_buffers;
+		uint32_t last_instance_buffer_index = UINT32_MAX;
 	};
 
 	// GodotNext: rq_substrate (#22). Sub-allocates p_size bytes of build scratch from this frame

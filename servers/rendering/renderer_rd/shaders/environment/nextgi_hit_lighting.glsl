@@ -48,8 +48,8 @@
 // up to 4 inline ray-query area shadows (#145 trace_shadow), adds SRC/WRC indirect light, and traces
 // multi-bounce mirror reflections (roughness < 0.1) up to max_reflection_bounces.
 
-#include "../oct_inc.glsl"
 #include "nextgi_hit_layout_inc.glsl"
+#include "nextgi_sky_inc.glsl"
 
 layout(set = 2, binding = 0, std430) restrict readonly buffer HitMaterialParams {
 	uint data[];
@@ -233,7 +233,7 @@ vec3 hl_miss_radiance(vec3 p_end_pos, vec3 p_dir) {
 		return wrc;
 	}
 	if (hit_light_params.ambient_color_sky.a > 0.0) {
-		return textureLod(sampler2D(hit_light_sky, SAMPLER_LINEAR_CLAMP), vec3_to_oct(p_dir), 0.0).rgb * hit_light_params.ambient_color_sky.a;
+		return textureLod(sampler2D(hit_light_sky, SAMPLER_LINEAR_CLAMP), NEXTGI_SKY_UV(sampler2D(hit_light_sky, SAMPLER_LINEAR_CLAMP), p_dir), 0.0).rgb * hit_light_params.ambient_color_sky.a;
 	}
 	return hit_light_params.ambient_color_sky.rgb;
 }

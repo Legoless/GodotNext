@@ -1651,17 +1651,20 @@ MegaLights::TierStatus MegaLights::resolve_visibility_tier(const TierInputs &p_i
 	if (p_inputs.supports_ray_query && p_inputs.nextgi_hwrt_available) {
 		if (p_inputs.is_metal) {
 			if (p_inputs.is_apple_m2_or_newer) {
-				st.tier = VISIBILITY_TIER_HWRT_INLINE_ONLY;
+				// #172 is opt-in. The same Apple device can run with or without
+				// the material retrace pipeline used by the visibility chain.
+				const bool retrace = p_inputs.supports_ray_tracing_pipeline;
+				st.tier = retrace ? VISIBILITY_TIER_HWRT : VISIBILITY_TIER_HWRT_INLINE_ONLY;
 				st.experimental = true;
-				st.inline_ray_query_only = true;
-				st.retrace_supported = false;
+				st.inline_ray_query_only = !retrace;
+				st.retrace_supported = retrace;
 				st.far_field_supported = p_inputs.far_field_requested;
-				st.tier_name = "HWRT_INLINE_ONLY";
+				st.tier_name = retrace ? "HWRT" : "HWRT_INLINE_ONLY";
 				st.backend = "metal_ray_query";
 				st.status_label = "Experimental";
-				st.status_warning = "Experimental on Apple M2+ (inline ray query only).";
-				st.experimental_label = "Experimental (Apple M2+ inline ray query only)";
-				st.reason = "METAL_INLINE_RAY_QUERY_EXPERIMENTAL";
+				st.status_warning = retrace ? "Experimental on Metal (ray queries and material retrace)." : "Experimental on Apple M2+ (inline ray query only).";
+				st.experimental_label = retrace ? "Experimental (Metal ray shaders)" : "Experimental (Apple M2+ inline ray query only)";
+				st.reason = retrace ? "METAL_RAY_SHADERS_EXPERIMENTAL" : "METAL_INLINE_RAY_QUERY_EXPERIMENTAL";
 				return st;
 			}
 		} else {
@@ -3129,6 +3132,8 @@ void MegaLights::_dispatch_visibility_chain(const FrameInputs &p_inputs, const R
 
 		const int variant = (use_alpha ? 1 : 0) | (use_far_field ? 2 : 0);
 		const RID shader_rid = gpu->vis_trace_rays_shader.version_get_shader(gpu->vis_trace_rays_version, variant);
+		const RID shadow_arena_set = use_alpha ? rt_scene->get_shadow_arena_set(shader_rid) : RID();
+		ERR_FAIL_COND(use_alpha && shadow_arena_set.is_null());
 
 		LocalVector<RD::Uniform> u;
 		u.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, p_view->get_vis_params_ubo()));
@@ -3171,6 +3176,7 @@ void MegaLights::_dispatch_visibility_chain(const FrameInputs &p_inputs, const R
 			rd->compute_list_bind_uniform_set(cl, set0, 0);
 			if (use_alpha && gpu->vis_shadow_texture_set.is_valid()) {
 				rd->compute_list_bind_uniform_set(cl, gpu->vis_shadow_texture_set, 1);
+				rd->compute_list_bind_uniform_set(cl, shadow_arena_set, NextGIRTScene::SHADOW_ARENA_SET);
 			}
 			rd->compute_list_dispatch_indirect(cl, p_view->get_vis_indirect_buffer(), 0);
 			rd->compute_list_end();
@@ -3431,6 +3437,8 @@ void MegaLights::_dispatch_reference_rt(const FrameInputs &p_inputs, const Ref<M
 
 	const RID uniform_set = usc->get_cache_vec(shader_rid, 0, uniform_lv);
 	ERR_FAIL_COND(!uniform_set.is_valid());
+	const RID shadow_arena_set = use_alpha ? rt_scene->get_shadow_arena_set(shader_rid) : RID();
+	ERR_FAIL_COND(use_alpha && shadow_arena_set.is_null());
 
 	const Size2i full_size = p_view->get_internal_size();
 	RD::ComputeListID cl = rd->compute_list_begin();
@@ -3438,6 +3446,7 @@ void MegaLights::_dispatch_reference_rt(const FrameInputs &p_inputs, const Ref<M
 	rd->compute_list_bind_uniform_set(cl, uniform_set, 0);
 	if (use_alpha) {
 		rd->compute_list_bind_uniform_set(cl, gpu->shadow_texture_set, 1);
+		rd->compute_list_bind_uniform_set(cl, shadow_arena_set, NextGIRTScene::SHADOW_ARENA_SET);
 	}
 	rd->compute_list_dispatch_threads(cl, uint32_t(full_size.x), uint32_t(full_size.y), 1u);
 	rd->compute_list_end();
@@ -3652,7 +3661,7 @@ void MegaLights::_dispatch_denoise(const FrameInputs &p_inputs, const Ref<MegaLi
 	NextGIDenoise::MegaLightsDenoiseParams dp;
 	dp.rr_bypass = p_rr_bypass;
 	// GodotNext: pu_dlss_rr (#206). Forward the view's RenderSceneBuffersRD so megalights_denoise()
-	// honours the vendor-neutral DenoiserBypass contract.
+	// honors the vendor-neutral DenoiserBypass contract.
 	dp.render_buffers = p_inputs.render_data != nullptr ? p_inputs.render_data->render_buffers.ptr() : nullptr;
 	dp.has_history = has_history;
 	dp.velocity_enabled = !p_in_check_loop && p_inputs.velocity_enabled && p_inputs.velocity_texture.is_valid();
@@ -3734,7 +3743,7 @@ void MegaLights::denoise_samples(const FrameInputs &p_inputs, Ref<RenderSceneBuf
 		return;
 	}
 	const Settings settings = read_settings();
-	// GodotNext: pu_dlss_rr (#206). Honour vendor-neutral DenoiserBypass contract for MegaLights.
+	// GodotNext: pu_dlss_rr (#206). Honor vendor-neutral DenoiserBypass contract for MegaLights.
 	const bool rr_bypass = (settings.denoiser == DENOISER_RR_BYPASS) || DenoiserBypass::is_bypassed(p_rb.ptr());
 	const int debug_vis_mode = debug_vis_mode_from_viewport(p_inputs.debug_draw);
 	_dispatch_denoise(p_inputs, view, view->get_frame_index(), rr_bypass, debug_vis_mode, p_inputs.reset_temporal_history, p_inputs.dirty_reset_regions, true, false);
@@ -4175,7 +4184,11 @@ Dictionary MegaLights::_run_check(const FrameInputs &p_inputs, const Ref<MegaLig
 				rt_scene->get_shadow_instance_buffer().is_valid() && rt_scene->get_shadow_alpha_buffer().is_valid();
 		NextGIFarField *far_field = rt_scene != nullptr ? rt_scene->get_far_field() : nullptr;
 		const bool far_field_ready = far_field != nullptr && far_field->is_trace_ready() && far_field->get_tlas().is_valid();
-		const bool swrt_ready = p_inputs.swrt_trace != nullptr && p_inputs.swrt_trace->is_ready() && p_inputs.swrt_trace->get_instance_count() > 0u;
+		// Mesh distance fields finish independently. A ready receiver alone
+		// does not make the visibility fixture's occluder available.
+		const uint32_t min_swrt_instances = uint32_t(MAX(1, int(p_options.get("min_swrt_instances", 1))));
+		const uint32_t swrt_instances = p_inputs.swrt_trace != nullptr ? p_inputs.swrt_trace->get_instance_count() : 0u;
+		const bool swrt_ready = p_inputs.swrt_trace != nullptr && p_inputs.swrt_trace->is_ready() && swrt_instances >= min_swrt_instances;
 		VirtualShadowMapStorage *vsm = VirtualShadowMapStorage::get_singleton();
 		const bool vsm_ready = p_inputs.vsm_sample_view && vsm != nullptr && vsm->is_active() && vsm->get_marked_view_count() > 0u;
 		NextGIHitMaterials *hit_materials = (p_inputs.next_gi != nullptr && p_inputs.next_gi->get_hit_availability_for(NEXTGI_HIT_CONSUMER_MATERIAL_RETRACE) == NEXTGI_HIT_AVAILABLE) ? p_inputs.next_gi->get_hit_materials() : nullptr;
@@ -4196,6 +4209,7 @@ Dictionary MegaLights::_run_check(const FrameInputs &p_inputs, const Ref<MegaLig
 				waiting["tlas_ready"] = tlas_ready;
 				waiting["far_field_ready"] = far_field_ready;
 				waiting["swrt_ready"] = swrt_ready;
+				waiting["swrt_instances"] = swrt_instances;
 				waiting["vsm_ready"] = vsm_ready;
 				waiting["retrace_ready"] = retrace_ready;
 				return waiting;
@@ -4206,6 +4220,7 @@ Dictionary MegaLights::_run_check(const FrameInputs &p_inputs, const Ref<MegaLig
 			err["tlas_ready"] = tlas_ready;
 			err["far_field_ready"] = far_field_ready;
 			err["swrt_ready"] = swrt_ready;
+			err["swrt_instances"] = swrt_instances;
 			err["vsm_ready"] = vsm_ready;
 			err["retrace_ready"] = retrace_ready;
 			err["error"] = "Timed out waiting for visibility chain prerequisites.";
@@ -4298,6 +4313,7 @@ Dictionary MegaLights::_run_check(const FrameInputs &p_inputs, const Ref<MegaLig
 		res["tlas_ready"] = tlas_ready;
 		res["far_field_ready"] = far_field_ready;
 		res["swrt_ready"] = swrt_ready;
+		res["swrt_instances"] = swrt_instances;
 		res["vsm_ready"] = vsm_ready;
 		res["retrace_ran"] = retrace_ran;
 		res["sample_grid_width"] = sgrid.x;
@@ -5154,6 +5170,8 @@ MegaLights::FroxelResult MegaLights::render_froxel(const FroxelInputs &p_inputs,
 		const bool use_alpha = rt_scene->wants_shadow_alpha_variant() && rd->has_feature(RD::SUPPORTS_BINDLESS) && rt_scene->ensure_shadow_texture_table().is_valid();
 		const int variant = use_alpha ? 1 : 0;
 		const RID shader_rid = gpu->froxel_rt_shader.version_get_shader(gpu->froxel_rt_version, variant);
+		const RID shadow_arena_set = use_alpha ? rt_scene->get_shadow_arena_set(shader_rid) : RID();
+		ERR_FAIL_COND_V(use_alpha && shadow_arena_set.is_null(), result);
 		u.push_back(RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 28, rt_scene->get_tlas()));
 		u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 29, rt_scene->get_shadow_instance_buffer()));
 		u.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 30, rt_scene->get_shadow_alpha_buffer()));
@@ -5180,6 +5198,7 @@ MegaLights::FroxelResult MegaLights::render_froxel(const FroxelInputs &p_inputs,
 			rd->compute_list_bind_uniform_set(cl, set0, 0);
 			if (use_alpha && gpu->froxel_shadow_texture_set.is_valid()) {
 				rd->compute_list_bind_uniform_set(cl, gpu->froxel_shadow_texture_set, 1);
+				rd->compute_list_bind_uniform_set(cl, shadow_arena_set, NextGIRTScene::SHADOW_ARENA_SET);
 			}
 			rd->compute_list_dispatch(cl, (uint32_t(dispatch_size.x) + 3u) / 4u, (uint32_t(dispatch_size.y) + 3u) / 4u, (uint32_t(dispatch_size.z) + 3u) / 4u);
 			rd->compute_list_end();
@@ -5320,7 +5339,7 @@ MegaLights::FrontLayerResult MegaLights::render_front_layer(const FrameInputs &p
 
 	_dispatch_shade(fl_inputs, fl_view, settings, fl_view->get_frame_index(), false, -1.0f);
 
-	// GodotNext: pu_dlss_rr (#206). Honour vendor-neutral DenoiserBypass contract for MegaLights.
+	// GodotNext: pu_dlss_rr (#206). Honor vendor-neutral DenoiserBypass contract for MegaLights.
 	const bool rr_bypass = (settings.denoiser == DENOISER_RR_BYPASS) || DenoiserBypass::is_bypassed(p_rb.ptr());
 	_dispatch_denoise(fl_inputs, fl_view, fl_view->get_frame_index(), rr_bypass, -1, fl_inputs.reset_temporal_history, fl_inputs.dirty_reset_regions, false, false);
 	fl_view->advance_frame_index();

@@ -1,3 +1,4 @@
+#[compute]
 #version 460
 
 // Fixture kernel for tlas_from_buffer.gd (#57). Writes 1024 instance records in the driver's own

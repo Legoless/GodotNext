@@ -596,6 +596,10 @@ void RendererVirtualMeshStorage::_mark_dirty(uint32_t p_record) {
 	}
 }
 
+static float nextgeo_instance_lod_bias(float p_lod_bias) {
+	return Math::is_finite(p_lod_bias) && p_lod_bias >= 0.0f ? p_lod_bias : 1.0f;
+}
+
 void RendererVirtualMeshStorage::_write_transform(Record &r_record, const Transform3D &p_transform, const AABB &p_world_aabb, float p_lod_bias) {
 	for (int row = 0; row < 3; row++) {
 		r_record.transform[row][0] = p_transform.basis.rows[row][0];
@@ -612,7 +616,7 @@ void RendererVirtualMeshStorage::_write_transform(Record &r_record, const Transf
 	r_record.world_aabb_max[0] = p_world_aabb.position.x + p_world_aabb.size.x;
 	r_record.world_aabb_max[1] = p_world_aabb.position.y + p_world_aabb.size.y;
 	r_record.world_aabb_max[2] = p_world_aabb.position.z + p_world_aabb.size.z;
-	r_record.world_aabb_max[3] = p_lod_bias;
+	r_record.world_aabb_max[3] = nextgeo_instance_lod_bias(p_lod_bias);
 }
 
 void RendererVirtualMeshStorage::mesh_set_virtual_geometry(RID p_mesh, const RenderingServerTypes::VirtualGeometryDesc &p_desc) {
@@ -693,6 +697,20 @@ void RendererVirtualMeshStorage::mesh_set_virtual_geometry(RID p_mesh, const Ren
 			_upload_dag(dag_offset, p_desc.dag_header.ptr(), info.dag_size);
 			info.record = _parse_dag(p_desc.dag_header, dag_offset);
 			info.record.surface_count = surface_count;
+			// A stripped surface can lose the extremities of the original mesh.
+			// The root validated by _parse_dag encloses all levels, including
+			// pages still streaming. Its min/max follow the LOD sphere and error.
+			if (p_desc.stripped_to_coarse && info.record.bvh_level_count > 0) {
+				const uint32_t root = info.record.bvh_node_offset - dag_offset;
+				float bounds[6];
+				memcpy(bounds, p_desc.dag_header.ptr() + root + 20, sizeof(bounds));
+				const Vector3 low(bounds[0], bounds[1], bounds[2]);
+				const Vector3 high(bounds[3], bounds[4], bounds[5]);
+				const AABB full(low, high - low);
+				if (full.is_finite() && full.size.x >= 0 && full.size.y >= 0 && full.size.z >= 0) {
+					info.stripped_mesh_bounds = full;
+				}
+			}
 		}
 	}
 
@@ -1108,6 +1126,15 @@ bool RendererVirtualMeshStorage::mesh_has_virtual_geometry(RID p_mesh) const {
 	return meshes.has(p_mesh);
 }
 
+AABB RendererVirtualMeshStorage::mesh_get_culling_aabb(RID p_mesh, const AABB &p_surface_aabb) const {
+	const MeshInfo *info = meshes.getptr(p_mesh);
+	if (info == nullptr || info->skin_influences != 0 || !info->stripped_mesh_bounds.has_surface()) {
+		return p_surface_aabb;
+	}
+	// A mixed mesh can also contain surfaces outside the virtual hierarchy.
+	return p_surface_aabb.has_surface() ? p_surface_aabb.merge(info->stripped_mesh_bounds) : info->stripped_mesh_bounds;
+}
+
 uint32_t RendererVirtualMeshStorage::mesh_get_live_instance_count(RID p_mesh) const {
 	const MeshInfo *info = meshes.getptr(p_mesh);
 	return info != nullptr ? info->live_instances : 0u;
@@ -1322,6 +1349,17 @@ void RendererVirtualMeshStorage::instance_record_set_transform(uint32_t p_record
 	}
 	record.flags |= RECORD_VALID | RECORD_VISIBLE;
 	_mark_dirty(p_record);
+}
+
+void RendererVirtualMeshStorage::instance_record_set_lod_bias(uint32_t p_record, float p_lod_bias) {
+	if (p_record >= used_slots || !slot_states[p_record].allocated) {
+		return;
+	}
+	const float bias = nextgeo_instance_lod_bias(p_lod_bias);
+	if (records[p_record].world_aabb_max[3] != bias) {
+		records[p_record].world_aabb_max[3] = bias;
+		_mark_dirty(p_record);
+	}
 }
 
 void RendererVirtualMeshStorage::instance_record_set_state(uint32_t p_record, uint32_t p_flags) {

@@ -343,8 +343,17 @@ TEST_CASE("[NextGeo][RasterBins] Cull entries pack the visible-cluster index, ki
 		CHECK_EQ(nextgeo_raster_bin_entry_bin(entry), bin);
 		CHECK_EQ(nextgeo_raster_bin_entry_kind(entry), kind);
 	}
-	// The visible-cluster list's capacity fits the index field.
-	CHECK_EQ(uint32_t(1u << NEXTGEO_RASTER_BIN_ENTRY_INDEX_BITS), uint32_t(1u << 21u));
+	// The second phase appends absolute indices. A 21-bit mask aliases
+	// its later entries with the first phase, even before either list fills.
+	CHECK_EQ(1u << NEXTGEO_RASTER_BIN_ENTRY_INDEX_BITS, NEXTGEO_VISIBILITY_MAX_CLUSTERS + 1u);
+	for (uint32_t index : { 0x1FFFFFu, 0x200000u, 0x3BFFFFu, NEXTGEO_VIS_NORMAL_MAX }) {
+		for (uint32_t kind : { NEXTGEO_RASTER_BIN_KIND_SW, NEXTGEO_RASTER_BIN_KIND_HW }) {
+			const uint32_t entry = nextgeo_raster_bin_pack_entry(index, VMS::RASTER_BIN_PROGRAMMABLE_MAX, kind);
+			CHECK_EQ(nextgeo_raster_bin_entry_index(entry), index);
+			CHECK_EQ(nextgeo_raster_bin_entry_kind(entry), kind);
+			CHECK_EQ(nextgeo_raster_bin_entry_bin(entry), uint32_t(VMS::RASTER_BIN_PROGRAMMABLE_MAX));
+		}
+	}
 }
 
 TEST_CASE("[NextGeo][RasterBins] Per-bin compaction gives each (bin, kind) its clusters, exactly once") {

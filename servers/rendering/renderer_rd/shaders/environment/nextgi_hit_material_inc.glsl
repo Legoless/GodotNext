@@ -312,7 +312,7 @@ void main() {
 	}
 	uint surface_index = rec.surface_base + gl_GeometryIndexEXT;
 	NextGIHitSurface hit_surface = hit_surfaces.data[surface_index];
-	if ((hit_surface.flags & 1u) == 0u || hit_surface.material_id == 0xFFFFFFFFu || hit_surface.attribute_chunk >= NEXTGI_HIT_ARENA_CHUNKS) {
+	if ((hit_surface.flags & 1u) == 0u || hit_surface.material_id == 0xFFFFFFFFu || !nextgi_arena_has_chunk(hit_surface.attribute_chunk)) {
 #ifdef NEXTGI_HIT_CLOSEST
 		payload = nextgi_hit_unrecorded_payload(gl_WorldRayDirectionEXT, gl_HitTEXT, hit_record.shader_slot, uint(gl_InstanceCustomIndexEXT), uvec2(gl_GeometryIndexEXT, gl_PrimitiveID));
 #endif
@@ -325,11 +325,17 @@ void main() {
 	hit_texture_base = hit_material.texture_base;
 	global_time = hit_params.time;
 
-	uint index_byte = surf.index_offset + uint(gl_PrimitiveID) * 12u;
-	uvec3 idx = uvec3(nextgi_hit_chunk_uint(rec.arena_chunk, index_byte), nextgi_hit_chunk_uint(rec.arena_chunk, index_byte + 4u), nextgi_hit_chunk_uint(rec.arena_chunk, index_byte + 8u));
-	vec3 p0 = nextgi_hit_chunk_vec3(rec.arena_chunk, surf.vertex_offset + idx.x * 12u);
-	vec3 p1 = nextgi_hit_chunk_vec3(rec.arena_chunk, surf.vertex_offset + idx.y * 12u);
-	vec3 p2 = nextgi_hit_chunk_vec3(rec.arena_chunk, surf.vertex_offset + idx.z * 12u);
+	vec3 p0;
+	vec3 p1;
+	vec3 p2;
+	uvec3 idx;
+	if (!nextgi_arena_triangle(rec.arena_chunk, surf, uint(gl_PrimitiveID), surf.vertex_offset, p0, p1, p2, idx) ||
+			!nextgi_arena_has_attributes(hit_surface.attribute_chunk, hit_surface.attribute_offset, idx)) {
+#ifdef NEXTGI_HIT_CLOSEST
+		payload = nextgi_hit_unrecorded_payload(gl_WorldRayDirectionEXT, gl_HitTEXT, hit_record.shader_slot, uint(gl_InstanceCustomIndexEXT), uvec2(gl_GeometryIndexEXT, gl_PrimitiveID));
+#endif
+		return;
+	}
 	NextGIHitUVRanges uv_ranges = nextgi_hit_fetch_uv_ranges(hit_surface);
 	NextGIHitVertex a0 = nextgi_hit_fetch_vertex(hit_surface, uv_ranges, idx.x);
 	NextGIHitVertex a1 = nextgi_hit_fetch_vertex(hit_surface, uv_ranges, idx.y);

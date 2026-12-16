@@ -7,6 +7,10 @@
 #extension GL_EXT_ray_query : require
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#if defined(NEXTGI_USE_ARENA_TABLE) && !defined(MODE_INTEGRATE) && !defined(MODE_CLAMP) && !defined(MODE_PROBE_MEAN)
+#extension GL_EXT_nonuniform_qualifier : require
+#define NEXTGI_ARENA_TABLE
+#endif
 
 // HWRT diffuse gather (#25). 8x8, no workgroup memory. One opaque proceed per query,
 // via nextgi_trace. Arena positions are read from the chunk storage buffers
@@ -28,6 +32,9 @@ layout(set = 0, binding = 39) uniform accelerationStructureEXT far_tlas;
 #include "nextgi_rt_inc.glsl"
 // Bindings 1-25 after the ray-query include, which declares the records they hold.
 #include "nextgi_gather_resources_inc.glsl"
+
+// The arena helpers read the four chunk buffers declared by the gather resources.
+#include "nextgi_arena_inc.glsl"
 
 #ifdef MODE_HIT_RADIANCE_REFERENCE
 #include "nextgi_reference_pt_inc.glsl"

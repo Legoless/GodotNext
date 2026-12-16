@@ -321,12 +321,14 @@ void main() {
 			vsm_count(VSM_STATE_FORCED);
 		}
 		// GodotNext: vsm_caching (#212). Kept non-scrolled DIRTY_STATIC pages participate in the
-		// deferred invalidation budget ordered by screen pixel coverage (highest first).
+		// deferred invalidation budget. A page gains a coverage bucket each time it waits,
+		// so repeated invalidations of the same large receivers cannot monopolize refreshes.
 		if (params.deferred_budget > 0u && !forced_dirty && (entry & VSM_ENTRY_DIRTY_STATIC) != 0u) {
 			uvec2 xy = vsm_entry_page(entry);
 			uint p = xy.y * params.grid_width + xy.x;
 			if (p < params.pool_pages) {
-				uint b = vsm_coverage_bucket(page_coverage.data[p]);
+				uint deferred_count = (pages.data[p].w & VSM_PAGE_DEFER_MASK) >> VSM_PAGE_DEFER_SHIFT;
+				uint b = min(vsm_coverage_bucket(page_coverage.data[p]) + deferred_count, VSM_DEFER_BUCKET_COUNT - 1u);
 				pages.data[p].z = b;
 				vsm_count(VSM_STATE_DEFER_BUCKETS + b);
 				return;
@@ -649,11 +651,17 @@ void main() {
 				dirty_index.data[p] = position;
 			}
 		}
-		if ((emit_flags & VSM_ENTRY_DIRTY_DYNAMIC) != 0u && p < params.pool_pages) {
-			// GodotNext: vsm_caching (#212). Layer 1 is cleared and re-rendered now: retain
-			// HAS_DYNAMIC_PREV only when a dynamic invalidation box touched this page in this frame.
-			pages.data[p].w = (pages.data[p].w & VSM_PAGE_FLAG_HAS_DYNAMIC_CURR) != 0u ? VSM_PAGE_FLAG_HAS_DYNAMIC_PREV : 0u;
+	}
+	if (allocated && p < params.pool_pages && (entry & VSM_ENTRY_DIRTY_MASK) != 0u) {
+		uint flags = pages.data[p].w;
+		// Layer 1 may be redrawn while the static depth still waits.
+		if ((emit_flags & VSM_ENTRY_DIRTY_DYNAMIC) != 0u) {
+			uint prev = (flags & VSM_PAGE_FLAG_HAS_DYNAMIC_CURR) != 0u ? VSM_PAGE_FLAG_HAS_DYNAMIC_PREV : 0u;
+			flags = (flags & ~(VSM_PAGE_FLAG_HAS_DYNAMIC_PREV | VSM_PAGE_FLAG_HAS_DYNAMIC_CURR)) | prev;
 		}
+		uint deferred_count = (flags & VSM_PAGE_DEFER_MASK) >> VSM_PAGE_DEFER_SHIFT;
+		uint next_count = deferred_static ? min(deferred_count + 1u, VSM_DEFER_BUCKET_COUNT - 1u) : 0u;
+		pages.data[p].w = (flags & ~VSM_PAGE_DEFER_MASK) | (next_count << VSM_PAGE_DEFER_SHIFT);
 	}
 	uint cleared = VSM_ENTRY_REQUESTED | VSM_ENTRY_COARSE | VSM_ENTRY_DIRTY_DYNAMIC | VSM_ENTRY_SCROLLED;
 	if (!deferred_static) {

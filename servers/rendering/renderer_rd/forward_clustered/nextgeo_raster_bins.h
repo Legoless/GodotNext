@@ -336,9 +336,12 @@ inline void nextgeo_raster_bin_table_set(uint32_t *r_table, uint32_t p_record, u
 // pass moves the entries into their ranges. The fixed-function bin keeps #162's lists.
 static constexpr uint32_t NEXTGEO_RASTER_BIN_KIND_SW = 0u;
 static constexpr uint32_t NEXTGEO_RASTER_BIN_KIND_HW = 1u;
-static constexpr uint32_t NEXTGEO_RASTER_BIN_ENTRY_INDEX_BITS = 21u; // NextGeoCut::CLUSTER_CAPACITY = 2^21.
-static constexpr uint32_t NEXTGEO_RASTER_BIN_ENTRY_KIND_SHIFT = 21u;
-static constexpr uint32_t NEXTGEO_RASTER_BIN_ENTRY_BIN_SHIFT = 22u;
+// Indices are absolute across both phases. Keep the 25-bit visibility index
+// intact with one bit for the raster path and six for the programmable bin.
+static constexpr uint32_t NEXTGEO_RASTER_BIN_ENTRY_INDEX_BITS = 25u;
+static constexpr uint32_t NEXTGEO_RASTER_BIN_ENTRY_KIND_SHIFT = NEXTGEO_RASTER_BIN_ENTRY_INDEX_BITS;
+static constexpr uint32_t NEXTGEO_RASTER_BIN_ENTRY_BIN_SHIFT = NEXTGEO_RASTER_BIN_ENTRY_KIND_SHIFT + 1u;
+static_assert(NEXTGEO_RASTER_BIN_ENTRY_BIN_SHIFT + 6u == 32u);
 
 inline uint32_t nextgeo_raster_bin_pack_entry(uint32_t p_visible_index, uint32_t p_bin, uint32_t p_kind) {
 	return (p_visible_index & ((1u << NEXTGEO_RASTER_BIN_ENTRY_INDEX_BITS) - 1u)) | ((p_kind & 1u) << NEXTGEO_RASTER_BIN_ENTRY_KIND_SHIFT) | (((p_bin - 1u) & 0x3Fu) << NEXTGEO_RASTER_BIN_ENTRY_BIN_SHIFT);

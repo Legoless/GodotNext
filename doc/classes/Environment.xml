@@ -158,10 +158,10 @@
 			The background mode.
 		</member>
 		<member name="chromatic_aberration_intensity" type="float" setter="set_chromatic_aberration_intensity" getter="get_chromatic_aberration_intensity" default="0.0">
-			Strength of radial spectral chromatic aberration toward the edges of the frame. Set to [code]0.0[/code] to disable.
+			Strength of chromatic aberration toward the edges of the frame. Red edges move outwards, green edges move about half as far, and blue remains centered. A value of [code]1.0[/code] targets a red displacement of one percent of the distance from the center to the frame edge. Set to [code]0.0[/code] to disable.
 		</member>
 		<member name="chromatic_aberration_start_offset" type="float" setter="set_chromatic_aberration_start_offset" getter="get_chromatic_aberration_start_offset" default="0.0">
-			Normalized radial distance from the screen center where chromatic aberration begins to ramp in.
+			Normalized distance from the center where chromatic aberration begins on each axis. A value of [code]0.0[/code] starts at the center. A value of [code]1.0[/code] keeps the channels aligned across the whole frame.
 		</member>
 		<member name="color_grading_enabled" type="bool" setter="set_color_grading_enabled" getter="is_color_grading_enabled" default="false">
 			If [code]true[/code], enables linear-space Global and Shadows/Midtones/Highlights tonal color grading prior to tonemapping.
@@ -408,7 +408,7 @@
 			Maximum blur radius expressed as a percentage of the viewport width.
 		</member>
 		<member name="motion_blur_sample_count" type="int" setter="set_motion_blur_sample_count" getter="get_motion_blur_sample_count" default="13">
-			Number of scatter-as-gather taps per pixel used during motion blur reconstruction.
+			Number of samples per pixel used during motion blur reconstruction. Use an odd number from 5 to 63. Even values round down to the next odd number when rendering. More samples reduce visible bands along fast-moving edges at the cost of more GPU work.
 		</member>
 		<member name="motion_blur_target_fps" type="float" setter="set_motion_blur_target_fps" getter="get_motion_blur_target_fps" default="30.0">
 			Reference frame rate used to normalize shutter duration across variable frame rates. Set to [code]0.0[/code] to disable frame-rate normalization.

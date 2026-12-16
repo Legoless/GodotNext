@@ -175,7 +175,8 @@ func _check_gm9_off_identity(failures: PackedStringArray) -> Dictionary:
 	_check(failures, int(tier_info.get("memory_bytes", -1)) == 0,
 			"gm9_off_identity: expected memory_bytes=0 when disabled, got %d" % int(tier_info.get("memory_bytes", -1)))
 	var is_metal := RenderingServer.get_current_rendering_driver_name() == "metal"
-	var expected_tier := "HWRT_INLINE_ONLY" if is_metal else "HWRT"
+	var inline_only := is_metal and not RenderingServer.get_rendering_device().has_feature(RenderingDevice.SUPPORTS_RAYTRACING_PIPELINE)
+	var expected_tier := "HWRT_INLINE_ONLY" if inline_only else "HWRT"
 	var expected_status := "Experimental" if is_metal else "Production"
 	_check(failures, str(tier_info.get("tier", "")) == expected_tier,
 			"gm9_off_identity: expected tier='%s', got '%s'" % [expected_tier, str(tier_info.get("tier", ""))])

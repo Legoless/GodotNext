@@ -673,7 +673,15 @@ bool NextGIShelfPacker::allocate(uint32_t p_width, uint32_t p_height, Rect2i &r_
 	uint32_t best_shelf = UINT32_MAX;
 	uint32_t best_height = UINT32_MAX;
 	for (uint32_t s = 0; s < shelves.size(); s++) {
-		const Shelf &shelf = shelves[s];
+		Shelf &shelf = shelves[s];
+		// A short card otherwise consumes a full-height strip. Reuse the space below
+		// the last card without moving any older rects. All three extents include the gutter.
+		if (w <= shelf.column_width && shelf.column_used_height + h <= shelf.height) {
+			r_rect = Rect2i(int(shelf.used_width - shelf.column_width), int(shelf.y + shelf.column_used_height), int(p_width), int(p_height));
+			shelf.column_used_height += h;
+			used_texels += uint64_t(p_width) * p_height;
+			return true;
+		}
 		if (shelf.height >= h && shelf.used_width + p_width <= width && shelf.height < best_height) {
 			best_height = shelf.height;
 			best_shelf = s;
@@ -683,6 +691,8 @@ bool NextGIShelfPacker::allocate(uint32_t p_width, uint32_t p_height, Rect2i &r_
 		Shelf &shelf = shelves[best_shelf];
 		r_rect = Rect2i(int(shelf.used_width), int(shelf.y), int(p_width), int(p_height));
 		shelf.used_width += w;
+		shelf.column_width = w;
+		shelf.column_used_height = h;
 		used_texels += uint64_t(p_width) * p_height;
 		return true;
 	}
@@ -2245,11 +2255,11 @@ void NextGISRC::capture(RenderDataRD *p_render_data, bool p_shadow_batch_open) {
 		// Sort instances by descending angular radius so foreground/large meshes claim material
 		// atlas space first, and compute a proportional per-mesh texel budget when many distinct
 		// meshes share the atlas (keeping full resolution on small/medium scenes).
-		LocalVector<uint32_t> order;
+		LocalVector<NextGISRCInstancePriority> order;
 		order.resize(rt_instances.size());
 		HashSet<uint64_t> pending_keys;
 		for (uint32_t i = 0; i < rt_instances.size(); i++) {
-			order[i] = i;
+			order[i] = { i, rt_instances[i].angular_radius };
 			RenderGeometryInstanceBase *gi = static_cast<RenderGeometryInstanceBase *>(rt_instances[i].geometry_instance);
 			if (gi != nullptr && gi->data != nullptr) {
 				const RID m = rt_instances[i].mesh_override.is_valid() ? rt_instances[i].mesh_override : gi->data->base;
@@ -2261,16 +2271,7 @@ void NextGISRC::capture(RenderDataRD *p_render_data, bool p_shadow_batch_open) {
 				}
 			}
 		}
-		for (uint32_t i = 1; i < order.size(); i++) {
-			const uint32_t key_idx = order[i];
-			const float key_ang = rt_instances[key_idx].angular_radius;
-			uint32_t j = i;
-			while (j > 0 && rt_instances[order[j - 1]].angular_radius < key_ang) {
-				order[j] = order[j - 1];
-				j--;
-			}
-			order[j] = key_idx;
-		}
+		order.sort();
 		const uint64_t atlas_texels = uint64_t(packer.get_width()) * uint64_t(packer.get_height());
 		const uint64_t remaining_texels = atlas_texels > packer.get_used_texels() ? (atlas_texels - packer.get_used_texels()) : 0u;
 		const uint64_t total_sets = uint64_t(card_sets.size()) + uint64_t(pending_keys.size());
@@ -2280,8 +2281,8 @@ void NextGISRC::capture(RenderDataRD *p_render_data, bool p_shadow_batch_open) {
 			const uint64_t max_cap = MAX<uint64_t>(atlas_texels / 256u, 4096u);
 			per_mesh_budget = CLAMP(target_remaining / uint64_t(pending_keys.size()), uint64_t(512u), max_cap);
 		}
-		for (uint32_t idx : order) {
-			const RendererSceneRender::NextGIRTInstance &fed = rt_instances[idx];
+		for (const NextGISRCInstancePriority &priority : order) {
+			const RendererSceneRender::NextGIRTInstance &fed = rt_instances[priority.index];
 			RenderGeometryInstanceBase *geometry_instance = static_cast<RenderGeometryInstanceBase *>(fed.geometry_instance);
 			if (geometry_instance == nullptr || geometry_instance->data == nullptr) {
 				continue;

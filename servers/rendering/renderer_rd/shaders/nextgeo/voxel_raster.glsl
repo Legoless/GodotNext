@@ -118,6 +118,7 @@ void main() {
 	}
 	uint record_idx = brick_entry.x;
 	uint brick_word = brick_entry.y;
+	uint fade_coverage = nextgeo_voxel_fade_coverage(brick_entry.w);
 
 	NextGeoInstanceRecord record = instances.data[record_idx];
 	if ((record.flags & NEXTGEO_RECORD_VALID) == 0u) {
@@ -206,7 +207,11 @@ void main() {
 										continue;
 									}
 								}
-								if (nextgeo_voxel_coverage_pass(ivec2(px, py), record_idx, brick_word, v, coverage_u8, params.pad2.x)) {
+								// Give every layer of an instance the same stable screen-space
+								// threshold. Independent tests per voxel would keep a dense
+								// crown opaque until nearly all its layers had disappeared.
+								if (nextgeo_voxel_coverage_pass(ivec2(px, py), record_idx, 0u, 0u, fade_coverage) &&
+										nextgeo_voxel_coverage_pass(ivec2(px, py), record_idx, brick_word, v, coverage_u8, params.pad2.x)) {
 									vis64_max(ivec2(px, py), packed);
 									writes++;
 								}

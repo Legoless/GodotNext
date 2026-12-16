@@ -1850,7 +1850,15 @@ void RendererSceneCull::instance_geometry_set_lod_bias(RID p_instance, float p_l
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
 
+	if (instance->lod_bias == p_lod_bias) {
+		return;
+	}
 	instance->lod_bias = p_lod_bias;
+	if (RSG::virtual_mesh_storage != nullptr && instance->virtual_record != UINT32_MAX) {
+		// Detail changes also affect stationary casters and their MultiMesh elements.
+		RSG::virtual_mesh_storage->instance_record_set_lod_bias(instance->virtual_record, p_lod_bias);
+		_vsm_sync_instance(instance, instance->scenario, false, true);
+	}
 
 	if ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK && instance->base_data) {
 		InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(instance->base_data);

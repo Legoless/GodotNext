@@ -13,6 +13,22 @@ const uint NEXTGEO_VOXEL_DATA_WORDS = 2u;
 const uint NEXTGEO_VOXEL_SECTION_MAGIC = 0x5856474Eu; // 'NGVX'
 const uint NEXTGEO_VOXEL_BRICK_FLAG_UNIFORM_SURFACE = 1u << 24u;
 
+// Bits 25..31 are free in the main view's copy of the brick metadata. Keep
+// the on-disk header and the shadow list unchanged. Over the final eighth of
+// the projected size range, progressively reveal the group's triangles.
+const uint NEXTGEO_VOXEL_FADE_SHIFT = 25u;
+const uint NEXTGEO_VOXEL_FADE_MAX = 127u;
+
+uint nextgeo_voxel_triangle_fade(float p_width, float p_limit) {
+	float t = clamp(8.0 * (p_width / p_limit) - 7.0, 0.0, 1.0);
+	return uint(t * float(NEXTGEO_VOXEL_FADE_MAX) + 0.5);
+}
+
+uint nextgeo_voxel_fade_coverage(uint p_meta) {
+	uint fade = p_meta >> NEXTGEO_VOXEL_FADE_SHIFT;
+	return 255u - (fade * 255u + 63u) / NEXTGEO_VOXEL_FADE_MAX;
+}
+
 uint nextgeo_voxel_rank(uint p_occ_lo, uint p_occ_hi, uint p_voxel_idx) {
 	if (p_voxel_idx < 32u) {
 		uint mask = (1u << p_voxel_idx) - 1u;

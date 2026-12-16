@@ -389,6 +389,8 @@ String RendererVirtualShadowMapStorage::get_glsl_defines() {
 	defines += "#define VSM_DEFER_SKIPPED " + itos(DEFER_SKIPPED) + "u\n";
 	defines += "#define VSM_PAGE_FLAG_HAS_DYNAMIC_PREV " + itos(PAGE_FLAG_HAS_DYNAMIC_PREV) + "u\n";
 	defines += "#define VSM_PAGE_FLAG_HAS_DYNAMIC_CURR " + itos(PAGE_FLAG_HAS_DYNAMIC_CURR) + "u\n";
+	defines += "#define VSM_PAGE_DEFER_SHIFT " + itos(PAGE_DEFER_SHIFT) + "u\n";
+	defines += "#define VSM_PAGE_DEFER_MASK " + itos(PAGE_DEFER_MASK) + "u\n";
 	defines += "#define VSM_STATE_DEFER_BUCKETS " + itos(STATE_DEFER_BUCKETS) + "u\n";
 	defines += "#define VSM_STATE_DEFER_ALLOW " + itos(STATE_DEFER_ALLOW) + "u\n";
 	defines += "#define VSM_STATE_DEFER_USED " + itos(STATE_DEFER_USED) + "u\n";
@@ -1533,6 +1535,7 @@ RendererVirtualShadowMapStorage::AllocationCounts RendererVirtualShadowMapStorag
 		uint32_t index = 0;
 		uint32_t page = 0;
 		uint32_t bucket = 0;
+		uint32_t wait = 0;
 	};
 	LocalVector<DeferCandidate> defer_candidates;
 	uint32_t defer_bucket_counts[DEFER_BUCKET_COUNT] = {};
@@ -1556,14 +1559,19 @@ RendererVirtualShadowMapStorage::AllocationCounts RendererVirtualShadowMapStorag
 					r_table[index] = entry;
 					counts.forced++;
 				}
-				if (p_deferred_budget > 0u && !forced_dirty && (entry & ENTRY_DIRTY_STATIC) != 0u) {
+				if ((entry & ENTRY_DIRTY_STATIC) != 0u) {
 					const uint32_t p = entry_page_y(entry) * p_grid_width + entry_page_x(entry);
 					if (p < p_pool_pages) {
-						const uint32_t b = coverage_bucket(p_page_coverage != nullptr ? p_page_coverage[p] : 0u);
-						r_pages[p].bucket = b;
-						defer_bucket_counts[b]++;
-						defer_candidates.push_back({ index, p, b });
-						continue;
+						const uint32_t wait = (r_pages[p].pad & PAGE_DEFER_MASK) >> PAGE_DEFER_SHIFT;
+						r_pages[p].pad &= ~PAGE_DEFER_MASK;
+						if (p_deferred_budget > 0u && !forced_dirty) {
+							const uint32_t coverage = coverage_bucket(p_page_coverage != nullptr ? p_page_coverage[p] : 0u);
+							const uint32_t b = MIN(coverage + wait, DEFER_BUCKET_COUNT - 1u);
+							r_pages[p].bucket = b;
+							defer_bucket_counts[b]++;
+							defer_candidates.push_back({ index, p, b, wait });
+							continue;
+						}
 					}
 				}
 				if (entry & ENTRY_DIRTY_MASK) {
@@ -1600,7 +1608,8 @@ RendererVirtualShadowMapStorage::AllocationCounts RendererVirtualShadowMapStorag
 			counts.dirty_dynamic++;
 		}
 	}
-	// GodotNext: vsm_caching (#212). Deferred static invalidation budget: accept highest coverage first.
+	// Repeated residency changes can invalidate the most visible pages every view.
+	// Promote each waiting page one coverage bucket per deferral, keeping new and scrolled pages first.
 	if (p_deferred_budget > 0u && !defer_candidates.is_empty()) {
 		uint32_t allow[DEFER_BUCKET_COUNT] = {};
 		uint32_t used[DEFER_BUCKET_COUNT] = {};
@@ -1628,6 +1637,7 @@ RendererVirtualShadowMapStorage::AllocationCounts RendererVirtualShadowMapStorag
 				}
 			} else {
 				r_pages[cand.page].bucket = DEFER_SKIPPED;
+				r_pages[cand.page].pad |= MIN(cand.wait + 1u, DEFER_BUCKET_COUNT - 1u) << PAGE_DEFER_SHIFT;
 				if (entry & ENTRY_DIRTY_DYNAMIC) {
 					counts.dirty++;
 					counts.dirty_dynamic++;
@@ -3558,7 +3568,22 @@ static bool _smrt_clipmap_depth(const RendererVirtualShadowMapStorage::Projectio
 	using VSM = RendererVirtualShadowMapStorage;
 	const Vector2i texel0(int32_t(CLAMP(std::floor(float(p_t.x)), -1073741824.0f, 1073741824.0f)), int32_t(CLAMP(std::floor(float(p_t.y)), -1073741824.0f, 1073741824.0f)));
 	uint32_t level = p_level;
-	const VSM::LookupResult result = VSM::clipmap_sample_level(p_in.table, p_in.table_maps, p_in.maps, p_first, p_count, texel0, p_level, p_mip, level);
+	VSM::LookupResult result = VSM::clipmap_sample_level(p_in.table, p_in.table_maps, p_in.maps, p_first, p_count, texel0, p_level, p_mip, level);
+	// A filter tap can cross back into the next finer window. Marking may
+	// have requested only that level for the neighboring pixels. Prefer its
+	// resident depth over a miss or a lower-resolution fallback.
+	if (p_level > 0 && p_level < p_count && (!result.valid || level + result.mip > p_level + p_mip)) {
+		const uint32_t finer = p_level - 1;
+		const uint32_t map = p_first + finer;
+		if (map < p_in.table_maps) {
+			const Vector2i origin(p_in.maps[map].origin[0], p_in.maps[map].origin[1]);
+			const VSM::LookupResult neighbor = VSM::lookup_clipmap(p_in.table, p_in.table_maps, map, origin, VSM::clipmap_level_texel(texel0, finer), p_mip, true);
+			if (neighbor.valid && (!result.valid || finer + neighbor.mip < level + result.mip)) {
+				result = neighbor;
+				level = finer;
+			}
+		}
+	}
 	if (!result.valid) {
 		return false;
 	}
@@ -3688,7 +3713,11 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 				const float step_dz = MAX(z_prev - z_curr, 0.0f);
 				const float thickness = MAX(step_dz * 0.5f, sample_texel * 2.0f);
 				const bool behind = stored < z_curr - bias;
-				if ((behind && (z_curr - stored <= thickness)) || (prev_behind && !behind && (stored < z_prev - bias)) || (step + 1u == steps && behind)) {
+				// Crossing a taller caster's silhouette can reveal a lower blocker
+				// already below the previous step. Keep it separate from the receiver
+				// using the same slope limit as the receiver plane, plus one texel.
+				const float receiver_bound = ray_depth - 4.0f * (height * slope_length + sample_texel);
+				if ((behind && (z_curr - stored <= thickness)) || (prev_behind && !behind && stored < MAX(z_prev, receiver_bound) - bias) || (step + 1u == steps && behind)) {
 					occluded = true;
 				}
 				prev_behind = behind;
@@ -3738,6 +3767,7 @@ float RendererVirtualShadowMapStorage::prefiltered_distant(const ProjectionInput
 	const Vector2 base(std::floor(float(grid.x)) - half_block, std::floor(float(grid.y)) - half_block);
 	float sum = 0.0f;
 	float sum_squares = 0.0f;
+	float farthest_delta = -1.0e30f;
 	uint32_t stored_count = 0;
 	for (uint32_t y = 0; y < PREFILTERED_DISTANT_TAPS; y++) {
 		for (uint32_t x = 0; x < PREFILTERED_DISTANT_TAPS; x++) {
@@ -3756,6 +3786,7 @@ float RendererVirtualShadowMapStorage::prefiltered_distant(const ProjectionInput
 			const float delta = stored - p_depth;
 			sum += delta;
 			sum_squares += delta * delta;
+			farthest_delta = MAX(farthest_delta, delta);
 			stored_count++;
 		}
 	}
@@ -3771,6 +3802,9 @@ float RendererVirtualShadowMapStorage::prefiltered_distant(const ProjectionInput
 	if (d > 0.0f) {
 		lit = variance / (variance + d * d);
 		lit = CLAMP((lit - PREFILTERED_DISTANT_BLEED) / (1.0f - PREFILTERED_DISTANT_BLEED), 0.0f, 1.0f);
+		// Different blocker depths can give a large variance even in full shadow.
+		// Fade out the bound over one texel beyond the last biased depth.
+		lit = MIN(lit, CLAMP(1.0f + SMRT_DEPTH_BIAS_TEXELS + farthest_delta / texel, 0.0f, 1.0f));
 	}
 	return (1.0f - coverage) + coverage * lit;
 }

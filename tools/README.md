@@ -19,3 +19,33 @@ The scripts work out their paths when they run. These environment variables over
 - `GODOTNEXT_DROP_DIR`: the folder the comparison viewers copy their pages into, `godotnext-ue59-comparison` (4K) and `godotnext-ue59-comparison-v3` (1080p). Each build replaces its own page folder. Default: `<repo>/local/comparison-page`.
 
 The Blender and Unreal scripts read the same variables. The capture runners start the Unreal scripts from this folder and pass them `GODOTNEXT_TOOLS_DIR`.
+
+## Reviewing two recordings
+
+Use the same camera transforms, field of view, resolution and frame order in both engines. Confirm the capture settings and camera poses from the run manifests before comparing. Keep the frames and reports in `local/`.
+
+```sh
+python3 tools/ue59-real-scenes/compare_recordings.py local/reference/frames local/candidate/frames > local/comparison.json
+```
+
+The script requires NumPy and OpenCV with FFmpeg support (`opencv-python-headless`). It expects 180 frames at 3840×2160 and 30 fps by default. Use `--frames`, `--width`, `--height` and `--fps` for other captures. PNG folders need consecutively numbered opaque RGB or RGBA files starting at 0 or 1. PNGs have no timestamps, so the frame rate comes from the capture settings. Video inputs are decoded for review and may include compression and color conversion errors.
+
+For live comparisons, `compare_frame_pairs` accepts an iterator of `(reference, candidate)` pairs in OpenCV's unsigned 8-bit BGR format. Check timestamps and camera poses before yielding each pair. The function measures the same native pixels and motion as the file reader. It keeps at most two prior frame pairs for pixel comparisons, so the capture loop can reuse its buffers without saving two entire image sequences.
+
+Pass an `on_measurement` callback to inspect a completed frame record while the original pixels are still available in the producer's rolling buffer. Frame N is reported when N + 1 arrives, after the flash checks. The final frame is reported at the end of a complete sequence. Check that the comparison returned successfully before accepting any partial evidence.
+
+RGB error and PSNR use all native pixels. The motion check compares 8×8 block luminance with both neighbors. `flash_candidates` ranks one-frame changes that also appear in the difference between recordings. `repeat_candidates` lists frames where only the candidate repeats its previous frame. Step through each flagged frame and its neighbors to distinguish lighting glitches from moving edges or newly visible surfaces. The script does not align, crop or recolor either recording.
+
+Use `--track-steps` to look for brightness jumps that persist beyond the next frame, such as a shadow or mesh popping in. The extra check tracks motion between successive luminance grids within each recording. It rejects inconsistent forward and backward tracks and averages changes over 5×5 blocks. `step_candidates` ranks frames by the area of changes above the threshold after accounting for a similar change nearby in the reference. Check `tracked_step` for the peak location, tracking coverage and median motion in pixels. Inspect disocclusions separately, especially when tracking coverage is low.
+
+With `--track-steps`, `return_candidates` also looks for light leaks and shadows that change abruptly and then change back after 2–30 frames. It follows affected blocks back through consistent motion tracks. Inspect the frame before `start`, the affected interval, and `end`, the first frame after the reversal. A pair of opposite steps is a review cue and can occur naturally as an object moves.
+
+Use `--flicker-threshold 10` to find small patches that alternate between bright and dark for at least four consecutive changes. This enables step tracking. Each change must exceed the matching reference change by at least 10 luma levels. The `flicker_candidates` list reports the weakest change on the strongest track, its final pixel location, and the number of affected blocks at that frame. A long run can appear at several consecutive end frames. Inspect the marked interval in motion to rule out occlusion or a moving edge.
+
+Use `--channel-flicker-threshold 12` to check for repeated changes in individual color channels. A pulsing red reflection can appear steady in the brightness check. The `channel_flicker_candidates` list names the affected channel for each interval. Like the luma check, it follows moving blocks and discounts corresponding changes in the reference.
+
+Use `--spot-threshold 96` to flag brief colored specks that can disappear in a block average. The check compares each native RGB channel to the range within five pixels in both adjacent frames. It subtracts any matching change in the reference within one pixel, using the same channel and direction. `spot_candidates` ranks frames by the number of pixels with at least the requested excess. Check the peak coordinates in `native_spots` at full resolution. Fast motion and newly visible highlights can also trigger this check.
+
+Use `--region-threshold 32` to find larger patches that flicker for a single frame, such as a gap in a cliff. The `region_candidates` list ranks frames by the area of their largest connected patch, including diagonal neighbors. Each frame’s `native_spots.largest_region` gives the pixel count and the bounding box as `[x, y, width, height]`, or `null` if no patch qualified. With both options, the spot and region lists use their own thresholds. With only the region option, both lists use the region threshold. Check the surrounding frames for fast foreground motion before attributing a patch to a rendering error.
+
+Use `--detail-frames 0 21 42 63 90 120 150 179` to compare fine detail at the start and during motion. The `detail` field reports the median candidate-to-reference ratio of fine contrast within roughly 120-pixel tiles. It measures the mean absolute luma difference from a 0.75-pixel Gaussian blur. `absolute_contrast` uses that difference directly. `relative_contrast` first normalizes it by local luma standard deviation with a one-level floor. Tiles need at least five levels of contrast and 0.05 levels of fine detail in the reference. If none qualify the ratios are `null`. Values below one can indicate lost detail. Noise and unstable edges can raise the ratio, so inspect the motion alongside the pixel errors.

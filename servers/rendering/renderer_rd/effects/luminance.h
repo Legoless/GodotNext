@@ -31,6 +31,7 @@
 #pragma once
 
 #include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
+#include "servers/rendering/renderer_rd/shaders/effects/luminance_histogram.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/luminance_reduce.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/luminance_reduce_raster.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
@@ -55,7 +56,8 @@ private:
 		float max_luminance;
 		float min_luminance;
 		float exposure_adjust;
-		float pad[3];
+		float normalization;
+		float pad[2];
 	};
 
 	struct LuminanceReduce {
@@ -63,6 +65,23 @@ private:
 		RID shader_version;
 		RID pipelines[LUMINANCE_REDUCE_MAX];
 	} luminance_reduce;
+
+	struct HistogramPushConstant {
+		uint32_t source_size[2];
+		uint32_t weight;
+		uint32_t reset;
+		float min_luminance;
+		float max_luminance;
+		float exposure_adjust;
+		uint32_t pad;
+	};
+
+	struct Histogram {
+		LuminanceHistogramShaderRD shader;
+		RID shader_version;
+		RID build;
+		RID reduce;
+	} histogram;
 
 	enum LuminanceReduceRasterMode {
 		LUMINANCE_REDUCE_FRAGMENT_FIRST,
@@ -92,16 +111,20 @@ public:
 
 	private:
 		bool prefer_raster_effects;
+		bool use_histogram = false;
+		Size2i source_size;
 
 	public:
 		Vector<RID> reduce;
 		RID current;
+		RID bins;
 
 		virtual void configure(RenderSceneBuffersRD *p_render_buffers) override;
 		virtual void configure_internal_size(RenderSceneBuffersRD *p_render_buffers) override;
 		virtual void free_data() override;
 
-		void set_prefer_raster_effects(bool p_prefer_raster_effects);
+		void set_mode(bool p_prefer_raster_effects, bool p_use_histogram);
+		void ensure_size(const Size2i &p_size);
 	};
 
 	Ref<LuminanceBuffers> get_luminance_buffers(Ref<RenderSceneBuffersRD> p_render_buffers);

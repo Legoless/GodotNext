@@ -2,7 +2,7 @@ extends Node
 
 ## NextGI AS-budget admission stress check (#334 step 8; plan §8.2, §8.4 and §2.1 line 1b).
 ##
-## Records how master's AS admission behaves under budget pressure. Each case asserts today's behaviour, and each of
+## Records how master's AS admission behaves under budget pressure. Each case asserts today's behavior, and each of
 ## #334's steps 2 to 5 switches its case when it lands:
 ## - A: a compacted static mesh whose material changes at a budget just above rt_as_bytes is refused every frame and
 ##   held out of the TLAS (rt_as_held_dirty_bytes stays above 0).
@@ -11,7 +11,8 @@ extends Node
 ## - C: at a budget of rt_as_bytes plus one full proxy part's estimate, a NextGeo mesh of four full 128k-triangle proxy
 ##   parts builds one part and holds it out of the TLAS (proxy_blas_parts stays 1).
 ## - D: a GPUParticles3D draw-pass mesh's BLAS is not in rt_as_bytes (with and without the particles it is the same).
-## - E: a mesh evicted while absent is not rebuilt when it is shown again, and stays out of the TLAS.
+## - E: evicting an absent mesh preserves the visible scene's lighting. The evicted mesh is not rebuilt when
+##   it is shown again, and stays out of the TLAS.
 ## Every case starts from a fresh world with every other mesh in view, and sets its budget through
 ## rendering/global_illumination/nextgi/debug/as_budget_bytes. It needs the HWRT tier and fails on any other.
 ##
@@ -422,7 +423,15 @@ func _case_e() -> Dictionary:
 	var hidden := await _frames(ABSENT_FRAMES + 10)
 	var hidden_bytes := int(hidden.get("rt_as_bytes", 0))
 	ProjectSettings.set_setting(BUDGET_SETTING, hidden_bytes - 1)
-	var evicted := await _frames(3)
+	# A skipped gather clears ambient light for one frame even when the HWRT
+	# tier and the visible instance count stay unchanged. Check every draw
+	# across the budget change, including the draw that retires the BLAS.
+	var evicted := hidden
+	var gather_before := int(hidden.get("gather_diffuse_dispatches", -1))
+	for i in 3:
+		evicted = await _frame()
+		var gather := int(evicted.get("gather_diffuse_dispatches", -1))
+		_check(gather_before >= 0 and gather == gather_before + i + 1, "E: lighting interrupted at eviction frame %d (%d gathers since budget change)" % [i, gather - gather_before])
 	var evicted_bytes := int(evicted.get("rt_as_bytes", 0))
 	_check(evicted_bytes < hidden_bytes, "E: the absent mesh is evicted (rt_as_bytes %d, %d before)" % [evicted_bytes, hidden_bytes])
 	_check(not bool(evicted.get("rt_as_memory_exceeded", true)), "E: the eviction brings rt_as_bytes under the budget")

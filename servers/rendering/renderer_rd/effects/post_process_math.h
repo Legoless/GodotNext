@@ -47,6 +47,24 @@ inline constexpr int NEXTGI_LOCAL_EXPOSURE_GRID_Z = 16;
 inline constexpr float NEXTGI_LOCAL_EXPOSURE_MIN_EV = -8.0f;
 inline constexpr float NEXTGI_LOCAL_EXPOSURE_MAX_EV = 8.0f;
 
+// Limit the integer weight so even a frame falling into a single histogram
+// bin cannot overflow a 32-bit atomic counter.
+inline uint32_t nextgi_histogram_sample_weight(const Size2i &p_size) {
+	if (p_size.x <= 0 || p_size.y <= 0) {
+		return 0;
+	}
+	const uint64_t pixels = uint64_t(p_size.x) * uint64_t(p_size.y);
+	return MIN(256u, uint32_t(UINT32_MAX / pixels));
+}
+
+// Magnify the outer portion of each axis by the requested percentage of
+// the half-frame. Inverse mapping stays monotonic even for a very late start.
+inline float nextgi_chromatic_aberration_scale(float p_intensity, float p_start) {
+	const float amount = CLAMP(p_intensity, 0.0f, 5.0f) * 0.01f;
+	const float span = 1.0f - CLAMP(p_start, 0.0f, 1.0f);
+	return amount > 0.0f && span > 0.0f ? amount / (span + amount) : 0.0f;
+}
+
 // Compute the motion-blur velocity multiplier from shutter amount, target FPS, and frame delta.
 // When p_target_fps > 0, scales blur smoothly so 30 fps and 60 fps maintain consistent shutter angle.
 inline float nextgi_motion_blur_velocity_scale(float p_amount, float p_target_fps, float p_delta_time) {
@@ -60,10 +78,19 @@ inline float nextgi_motion_blur_velocity_scale(float p_amount, float p_target_fp
 	return CLAMP(p_amount, 0.0f, 4.0f) * fps_scale;
 }
 
-inline Size2i nextgi_motion_blur_tile_grid(const Size2i &p_color_size) {
+// A fast silhouette can travel much farther than the adjacent tile. At large
+// radii, expand the tile in workgroup-sized steps to keep the search within
+// twelve tiles in either direction, including for a full-width shutter.
+inline int nextgi_motion_blur_tile_extent(int p_width, float p_max_uv) {
+	constexpr int GROUP_PX = 8;
+	constexpr int MAX_RADIUS_TILES = 12;
+	return MAX(NEXTGI_MOTION_BLUR_TILE_PX, GROUP_PX * int(std::ceil(p_width * p_max_uv / (GROUP_PX * MAX_RADIUS_TILES))));
+}
+
+inline Size2i nextgi_motion_blur_tile_grid(const Size2i &p_color_size, int p_tile_px = NEXTGI_MOTION_BLUR_TILE_PX) {
 	return Size2i(
-			MAX((p_color_size.width + NEXTGI_MOTION_BLUR_TILE_PX - 1) / NEXTGI_MOTION_BLUR_TILE_PX, 1),
-			MAX((p_color_size.height + NEXTGI_MOTION_BLUR_TILE_PX - 1) / NEXTGI_MOTION_BLUR_TILE_PX, 1));
+			MAX((p_color_size.width + p_tile_px - 1) / p_tile_px, 1),
+			MAX((p_color_size.height + p_tile_px - 1) / p_tile_px, 1));
 }
 
 inline float nextgi_motion_blur_max_uv(float p_max_percent) {

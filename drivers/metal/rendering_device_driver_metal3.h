@@ -31,6 +31,7 @@
 #pragma once
 
 #include "drivers/metal/metal3_objects.h"
+#include "drivers/metal/metal_command_fence.h"
 #include "drivers/metal/rendering_device_driver_metal.h"
 
 #include <Metal/Metal.hpp>
@@ -46,15 +47,6 @@ class API_AVAILABLE(macos(11.0), ios(14.0), tvos(14.0)) RenderingDeviceDriverMet
 	// on request in barrier synchronization mode.
 	NS::SharedPtr<MTL::CommandQueue> compute_queue;
 	MTL::CommandQueue *_queue_for(CommandQueueID p_cmd_queue) const { return (p_cmd_queue.id == 2 && compute_queue) ? compute_queue.get() : device_queue.get(); }
-
-	struct Fence {
-		NS::SharedPtr<MTL::SharedEvent> event;
-		uint64_t value = 0;
-		Fence(NS::SharedPtr<MTL::SharedEvent> p_event) :
-				event(p_event) {}
-		void signal(MTL::CommandBuffer *p_cb);
-		Error wait(uint32_t p_timeout_ms);
-	};
 
 	struct Semaphore {
 		NS::SharedPtr<MTL::Event> event;

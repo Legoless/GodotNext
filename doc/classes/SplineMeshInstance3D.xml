@@ -16,7 +16,7 @@
 			<param index="0" name="path" type="Path3D" />
 			<param index="1" name="segment" type="int" />
 			<description>
-				Sets [member start_position], [member start_tangent], [member end_position], [member end_tangent], [member start_roll], and [member end_roll] from segment [param segment] (between curve points [code]segment[/code] and [code]segment + 1[/code]) of [param path]'s [Curve3D].
+				Sets [member start_position], [member start_tangent], [member end_position], [member end_tangent], [member start_roll], and [member end_roll] from segment [param segment] (between curve points [param segment] and [code]segment + 1[/code]) of [param path]'s [Curve3D].
 				Bezier control handles are converted to cubic Hermite tangents automatically, falling back to the segment chord when handles are zero. When both nodes are inside the scene tree, curve points and tangents are transformed into this node's local space.
 			</description>
 		</method>

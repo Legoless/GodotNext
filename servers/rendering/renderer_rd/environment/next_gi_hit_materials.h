@@ -97,8 +97,7 @@ enum {
 	NEXTGI_HIT_CHECK_COUNTERS = 32,
 	NEXTGI_HIT_CHECK_MAX_SAMPLES = 1 << 22,
 	NEXTGI_HIT_CHECK_MAX_MATERIALS = 4096,
-	// Arena chunks the hit stages bind (nextgi_hit_layout_inc.glsl). Geometry whose triangles or stream sit in
-	// a later chunk has no stream (fallback group, counted).
+	// Direct arena bindings. The hit pipeline also binds a table for subsequent chunks.
 	NEXTGI_HIT_ARENA_CHUNKS = 4,
 	// Dead linked groups (of shaders no material uses any more) that start a relink without them.
 	NEXTGI_HIT_RELINK_DEAD_GROUPS = 16,
@@ -345,10 +344,16 @@ struct NextGIHitAttributes {
 };
 static_assert(sizeof(NextGIHitAttributes) == NEXTGI_HIT_ATTRIBUTE_STRIDE, "The attribute stream is 20 bytes per vertex (plan §21.2 L7).");
 
+// A shadow retrace can request an attribute stream before it exists. Its index
+// buffer still has to be in the live arena, including the bindless chunks.
+_FORCE_INLINE_ bool nextgi_hit_can_request_stream(bool p_can_have_stream, uint32_t p_index_chunk, uint32_t p_bound_chunks) {
+	return p_can_have_stream && p_index_chunk < p_bound_chunks;
+}
+
 // Whether NextGIHitMaterials::add_geometry() looks up a geometry's material, the only path on which a material
 // shader compiles a hit group: with material groups (Full), for geometry with an attribute stream in the chunks the
 // hit stages bind. Otherwise the geometry uses the fallback group.
-bool nextgi_hit_geometry_uses_material(bool p_material_groups, bool p_has_stream, uint32_t p_attribute_chunk, uint32_t p_arena_chunk);
+bool nextgi_hit_geometry_uses_material(bool p_material_groups, bool p_has_stream, uint32_t p_attribute_chunk, uint32_t p_arena_chunk, uint32_t p_bound_chunks = NEXTGI_HIT_ARENA_CHUNKS);
 
 // The bytes of a stream of p_vertex_count vertices.
 _FORCE_INLINE_ uint32_t nextgi_hit_stream_size(uint32_t p_vertex_count) {
@@ -377,10 +382,9 @@ Vector2 nextgi_hit_unpack_uv1(const NextGIHitStreamHeader &p_header, const NextG
 // p_vertex_count vertices.
 bool nextgi_hit_pack_arrays(const Array &p_arrays, uint32_t p_vertex_count, Vector<uint8_t> &r_stream);
 
-// GodotNext: nextgi_nextgeo_alpha_shadows (#303). Packs float32 UV0 pairs of a VGD RT proxy part (2 floats per
-// vertex) into a #130 attribute stream (32-byte UV-range header + 20 bytes per vertex). When positions and
-// part-local triangle indices are provided, computes smooth face-averaged vertex normals (Godot CW front face);
-// otherwise normals default to +Z. Returns false when p_uvs is null or p_vertex_count is 0.
+// Pack a proxy's UV0 pairs into a #130 stream for cutout shadows and full hit lighting.
+// Positions and part-local triangle indices supply the smooth normal and UV tangent frame.
+// UV-only streams retain the default +Z normal. Missing or invalid UVs have no stream.
 bool nextgi_hit_pack_proxy_uvs(const float *p_uvs, uint32_t p_vertex_count, const float *p_positions, const uint32_t *p_indices, uint32_t p_index_count, Vector<uint8_t> &r_stream);
 
 // Where the stream's inputs sit in an uncompressed surface's vertex and attribute buffers.
@@ -479,14 +483,17 @@ _FORCE_INLINE_ bool nextgi_hit_source_has_any_hit(const NextGIHitShaderSource &p
 // while it compiles, RETRACE for an eligible shader whose group has an any-hit stage, OPAQUE for any other.
 NextGIShadowRetraceVerdict nextgi_hit_shadow_retrace_verdict(bool p_material_groups, bool p_seen, bool p_compiling, bool p_eligible, bool p_any_hit);
 
-// The per-element MultiMesh inputs a hit source reads: the hit records do not carry an element's color or
-// custom data, so a MultiMesh element whose material reads one its MultiMesh stores uses the fallback group.
+// Inputs that can be absent on MultiMesh elements or static geometry proxies.
 enum {
 	NEXTGI_HIT_READS_COLOR = 1u << 0, // COLOR, which the rasterizer multiplies by the element's color.
 	NEXTGI_HIT_READS_INSTANCE_CUSTOM = 1u << 1,
+	NEXTGI_HIT_READS_UV2 = 1u << 2,
 };
 uint32_t nextgi_hit_element_inputs(const NextGIHitShaderSource &p_source);
 bool nextgi_hit_element_needs_fallback(uint32_t p_inputs, bool p_element_colors, bool p_element_custom_data);
+_FORCE_INLINE_ bool nextgi_hit_proxy_needs_fallback(uint32_t p_inputs) {
+	return (p_inputs & (NEXTGI_HIT_READS_COLOR | NEXTGI_HIT_READS_UV2)) != 0;
+}
 
 // Whether to link the live libraries again without the dead ones (no link may be running then).
 _FORCE_INLINE_ bool nextgi_hit_should_relink(uint32_t p_dead_linked_groups, bool p_link_running) {
@@ -648,7 +655,7 @@ public:
 	// A MultiMesh element's instance gives the check no cards (end_instance(), p_check_cards false): its
 	// card set is the MultiMesh's, not the element's.
 	void begin_records();
-	void add_geometry(RenderGeometryInstance *p_instance, RID p_mesh, uint32_t p_surface, uint32_t p_arena_chunk, bool p_has_stream, uint32_t p_attribute_chunk, uint32_t p_attribute_offset, bool p_multimesh_element);
+	void add_geometry(RenderGeometryInstance *p_instance, RID p_mesh, uint32_t p_surface, uint32_t p_arena_chunk, bool p_has_stream, uint32_t p_attribute_chunk, uint32_t p_attribute_offset, bool p_multimesh_element, bool p_static_proxy = false);
 	void add_fallback_surfaces(uint32_t p_count);
 	int64_t end_instance(uint32_t p_record_index, uint32_t p_card_set, bool p_check_cards);
 	int64_t get_fallback_range() const;

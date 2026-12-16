@@ -188,7 +188,7 @@ layout(set = 0, binding = 3, std430) buffer restrict readonly VSMParams {
 	vec4 camera_position;
 	uint bin_features[68];
 	uint dirty_page_slice_cap; // #335: GODOT_DEV_VSM_DIRTY_PAGE_SLICE (debug builds); 0: no cap
-	uint retry_rounds; // #336: GPU retry rounds after round 0 overflows (0..2)
+	uint retry_rounds; // #336: GPU retry rounds after round 0 overflows.
 	uint params_pad1;
 	uint params_pad2;
 }
@@ -606,7 +606,7 @@ float vsm_projected_error_skinned(NextGeoInstanceRecord p_record, vec4 p_lod_sph
 	}
 #endif
 	float scale = vsm_instance_scale(p_record);
-	float eff_scale = scale * p_bone_scale;
+	float eff_scale = scale * p_bone_scale * p_record.world_aabb_max.w;
 	float page_texel = md.texel_scale * float(1u << mip);
 	if (!(page_texel > 0.0)) {
 		return vsm_params.max_texel_error + 1.0;
@@ -2529,8 +2529,6 @@ clusters_out;
 #ifdef CUT_HASH
 // Matches RendererRD::nextgeo_cut_pair_hash, split into two 32-bit words so
 // the Metal backend never sees a 64-bit integer type.
-const uint PHASE2_CLUSTER_BASE = 1966080u;
-
 uint mix32(uint x) {
 	x ^= x >> 16;
 	x *= 0x7feb352du;
@@ -2540,7 +2538,6 @@ uint mix32(uint x) {
 	return x;
 }
 
-#ifdef SHADOW_VIEW
 layout(push_constant, std430) uniform HashParams {
 	uint cluster_capacity;
 	uint view_count;
@@ -2549,6 +2546,7 @@ layout(push_constant, std430) uniform HashParams {
 }
 hash_params;
 
+#ifdef SHADOW_VIEW
 void main() {
 	uint index = gl_GlobalInvocationID.x;
 	uint view_idx = gl_GlobalInvocationID.y;
@@ -2574,11 +2572,14 @@ void hash_pair(uvec2 pair) {
 
 void main() {
 	uint index = gl_GlobalInvocationID.x;
+	if (index >= hash_params.cluster_capacity) {
+		return;
+	}
 	if (index < counters.phase1_clusters) {
 		hash_pair(clusters_out.data[index]);
 	}
 	if (index < counters.phase2_clusters) {
-		hash_pair(clusters_out.data[PHASE2_CLUSTER_BASE + index]);
+		hash_pair(clusters_out.data[hash_params.cluster_capacity + index]);
 	}
 }
 #endif
@@ -2701,7 +2702,7 @@ vec3 instance_point(NextGeoInstanceRecord p_record, vec3 p_local) {
 // Plan §7.3 step 3 & §7.5: projected error in pixels / shadow texels for
 // perspective, orthographic directional splits (bit 2), and dual-paraboloid
 // hemispheres (bit 3). Skinned instances scale error by max bone scale (#160).
-float projected_error_params_skinned(NextGeoInstanceRecord p_record, vec4 p_lod_sphere, float p_max_parent_error, float p_bone_scale, bool p_use_world_aabb_dist, vec4 p_camera, vec4 p_view, mat4 p_view_proj, uint p_flags) {
+float projected_error_params_skinned(NextGeoInstanceRecord p_record, vec4 p_lod_sphere, float p_max_parent_error, float p_bone_scale, bool p_use_world_aabb_dist, vec4 p_camera, vec4 p_view, uint p_flags) {
 	if (p_max_parent_error >= 3.4e38) {
 		return p_camera.w + 1.0;
 	}
@@ -2713,9 +2714,11 @@ float projected_error_params_skinned(NextGeoInstanceRecord p_record, vec4 p_lod_
 		p_max_parent_error = p_max_parent_error * sp.up_max_stretch.w + spline_deform_curvature_error(sp, raw_radius);
 	}
 	float scale = abs(p_record.world_aabb_min.w);
-	float eff_scale = scale * p_bone_scale;
+	// world_aabb_max.w is the instance's LOD bias. Leave the root sentinel
+	// above and the geometric radius below independent of the requested LOD.
+	float eff_scale = scale * p_bone_scale * p_record.world_aabb_max.w;
 	if ((p_flags & 4u) != 0u) {
-		return p_max_parent_error * eff_scale * p_view.x * p_view.w;
+		return p_max_parent_error * eff_scale * p_view.w;
 	}
 	float distance;
 	if (p_use_world_aabb_dist) {
@@ -2728,23 +2731,20 @@ float projected_error_params_skinned(NextGeoInstanceRecord p_record, vec4 p_lod_
 		float radius = (p_lod_sphere.w + expand) * scale;
 		distance = max(length(center - p_camera.xyz) - radius, p_view.z);
 	}
-	if ((p_flags & 8u) != 0u) {
-		return p_max_parent_error * eff_scale * 0.5 * p_view.y / distance * p_view.w;
-	}
-	return p_max_parent_error * eff_scale * 0.5 * p_view.y * abs(p_view_proj[1][1]) / distance * p_view.w;
+	return p_max_parent_error * eff_scale * p_view.w / distance;
 }
 
-float projected_error_params(NextGeoInstanceRecord p_record, vec4 p_lod_sphere, float p_max_parent_error, vec4 p_camera, vec4 p_view, mat4 p_view_proj, uint p_flags) {
-	return projected_error_params_skinned(p_record, p_lod_sphere, p_max_parent_error, 1.0, false, p_camera, p_view, p_view_proj, p_flags);
+float projected_error_params(NextGeoInstanceRecord p_record, vec4 p_lod_sphere, float p_max_parent_error, vec4 p_camera, vec4 p_view, uint p_flags) {
+	return projected_error_params_skinned(p_record, p_lod_sphere, p_max_parent_error, 1.0, false, p_camera, p_view, p_flags);
 }
 
 #ifndef SHADOW_VIEW
 float projected_error_skinned(NextGeoInstanceRecord p_record, vec4 p_lod_sphere, float p_max_parent_error, float p_bone_scale, bool p_use_world_aabb_dist) {
-	return projected_error_params_skinned(p_record, p_lod_sphere, p_max_parent_error, p_bone_scale, p_use_world_aabb_dist, cull.camera, cull.view, cull.view_proj, cull.cull.w);
+	return projected_error_params_skinned(p_record, p_lod_sphere, p_max_parent_error, p_bone_scale, p_use_world_aabb_dist, cull.camera, cull.view, cull.cull.w);
 }
 
 float projected_error(NextGeoInstanceRecord p_record, vec4 p_lod_sphere, float p_max_parent_error) {
-	return projected_error_params(p_record, p_lod_sphere, p_max_parent_error, cull.camera, cull.view, cull.view_proj, cull.cull.w);
+	return projected_error_params(p_record, p_lod_sphere, p_max_parent_error, cull.camera, cull.view, cull.cull.w);
 }
 #endif
 
@@ -2999,7 +2999,7 @@ void main() {
 	float parent_error = dag_float(base + 32u);
 	bool is_skinned = (record.flags & NEXTGEO_RECORD_SKINNED_PALETTE) != 0u;
 	float inst_bone_scale = is_skinned ? nextgeo_skin_instance_max_scale(entry.x) : 1.0;
-	if (projected_error_params_skinned(record, parent_lod, parent_error, inst_bone_scale, is_skinned, sc.camera, sc.view, sc.view_proj, sc.cull.w) <= sc.camera.w) {
+	if (projected_error_params_skinned(record, parent_lod, parent_error, inst_bone_scale, is_skinned, sc.camera, sc.view, sc.cull.w) <= sc.camera.w) {
 		return;
 	}
 
@@ -3060,8 +3060,8 @@ void main() {
 							uintBitsToFloat(pages.data[rec_word + 8u]));
 					float own_error = uintBitsToFloat(pages.data[rec_word + 9u]);
 					float child_px_err = has_skin_bounds
-							? projected_error_params_skinned(record, skin_sphere, own_error, cluster_bone_scale, false, sc.camera, sc.view, sc.view_proj, sc.cull.w)
-							: projected_error_params_skinned(record, own_lod, own_error, inst_bone_scale, is_skinned, sc.camera, sc.view, sc.view_proj, sc.cull.w);
+							? projected_error_params_skinned(record, skin_sphere, own_error, cluster_bone_scale, false, sc.camera, sc.view, sc.cull.w)
+							: projected_error_params_skinned(record, own_lod, own_error, inst_bone_scale, is_skinned, sc.camera, sc.view, sc.cull.w);
 					if (child_px_err > sc.camera.w) {
 						uint child_g = uint(refined_group);
 						if (mesh_group_refine_ok(mesh_idx, child_g)) {
@@ -3162,23 +3162,19 @@ void main() {
 					uint brick_rel_word = pages.data[dir_word + 0u];
 					uint brick_count = pages.data[dir_word + 1u];
 					float voxel_size = uintBitsToFloat(pages.data[dir_word + 2u]);
-					float voxel_thresh_px = uintBitsToFloat(cull.raster_bin_tess_mask.z);
+					float brick_limit = uintBitsToFloat(cull.raster_bin_tess_mask.z);
 					uint total_voxel_cap = cull.raster_bin_tess_mask.w;
 					uint phase1_cap = (total_voxel_cap * 4u) / 5u;
 					uint phase_cap = params.phase == 0u ? phase1_cap : (total_voxel_cap - phase1_cap);
-					if (brick_count > 0u && voxel_size > 0.0 && voxel_thresh_px > 0.0 && phase_cap > 0u) {
+					if (brick_count > 0u && voxel_size > 0.0 && brick_limit > 0.0 && phase_cap > 0u) {
 						vec3 center_w = instance_point(record, parent_lod.xyz);
 						float brick_world = float(NEXTGEO_VOXEL_BRICK_DIM) * voxel_size * route_scale;
-						float brick_px = 1e30;
-						if (cull.raster_params.z != 0.0) {
-							brick_px = brick_world * cull.raster_params.y;
-						} else {
+						if (cull.raster_params.z == 0.0) {
 							float z_min = dot(center_w - cull.camera.xyz, cull.raster_forward.xyz) - parent_lod.w * route_scale;
-							if (z_min > max(cull.raster_forward.w, 1e-4)) {
-								brick_px = brick_world * cull.raster_params.y / z_min;
-							}
+							brick_limit *= z_min > max(cull.raster_forward.w, 1e-4) ? z_min : 0.0;
 						}
-						if (brick_px <= voxel_thresh_px) {
+						if (brick_world < brick_limit) {
+							uint triangle_fade = nextgeo_voxel_triangle_fade(brick_world, brick_limit);
 							bool group_error_passes = true;
 							for (uint c = 0u; c < cluster_count; c++) {
 								uint gc = cluster_offset + c;
@@ -3203,10 +3199,10 @@ void main() {
 									}
 								}
 							}
-							if (group_error_passes) {
+							if (group_error_passes && triangle_fade < NEXTGEO_VOXEL_FADE_MAX) {
 								// Reserve the whole group's brick span atomically so a full voxel buffer never
 								// tears a canopy in half or triggers cluster adaptive_error_scale overflow backoff
-								// (which would widen voxel_thresh_px and worsen voxel saturation). When full,
+								// (which would widen the brick limit and worsen voxel saturation). When full,
 								// fall back cleanly to the group's coarse triangle clusters below.
 								uint cur_bricks = counters.voxel_bricks[params.phase];
 								if (cur_bricks + brick_count <= phase_cap) {
@@ -3218,14 +3214,17 @@ void main() {
 										for (uint b = 0u; b < brick_count; b++) {
 											uint meta = pages.data[cursor + 6u];
 											uint occ_count = meta & 0xFFu;
-											visible_voxel_bricks.data[phase_base + vbase + b] = uvec4(entry.x, cursor, entry.y, meta);
+											uint visibility_meta = (meta & ((1u << NEXTGEO_VOXEL_FADE_SHIFT) - 1u)) | (triangle_fade << NEXTGEO_VOXEL_FADE_SHIFT);
+											visible_voxel_bricks.data[phase_base + vbase + b] = uvec4(entry.x, cursor, entry.y, visibility_meta);
 											cursor += NEXTGEO_VOXEL_BRICK_HEADER_WORDS + occ_count * NEXTGEO_VOXEL_DATA_WORDS;
 										}
 										uint last_slot = vbase + brick_count - 1u;
 										atomicMax(voxel_raster_args.data[arg_base + 0u], min(last_slot + 1u, NEXTGEO_SW_DISPATCH_WIDTH));
 										atomicMax(voxel_raster_args.data[arg_base + 1u], last_slot / NEXTGEO_SW_DISPATCH_WIDTH + 1u);
 										emitted_any = true;
-										voxels_swapped = true;
+										// During the transition the triangles supply depth and material
+										// wherever the splats leave a pixel uncovered.
+										voxels_swapped = triangle_fade == 0u;
 									} else if (vbase < phase_cap) {
 										// Clear any partial tail slots inside phase_cap so voxel_raster skips them cleanly.
 										for (uint s = vbase; s < phase_cap; s++) {
@@ -3459,7 +3458,7 @@ void main() {
 	uint child_count = min(dag_uint(base + 44u), 8u);
 	bool is_skinned = (record.flags & NEXTGEO_RECORD_SKINNED_PALETTE) != 0u;
 	float inst_bone_scale = is_skinned ? skin_instance_max_scale(entry.x) : 1.0;
-	if (projected_error_params_skinned(record, lod_sphere, max_parent_error, inst_bone_scale, is_skinned, sc.camera, sc.view, sc.view_proj, sc.cull.w) <= sc.camera.w) {
+	if (projected_error_params_skinned(record, lod_sphere, max_parent_error, inst_bone_scale, is_skinned, sc.camera, sc.view, sc.cull.w) <= sc.camera.w) {
 		return;
 	}
 	bool has_spline = (record.flags & NEXTGEO_RECORD_HAS_SPLINE) != 0u;
@@ -3474,7 +3473,7 @@ void main() {
 			uint gbase = mesh.group_offset + group_idx * 60u;
 			vec4 parent_lod = vec4(dag_float(gbase + 16u), dag_float(gbase + 20u), dag_float(gbase + 24u), dag_float(gbase + 28u));
 			float parent_error = dag_float(gbase + 32u);
-			if (projected_error_params_skinned(record, parent_lod, parent_error, inst_bone_scale, is_skinned, sc.camera, sc.view, sc.view_proj, sc.cull.w) <= sc.camera.w) {
+			if (projected_error_params_skinned(record, parent_lod, parent_error, inst_bone_scale, is_skinned, sc.camera, sc.view, sc.cull.w) <= sc.camera.w) {
 				continue;
 			}
 			if (!is_skinned && !has_spline) {
@@ -3494,7 +3493,7 @@ void main() {
 			uint cbase = mesh.bvh_node_offset + value * 80u;
 			vec4 child_lod = vec4(dag_float(cbase), dag_float(cbase + 4u), dag_float(cbase + 8u), dag_float(cbase + 12u));
 			float child_err = dag_float(cbase + 16u);
-			if (projected_error_params_skinned(record, child_lod, child_err, inst_bone_scale, is_skinned, sc.camera, sc.view, sc.view_proj, sc.cull.w) <= sc.camera.w) {
+			if (projected_error_params_skinned(record, child_lod, child_err, inst_bone_scale, is_skinned, sc.camera, sc.view, sc.cull.w) <= sc.camera.w) {
 				continue;
 			}
 			if (!is_skinned && !has_spline) {

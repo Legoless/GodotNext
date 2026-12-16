@@ -1019,14 +1019,7 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 	for (uint32_t i = 0; i < tlas->instance_buffers.size(); i++) {
 		AccelerationStructure::InstanceBuffer &instance_buffer = tlas->instance_buffers[i];
 
-		if ((frames_drawn - instance_buffer.frame_used) >= frames.size()) {
-			instance_buffer.frame_used = frames_drawn;
-			instance_buffer.used_size = 0;
-		}
-
-		if (frames_drawn == instance_buffer.frame_used && (instance_buffer.used_size + instance_buffer_used_size) <= instance_buffer_size) {
-			instance_buffer_offset = instance_buffer.used_size;
-			instance_buffer.used_size += instance_buffer_used_size;
+		if (instance_buffer.usage.reserve(frames_drawn, frames.size(), instance_buffer_size, instance_buffer_used_size, instance_buffer_offset)) {
 			instance_buffer_index = i;
 			break;
 		}
@@ -1046,8 +1039,7 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 
 		AccelerationStructure::InstanceBuffer instance_buffer;
 		instance_buffer.driver_id = instance_buffer_driver_id;
-		instance_buffer.frame_used = frames_drawn;
-		instance_buffer.used_size = 0;
+		instance_buffer.usage = { frames_drawn, instance_buffer_used_size };
 		instance_buffer.data_ptr = data_ptr;
 
 		instance_buffer_index = tlas->instance_buffers.size();
@@ -1102,6 +1094,7 @@ Error RenderingDevice::tlas_build(RID p_tlas, Span<AccelerationStructureInstance
 
 	draw_graph.add_tlas_build(tlas->driver_id, scratch_buffer, scratch_offset, instance_buffer.driver_id, instance_buffer_offset, p_instances.size(), tlas->draw_tracker, draw_trackers, p_mode);
 
+	tlas->last_instance_buffer_index = instance_buffer_index;
 	tlas->invalidated = false;
 	// GodotNext: as_build_modes
 	tlas->last_build_instance_count = p_instances.size();
@@ -1159,6 +1152,7 @@ Error RenderingDevice::tlas_build_from_buffer(RID p_tlas, RID p_instance_buffer,
 
 	draw_graph.add_tlas_build(tlas->driver_id, scratch_buffer, scratch_offset, instance_buffer->driver_id, p_offset, p_count, tlas->draw_tracker, draw_trackers, p_mode, instance_buffer->draw_tracker);
 
+	tlas->last_instance_buffer_index = UINT32_MAX;
 	tlas->invalidated = false;
 	tlas->last_build_instance_count = p_count;
 
@@ -8469,17 +8463,21 @@ void RenderingDevice::raytracing_list_bind_uniform_set(RaytracingListID p_list, 
 	UniformSet *uniform_set = uniform_set_owner.get_or_null(p_uniform_set);
 	ERR_FAIL_NULL(uniform_set);
 
-#ifdef DEBUG_ENABLED
-	// Validate the acceleration structures.
 	for (RID acceleration_structure_id : uniform_set->acceleration_structures) {
 		AccelerationStructure *acceleration_structure = acceleration_structure_owner.get_or_null(acceleration_structure_id);
 		ERR_FAIL_NULL(acceleration_structure);
+#ifdef DEBUG_ENABLED
 		ERR_FAIL_COND_MSG(acceleration_structure->invalidated, "Acceleration structure either has not been built yet, or has been invalidated by an operation and needs to be rebuilt.");
 		// GodotNext: rd_ray_query_api
 		const RDRayQuery::BindStatus bind_status = RDRayQuery::get_bind_status(acceleration_structure->invalidated, acceleration_structure->has_zero_sbt_instances, true);
 		ERR_FAIL_COND_MSG(bind_status != RDRayQuery::BIND_OK, RDRayQuery::get_bind_error(bind_status));
-	}
 #endif
+		// Metal ray shaders read the hit-group offsets from the descriptors
+		// even when the scene skipped its TLAS build this frame.
+		if (acceleration_structure->last_instance_buffer_index != UINT32_MAX) {
+			acceleration_structure->instance_buffers[acceleration_structure->last_instance_buffer_index].usage.last_use = frames_drawn;
+		}
+	}
 
 	if (p_index > raytracing_list.state.set_count) {
 		raytracing_list.state.set_count = p_index;

@@ -82,17 +82,27 @@ func _run() -> Dictionary:
 		instance.transform = transforms[i]
 		instances.append(instance)
 
-	var cpu_tlas := rd.tlas_create(INSTANCES, 0)
-	_check(cpu_tlas.is_valid() and rd.tlas_build(cpu_tlas, instances) == OK, "CPU TLAS builds")
-
 	var gpu_tlas := _build_gpu_tlas(rd, fill_kernel, blas, record_size)
 	var rays := _rays()
 
-	var cpu_results := _trace(rd, trace_kernel, cpu_tlas, rays)
+	# Record a trace and a rebuild before submitting either. The first build
+	# must keep its original descriptors until the trace has read them.
+	var cpu_tlas := rd.tlas_create(INSTANCES, 0)
+	_check(cpu_tlas.is_valid() and rd.tlas_build(cpu_tlas, instances) == OK, "CPU TLAS builds")
+	for instance in instances:
+		instance.id += INSTANCES
+	var cpu_results := _trace(rd, trace_kernel, cpu_tlas, rays, instances)
+	var rebuilt_results := _trace(rd, trace_kernel, cpu_tlas, rays)
 	var gpu_results := _trace(rd, trace_kernel, gpu_tlas, rays)
 	var stats := _compare(cpu_results, gpu_results)
 
-	var ok: bool = _failures.is_empty() and int(stats["mismatch"]) == 0
+	var expected := gpu_results.duplicate()
+	for i in expected.size() / RECORD_SIZE:
+		var offset := i * RECORD_SIZE
+		if expected.decode_u32(offset + 24) != 0:
+			expected.encode_u32(offset + 4, expected.decode_u32(offset + 4) + INSTANCES)
+	var rebuilt := _compare(rebuilt_results, expected)
+	var ok: bool = _failures.is_empty() and int(stats["mismatch"]) == 0 and int(rebuilt["mismatch"]) == 0
 	_free_all(rd, [trace_kernel, fill_kernel, cpu_tlas, gpu_tlas])
 	_free_all(rd, blas)
 	_free_all(rd, blas_buffers)
@@ -104,6 +114,7 @@ func _run() -> Dictionary:
 		"instances": INSTANCES,
 		"rays": RAYS,
 		"id_exact": stats["id_exact"],
+		"rebuilt_id_exact": rebuilt["id_exact"],
 		"max_rel_t": stats["max_rel_t"],
 		"max_abs_bary": stats["max_abs_bary"],
 		"mismatch": stats["mismatch"],
@@ -150,6 +161,9 @@ func _build_blas(rd: RenderingDevice, verts: Array[float], indices: Array[int]) 
 func _compile_fill_kernel(rd: RenderingDevice, record_size: int) -> RID:
 	var source := FileAccess.get_file_as_string("res://tests/rd_smoke/tlas_from_buffer_fill.glsl")
 	_check(not source.is_empty(), "fill kernel source loads")
+	# The file importer needs a stage marker. The runtime compiler gets the stage separately.
+	_check(source.begins_with("#[compute]"), "fill kernel declares its compute stage")
+	source = source.trim_prefix("#[compute]")
 	if record_size == 72:
 		source = source.replace("#version 460", "#version 460\n#define LAYOUT_72")
 	var shader_source := RDShaderSource.new()
@@ -226,7 +240,7 @@ func _rays() -> PackedByteArray:
 	return bytes
 
 
-func _trace(rd: RenderingDevice, shader: RID, tlas: RID, rays: PackedByteArray) -> PackedByteArray:
+func _trace(rd: RenderingDevice, shader: RID, tlas: RID, rays: PackedByteArray, rebuild: Array[RDAccelerationStructureInstance] = []) -> PackedByteArray:
 	var pipeline := rd.compute_pipeline_create(shader)
 	var ray_buffer := rd.storage_buffer_create(rays.size(), rays)
 	var result_buffer := rd.storage_buffer_create(RAYS * RECORD_SIZE)
@@ -250,6 +264,8 @@ func _trace(rd: RenderingDevice, shader: RID, tlas: RID, rays: PackedByteArray) 
 		rd.compute_list_set_push_constant(compute_list, push, push.size())
 		rd.compute_list_dispatch(compute_list, ceili(RAYS / 64.0), 1, 1)
 		rd.compute_list_end()
+		if not rebuild.is_empty():
+			_check(rd.tlas_build(tlas, rebuild) == OK, "CPU TLAS rebuilds after the first trace")
 		rd.submit()
 		rd.sync()
 		data = rd.buffer_get_data(result_buffer)

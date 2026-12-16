@@ -1220,7 +1220,7 @@ float Environment::get_motion_blur_target_fps() const {
 }
 
 void Environment::set_motion_blur_sample_count(int p_samples) {
-	motion_blur_sample_count = CLAMP(p_samples, 5, 19);
+	motion_blur_sample_count = CLAMP(p_samples, 5, 63);
 	_update_motion_blur();
 }
 
@@ -2218,7 +2218,7 @@ void Environment::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "motion_blur_amount", PROPERTY_HINT_RANGE, "0.0,4.0,0.01"), "set_motion_blur_amount", "get_motion_blur_amount");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "motion_blur_max", PROPERTY_HINT_RANGE, "0.0,100.0,0.1"), "set_motion_blur_max", "get_motion_blur_max");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "motion_blur_target_fps", PROPERTY_HINT_RANGE, "0.0,240.0,1.0"), "set_motion_blur_target_fps", "get_motion_blur_target_fps");
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "motion_blur_sample_count", PROPERTY_HINT_RANGE, "5,19,2"), "set_motion_blur_sample_count", "get_motion_blur_sample_count");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "motion_blur_sample_count", PROPERTY_HINT_RANGE, "5,63,2"), "set_motion_blur_sample_count", "get_motion_blur_sample_count");
 
 	// Local Exposure
 	ClassDB::bind_method(D_METHOD("set_local_exposure_enabled", "enabled"), &Environment::set_local_exposure_enabled);

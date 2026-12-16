@@ -70,7 +70,7 @@ inline float nextgeo_projected_error(const Vector3 &p_center, float p_radius, co
 	const float s = MAX(scale.x, MAX(scale.y, scale.z));
 	const float z_near = MAX(0.001f, p_projection.get_z_near());
 	const float d = MAX(center.distance_to(p_camera) - p_radius * s, z_near);
-	const float half_height = 0.5f * p_internal_height * p_projection.columns[1][1];
+	const float half_height = 0.5f * p_internal_height * Math::abs(p_projection.columns[1][1]);
 	return p_orthographic ? p_radius * s * half_height * p_lod_bias : p_radius * s * half_height / d * p_lod_bias;
 }
 
@@ -117,6 +117,16 @@ inline float nextgeo_ortho_inv_texel_size(const Size2i &p_tile_size, const Proje
 	const float inv_tx = 0.5f * float(MAX(1, p_tile_size.x)) * Math::abs(p_projection.columns[0][0]);
 	const float inv_ty = 0.5f * float(MAX(1, p_tile_size.y)) * Math::abs(p_projection.columns[1][1]);
 	return MIN(inv_tx, inv_ty);
+}
+
+// Pack the scale once, before the view transform rotates the projection axes.
+// The cut divides by distance only for perspective and dual-paraboloid views.
+inline float nextgeo_cut_pixel_scale(const Size2i &p_size, const Projection &p_projection, uint32_t p_flags) {
+	if ((p_flags & NEXTGEO_CUT_FLAG_ORTHOGRAPHIC) != 0 && (p_flags & NEXTGEO_CUT_FLAG_SHADOW_VIEW) != 0) {
+		return nextgeo_ortho_inv_texel_size(p_size, p_projection);
+	}
+	const float half_height = 0.5f * float(MAX(1, p_size.y));
+	return (p_flags & NEXTGEO_CUT_FLAG_DUAL_PARABOLOID) != 0 ? half_height : half_height * Math::abs(p_projection.columns[1][1]);
 }
 
 // Projected error in shadow texels across orthographic directional splits,
@@ -167,13 +177,14 @@ inline uint64_t nextgeo_cut_hash(const LocalVector<uint64_t> &p_pairs) {
 	return hash;
 }
 
-// Adaptive overflow-triggered LOD backoff for NextGeo main-view queues.
-// When any queue overflows, raises the effective max-pixel-error scale so the
-// next frame produces a complete, coarser cut instead of silently dropping
-// geometry. Recovers smoothly back toward 1.0 once utilization drops.
-inline float nextgeo_update_adaptive_error_scale(float p_current_scale, uint32_t &r_calm_frames, uint32_t p_overflow, float p_peak_utilization) {
+// Leave space for camera motion between a completed GPU cut and the next
+// submission. Only the cluster list predicts a finer cut's draw cost. A
+// large set of root instances may stay large at every level of detail.
+inline float nextgeo_update_adaptive_error_scale(float p_current_scale, uint32_t &r_calm_frames, uint32_t p_overflow, float p_cluster_utilization, float p_traversal_utilization = 0.0f) {
 	constexpr float MAX_SCALE = 32.0f;
 	constexpr float BACKOFF_FACTOR = 1.5f;
+	constexpr float PRESSURE_THRESHOLD = 0.95f;
+	constexpr float TARGET_CLUSTER_UTILIZATION = 0.90f;
 	constexpr float RECOVER_UTIL_THRESHOLD = 0.85f;
 	constexpr float FAST_RECOVER_UTIL_THRESHOLD = 0.60f;
 	constexpr uint32_t RECOVER_CALM_FRAMES = 6u;
@@ -184,17 +195,25 @@ inline float nextgeo_update_adaptive_error_scale(float p_current_scale, uint32_t
 		r_calm_frames = 0u;
 		return MIN(clamped * BACKOFF_FACTOR, MAX_SCALE);
 	}
+	if (p_cluster_utilization >= PRESSURE_THRESHOLD) {
+		r_calm_frames = 0u;
+		return MIN(clamped * (p_cluster_utilization / TARGET_CLUSTER_UTILIZATION), MAX_SCALE);
+	}
 	if (clamped <= 1.0f) {
 		r_calm_frames = 0u;
 		return 1.0f;
 	}
-	if (p_peak_utilization < RECOVER_UTIL_THRESHOLD) {
+	const float peak = MAX(p_cluster_utilization, p_traversal_utilization);
+	if (peak < RECOVER_UTIL_THRESHOLD) {
 		r_calm_frames++;
-		const bool fast = p_peak_utilization < FAST_RECOVER_UTIL_THRESHOLD;
+		const bool fast = peak < FAST_RECOVER_UTIL_THRESHOLD;
 		const uint32_t needed = fast ? FAST_RECOVER_CALM_FRAMES : RECOVER_CALM_FRAMES;
 		if (r_calm_frames >= needed) {
 			r_calm_frames = 0u;
-			return MAX(1.0f, clamped * (fast ? 0.82f : 0.88f));
+			// A fixed 12% recovery near the high end of the calm band
+			// can refill the cluster list in one frame.
+			const float recovery = MAX(fast ? 0.82f : 0.88f, p_cluster_utilization / TARGET_CLUSTER_UTILIZATION);
+			return MAX(1.0f, clamped * recovery);
 		}
 	} else {
 		r_calm_frames = 0u;

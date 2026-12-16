@@ -1038,7 +1038,7 @@ void RendererEnvironmentStorage::environment_set_motion_blur(RID p_env, bool p_e
 	env->post_process.motion_blur_amount = CLAMP(p_amount, 0.0f, 4.0f);
 	env->post_process.motion_blur_max = CLAMP(p_max_percent, 0.0f, 100.0f);
 	env->post_process.motion_blur_target_fps = MAX(p_target_fps, 0.0f);
-	env->post_process.motion_blur_sample_count = CLAMP(p_sample_count, 5, 19);
+	env->post_process.motion_blur_sample_count = CLAMP(p_sample_count, 5, 63);
 }
 
 void RendererEnvironmentStorage::environment_set_local_exposure(RID p_env, bool p_enable, float p_highlight_contrast, float p_shadow_contrast, float p_detail_strength, float p_blurred_luminance_blend, float p_middle_grey) {

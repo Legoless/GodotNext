@@ -74,7 +74,9 @@ void MotionBlur::process(const Parameters &p_params) {
 	ERR_FAIL_NULL(uniform_set_cache);
 	ERR_FAIL_NULL(material_storage);
 
-	const Size2i tile_size = nextgi_motion_blur_tile_grid(p_params.color_size);
+	const float max_uv = nextgi_motion_blur_max_uv(p_params.max_percent);
+	const int tile_px = nextgi_motion_blur_tile_extent(p_params.color_size.width, max_uv);
+	const Size2i tile_size = nextgi_motion_blur_tile_grid(p_params.color_size, tile_px);
 	const uint32_t view_count = p_params.render_buffers->get_view_count();
 	const StringName tile_max_name("tile_max");
 	const StringName neighbor_max_name("neighbor_max");
@@ -108,18 +110,19 @@ void MotionBlur::process(const Parameters &p_params) {
 	pc.tile_size[0] = tile_size.width;
 	pc.tile_size[1] = tile_size.height;
 	pc.velocity_scale = nextgi_motion_blur_velocity_scale(p_params.amount, p_params.target_fps, p_params.delta_time);
-	pc.max_velocity_uv = nextgi_motion_blur_max_uv(p_params.max_percent);
+	pc.max_velocity_uv = max_uv;
+	pc.tile_px = tile_px;
 	pc.z_near = p_params.z_near;
 	pc.z_far = p_params.z_far;
-	pc.flags = (p_params.is_orthogonal ? 1u : 0u) | (p_params.reset ? 2u : 0u);
+	pc.flags = (p_params.is_orthogonal ? 1u : 0u) | (p_params.reset ? 2u : 0u) | (p_params.unfiltered_color.is_valid() ? 4u : 0u);
 	pc.frame_index = frame_counter;
-	pc.sample_count = CLAMP(p_params.sample_count, 5, 19);
+	pc.sample_count = CLAMP(p_params.sample_count, 5, 63);
 
 	if (p_params.view == 0) {
 		frame_counter++;
 	}
 
-	// Pass 1: Tile max velocity (one 8x8 workgroup per 16x16 pixel tile).
+	// Pass 1: One 8x8 workgroup finds the maximum pixel speed in each tile.
 	{
 		RID s = shader.version_get_shader(shader_version, MODE_TILE_MAX);
 		RD::Uniform u_vel(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, { nearest_sampler, p_params.velocity });
@@ -133,7 +136,7 @@ void MotionBlur::process(const Parameters &p_params) {
 		rd->compute_list_end();
 	}
 
-	// Pass 2: 3x3 Neighbor max velocity.
+	// Pass 2: Find the fastest neighboring tile whose motion reaches this tile.
 	{
 		RID s = shader.version_get_shader(shader_version, MODE_NEIGHBOR_MAX);
 		RD::Uniform u_in(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, { nearest_sampler, tile_max });
@@ -155,10 +158,12 @@ void MotionBlur::process(const Parameters &p_params) {
 		RD::Uniform u_vel(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, { nearest_sampler, p_params.velocity });
 		RD::Uniform u_nmax(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, { nearest_sampler, neighbor_max });
 		RD::Uniform u_out(RD::UNIFORM_TYPE_IMAGE, 4, { p_params.dest_color });
+		const RID receiver = p_params.unfiltered_color.is_valid() ? p_params.unfiltered_color : p_params.source_color;
+		RD::Uniform u_receiver(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, { nearest_sampler, receiver });
 
 		RD::ComputeListID cl = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_RECONSTRUCT]);
-		rd->compute_list_bind_uniform_set(cl, uniform_set_cache->get_cache(s, 0, u_color, u_depth, u_vel, u_nmax, u_out), 0);
+		rd->compute_list_bind_uniform_set(cl, uniform_set_cache->get_cache(s, 0, u_color, u_depth, u_vel, u_nmax, u_out, u_receiver), 0);
 		rd->compute_list_set_push_constant(cl, &pc, sizeof(PushConstant));
 		rd->compute_list_dispatch_threads(cl, p_params.color_size.width, p_params.color_size.height, 1);
 		rd->compute_list_end();

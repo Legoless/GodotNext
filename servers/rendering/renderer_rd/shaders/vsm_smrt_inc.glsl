@@ -164,6 +164,20 @@ bool vsm_smrt_clipmap_depth(uint p_first, uint p_count, vec2 p_t, uint p_level, 
 	ivec2 texel0 = ivec2(clamp(floor(p_t), vec2(-1073741824.0), vec2(1073741824.0)));
 	uint level;
 	VSMLookup result = vsm_clipmap_sample_level(p_first, p_count, texel0, p_level, p_mip, level);
+	// _smrt_clipmap_depth(): a tap across the inner edge may only have
+	// fine resident depth on the adjacent clipmap level.
+	if (p_level > 0u && p_level < p_count && (!result.valid || level + result.mip > p_level + p_mip)) {
+		uint finer = p_level - 1u;
+		uint map = p_first + finer;
+		uint table_maps = vsm_projection.data.counts.x;
+		if (map < table_maps) {
+			VSMLookup neighbor = vsm_lookup_clipmap(table_maps, map, vsm_maps.data[map].origin, texel0 >> int(finer), p_mip);
+			if (neighbor.valid && (!result.valid || finer + neighbor.mip < level + result.mip)) {
+				result = neighbor;
+				level = finer;
+			}
+		}
+	}
 	if (!result.valid) {
 		return false;
 	}
@@ -192,6 +206,7 @@ float vsm_prefiltered_distant(uint p_first, uint p_count, vec2 p_t, float p_dept
 	vec2 base = floor(grid) - vec2(half_block);
 	float sum = 0.0;
 	float sum_squares = 0.0;
+	float farthest_delta = -1.0e30;
 	uint stored_count = 0u;
 	for (uint y = 0u; y < VSM_PREFILTERED_DISTANT_TAPS; y++) {
 		for (uint x = 0u; x < VSM_PREFILTERED_DISTANT_TAPS; x++) {
@@ -210,6 +225,7 @@ float vsm_prefiltered_distant(uint p_first, uint p_count, vec2 p_t, float p_dept
 			float delta = stored - p_depth;
 			sum += delta;
 			sum_squares += delta * delta;
+			farthest_delta = max(farthest_delta, delta);
 			stored_count++;
 		}
 	}
@@ -225,6 +241,8 @@ float vsm_prefiltered_distant(uint p_first, uint p_count, vec2 p_t, float p_dept
 	if (d > 0.0) {
 		lit = variance / (variance + d * d);
 		lit = clamp((lit - VSM_PREFILTERED_DISTANT_BLEED) / (1.0 - VSM_PREFILTERED_DISTANT_BLEED), 0.0, 1.0);
+		// Fade out the variance bound one texel beyond the last biased blocker.
+		lit = min(lit, clamp(1.0 + VSM_SMRT_DEPTH_BIAS_TEXELS + farthest_delta / texel, 0.0, 1.0));
 	}
 	return (1.0 - coverage) + coverage * lit;
 }
@@ -399,7 +417,10 @@ bool vsm_smrt_dir_trace_ray(VSMDirSMRTState p_state, uint p_ray, vec2 p_noise) {
 			float step_dz = max(z_prev - z_curr, 0.0);
 			float thickness = max(step_dz * 0.5, sample_texel * 2.0);
 			bool behind = stored < z_curr - bias;
-			if ((behind && (z_curr - stored <= thickness)) || (prev_behind && !behind && (stored < z_prev - bias)) || (step_index + 1u == p_state.steps && behind)) {
+			// A lower blocker revealed at a silhouette may be below the previous
+			// step. Allow the receiver's slope limit over the ray offset plus one texel.
+			float receiver_bound = ray_depth - 4.0 * (height * slope_length + sample_texel);
+			if ((behind && (z_curr - stored <= thickness)) || (prev_behind && !behind && stored < max(z_prev, receiver_bound) - bias) || (step_index + 1u == p_state.steps && behind)) {
 				occluded = true;
 			}
 			prev_behind = behind;

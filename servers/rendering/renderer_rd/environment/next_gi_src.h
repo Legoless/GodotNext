@@ -150,6 +150,8 @@ class NextGIShelfPacker {
 		uint32_t y = 0;
 		uint32_t height = 0;
 		uint32_t used_width = 0;
+		uint32_t column_width = 0;
+		uint32_t column_used_height = 0;
 	};
 
 	uint32_t width = NEXTGI_SRC_ATLAS_SIZE;
@@ -163,7 +165,7 @@ public:
 	explicit NextGIShelfPacker(uint32_t p_width = NEXTGI_SRC_ATLAS_SIZE, uint32_t p_height = NEXTGI_SRC_ATLAS_SIZE) :
 			width(p_width), height(p_height) {}
 
-	// First shelf that fits; otherwise a new shelf of the rect's height. False when full.
+	// Stack short cards in the last column, then try the shortest fitting shelf or open a new one.
 	bool allocate(uint32_t p_width, uint32_t p_height, Rect2i &r_rect);
 	void free(const Rect2i &p_rect);
 	// Places every size or none of them, tallest first. r_rects keeps the input order.
@@ -233,6 +235,17 @@ public:
 	uint32_t capture(uint64_t p_key, bool &r_new);
 	uint32_t get_count() const { return count; }
 	uint32_t get_id(uint64_t p_key) const;
+};
+
+// Larger instances get first claim on atlas space. Preserve feed order for equal radii
+// so the representative transform of a shared card set stays deterministic.
+struct NextGISRCInstancePriority {
+	uint32_t index = 0;
+	float angular_radius = 0.0f;
+
+	bool operator<(const NextGISRCInstancePriority &p_other) const {
+		return angular_radius == p_other.angular_radius ? index < p_other.index : angular_radius > p_other.angular_radius;
+	}
 };
 
 struct NextGICaptureCandidate {

@@ -1117,6 +1117,7 @@ Dictionary NextGI::get_counters() const {
 		counters["shadow_alpha_instances"] = int64_t(rt_scene->get_stats().shadow_alpha_instances);
 		counters["shadow_unallocated_instances"] = int64_t(rt_scene->get_stats().shadow_unallocated_instances);
 		counters["shadow_texture_entries"] = int64_t(rt_scene->get_stats().shadow_texture_entries);
+		counters["shadow_extended_alpha_entries"] = int64_t(rt_scene->get_stats().shadow_extended_alpha_entries);
 		counters["shadow_cut_entries"] = int64_t(rt_scene->get_stats().shadow_cut_entries);
 		counters["shadow_retrace_entries"] = int64_t(rt_scene->get_stats().shadow_retrace_entries);
 		counters["shadow_opaque_alpha_entries"] = int64_t(rt_scene->get_stats().shadow_opaque_alpha_entries);

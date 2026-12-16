@@ -43,9 +43,9 @@
 // the previous frame's World Cache, and accumulates surface exitant radiance into the sparse
 // 8-way set-associative world-space hash table.
 
-#include "../oct_inc.glsl"
-#include "nextgi_view_inc.glsl"
 #include "nextgi_hit_layout_inc.glsl"
+#include "nextgi_sky_inc.glsl"
+#include "nextgi_view_inc.glsl"
 
 layout(set = 2, binding = 0, std430) restrict readonly buffer HitMaterialParams {
 	uint data[];
@@ -96,7 +96,7 @@ vec3 wc_sample_cosine_hemisphere(vec3 p_normal, vec2 p_u) {
 
 vec3 wc_miss_radiance(vec3 p_dir) {
 	if (hit_wc_params.ambient_color_sky.w > 0.5) {
-		return textureLod(sampler2D(hit_light_sky, SAMPLER_LINEAR_CLAMP), vec3_to_oct(p_dir), 0.0).rgb;
+		return textureLod(sampler2D(hit_light_sky, SAMPLER_LINEAR_CLAMP), NEXTGI_SKY_UV(sampler2D(hit_light_sky, SAMPLER_LINEAR_CLAMP), p_dir), 0.0).rgb;
 	}
 	return hit_wc_params.ambient_color_sky.rgb;
 }

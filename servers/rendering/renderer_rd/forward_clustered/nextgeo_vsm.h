@@ -85,7 +85,9 @@ static constexpr uint32_t NEXTGEO_VSM_DIRTY_PAGE_SLICE_MIN = 1u;
 
 // GodotNext: vsm_overflow_retry (#336). GPU-driven retry rounds after a chain's cull overflows so
 // dropped pages finish with exact depth in the same view instead of shading lit for a frame.
-static constexpr uint32_t NEXTGEO_VSM_RETRY_ROUNDS_MAX = 2u;
+// Dense foliage can overflow the first retry too. Let high-quality captures
+// drain the remaining pages in smaller batches without enlarging the queues.
+static constexpr uint32_t NEXTGEO_VSM_RETRY_ROUNDS_MAX = 8u;
 static constexpr uint32_t NEXTGEO_VSM_RETRY_ROUNDS_DEFAULT = 2u;
 static constexpr uint32_t NEXTGEO_VSM_RETRY_BLOCK_COUNT = NEXTGEO_VSM_RETRY_ROUNDS_MAX + 1u;
 static constexpr uint32_t NEXTGEO_VSM_RETRY_MASK_WORDS = NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX / 32u; // 128 words = 4096 bits.
@@ -400,6 +402,15 @@ inline void nextgeo_vsm_collect_dirty_maps(const uint32_t *p_dirty_counts, const
 	}
 }
 
+// The cull reuses its two node lists at each level, so capacity is per level, not per tree.
+inline uint32_t nextgeo_vsm_peak_nodes(const NextGeoVSMCounters &p_counters) {
+	uint32_t peak = p_counters.seeded_pairs;
+	for (uint32_t count : p_counters.bvh_level_counts) {
+		peak = MAX(peak, count);
+	}
+	return peak;
+}
+
 // Tracks the learned safe directional dirty-page slice for dense Nanite scenes so kept
 // DIRTY_STATIC invalidations are budgeted before MODE_CLEAR (preserving cached layer-0 depth)
 // instead of clearing thousands of pages to unshadowed 0u and deferring them post-clear.
@@ -424,11 +435,7 @@ inline uint32_t nextgeo_vsm_update_learned_static_slice(uint32_t p_learned_slice
 	if (p_learned_slice == 0u) {
 		return 0u;
 	}
-	uint32_t max_nodes = p_counters.seeded_pairs;
-	for (uint32_t lvl = 0u; lvl < 8u; lvl++) {
-		max_nodes = MAX(max_nodes, p_counters.bvh_level_counts[lvl]);
-	}
-	const bool light_load = (max_nodes <= (p_node_cap >> 2u)) &&
+	const bool light_load = (nextgeo_vsm_peak_nodes(p_counters) <= (p_node_cap >> 2u)) &&
 			(p_counters.group_count <= (p_group_cap >> 2u)) &&
 			(p_counters.cluster_count <= (p_cluster_cap >> 2u)) &&
 			(p_voxel_cap == 0u || p_counters.voxel_bricks <= (p_voxel_cap >> 2u));

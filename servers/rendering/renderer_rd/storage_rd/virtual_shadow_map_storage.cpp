@@ -2914,7 +2914,7 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 		model_pages[p].owner = pages_before[p * 4];
 		model_pages[p].last_used = pages_before[p * 4 + 1];
 		model_pages[p].bucket = pages_before[p * 4 + 2];
-		// GodotNext: vsm_caching (#212). The page's layer-1 flags (PAGE_FLAG_HAS_DYNAMIC_*).
+		// The page's layer-1 flags and how long its static depth has waited for refresh.
 		model_pages[p].pad = pages_before[p * 4 + 3];
 	}
 	const uint32_t *coverage_ptr = (check.deferred_budget > 0u && page_coverage.size() >= check.pool_pages) ? page_coverage.ptr() : nullptr;
@@ -3027,6 +3027,9 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 	page_users.resize(check.pool_pages);
 	memset(page_users.ptr(), 0, check.pool_pages * sizeof(uint32_t));
 	uint32_t deferred_flagged = 0;
+	uint32_t wait_mismatches = 0;
+	uint32_t lowest_refreshed = DEFER_BUCKET_COUNT;
+	uint32_t highest_deferred = 0;
 	for (uint64_t i = 0; i < table_entries; i++) {
 		const uint32_t entry = table_after[i];
 		const uint32_t before = table_marked[i];
@@ -3075,6 +3078,23 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 			continue;
 		}
 		page_users[p]++;
+		if (before & ENTRY_REQUESTED) {
+			// Ranks within one bucket can differ between GPU and CPU. Verify the
+			// actual grant order between buckets and the counter for each outcome.
+			const uint32_t previous = (pages_before[p * 4 + 3] & PAGE_DEFER_MASK) >> PAGE_DEFER_SHIFT;
+			const uint32_t current = (pages_after[p * 4 + 3] & PAGE_DEFER_MASK) >> PAGE_DEFER_SHIFT;
+			const bool deferred = (entry & ENTRY_DIRTY_STATIC) != 0u;
+			const uint32_t expected = deferred ? MIN(previous + 1u, DEFER_BUCKET_COUNT - 1u) : 0u;
+			wait_mismatches += current != expected ? 1 : 0;
+			if (coverage_ptr != nullptr && (before & (ENTRY_ALLOCATED | ENTRY_DIRTY_STATIC | ENTRY_SCROLLED | ENTRY_UNCACHED)) == (ENTRY_ALLOCATED | ENTRY_DIRTY_STATIC)) {
+				const uint32_t priority = MIN(coverage_bucket(coverage_ptr[p]) + previous, DEFER_BUCKET_COUNT - 1u);
+				if (deferred) {
+					highest_deferred = MAX(highest_deferred, priority);
+				} else {
+					lowest_refreshed = MIN(lowest_refreshed, priority);
+				}
+			}
+		}
 		if ((before & ENTRY_REQUESTED) && pages_after[p * 4 + 1] != check.frame) {
 			stamp_mismatches++;
 		}
@@ -3108,6 +3128,12 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 	}
 	if (deferred_flagged != state_after[STATE_DEFERRED_STATIC]) {
 		failures.push_back(vformat("allocation: %d requested entries kept ENTRY_DIRTY_STATIC, the deferred counter says %d", deferred_flagged, state_after[STATE_DEFERRED_STATIC]));
+	}
+	if (wait_mismatches != 0u) {
+		failures.push_back(vformat("allocation: %d requested pages have an incorrect static deferral count", wait_mismatches));
+	}
+	if (highest_deferred > lowest_refreshed) {
+		failures.push_back(vformat("allocation: deferred priority %d while refreshing lower priority %d", highest_deferred, lowest_refreshed));
 	}
 	if (resident_overflowed != state_after[STATE_RESIDENT_OVERFLOW]) {
 		failures.push_back(vformat("allocation: %d resident entries have no page, the counter says %d", resident_overflowed, state_after[STATE_RESIDENT_OVERFLOW]));

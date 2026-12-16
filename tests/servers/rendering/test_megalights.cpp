@@ -625,7 +625,7 @@ TEST_CASE("[Renderer][MegaLights] Visibility tier gating (HWRT, Mac M2+ Experime
 	CHECK(st_desktop.vsm_supported);
 	CHECK_EQ(String(st_desktop.tier_name), String("HWRT"));
 
-	// 2. Mac Apple M2+ Metal (#171): inline ray query only, cleanly labelled Experimental, no RT pipeline retrace.
+	// 2. Mac Apple M2+ Metal (#171): inline ray query only, cleanly labeled Experimental, no RT pipeline retrace.
 	ML::TierInputs mac_m2;
 	mac_m2.forward_plus = true;
 	mac_m2.supports_ray_query = true;
@@ -644,6 +644,21 @@ TEST_CASE("[Renderer][MegaLights] Visibility tier gating (HWRT, Mac M2+ Experime
 	CHECK_EQ(String(st_mac_m2.tier_name), String("HWRT_INLINE_ONLY"));
 	CHECK(String(st_mac_m2.experimental_label).contains("Experimental"));
 	CHECK(String(st_mac_m2.experimental_label).contains("Apple M2+"));
+
+	// #172 exposes a material retrace pipeline as well as inline queries on supported Metal devices.
+	ML::TierInputs mac_pipeline = mac_m2;
+	mac_pipeline.supports_ray_tracing_pipeline = true;
+	mac_pipeline.far_field_requested = true;
+	const ML::TierStatus st_mac_pipeline = ML::resolve_visibility_tier(mac_pipeline);
+	CHECK_EQ(st_mac_pipeline.tier, ML::VISIBILITY_TIER_HWRT);
+	CHECK_EQ(String(st_mac_pipeline.tier_name), String("HWRT"));
+	CHECK(st_mac_pipeline.experimental);
+	CHECK_EQ(String(st_mac_pipeline.status_label), String("Experimental"));
+	CHECK_FALSE(st_mac_pipeline.inline_ray_query_only);
+	CHECK(st_mac_pipeline.retrace_supported);
+	CHECK(st_mac_pipeline.far_field_supported);
+	CHECK(st_mac_pipeline.vsm_supported);
+	CHECK_EQ(String(st_mac_pipeline.reason), String("METAL_RAY_SHADERS_EXPERIMENTAL"));
 
 	// 3. Mac Apple M1 (no M2+ inline RT) with SWRT continuation enabled -> labeled SWRT extension.
 	ML::TierInputs mac_m1_swrt;

@@ -474,6 +474,13 @@ func _settle_and_collect(p_count: int) -> Dictionary:
 				peak["hw_raster_reason"] = String(n.get("hw_raster_reason", ""))
 			if bool(n.get("gpu_counters_valid", false)):
 				peak["gpu_counters_valid"] = true
+				for pair in [["node_capacity", "peak_nodes"], ["group_capacity", "groups"], ["cluster_capacity", "clusters"]]:
+					var capacity := int(n.get(pair[0], 0))
+					for chain in ["directional_", "local_"]:
+						var key: String = chain + pair[1]
+						var used := int(n.get(key, -1))
+						if capacity <= 0 or used < 0 or used > capacity:
+							_failures.append("%s outside the shadow list capacity (%d of %d)" % [key, used, capacity])
 				for k in ["directional_clusters", "local_clusters", "sw_clusters", "hw_clusters", "prog_sw_clusters", "prog_hw_clusters", "sw_writes", "hiz_pages_built", "hiz_culled_nodes", "hiz_culled_clusters", "overflow", "sink"]:
 					peak[k] = maxi(int(peak[k]), int(n.get(k, 0)))
 	return {

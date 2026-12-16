@@ -5,7 +5,7 @@
 #ifndef NEXTGI_GATHER_BODY_INC_GLSL
 #define NEXTGI_GATHER_BODY_INC_GLSL
 
-#include "../oct_inc.glsl"
+#include "nextgi_sky_inc.glsl"
 
 #ifdef NEXTGI_DETAIL_COUNTERS
 #define NEXTGI_FLUSH_WRC_VIS_RAYS() \
@@ -32,24 +32,6 @@
 // functions need the buffers declared above. nextgi_trace stays in nextgi_rt_inc.glsl.
 // GodotNext: ps_swrt_trace (#186). The arena and the D6 triangle lookup are the hardware tier's.
 #ifndef NEXTGI_TRACE_SDF
-uint nextgi_chunk_uint(uint chunk, uint byte_offset) {
-	uint word = byte_offset >> 2u;
-	if (chunk == 0u) {
-		return chunk0.data[word];
-	}
-	if (chunk == 1u) {
-		return chunk1.data[word];
-	}
-	if (chunk == 2u) {
-		return chunk2.data[word];
-	}
-	return chunk3.data[word];
-}
-
-vec3 nextgi_chunk_vec3(uint chunk, uint byte_offset) {
-	return vec3(uintBitsToFloat(nextgi_chunk_uint(chunk, byte_offset)), uintBitsToFloat(nextgi_chunk_uint(chunk, byte_offset + 4u)), uintBitsToFloat(nextgi_chunk_uint(chunk, byte_offset + 8u)));
-}
-
 // Arena float3 positions and uint32 indices. This is not a ray-query position fetch.
 bool nextgi_hit_object_pos_normal(NextGIHit hit, out vec3 object_pos, out vec3 face_normal) {
 	if (!hit.hit || hit.custom_index >= params.record_count) {
@@ -60,13 +42,12 @@ bool nextgi_hit_object_pos_normal(NextGIHit hit, out vec3 object_pos, out vec3 f
 		return false;
 	}
 	NextGISurfaceRecord surface = surfaces.data[rec.surface_base + hit.geometry_index];
-	uint index_byte = surface.index_offset + hit.primitive * 12u;
-	uint i0 = nextgi_chunk_uint(rec.arena_chunk, index_byte);
-	uint i1 = nextgi_chunk_uint(rec.arena_chunk, index_byte + 4u);
-	uint i2 = nextgi_chunk_uint(rec.arena_chunk, index_byte + 8u);
-	vec3 p0 = nextgi_chunk_vec3(rec.arena_chunk, surface.vertex_offset + i0 * 12u);
-	vec3 p1 = nextgi_chunk_vec3(rec.arena_chunk, surface.vertex_offset + i1 * 12u);
-	vec3 p2 = nextgi_chunk_vec3(rec.arena_chunk, surface.vertex_offset + i2 * 12u);
+	vec3 p0;
+	vec3 p1;
+	vec3 p2;
+	if (!nextgi_arena_triangle(rec.arena_chunk, surface, hit.primitive, surface.vertex_offset, p0, p1, p2)) {
+		return false;
+	}
 	object_pos = p0 * (1.0 - hit.bary.x - hit.bary.y) + p1 * hit.bary.x + p2 * hit.bary.y;
 	face_normal = normalize(cross(p1 - p0, p2 - p0));
 	if (!hit.front_face) {
@@ -91,13 +72,12 @@ bool nextgi_hit_bind_pose_pos_normal(NextGIHit hit, out vec3 object_pos, out vec
 	if ((surface.flags & 1u) != 0u) {
 		vertex_base = (surface.flags >> 8u) * 16u;
 	}
-	uint index_byte = surface.index_offset + hit.primitive * 12u;
-	uint i0 = nextgi_chunk_uint(rec.arena_chunk, index_byte);
-	uint i1 = nextgi_chunk_uint(rec.arena_chunk, index_byte + 4u);
-	uint i2 = nextgi_chunk_uint(rec.arena_chunk, index_byte + 8u);
-	vec3 p0 = nextgi_chunk_vec3(rec.arena_chunk, vertex_base + i0 * 12u);
-	vec3 p1 = nextgi_chunk_vec3(rec.arena_chunk, vertex_base + i1 * 12u);
-	vec3 p2 = nextgi_chunk_vec3(rec.arena_chunk, vertex_base + i2 * 12u);
+	vec3 p0;
+	vec3 p1;
+	vec3 p2;
+	if (!nextgi_arena_triangle(rec.arena_chunk, surface, hit.primitive, vertex_base, p0, p1, p2)) {
+		return false;
+	}
 	object_pos = p0 * (1.0 - hit.bary.x - hit.bary.y) + p1 * hit.bary.x + p2 * hit.bary.y;
 	face_normal = normalize(cross(p1 - p0, p2 - p0));
 	if (!hit.front_face) {
@@ -199,7 +179,7 @@ vec3 nextgi_src_resolve_coarse_radiance(NextGIInstanceRecord rec, NextGICardSet 
 	return vec3(0.0);
 }
 
-#define NEXTGI_SRC_GROUP_WORD(chunk, offset) nextgi_chunk_uint(chunk, offset)
+#define NEXTGI_SRC_GROUP_WORD(chunk, offset) nextgi_arena_uint(chunk, offset)
 #define NEXTGI_SRC_CARD_TAG(index) cards.data[index].origin.w
 #include "nextgi_src_card_range_inc.glsl"
 #undef NEXTGI_SRC_GROUP_WORD
@@ -443,7 +423,7 @@ vec3 nextgi_orient(vec3 normal, vec3 local_dir) {
 
 vec3 nextgi_miss_radiance(vec3 direction) {
 	if (params.sky_enabled != 0u) {
-		return textureLod(sky_tex, vec3_to_oct(direction), 0.0).rgb * params.ambient_color.a;
+		return textureLod(sky_tex, NEXTGI_SKY_UV(sky_tex, direction), 0.0).rgb * params.ambient_color.a;
 	}
 	return params.ambient_color.rgb;
 }

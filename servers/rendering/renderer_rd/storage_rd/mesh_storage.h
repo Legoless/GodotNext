@@ -262,8 +262,7 @@ private:
 		LocalVector<NextGIRTPart> nextgi_shadow_parts;
 		bool nextgi_blas_dirty = false;
 		bool nextgi_proxy_uploaded = false;
-		// GodotNext: nextgi_nextgeo_alpha_shadows (#303). True when an instance overrides a VGD proxy
-		// surface with an alpha-tested material so its GI proxy parts also carry a #130 attribute stream.
+		// The GI proxy parts need streams for full diffuse hits or an alpha-tested instance override.
 		bool nextgi_proxy_attributes_requested = false;
 		bool nextgi_skip_rt_arena = false;
 		uint64_t nextgi_proxy_generation = 0;
@@ -374,6 +373,8 @@ private:
 	};
 	LocalVector<NextGIRTChunk> nextgi_rt_chunks;
 	RID nextgi_rt_chunk_address_buffer;
+	RID nextgi_rt_chunk_table;
+	RID nextgi_rt_chunk_header;
 
 	void _mesh_nextgi_rt_add_surface(RID p_mesh_rid, uint32_t p_surface_index, Mesh *p_mesh, Mesh::Surface *p_surface, const RenderingServerTypes::SurfaceData &p_surface_data);
 	// GodotNext: nextgi_hit_groups (#130). The hit attribute stream of arena surfaces.
@@ -382,7 +383,7 @@ private:
 	void _mesh_nextgi_hit_add_attributes(Mesh::Surface *p_surface, const RenderingServerTypes::SurfaceData &p_surface_data);
 	void _mesh_nextgi_hit_free_attributes(Mesh::Surface *p_surface);
 	void _mesh_nextgi_hit_patch_attributes(Mesh::Surface *p_surface, bool p_attribute_region, uint32_t p_offset, const Vector<uint8_t> &p_data);
-	// GodotNext: nextgi_nextgeo_alpha_shadows (#303). Lazy #130 attribute streams for alpha-tested VGD proxy parts.
+	// Lazy #130 attribute streams for VGD proxy parts.
 	void _mesh_nextgi_ensure_proxy_attributes(RID p_mesh_rid, Mesh *p_mesh);
 	void _mesh_nextgi_free_part_attributes(NextGIRTPart &r_part);
 	void _mesh_nextgi_free_proxy_attributes(Mesh *p_mesh);
@@ -390,6 +391,7 @@ private:
 	void _mesh_nextgi_release_empty_chunks();
 	RID _mesh_nextgi_rt_ensure_chunk(uint32_t p_chunk);
 	void _mesh_nextgi_rt_rebuild_chunk_address_buffer();
+	void _mesh_nextgi_rt_clear_chunk_table();
 
 	void _mesh_instance_clear(MeshInstance *mi);
 	void _mesh_instance_add_surface(MeshInstance *mi, Mesh *mesh, uint32_t p_surface);
@@ -630,6 +632,8 @@ public:
 	virtual void mesh_on_virtual_geometry_changed(RID p_mesh) override;
 	uint32_t mesh_nextgi_rt_get_chunk_count() const { return nextgi_rt_chunks.size(); }
 	RID mesh_nextgi_rt_get_chunk_buffer(uint32_t p_chunk) const;
+	static String mesh_nextgi_rt_chunk_defines();
+	RID mesh_nextgi_rt_get_chunk_set(RID p_shader, uint32_t p_set = 1);
 	RID mesh_nextgi_rt_get_chunk_address_buffer() const { return nextgi_rt_chunk_address_buffer; }
 	uint64_t mesh_nextgi_rt_get_chunk_device_address(uint32_t p_chunk) const;
 	bool mesh_nextgi_rt_get_surface_info(RID p_mesh, uint32_t p_surface, NextGIRTSurfaceInfo &r_info) const;
@@ -661,8 +665,7 @@ public:
 	// while it is off.
 	void mesh_nextgi_set_hit_attributes(bool p_enabled);
 	bool mesh_nextgi_get_hit_attributes() const { return nextgi_hit_attributes_enabled; }
-	// GodotNext: nextgi_nextgeo_alpha_shadows (#303). Requests #130 attribute streams on a VGD mesh's proxy
-	// parts (for alpha-tested instance overrides or shadow-only proxy parts). No-op for opaque-only meshes.
+	// Request the mesh's proxy streams without changing the BLAS or its surface layout.
 	void mesh_nextgi_rt_request_proxy_attributes(RID p_mesh);
 	// GodotNext: nextgi_skinned_actors (#59). True when a surface is bone-driven, so the mesh has
 	// no static BLAS parts and its cards come from the bind-pose CPU copy.

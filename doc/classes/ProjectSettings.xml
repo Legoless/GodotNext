@@ -2960,6 +2960,10 @@
 		<member name="rendering/anti_aliasing/tsr/thin_geometry_detection" type="bool" setter="" getter="" default="false">
 			If [code]true[/code], Temporal Super Resolution (TSR) detects thin features, such as wires, fences and foliage, from depth ridges and luma lines one pixel wide, averages where they appear over about one jitter cycle, and relaxes the history rejection there, so they stay in the history instead of flickering in and out. Fine, high-contrast texture detail one pixel wide also counts as a luma line. Translucent surfaces keep their rejection. It works at every [member rendering/anti_aliasing/tsr/quality] preset, costs one extra compute pass, and stores two one-byte textures at half the internal resolution (reduced where the TSR memory budget needs it). It is read every frame. To see where it acts, use [constant Viewport.DEBUG_DRAW_TSR] with [member rendering/anti_aliasing/tsr/debug_view] set to Thin Coverage.
 		</member>
+		<member name="rendering/camera/auto_exposure/use_histogram" type="bool" setter="" getter="" default="false">
+			If [code]true[/code], Forward+ meters auto exposure using a histogram of scene luminance. It averages the middle 80 percent in log space, reducing the influence of small highlights and deep shadows. The same [member CameraAttributes.auto_exposure_scale] can produce a different brightness with this setting enabled.
+			The default uses the mean of the largest color component of each pixel. This setting has no effect on cameras with [member CameraAttributes.auto_exposure_enabled] disabled.
+		</member>
 		<member name="rendering/camera/depth_of_field/depth_of_field_bokeh_quality" type="int" setter="" getter="" default="1">
 			Sets the quality of the depth of field effect. Higher quality takes more samples, which is slower but looks smoother.
 		</member>
@@ -3236,7 +3240,7 @@
 		</member>
 		<member name="rendering/global_illumination/nextgi/hardware_ray_tracing" type="int" setter="" getter="" default="0">
 			Whether NextGI may use hardware ray tracing. [b]Auto[/b] uses it where the rendering device supports hardware-accelerated ray queries (or Apple8+ on Metal when opted in on macOS, labeled [code]HWRT (EXPERIMENTAL)[/code]). [b]Off[/b] uses the software tier, with the reason [code]SETTING_OFF[/code]. [b]Force[/b] also uses ray queries on devices that are not known to be hardware accelerated, including CPU devices, and ignores a latched hardware ray-tracing fault. On a device without ray queries, [b]Force[/b] selects the software tier with one warning.
-			[b]Note:[/b] On macOS, [member rendering/global_illumination/nextgi/hardware_ray_tracing.macos] overrides this setting and defaults to [b]Off[/b].
+			[b]Note:[/b] On macOS, [code]rendering/global_illumination/nextgi/hardware_ray_tracing.macos[/code] overrides this setting and defaults to [b]Off[/b].
 			[b]Note:[/b] To change this at runtime, call [method RenderingServer.nextgi_set_hardware_ray_tracing]. The switch is EXPERIMENTAL and applies only while [member rendering/global_illumination/mesh_sdf/keep_when_hwrt] is [code]true[/code].
 		</member>
 		<member name="rendering/global_illumination/nextgi/hardware_ray_tracing.macos" type="int" setter="" getter="" default="1">
@@ -3480,7 +3484,7 @@
 			Enables the use of physically based units for light sources. Physically based units tend to be much larger than the arbitrary units used by Godot, but they can be used to match lighting within Godot to real-world lighting. Due to the large dynamic range of lighting conditions present in nature, Godot bakes exposure into the various lighting quantities before rendering. Most light sources bake exposure automatically at run time based on the active [CameraAttributes] resource, but [LightmapGI] and [VoxelGI] require a [CameraAttributes] resource to be set at bake time to reduce the dynamic range. At run time, Godot will automatically reconcile the baked exposure with the active exposure to ensure lighting remains consistent.
 		</member>
 		<member name="rendering/lights_and_shadows/virtual_shadows/deferred_invalidation_budget" type="int" setter="" getter="" default="0">
-			Maximum number of kept, invalidated static virtual shadow map pages to re-render per frame in each view that marks virtual shadow map pages (with several such views, each one re-renders up to this many). [code]0[/code] disables the budget and re-renders every invalidated static page immediately. When greater than [code]0[/code], pages with the highest screen pixel coverage are re-rendered first and remaining invalidated pages keep their cached static depth until a later frame. Newly allocated and scrolled pages are never deferred, and they count against the budget first, so a frame that scrolls a directional clipmap defers more static pages.
+			Maximum number of kept, invalidated static virtual shadow map pages to re-render per frame in each view that marks virtual shadow map pages (with several such views, each one re-renders up to this many). [code]0[/code] disables the user budget. NextGeo can still limit refreshes to fit its shadow rendering capacity. The renderer prioritizes pages with high screen coverage. Each time it defers a page, the page keeps its cached static depth and gains priority for the next refresh. Newly allocated and scrolled pages are never deferred, and they count against the budget first, so a frame that scrolls a directional clipmap defers more static pages.
 		</member>
 		<member name="rendering/lights_and_shadows/virtual_shadows/df_max_lights" type="int" setter="" getter="" default="-1">
 			Maximum number of distance-field shadow mask layers traced per view (up to 8). Each directional light using distance-field far-shadow handoff and each light with [member Light3D.shadow_method] set to [constant Light3D.SHADOW_METHOD_DISTANCE_FIELD] uses one layer in the half-resolution R8 mask array. [code]-1[/code] selects the default for the active [member rendering/lights_and_shadows/virtual_shadows/quality] preset: 2 at Low, 4 at Medium, 8 at High and Epic. [code]0[/code] disables distance-field shadow tracing.
@@ -3510,7 +3514,7 @@
 			The physical pages in the virtual shadow map pool (32 KiB each) at the Medium preset of [member rendering/lights_and_shadows/virtual_shadows/quality].
 		</member>
 		<member name="rendering/lights_and_shadows/virtual_shadows/nanite_retry_rounds" type="int" setter="" getter="" default="2">
-			Maximum number of GPU retry rounds (0 to 2) for NextGeo virtual shadow map pages whose casters overflow the cull queues during the main pass. Each active retry round re-culls and rasterizes only the failed pages (prioritizing coarse fallback pages first) so temporary cluster bursts still receive exact shadow depth instead of falling back to coarser levels or marking pages partial. When no overflow occurs, retry rounds dispatch zero workgroups. Set to [code]0[/code] to disable retry rounds and mark overflowing pages partial immediately.
+			Maximum number of GPU retry rounds (0 to 8) for NextGeo virtual shadow map pages whose casters overflow the cull queues during the main pass. Each active retry round re-culls and rasterizes only the failed pages, prioritizing coarse fallback pages. Higher values allow more batches of shadow casters in dense scenes at the cost of recording extra rendering commands. When no overflow occurs, the indirect retry draws dispatch zero workgroups. Set to [code]0[/code] to disable retry rounds and mark overflowing pages partial immediately.
 		</member>
 		<member name="rendering/lights_and_shadows/virtual_shadows/nanite_sw_raster_max_edge_texels" type="float" setter="" getter="" default="8.0">
 			The triangle-size switch for NextGeo clusters rasterized into virtual shadow map pages, in shadow texels of the target page's mip. A cluster goes to the software compute rasterizer when its longest edge projects below this value and (for local perspective faces) it lies entirely in front of the near plane; every other cluster goes to the hardware rasterizer. [code]0[/code] sends every cluster to the hardware rasterizer. Values above [code]64[/code] are clamped to [code]64[/code], so every software-rasterized triangle keeps full subpixel precision. The default is provisional.
@@ -3608,6 +3612,9 @@
 		</member>
 		<member name="rendering/limits/nextgeo/geometry_cache_mb" type="int" setter="" getter="" default="512">
 			Size in MiB of the fixed-slot NextGeo GPU streaming page cache. Pinned coarse root pages and streamed virtual geometry pages share this arena; non-pinned leaf pages are evicted LRU-first when the cache is full.
+		</member>
+		<member name="rendering/limits/nextgeo/max_clusters_per_phase" type="int" setter="" getter="" default="1966080">
+			Limits the NextGeo visible cluster list for each of the two camera culling phases. Increase this to retain finer geometry in dense views when the cluster list fills. At the maximum, the two lists and their raster bins can use up to 85 MiB more GPU memory than the default. The mesh shader path stays at 1,966,080 clusters per phase to fit the portable task dispatch limit. This setting does not affect shadow lists.
 		</member>
 		<member name="rendering/limits/nextgeo/page_upload_kib_per_frame" type="int" setter="" getter="" default="4096">
 			Maximum compressed/raw NextGeo page payload bytes (in KiB) uploaded from completed background IO tasks to the GPU page cache in a single frame. Remaining staged pages stay queued in priority order for subsequent frames.
@@ -3731,7 +3738,7 @@
 			Read the previous and current Hi-Z chains back with the cut debug stats and report their center depth. It is a debug-only readback and stalls the GPU.
 		</member>
 		<member name="rendering/nextgeo/hw_raster_path" type="int" setter="" getter="" default="0">
-			Hardware rasterization path for NextGeo's visibility and VSM hardware bins: [code]Auto[/code] ([code]0[/code]) keeps the vertex-pulling path until GN-10 passes on the driver in PQ; [code]Vertex[/code] ([code]1[/code]) forces the vertex-pulling path; [code]Mesh[/code] ([code]2[/code]) selects task and mesh shaders on devices supporting indirect mesh-shader draws within NextGeo's limits (Vulkan, Direct3D 12, Metal Apple9+) and falls back to [code]Vertex[/code] otherwise.
+			Selects the hardware rasterization path for NextGeo visibility and VSM hardware bins. [b]Auto[/b] ([code]0[/code]) keeps the vertex-pulling path until GN-10 passes on the driver in PQ. [b]Vertex[/b] ([code]1[/code]) forces vertex pulling. [b]Mesh[/b] ([code]2[/code]) selects task and mesh shaders on devices supporting indirect mesh-shader draws within NextGeo's limits (Vulkan, Direct3D 12, Metal Apple9+) and falls back to [b]Vertex[/b] otherwise.
 		</member>
 		<member name="rendering/nextgeo/max_pixel_error" type="float" setter="" getter="" default="1.0">
 			The projected-error budget in pixels at the internal resolution for NextGeo's instance and cluster cuts. A cut is accepted when its projected error is at most this value; it applies on the next frame.

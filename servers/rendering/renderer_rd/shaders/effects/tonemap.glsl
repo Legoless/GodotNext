@@ -46,7 +46,7 @@ layout(location = 0) in vec2 uv_interp;
 
 layout(set = 0, binding = 0) uniform SAMPLER_FORMAT source_color;
 layout(set = 0, binding = 1, std140) uniform PostProcessParams {
-	vec4 optics; // x: vignette, y: ca_intensity, z: ca_start_offset, w: sharpen
+	vec4 optics; // x: vignette, y: ca_sampling_scale, z: ca_start_offset, w: sharpen
 	vec4 grain; // x: grain_intensity, y: grain_texel_size, z: frame_seed, w: lens_flare_intensity
 	vec4 local_exp; // x: highlight_contrast, y: shadow_contrast, z: detail_strength, w: middle_grey
 	vec4 filmic_a; // x: slope, y: toe, z: shoulder, w: black_clip
@@ -960,34 +960,26 @@ vec3 screen_space_dither(vec2 frag_coord, float bit_alignment_diviser) {
 // Clean-room post-process helpers: chromatic aberration, perceptual CAS sharpen,
 // local exposure bilateral slicing, Bradford white balance, tonal color grading,
 // optical vignette, and perceptual film grain.
-vec3 sample_chromatic_aberration(vec2 uv) {
-	vec2 d = uv - vec2(0.5);
-	float r = length(d) * 2.0;
-	float mask = smoothstep(post.optics.z, 1.42, r);
-	vec2 shift = d * (mask * post.optics.y * 0.015);
-	if (dot(shift, shift) < 1e-10) {
-		return SAMPLE_SOURCE_COLOR(uv).rgb;
+vec4 sample_chromatic_aberration(vec2 uv, vec2 shift) {
+	vec4 source = SAMPLE_SOURCE_COLOR(uv);
+	if (any(notEqual(shift, vec2(0.0)))) {
+		// Inverse sampling moves red edges outwards, with green about
+		// halfway between red and the unshifted blue edge.
+		source.r = SAMPLE_SOURCE_COLOR(uv - shift).r;
+		source.g = SAMPLE_SOURCE_COLOR(uv - shift * 0.54).g;
 	}
-	vec3 c_r = SAMPLE_SOURCE_COLOR(uv + shift).rgb;
-	vec3 c_ro = SAMPLE_SOURCE_COLOR(uv + shift * 0.5).rgb;
-	vec3 c_g = SAMPLE_SOURCE_COLOR(uv).rgb;
-	vec3 c_bc = SAMPLE_SOURCE_COLOR(uv - shift * 0.5).rgb;
-	vec3 c_b = SAMPLE_SOURCE_COLOR(uv - shift).rgb;
-	// 5-tap spectral weighting avoids harsh 3-color stepping near frame corners.
-	float r_out = c_r.r * 0.65 + c_ro.r * 0.35;
-	float g_out = c_ro.g * 0.20 + c_g.g * 0.60 + c_bc.g * 0.20;
-	float b_out = c_bc.b * 0.35 + c_b.b * 0.65;
-	return vec3(r_out, g_out, b_out);
+	return source;
 }
 
-vec3 apply_perceptual_sharpen(vec3 center_rgb, vec2 uv) {
+vec3 apply_perceptual_sharpen(vec3 center_rgb, vec2 uv, vec2 shift) {
 	// Contrast-Adaptive Sharpening in Karis perceptual domain (c / (1 + c)):
 	// clamped strictly to local cross bounds so bright HDR highlights never ring.
 	vec3 c = max(center_rgb, vec3(0.0));
-	vec3 n = max(SAMPLE_SOURCE_COLOR(uv + vec2(0.0, -params.pixel_size.y)).rgb, vec3(0.0));
-	vec3 s = max(SAMPLE_SOURCE_COLOR(uv + vec2(0.0, params.pixel_size.y)).rgb, vec3(0.0));
-	vec3 w = max(SAMPLE_SOURCE_COLOR(uv + vec2(-params.pixel_size.x, 0.0)).rgb, vec3(0.0));
-	vec3 e = max(SAMPLE_SOURCE_COLOR(uv + vec2(params.pixel_size.x, 0.0)).rgb, vec3(0.0));
+	// Keep the sharpen kernel centered on each channel's own source texel.
+	vec3 n = max(sample_chromatic_aberration(uv + vec2(0.0, -params.pixel_size.y), shift).rgb, vec3(0.0));
+	vec3 s = max(sample_chromatic_aberration(uv + vec2(0.0, params.pixel_size.y), shift).rgb, vec3(0.0));
+	vec3 w = max(sample_chromatic_aberration(uv + vec2(-params.pixel_size.x, 0.0), shift).rgb, vec3(0.0));
+	vec3 e = max(sample_chromatic_aberration(uv + vec2(params.pixel_size.x, 0.0), shift).rgb, vec3(0.0));
 
 	vec3 pc = c / (vec3(1.0) + c);
 	vec3 pn = n / (vec3(1.0) + n);
@@ -1000,7 +992,10 @@ vec3 apply_perceptual_sharpen(vec3 center_rgb, vec2 uv) {
 
 	vec3 amp = sqrt(clamp(min(mn, vec3(1.0) - mx) / max(mx, vec3(1e-4)), vec3(0.0), vec3(1.0)));
 	vec3 k = -amp * clamp(post.optics.w, 0.0, 2.0) * 0.18;
-	vec3 p_out = (pc + k * (pn + ps + pw + pe)) / max(vec3(1.0) + 4.0 * k, vec3(0.25));
+	// Limit amplification of the detail term only. Clamping the denominator
+	// of the full signal darkens smooth gradients at high strengths.
+	vec3 detail = pn + ps + pw + pe - 4.0 * pc;
+	vec3 p_out = pc + k * detail / max(vec3(1.0) + 4.0 * k, vec3(0.25));
 	p_out = clamp(p_out, mn, mx);
 	return p_out / max(vec3(1.0) - p_out, vec3(1e-4));
 }
@@ -1089,12 +1084,14 @@ vec3 apply_film_grain(vec3 display_rgb, vec2 frag_coord) {
 
 void main() {
 	uint pp_flags = post.post_flags.x;
-	vec4 color = SAMPLE_SOURCE_COLOR(uv_interp);
+	vec2 shift = vec2(0.0);
 	if ((pp_flags & POST_FLAG_CHROMATIC_ABERRATION) != 0u) {
-		color.rgb = sample_chromatic_aberration(uv_interp);
+		vec2 d = uv_interp - vec2(0.5);
+		shift = sign(d) * max(abs(d) - vec2(0.5 * post.optics.z), vec2(0.0)) * post.optics.y;
 	}
+	vec4 color = sample_chromatic_aberration(uv_interp, shift);
 	if ((pp_flags & POST_FLAG_SHARPEN) != 0u) {
-		color.rgb = apply_perceptual_sharpen(color.rgb, uv_interp);
+		color.rgb = apply_perceptual_sharpen(color.rgb, uv_interp, shift);
 	}
 	color.rgb *= params.luminance_multiplier;
 

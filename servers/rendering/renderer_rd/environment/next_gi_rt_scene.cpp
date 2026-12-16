@@ -45,6 +45,7 @@
 #include "servers/rendering/renderer_rd/effects/mega_lights.h"
 #include "servers/rendering/renderer_rd/environment/next_gi.h"
 // GodotNext: nextgi_hit_groups (#130)
+#include "servers/rendering/renderer_rd/environment/next_gi_hit_lighting.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_hit_materials.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_relight.h"
 // GodotNext: nextgeo_rt_native (#156)
@@ -726,6 +727,41 @@ void nextgi_rt_apply_instance_cap(float *p_angular, NextGIRTExclusion *p_reasons
 	std::nth_element(included.ptr(), included.ptr() + p_cap, included.ptr() + included.size(), greater);
 	for (uint32_t i = p_cap; i < included.size(); i++) {
 		p_reasons[included[i]] = NEXTGI_RT_INSTANCE_CAP;
+	}
+}
+
+void nextgi_rt_apply_part_cap(NextGIRTPartDemand *p_demand, uint32_t p_count, uint32_t p_cap) {
+	uint64_t total = 0;
+	for (uint32_t i = 0; i < p_count; i++) {
+		p_demand[i].excluded = false;
+		total += p_demand[i].parts;
+	}
+	if (total <= p_cap) {
+		return;
+	}
+
+	// Decide admission by projected size, but emit records in the original
+	// order. Equal radii keep their feed order, even as the camera moves.
+	LocalVector<uint32_t> order;
+	order.reserve(p_count);
+	for (uint32_t i = 0; i < p_count; i++) {
+		if (p_demand[i].parts != 0) {
+			order.push_back(i);
+		}
+	}
+	std::sort(order.ptr(), order.ptr() + order.size(), [p_demand](uint32_t p_a, uint32_t p_b) {
+		const float a = p_demand[p_a].angular_radius;
+		const float b = p_demand[p_b].angular_radius;
+		return a == b ? p_a < p_b : a > b;
+	});
+	uint32_t remaining = p_cap;
+	for (uint32_t index : order) {
+		NextGIRTPartDemand &item = p_demand[index];
+		if (item.parts <= remaining) {
+			remaining -= item.parts;
+		} else {
+			item.excluded = true;
+		}
 	}
 }
 
@@ -1663,7 +1699,7 @@ uint32_t NextGIRTScene::_push_shadow_alpha(RenderGeometryInstance *p_instance, R
 				// GodotNext: nextgi_nextgeo_alpha_shadows (#303). VGD RT proxy parts (with rt_proxy_uvs) and
 				// #156 native NextGeo parts carry their own #130 attribute stream and arena index offsets.
 				const bool can_have_stream = !geometry.is_legacy_surface && (p_native_parts || has_proxy_uvs);
-				const bool geom_retrace = p_retrace && can_have_stream && p_part_chunk < NEXTGI_HIT_ARENA_CHUNKS;
+				const bool geom_retrace = p_retrace && nextgi_hit_can_request_stream(can_have_stream, p_part_chunk, MeshStorage::get_singleton()->mesh_nextgi_rt_get_chunk_count());
 				_fill_shadow_alpha_entry(material, p_mesh, geometry.surface, 0, geom_retrace, entry, p_part_chunk, geometry.index_offset, true, geometry.attribute_chunk, geometry.attribute_offset, can_have_stream);
 			} else {
 				_fill_shadow_alpha_entry(material, p_mesh, geometry.surface, geometry.first_triangle, p_retrace, entry);
@@ -1689,7 +1725,8 @@ uint32_t NextGIRTScene::_push_shadow_skinned(RenderGeometryInstance *p_instance,
 	if (shadow_class == NEXTGI_SHADOW_CLASS_ALPHA_TESTED && (p_layers & NEXTGI_SHADOW_LAYER_MASK) != 0) {
 		NextGIShadowAlphaEntry entry;
 		entry.flags = shadow_class;
-		_fill_shadow_alpha_entry(material, p_mesh, p_surface, 0, p_slot_chunk < NEXTGI_HIT_ARENA_CHUNKS, entry, p_slot_chunk, p_slot_index_offset);
+		const bool slot_retrace = nextgi_hit_can_request_stream(true, p_slot_chunk, MeshStorage::get_singleton()->mesh_nextgi_rt_get_chunk_count());
+		_fill_shadow_alpha_entry(material, p_mesh, p_surface, 0, slot_retrace, entry, p_slot_chunk, p_slot_index_offset);
 		alpha_base = shadow_alpha.size();
 		shadow_alpha.push_back(entry);
 	}
@@ -1730,6 +1767,12 @@ RID NextGIRTScene::ensure_shadow_texture_table() {
 		shadow_texture_table_failed = shadow_texture_table.is_null();
 	}
 	return shadow_texture_table;
+}
+
+RID NextGIRTScene::get_shadow_arena_set(RID p_shader) const {
+	MeshStorage *mesh_storage = MeshStorage::get_singleton();
+	ERR_FAIL_NULL_V(mesh_storage, RID());
+	return mesh_storage->mesh_nextgi_rt_get_chunk_set(p_shader, SHADOW_ARENA_SET);
 }
 
 uint64_t NextGIRTScene::append_shadow_alpha_uniforms(uint32_t p_chunk_binding, uint32_t p_sampler_binding, LocalVector<RD::Uniform> &r_uniforms) {
@@ -1906,17 +1949,14 @@ void NextGIRTScene::_fill_shadow_alpha_entry(RID p_material, RID p_mesh, uint32_
 			index_offset = info.index_offset + p_first_triangle * 3 * sizeof(uint32_t);
 		}
 	}
-	if (attribute_chunk == UINT32_MAX || index_chunk == UINT32_MAX) {
+	// The first four chunks are bound directly. The rest are available from
+	// the same bindless storage table used for material hit lighting.
+	const uint32_t chunks = mesh_storage->mesh_nextgi_rt_get_chunk_count();
+	if (attribute_chunk >= chunks || index_chunk >= chunks) {
 		if (!route.use_retrace) {
 			stats.shadow_opaque_alpha_entries++;
 		}
 		return; // Opaque until the surface has its stream (unless retrace is active).
-	}
-	if (attribute_chunk >= NEXTGI_SHADOW_ALPHA_CHUNKS || index_chunk >= NEXTGI_SHADOW_ALPHA_CHUNKS) {
-		if (!route.use_retrace) {
-			stats.shadow_opaque_alpha_entries++;
-		}
-		return; // The shaders bind the first chunks only: opaque (unless retrace is active).
 	}
 	TextureStorage *texture_storage = TextureStorage::get_singleton();
 	const RID rd_texture = texture_storage != nullptr ? texture_storage->texture_get_rd_texture(texture_rid) : RID();
@@ -1934,6 +1974,9 @@ void NextGIRTScene::_fill_shadow_alpha_entry(RID p_material, RID p_mesh, uint32_
 	r_entry.index_chunk = index_chunk;
 	r_entry.index_offset = index_offset;
 	stats.shadow_texture_entries++;
+	if (attribute_chunk >= NEXTGI_SHADOW_ALPHA_CHUNKS || index_chunk >= NEXTGI_SHADOW_ALPHA_CHUNKS) {
+		stats.shadow_extended_alpha_entries++;
+	}
 }
 
 void NextGIRTScene::_upload_shadow_buffers() {
@@ -2506,6 +2549,39 @@ static const LocalVector<RendererSceneRender::NextGIRTInstance> *_nextgi_rt_fed_
 	return update_data->nextgi_rt_instances;
 }
 
+static void _nextgi_rt_budget_static_parts(const LocalVector<RendererSceneRender::NextGIRTInstance> &p_feed, MeshStorage *p_mesh_storage, LocalVector<NextGIRTPartDemand> &r_demand) {
+	r_demand.resize_initialized(p_feed.size());
+	RID last_mesh;
+	uint32_t ready_parts = 0;
+	for (uint32_t i = 0; i < p_feed.size(); i++) {
+		const RendererSceneRender::NextGIRTInstance &fed = p_feed[i];
+		// Deformed parts and GPU-written instances have their own admission
+		// paths. Only count static parts already available to this frame.
+		const RenderGeometryInstanceBase *instance = static_cast<const RenderGeometryInstanceBase *>(fed.geometry_instance);
+		if (fed.gpu_source.is_valid() || instance == nullptr || instance->data == nullptr || instance->mesh_instance.is_valid() ||
+				instance->spline_deform_active || instance->data->rt_evaluate_vertex_offset) {
+			continue;
+		}
+		// Consecutive MultiMesh elements share the same BLAS parts.
+		const RID mesh = fed.mesh_override.is_valid() ? fed.mesh_override : instance->data->base;
+		if (mesh != last_mesh) {
+			last_mesh = mesh;
+			ready_parts = 0;
+			if (p_mesh_storage->owns_mesh(mesh) && !p_mesh_storage->mesh_nextgi_rt_is_blas_dirty(mesh)) {
+				const LocalVector<MeshStorage::NextGIRTPart> *parts = p_mesh_storage->mesh_nextgi_rt_get_parts(mesh);
+				for (const MeshStorage::NextGIRTPart &part : *parts) {
+					if (part.blas.is_valid() && !part.geometries.is_empty()) {
+						ready_parts++;
+					}
+				}
+			}
+		}
+		r_demand[i].angular_radius = fed.angular_radius;
+		r_demand[i].parts = ready_parts;
+	}
+	nextgi_rt_apply_part_cap(r_demand.ptr(), r_demand.size(), NEXTGI_RT_TLAS_CAPACITY);
+}
+
 // GodotNext: path_tracer (#167). The surface sources line up with the records (the far proxies, appended last,
 // have none), and the hash covers what the path tracer's history depends on.
 void NextGIRTScene::_finish_surface_sources(const LocalVector<NextGIInstanceRecord> &p_records, const LocalVector<NextGISurfaceRecord> &p_surfaces) {
@@ -2575,6 +2651,7 @@ void NextGIRTScene::rebuild_tlas(const ::RenderDataRD *p_render_data) {
 	shadow_alpha_bits = 0;
 	shadow_check_sources.clear();
 	stats.shadow_texture_entries = 0;
+	stats.shadow_extended_alpha_entries = 0;
 	stats.shadow_cut_entries = 0;
 	stats.shadow_retrace_entries = 0;
 	stats.shadow_opaque_alpha_entries = 0;
@@ -2617,6 +2694,13 @@ void NextGIRTScene::rebuild_tlas(const ::RenderDataRD *p_render_data) {
 	// changes and the ranges stay 0.
 	NextGIHitMaterials *hit_materials = NextGIHitMaterials::get_singleton();
 	const bool hit_records = hit_materials != nullptr && hit_materials->is_ready();
+	// Evaluate demand before building the records. The dispatch-time check
+	// also requires this frame's finished records, which don't exist yet.
+	const NextGI *view_gi = NextGI::get_singleton();
+	const bool shade_static_proxies = hit_records && native == nullptr && view_gi != nullptr &&
+			view_gi->get_hardware_ray_tracing_mode() == NEXTGI_HIT_MODE_FULL &&
+			view_gi->evaluate_hit_lighting_gi_for_environment(p_render_data->environment).active;
+	HashSet<RID> requested_proxy_streams;
 	if (hit_records) {
 		hit_materials->begin_records();
 	}
@@ -2709,7 +2793,12 @@ void NextGIRTScene::rebuild_tlas(const ::RenderDataRD *p_render_data) {
 	const Vector3 camera_origin = p_render_data->scene_data != nullptr ? p_render_data->scene_data->cam_transform.origin : Vector3();
 	const uint64_t frame = RSG::rasterizer != nullptr ? RSG::rasterizer->get_frame_number() : 0;
 
-	for (const RendererSceneRender::NextGIRTInstance &fed : *fed_instances) {
+	LocalVector<NextGIRTPartDemand> part_demand;
+	if (native == nullptr) {
+		_nextgi_rt_budget_static_parts(*fed_instances, mesh_storage, part_demand);
+	}
+	for (uint32_t fed_index = 0; fed_index < fed_instances->size(); fed_index++) {
+		const RendererSceneRender::NextGIRTInstance &fed = (*fed_instances)[fed_index];
 		if (fed.gpu_source.is_valid()) {
 			// A dynamic MultiMesh is one GPU source, encoded after this CPU pass (#57).
 			continue;
@@ -3505,7 +3594,13 @@ void NextGIRTScene::rebuild_tlas(const ::RenderDataRD *p_render_data) {
 		const bool has_vgd_cards = RSG::virtual_mesh_storage != nullptr && RSG::virtual_mesh_storage->mesh_get_virtual_geometry_desc(mesh) != nullptr && !RSG::virtual_mesh_storage->mesh_get_virtual_geometry_desc(mesh)->card_descriptors.is_empty();
 		const Vector3 scale = transform.basis.get_scale_abs();
 		const float max_scale = MAX(scale.x, MAX(scale.y, scale.z));
+		// Earlier skinned or deformed instances may have used additional
+		// slots. Never put just a prefix of a static mesh into the TLAS.
+		const bool part_capped = !part_demand.is_empty() && !part_demand[fed_index].fits(NEXTGI_RT_TLAS_CAPACITY - instance_records.size());
 		for (const MeshStorage::NextGIRTPart &part : *tlas_parts) {
+			if (part_capped) {
+				break;
+			}
 			// GodotNext: nextgeo_rt_native (#156). A built native set is complete even while the
 			// proxy is dirty.
 			if (!nextgi_rt_part_enters_tlas(native_parts ? false : blas_dirty, part.blas.is_valid()) || part.geometries.is_empty()) {
@@ -3536,11 +3631,11 @@ void NextGIRTScene::rebuild_tlas(const ::RenderDataRD *p_render_data) {
 				record.card_set = NextGISRC::get_mesh_card_set(mesh);
 			}
 
-			// GodotNext: nextgi_nextgeo_alpha_shadows (#303). Request #130 attribute streams lazily only when
-			// a proxy/native NextGeo part actually carries an alpha-tested effective material; opaque NextGeo
-			// proxies keep zero attribute stream overhead and use fallback hit records as before.
+			// Opaque static proxies also need material UVs for full diffuse hit
+			// lighting. Shadow-only demand stays limited to alpha tests (#303).
+			const bool shade_proxy = shade_static_proxies && part.is_proxy && !using_wpo_parts;
 			bool part_has_alpha_proxy = false;
-			if (part.is_proxy && (fed.shadow_layers & NEXTGI_SHADOW_LAYER_MASK) != 0) {
+			if (!shade_proxy && part.is_proxy && (fed.shadow_layers & NEXTGI_SHADOW_LAYER_MASK) != 0) {
 				for (const NextGIRTPartGeometry &part_geometry : part.geometries) {
 					if (part_geometry.is_proxy_surface && !part_geometry.is_legacy_surface && _nextgi_shadow_class(_nextgi_shadow_effective_material(geometry_instance, mesh, part_geometry.surface)) == NEXTGI_SHADOW_CLASS_ALPHA_TESTED) {
 						part_has_alpha_proxy = true;
@@ -3548,11 +3643,12 @@ void NextGIRTScene::rebuild_tlas(const ::RenderDataRD *p_render_data) {
 					}
 				}
 			}
-			if (part_has_alpha_proxy) {
+			if (shade_proxy || part_has_alpha_proxy) {
 				if (native != nullptr) {
 					native->request_mesh_attributes(mesh);
 				}
-				if (!native_parts) {
+				if (!native_parts && !requested_proxy_streams.has(mesh)) {
+					requested_proxy_streams.insert(mesh);
 					mesh_storage->mesh_nextgi_rt_request_proxy_attributes(mesh);
 				}
 			}
@@ -3608,13 +3704,12 @@ void NextGIRTScene::rebuild_tlas(const ::RenderDataRD *p_render_data) {
 				if (surface_sources_wanted) {
 					surface_sources.push_back({ geometry_instance, mesh, part_geometry.surface });
 				}
-				// GodotNext: nextgi_hit_groups (#130) / nextgi_nextgeo_alpha_shadows (#303). Bind material hit groups
-				// on alpha-tested NextGeo geometries that carry an attribute stream; opaque proxies keep fallback.
+				// Legacy surfaces in a mixed part do not share the proxy vertex layout.
 				if (hit_records) {
 					if (part_geometry.is_proxy_surface) {
 						const bool proxy_alpha = part_has_alpha_proxy && !part_geometry.is_legacy_surface && _nextgi_shadow_class(_nextgi_shadow_effective_material(geometry_instance, mesh, part_geometry.surface)) == NEXTGI_SHADOW_CLASS_ALPHA_TESTED;
-						if (proxy_alpha && hit_attribute_chunk != UINT32_MAX) {
-							hit_materials->add_geometry(geometry_instance, mesh, part_geometry.surface, hit_arena_chunk, true, hit_attribute_chunk, hit_attribute_offset, fed.element_index != UINT32_MAX);
+						if ((proxy_alpha || (shade_proxy && !part_geometry.is_legacy_surface)) && hit_attribute_chunk != UINT32_MAX) {
+							hit_materials->add_geometry(geometry_instance, mesh, part_geometry.surface, hit_arena_chunk, true, hit_attribute_chunk, hit_attribute_offset, fed.element_index != UINT32_MAX, shade_proxy);
 						} else {
 							hit_materials->add_fallback_surfaces(1);
 						}
@@ -3707,6 +3802,8 @@ void NextGIRTScene::rebuild_tlas(const ::RenderDataRD *p_render_data) {
 		}
 		if (entered_tlas) {
 			stats.coverage.numerator++;
+		} else if (part_capped) {
+			stats.coverage.instance_cap++;
 		} else if (!blas_dirty && parts->is_empty() && mesh_storage->mesh_nextgi_get_proxy_alpha_excluded(mesh) > 0) {
 			stats.coverage.alpha_excluded += mesh_storage->mesh_nextgi_get_proxy_alpha_excluded(mesh);
 		} else {
@@ -4558,7 +4655,6 @@ void NextGIRTScene::build_dirty_blas(const ::RenderDataRD *p_render_data) {
 		virtual void _evict(uint32_t p_mesh) override {
 			storage->mesh_nextgi_rt_clear_parts((*table)[p_mesh]);
 			scene->mesh_last_tlas_frame.erase((*table)[p_mesh]);
-			scene->tlas_traceable = false;
 		}
 		virtual void _build(uint32_t p_target) override {
 			const BuildTarget &build_target = (*build_targets)[p_target];
@@ -4566,8 +4662,6 @@ void NextGIRTScene::build_dirty_blas(const ::RenderDataRD *p_render_data) {
 				scene->_build_proxy_part(build_target.mesh, build_target.part_index, build_target.is_shadow_part);
 			} else {
 				scene->_build_dirty_mesh_parts(build_target.mesh);
-				// Rebuilding a BLAS that this frame's TLAS already references invalidates that TLAS.
-				scene->tlas_traceable = false;
 			}
 			// The new parts enter mesh_last_tlas_frame through the next frame's rebuild_tlas(), as before. Stamping them
 			// here would make GPU-fed GI meshes, which rebuild_tlas() never re-stamps, look absent and evictable.
@@ -4621,6 +4715,13 @@ void NextGIRTScene::build_dirty_blas(const ::RenderDataRD *p_render_data) {
 	}
 
 	_apply_as_budget(frame);
+	// Line 1b can evict an absent mesh or build one that will only enter the
+	// TLAS next frame. Dropping this frame's gather in either case flashes the
+	// whole view. RD tracks actual BLAS dependencies for both TLAS build paths.
+	// A referenced BLAS being replaced still invalidates the current TLAS.
+	if (tlas_traceable && RD::get_singleton()->acceleration_structure_is_invalidated(tlas)) {
+		tlas_traceable = false;
+	}
 	// GodotNext: nextgi_as_admission (#334). What the walk left out of the TLAS, after _apply_as_budget()'s evictions:
 	// the live BLAS bytes of the fed meshes still dirty. A refused rebuild keeps its old BLASes, and a proxy mesh keeps
 	// the parts built so far until its last part is built. Nothing reserves bytes for a proxy yet, so none is left out.
@@ -4748,7 +4849,6 @@ void NextGIRTScene::_apply_as_budget(uint64_t p_frame) {
 	for (uint32_t i = 0; i < evict_count; i++) {
 		mesh_storage->mesh_nextgi_rt_clear_parts(ids[evict[i]]);
 		mesh_last_tlas_frame.erase(ids[evict[i]]);
-		tlas_traceable = false;
 	}
 	uint64_t total = 0;
 	for (uint32_t i = 0; i < meshes.size(); i++) {

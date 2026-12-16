@@ -34,6 +34,7 @@
 #include "core/os/mutex.h"
 #include "core/templates/hash_map.h"
 #include "core/variant/array.h"
+#include "servers/rendering/renderer_rd/environment/nextgeo_cull.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
@@ -299,7 +300,7 @@ void NextGeoDebug::record_scene_params(const NextGeoDebugSceneParams &p_params) 
 	dp.view_info[0] = float(MAX(p_params.internal_size.width, 1));
 	dp.view_info[1] = float(MAX(p_params.internal_size.height, 1));
 	dp.view_info[2] = float(MAX(p_params.proj.get_z_near(), 1e-4));
-	dp.view_info[3] = p_params.lod_bias;
+	dp.view_info[3] = RendererRD::nextgeo_cut_pixel_scale(p_params.internal_size, p_params.proj, 0) * p_params.lod_bias;
 	dp.raster_forward[0] = float(p_params.cam_forward.x);
 	dp.raster_forward[1] = float(p_params.cam_forward.y);
 	dp.raster_forward[2] = float(p_params.cam_forward.z);

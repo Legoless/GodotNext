@@ -817,7 +817,7 @@ bool NextGIWRC::_ensure_shader() {
 	ERR_FAIL_NULL_V(next_gi, false);
 	ERR_FAIL_COND_V(!next_gi->can_initialize_ray_query_shaders(), false);
 	shader = memnew(ShaderState);
-	shader->shader.initialize(_nextgi_wrc_variant_defines());
+	shader->shader.initialize(_nextgi_wrc_variant_defines(), MeshStorage::mesh_nextgi_rt_chunk_defines());
 	// GodotNext: shader_baker_ray_query
 	// Embedded so the shader baker bakes or skips the ray-query version per target (#40).
 	shader->version = shader->shader.version_create(true);
@@ -1223,16 +1223,21 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 	}
 	// GodotNext: ps_swrt_trace (#186). Set 1 is the SDF trace with the frame's scene params
 	// (NextGISWRTTrace::prepare_scene_params() in the AS-updates slot); every variant declares it.
-	RID swrt_trace_set;
+	RID trace_set;
+	const RID trace_shader = active_shader.version_get_shader(active.version, 0);
 	if (swrt) {
-		swrt_trace_set = swrt_tracer->get_cached_trace_uniform_set(active_shader.version_get_shader(active.version, 0), 1, false, next_gi->get_voxel_lighting());
-		if (!swrt_trace_set.is_valid()) {
+		trace_set = swrt_tracer->get_cached_trace_uniform_set(trace_shader, 1, false, next_gi->get_voxel_lighting());
+		if (trace_set.is_null()) {
 			return;
 		}
+	} else if (rd->has_feature(RD::SUPPORTS_BINDLESS)) {
+		ERR_FAIL_NULL(mesh_storage);
+		trace_set = mesh_storage->mesh_nextgi_rt_get_chunk_set(trace_shader);
+		ERR_FAIL_COND(trace_set.is_null());
 	}
-	auto bind_trace_set = [&](RD::ComputeListID p_list) {
-		if (swrt) {
-			rd->compute_list_bind_uniform_set(p_list, swrt_trace_set, 1);
+	auto bind_trace_set = [&](RD::ComputeListID p_list, bool p_reads_arena) {
+		if ((swrt || p_reads_arena) && trace_set.is_valid()) {
+			rd->compute_list_bind_uniform_set(p_list, trace_set, 1);
 		}
 	};
 	const bool detail_stamps = RENDER_TIMESTAMP_DETAIL_ENABLED();
@@ -1246,7 +1251,7 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 			rd->compute_list_bind_compute_pipeline(list, active.trace);
 			rd->compute_list_bind_uniform_set(list, uniform_set, 0);
 		}
-		bind_trace_set(list);
+		bind_trace_set(list, true);
 		rd->compute_list_dispatch(list, trace_probes, 1, 1);
 		if (detail_stamps) {
 			rd->compute_list_end();
@@ -1257,7 +1262,7 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 		}
 		rd->compute_list_bind_compute_pipeline(list, active.project);
 		rd->compute_list_bind_uniform_set(list, uniform_set, 0);
-		bind_trace_set(list);
+		bind_trace_set(list, false);
 		rd->compute_list_dispatch(list, trace_probes, 1, 1);
 		rd->compute_list_end();
 	}
@@ -1266,7 +1271,7 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 		RD::ComputeListID list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(list, active.translucency_mark);
 		rd->compute_list_bind_uniform_set(list, translucency_mark_uniform_set, 0);
-		bind_trace_set(list);
+		bind_trace_set(list, false);
 		rd->compute_list_dispatch(list, (translucency_size.x + 7) / 8, (translucency_size.y + 7) / 8, 1);
 		if (detail_stamps) {
 			rd->compute_list_end();
@@ -1282,7 +1287,7 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 			rd->compute_list_bind_compute_pipeline(list, active.translucency_trace);
 			rd->compute_list_bind_uniform_set(list, translucency_uniform_set, 0);
 		}
-		bind_trace_set(list);
+		bind_trace_set(list, true);
 		rd->compute_list_dispatch(list, 8192, 1, 1);
 		rd->compute_list_end();
 		// GodotNext: nextgi_async_counters (#186). The project pass runs the probe cap instead of
@@ -1292,7 +1297,7 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 		const RD::ComputeListID project_list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(project_list, active.translucency_project);
 		rd->compute_list_bind_uniform_set(project_list, translucency_uniform_set, 0);
-		bind_trace_set(project_list);
+		bind_trace_set(project_list, false);
 		rd->compute_list_dispatch(project_list, NEXTGI_TRANSLUCENCY_PROBE_CAP, 1, 1);
 		rd->compute_list_end();
 		translucency_previous_origin = origin;
@@ -1304,7 +1309,7 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 		const RD::ComputeListID volume_list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(volume_list, active.translucency);
 		rd->compute_list_bind_uniform_set(volume_list, volume_uniform_set, 0);
-		bind_trace_set(volume_list);
+		bind_trace_set(volume_list, false);
 		rd->compute_list_dispatch(volume_list, (translucency_size.x + 7) / 8, (translucency_size.y + 7) / 8, 32);
 		rd->compute_list_end();
 		rd->texture_copy(translucency_r, translucency_history_r, Vector3(), Vector3(), Vector3(translucency_size), 0, 0, 0, 0);

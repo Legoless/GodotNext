@@ -596,6 +596,11 @@ void RendererSceneRenderRD::_render_buffers_post_process_and_tonemap(const Rende
 			RendererRD::MotionBlur::Parameters mb_params;
 			mb_params.render_buffers = rb;
 			mb_params.source_color = get_color_slice(v);
+			// The input to TSR shares the depth and velocity grids. Preserve
+			// the depth-of-field pass when it has modified the upscaled color.
+			if (use_upscaled_texture && scale_mode == RSE::VIEWPORT_SCALING_3D_MODE_TSR && !using_dof) {
+				mb_params.unfiltered_color = rb->get_internal_texture(v);
+			}
 			mb_params.depth = rb->get_depth_texture(v);
 			mb_params.velocity = rb->get_velocity_buffer(false, v);
 			mb_params.dest_color = rb->get_texture_slice(mb_scope, mb_color_name, v, 0);

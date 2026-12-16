@@ -8757,7 +8757,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			const RenderSceneDataRD *scene_data = p_render_data->scene_data;
 			const Transform3D cur_view = scene_data->cam_transform.affine_inverse();
 			const Transform3D prev_view = scene_data->prev_cam_transform.affine_inverse();
-			const Projection view_projection = scene_data->get_view_projection(0) * cur_view;
+			const Projection projection = scene_data->get_view_projection(0);
 			Projection prev_correction;
 			prev_correction.set_depth_correction(scene_data->flip_y);
 			const Projection prev_view_projection = (prev_correction * scene_data->prev_view_projection[0]) * prev_view;
@@ -8876,7 +8876,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				}
 			}
 
-			nextgeo_drew = nextgeo_cut.dispatch(RSG::virtual_mesh_storage, rb->get_depth_texture(), view_projection, prev_view_projection, scene_data->cam_transform.origin, rb->get_internal_size(), scene_data->camera_visible_layers, float(GLOBAL_GET("rendering/nextgeo/max_pixel_error")), 1.0f, bool(GLOBAL_GET("rendering/nextgeo/occlusion")), bool(GLOBAL_GET("rendering/nextgeo/debug_stats")), &raster_inputs, is_nextgeo_main_view);
+			nextgeo_drew = nextgeo_cut.dispatch(RSG::virtual_mesh_storage, rb->get_depth_texture(), projection, cur_view, prev_view_projection, scene_data->cam_transform.origin, rb->get_internal_size(), scene_data->camera_visible_layers, float(GLOBAL_GET("rendering/nextgeo/max_pixel_error")), 1.0f, bool(GLOBAL_GET("rendering/nextgeo/occlusion")), bool(GLOBAL_GET("rendering/nextgeo/debug_stats")), &raster_inputs, is_nextgeo_main_view);
 			// GodotNext: nextgeo_tessellation (#163), nextgeo_voxels (#165). Bind diced patches & voxel brick buffers (invalid -> dummy when off).
 			nextgeo_resolve.set_diced_patches_buffer(nextgeo_cut.get_diced_patches_buffer());
 			nextgeo_resolve.set_voxel_bricks_buffer(nextgeo_cut.get_voxel_bricks_buffer());
@@ -9912,7 +9912,7 @@ void RenderForwardClustered::_render_nextgeo_debug_scene_passes(RenderDataRD *p_
 	scene_params.visible_clusters_buf = nextgeo_cut.get_clusters_buffer();
 	scene_params.diced_patches_buf = nextgeo_cut.get_diced_patches_buffer();
 	scene_params.voxel_bricks_buf = nextgeo_cut.get_voxel_bricks_buffer();
-	scene_params.visible_capacity = NextGeoCut::CLUSTER_CAPACITY;
+	scene_params.visible_capacity = nextgeo_cut.get_cluster_capacity();
 	scene_params.bucket_table_buf = nextgeo_resolve.get_bucket_table_buffer();
 	scene_params.bucket_table_words = nextgeo_bucket_table.size();
 	// GodotNext: nextgeo_product_surface (#157, plan §21.4.1, GN-14). Pass hybrid/bin/shading/wind state to debug views.

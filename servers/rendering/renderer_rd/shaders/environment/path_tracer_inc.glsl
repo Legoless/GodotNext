@@ -108,13 +108,12 @@ bool path_tracer_hit_surface(NextGIHit p_hit, vec3 p_origin, float p_tmin, vec3 
 		return false;
 	}
 	NextGISurfaceRecord surface = surfaces.data[surface_index];
-	uint index_byte = surface.index_offset + p_hit.primitive * 12u;
-	uint i0 = nextgi_pt_chunk_uint(rec.arena_chunk, index_byte);
-	uint i1 = nextgi_pt_chunk_uint(rec.arena_chunk, index_byte + 4u);
-	uint i2 = nextgi_pt_chunk_uint(rec.arena_chunk, index_byte + 8u);
-	vec3 p0 = nextgi_pt_chunk_vec3(rec.arena_chunk, surface.vertex_offset + i0 * 12u);
-	vec3 p1 = nextgi_pt_chunk_vec3(rec.arena_chunk, surface.vertex_offset + i1 * 12u);
-	vec3 p2 = nextgi_pt_chunk_vec3(rec.arena_chunk, surface.vertex_offset + i2 * 12u);
+	vec3 p0;
+	vec3 p1;
+	vec3 p2;
+	if (!nextgi_arena_triangle(rec.arena_chunk, surface, p_hit.primitive, surface.vertex_offset, p0, p1, p2)) {
+		return false;
+	}
 	vec3 object_pos = p0 * (1.0 - p_hit.bary.x - p_hit.bary.y) + p1 * p_hit.bary.x + p2 * p_hit.bary.y;
 	vec3 inward = nextgi_pt_mul_normal(rec, normalize(cross(p1 - p0, p2 - p0)));
 	r_hit.front = dot(inward, p_dir) > 0.0;

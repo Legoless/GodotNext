@@ -308,13 +308,13 @@ void main() {
 	}
 	uint surface_index = rec.surface_base + gl_GeometryIndexEXT;
 	NextGISurfaceRecord surf = hit_surface_records.data[surface_index];
-	uint index_byte = surf.index_offset + uint(gl_PrimitiveID) * 12u;
-	uint i0 = nextgi_hit_chunk_uint(rec.arena_chunk, index_byte);
-	uint i1 = nextgi_hit_chunk_uint(rec.arena_chunk, index_byte + 4u);
-	uint i2 = nextgi_hit_chunk_uint(rec.arena_chunk, index_byte + 8u);
-	vec3 p0 = nextgi_hit_chunk_vec3(rec.arena_chunk, surf.vertex_offset + i0 * 12u);
-	vec3 p1 = nextgi_hit_chunk_vec3(rec.arena_chunk, surf.vertex_offset + i1 * 12u);
-	vec3 p2 = nextgi_hit_chunk_vec3(rec.arena_chunk, surf.vertex_offset + i2 * 12u);
+	vec3 p0;
+	vec3 p1;
+	vec3 p2;
+	if (!nextgi_arena_triangle(rec.arena_chunk, surf, uint(gl_PrimitiveID), surf.vertex_offset, p0, p1, p2)) {
+		payload = nextgi_hit_unrecorded_payload(gl_WorldRayDirectionEXT, gl_HitTEXT, hit_record.shader_slot, uint(gl_InstanceCustomIndexEXT), uvec2(gl_GeometryIndexEXT, gl_PrimitiveID));
+		return;
+	}
 	// The front face as gl_FrontFacing decides it: the winding of the world-space corners (clockwise as seen
 	// from the viewer, so (p2 - p0) x (p1 - p0) points out of it; a mirrored transform reverses both).
 	mat3 object_to_world = mat3(gl_ObjectToWorldEXT);

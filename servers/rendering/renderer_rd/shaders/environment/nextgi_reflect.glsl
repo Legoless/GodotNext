@@ -43,9 +43,9 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-#include "../oct_inc.glsl"
 #include "nextgi_hit_lighting_common_inc.glsl"
 #include "nextgi_reflect_inc.glsl"
+#include "nextgi_sky_inc.glsl"
 #include "nextgi_view_inc.glsl"
 
 struct NextGIHitSurfaceMark {
@@ -171,7 +171,7 @@ vec2 mark_blue_noise(ivec2 p_pixel, uint p_frame) {
 
 vec3 mark_miss_radiance(vec3 p_direction) {
 	if (mark_params.ambient_color_sky.a > 0.0) {
-		return textureLod(sky_tex, vec3_to_oct(p_direction), 0.0).rgb * mark_params.ambient_color_sky.a;
+		return textureLod(sky_tex, NEXTGI_SKY_UV(sky_tex, p_direction), 0.0).rgb * mark_params.ambient_color_sky.a;
 	}
 	return mark_params.ambient_color_sky.rgb;
 }

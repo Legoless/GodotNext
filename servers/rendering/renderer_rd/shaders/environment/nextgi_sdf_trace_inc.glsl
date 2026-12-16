@@ -32,8 +32,8 @@
 #define SWRT_SET 0
 #endif
 
-#include "../oct_inc.glsl"
 #include "nextgi_mesh_sdf_distance_inc.glsl"
+#include "nextgi_sky_inc.glsl"
 #include "nextgi_view_inc.glsl"
 
 // SWRTRayResult.flags and SWRTHit.flags. NextGISWRTTrace::HitFlags mirrors them.
@@ -1086,7 +1086,7 @@ bool swrt_shadow_ray(vec3 origin, vec3 direction, float tmax) {
 vec3 swrt_miss_radiance(vec3 direction) {
 	SWRTParams params = swrt_params();
 	if (params.ambient.w > 0.5) {
-		return textureLod(swrt_sky, vec3_to_oct(normalize(direction)), 0.0).rgb;
+		return textureLod(swrt_sky, NEXTGI_SKY_UV(swrt_sky, normalize(direction)), 0.0).rgb;
 	}
 	return params.ambient.rgb;
 }

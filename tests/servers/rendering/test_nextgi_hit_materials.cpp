@@ -251,6 +251,25 @@ TEST_CASE("[NextGIHit] Full changes nothing: every input gives the availability 
 	CHECK_FALSE(nextgi_hit_geometry_uses_material(true, false, 0, 0));
 	CHECK_FALSE(nextgi_hit_geometry_uses_material(true, true, NEXTGI_HIT_ARENA_CHUNKS, 0));
 	CHECK_FALSE(nextgi_hit_geometry_uses_material(true, true, 0, NEXTGI_HIT_ARENA_CHUNKS));
+	// The bindless arena has the live range, independent of the four direct bindings.
+	CHECK(nextgi_hit_geometry_uses_material(true, true, 6, 4, 7));
+	CHECK(nextgi_hit_geometry_uses_material(true, true, 3, 32, 33));
+	CHECK_FALSE(nextgi_hit_geometry_uses_material(true, true, 7, 4, 7));
+	CHECK_FALSE(nextgi_hit_geometry_uses_material(true, true, 4, 7, 7));
+	CHECK_FALSE(nextgi_hit_geometry_uses_material(true, true, 0, 0, 0));
+	CHECK_FALSE(nextgi_hit_geometry_uses_material(true, false, 6, 4, 7));
+	CHECK_FALSE(nextgi_hit_geometry_uses_material(false, true, 6, 4, 7));
+}
+
+TEST_CASE("[NextGIHit] Shadow retrace can request a stream for an extended index chunk") {
+	CHECK(nextgi_hit_can_request_stream(true, 4, 7));
+	CHECK(nextgi_hit_can_request_stream(true, 6, 7));
+	CHECK_FALSE(nextgi_hit_can_request_stream(true, 7, 7));
+	CHECK_FALSE(nextgi_hit_can_request_stream(false, 4, 7));
+	CHECK_FALSE(nextgi_hit_can_request_stream(true, UINT32_MAX, 7));
+	CHECK_FALSE(nextgi_hit_can_request_stream(true, 0, 0));
+	// A request does not yet authorize a material fetch without attributes.
+	CHECK_FALSE(nextgi_hit_geometry_uses_material(true, true, UINT32_MAX, 6, 7));
 }
 
 TEST_CASE("[NextGIHit] A feature that asks gets what the last frame block found; one that does not, what it would get") {
@@ -797,6 +816,46 @@ TEST_CASE("[NextGIHit] Ineligible materials are classified, and only by whole id
 	for (int i = 0; i < NEXTGI_HIT_INELIGIBLE_MAX; i++) {
 		CHECK_NE(String(nextgi_hit_ineligible_name(NextGIHitIneligible(i))), "UNKNOWN");
 	}
+}
+
+TEST_CASE("[NextGIHit] Proxy material hits preserve rotated and mirrored tangent frames") {
+	// A clockwise triangle with a +X normal. The old fixed +X tangent made
+	// its bitangent zero, and this surface's U axis actually runs along Z.
+	const float positions[] = { 0, 0, 0, 0, 0, 2, 0, 1, 0 };
+	const uint32_t indices[] = { 0, 1, 2 };
+	Vector<uint8_t> stream;
+	for (float u : { 1.0f, -1.0f, 0.0f }) {
+		const float uvs[] = { 0, 0, u, 0, 0, 1 };
+		REQUIRE(nextgi_hit_pack_proxy_uvs(uvs, 3, positions, indices, 3, stream));
+		REQUIRE_EQ(uint32_t(stream.size()), nextgi_hit_stream_size(3));
+		for (uint32_t i = 0; i < 3; i++) {
+			NextGIHitAttributes vertex;
+			memcpy(&vertex, stream.ptr() + NEXTGI_HIT_ATTRIBUTE_HEADER + i * sizeof(vertex), sizeof(vertex));
+			Vector3 normal;
+			Vector3 tangent;
+			float sign = 0.0f;
+			nextgi_hit_unpack_tbn(vertex, normal, tangent, sign);
+			CHECK(normal.x > 0.999f);
+			CHECK(tangent.is_normalized());
+			CHECK(Math::abs(normal.dot(tangent)) < 0.001f);
+			if (u != 0.0f) {
+				CHECK(tangent.z * u > 0.999f);
+				CHECK(normal.cross(tangent).y * sign > 0.999f);
+			}
+		}
+	}
+	const float invalid_uvs[] = { 0, 0, NAN, 0, 0, 1 };
+	CHECK_FALSE(nextgi_hit_pack_proxy_uvs(invalid_uvs, 3, positions, indices, 3, stream));
+	CHECK_FALSE(nextgi_hit_pack_proxy_uvs(invalid_uvs, UINT32_MAX, nullptr, nullptr, 0, stream));
+	CHECK(stream.is_empty());
+}
+
+TEST_CASE("[NextGIHit] Static proxies do not substitute missing vertex colors or secondary UVs") {
+	CHECK_FALSE(nextgi_hit_proxy_needs_fallback(nextgi_hit_element_inputs(_source("albedo_highp = vec3(uv_interp, 1.0);"))));
+	CHECK(nextgi_hit_proxy_needs_fallback(nextgi_hit_element_inputs(_source("albedo_highp = color_interp.rgb;"))));
+	CHECK(nextgi_hit_proxy_needs_fallback(nextgi_hit_element_inputs(_source("albedo_highp = vec3(uv2_interp, 1.0);"))));
+	CHECK_FALSE(nextgi_hit_proxy_needs_fallback(nextgi_hit_element_inputs(_source("float m_uv2_interp_scale = 1.0;"))));
+	CHECK_FALSE(nextgi_hit_element_needs_fallback(NEXTGI_HIT_READS_UV2, true, true));
 }
 
 TEST_CASE("[NextGIHit] MultiMesh elements fall back only for the per-element inputs their MultiMesh stores") {

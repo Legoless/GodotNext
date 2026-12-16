@@ -169,7 +169,7 @@ void main() {
 	bool is_voxel = nextgeo_vis_is_voxel(vis_cluster);
 	uvec2 entry = uvec2(0xFFFFFFFFu, 0u);
 	if (is_voxel) {
-		uint brick_idx = nextgeo_vis_voxel_brick_index(vis_cluster);
+		uint brick_idx = nextgeo_vis_voxel_brick_from_id(vis_id);
 		if (brick_idx >= raster.voxel_brick_capacity) {
 			discard;
 		}

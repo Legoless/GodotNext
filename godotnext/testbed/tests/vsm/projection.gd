@@ -19,6 +19,7 @@ extends Node3D
 ##   the rows of the shadow's middle) must grow with the light's size: sun 0.5 and 4 degrees, spot and
 ##   omni radius 0.02 and 0.08 m, and area light squares of 0.1 and 0.3 m. The sizes keep every ray of
 ##   the far edge within the 32-texel march cap, so the cap does not clamp the widths.
+## - With a second, wider slab below the first, the sun cannot reach the floor at the first slab's edge.
 ## With VSM on (--shadows=vsm) the debug info must show that the view sampled the lights' virtual maps and
 ## ran no shadow-atlas pass in the captured frame (projection.atlas_passes = 0, lights_sampled > 0). A new
 ## light still gets one atlas pass in its first frame, before it holds maps, and the atlas keeps that map,
@@ -219,9 +220,39 @@ func _run() -> void:
 	_result["widths"] = widths
 	if not _prefiltered:
 		_check_widths(widths, geometric)
+	await _check_overlapping_casters()
 	await _check_backlit_materials()
 	await _check_grazing_finite_lights()
 	_finish()
+
+
+# A lower roof covers the entire penumbra of the upper slab. A jump between two
+# blocker depths must not create a line of sunlight on the floor below them.
+func _check_overlapping_casters() -> void:
+	var roof := MeshInstance3D.new()
+	var box := BoxMesh.new()
+	box.size = Vector3(2.0, SLAB_THICKNESS, 2.0)
+	roof.mesh = box
+	roof.position = Vector3(-0.3, 0.3, 0.0)
+	roof.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
+	add_child(roof)
+	_set_light({"light": "sun", "size": 4.0})
+	await _frames(SETTLE_FRAMES)
+	var pixels := _capture()
+	var lit := 0.0
+	var peak := 0.0
+	var edge := SLAB_CENTER.x + SLAB_HALF + SLAB_TOP
+	for i in pixels.size():
+		if absf(_world_z[i]) <= 0.25:
+			if absf(_world_x[i] - edge) <= 0.08:
+				peak = maxf(peak, pixels[i])
+			elif absf(_world_x[i] - 1.5) <= 0.1:
+				lit = maxf(lit, pixels[i])
+	_result["overlap_peak"] = peak / maxf(lit, 1e-6)
+	if lit <= 0.0 or peak > 0.01 * lit:
+		_failures.append("Overlapping slabs: peak floor light %.5f, unoccluded %.5f" % [peak, lit])
+	remove_child(roof)
+	roof.queue_free()
 
 
 # The light reaches the underside of a non-casting floor at a shallow angle (N.L < 0).

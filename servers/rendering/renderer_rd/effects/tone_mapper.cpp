@@ -202,7 +202,7 @@ void ToneMapper::tonemapper(RID p_source_color, RID p_dst_framebuffer, const Ton
 	if (p_settings.vignette_intensity > 1e-4f) {
 		pp_flags |= POST_FLAG_VIGNETTE;
 	}
-	if (p_settings.chromatic_aberration_intensity > 1e-4f) {
+	if (p_settings.chromatic_aberration_intensity > 1e-4f && p_settings.chromatic_aberration_start_offset < 1.0f) {
 		pp_flags |= POST_FLAG_CHROMATIC_ABERRATION;
 	}
 	if (p_settings.film_grain_intensity > 1e-4f) {
@@ -219,7 +219,7 @@ void ToneMapper::tonemapper(RID p_source_color, RID p_dst_framebuffer, const Ton
 	}
 
 	pp_ubo.optics[0] = CLAMP(p_settings.vignette_intensity, 0.0f, 4.0f);
-	pp_ubo.optics[1] = CLAMP(p_settings.chromatic_aberration_intensity, 0.0f, 5.0f);
+	pp_ubo.optics[1] = nextgi_chromatic_aberration_scale(p_settings.chromatic_aberration_intensity, p_settings.chromatic_aberration_start_offset);
 	pp_ubo.optics[2] = CLAMP(p_settings.chromatic_aberration_start_offset, 0.0f, 1.0f);
 	pp_ubo.optics[3] = CLAMP(p_settings.tonemap_sharpen, 0.0f, 2.0f);
 
@@ -283,7 +283,10 @@ void ToneMapper::tonemapper(RID p_source_color, RID p_dst_framebuffer, const Ton
 	RID default_mipmap_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 
-	RD::Uniform u_source_color(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ p_settings.bilinear_filtering ? default_sampler : nearest_sampler, p_source_color }));
+	// Optical offsets are fractional even at native resolution. Nearest sampling
+	// otherwise snaps the color channels by a whole pixel as an edge moves.
+	const bool filter_source = p_settings.bilinear_filtering || (pp_flags & POST_FLAG_CHROMATIC_ABERRATION) != 0u;
+	RD::Uniform u_source_color(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ filter_source ? default_sampler : nearest_sampler, p_source_color }));
 	RD::Uniform u_post_process_ubo(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, tonemap.post_process_ubo);
 
 	RD::Uniform u_exposure_texture;

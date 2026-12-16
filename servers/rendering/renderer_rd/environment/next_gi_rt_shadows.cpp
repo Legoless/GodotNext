@@ -1132,6 +1132,8 @@ void NextGIRTShadows::render(RenderDataRD *p_render_data, NextGI *p_next_gi, RID
 
 	const int trace_variant = alpha_variant ? 1 : 0;
 	const RID trace_shader_rid = shaders->trace_shader.version_get_shader(shaders->trace_version, trace_variant);
+	const RID shadow_arena_set = alpha_variant ? rt_scene->get_shadow_arena_set(trace_shader_rid) : RID();
+	ERR_FAIL_COND(alpha_variant && shadow_arena_set.is_null());
 	LocalVector<RD::Uniform> alpha_uniforms;
 	const uint64_t alpha_key = alpha_variant ? rt_scene->append_shadow_alpha_uniforms(12, 16, alpha_uniforms) : 0u;
 	if (alpha_variant) {
@@ -1195,6 +1197,7 @@ void NextGIRTShadows::render(RenderDataRD *p_render_data, NextGI *p_next_gi, RID
 		rd->compute_list_bind_uniform_set(cl, view->trace_uniform_set, 0);
 		if (alpha_variant && shadow_texture_set.is_valid()) {
 			rd->compute_list_bind_uniform_set(cl, shadow_texture_set, 1);
+			rd->compute_list_bind_uniform_set(cl, shadow_arena_set, NextGIRTScene::SHADOW_ARENA_SET);
 		}
 		rd->compute_list_dispatch_indirect(cl, view->indirect_buffer, 0);
 		rd->compute_list_end();

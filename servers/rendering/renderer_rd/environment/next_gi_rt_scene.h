@@ -432,6 +432,17 @@ NextGIRTExclusion nextgi_rt_cull_instance(float p_distance, float p_bounding_rad
 // Keeps the p_cap largest angular radii. The rest become RT_INSTANCE_CAP. p_angular is reordered.
 void nextgi_rt_apply_instance_cap(float *p_angular, NextGIRTExclusion *p_reasons, uint32_t p_count, uint32_t p_cap);
 
+// A single source in the scene feed may expand into multiple TLAS records.
+struct NextGIRTPartDemand {
+	float angular_radius = 0.0f;
+	uint32_t parts = 0;
+	bool excluded = false;
+
+	bool fits(uint32_t p_remaining) const { return !excluded && parts <= p_remaining; }
+};
+
+void nextgi_rt_apply_part_cap(NextGIRTPartDemand *p_demand, uint32_t p_count, uint32_t p_cap);
+
 enum NextGIDirtyKind {
 	NEXTGI_DIRTY_MOVED,
 	NEXTGI_DIRTY_FREED,
@@ -718,6 +729,7 @@ public:
 		// (a constant alpha), those whose alpha comes from shader code and the retrace evaluates, and those neither
 		// path can evaluate (they shadow as opaque: a shader the hit groups refuse, a surface without its stream).
 		uint32_t shadow_texture_entries = 0;
+		uint32_t shadow_extended_alpha_entries = 0;
 		uint32_t shadow_cut_entries = 0;
 		uint32_t shadow_retrace_entries = 0;
 		uint32_t shadow_opaque_alpha_entries = 0;
@@ -1010,6 +1022,9 @@ public:
 	// alpha path and the material hit groups (NextGIHitMaterials) allocate their texture slots from it: Direct3D 12
 	// holds two texture or storage-buffer tables at a time, and the hit groups need a parameter table too.
 	RID ensure_shadow_texture_table();
+	// Inline alpha tests use set 1 for textures and set 2 for the geometry arena.
+	static constexpr uint32_t SHADOW_ARENA_SET = 2;
+	RID get_shadow_arena_set(RID p_shader) const;
 	// The other uniforms of the alpha path (nextgi_shadow_ray_inc.glsl with NEXTGI_SHADOW_ALPHA_TEXTURES): the first
 	// NEXTGI_SHADOW_ALPHA_CHUNKS arena chunks (a dummy for a missing chunk) and a linear repeating sampler. Returns a
 	// key of the resources, which changes when a set must be made again.

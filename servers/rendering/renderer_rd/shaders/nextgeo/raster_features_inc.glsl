@@ -58,10 +58,10 @@ const uint NEXTGEO_RASTER_BIN_KIND_SW = 0u;
 const uint NEXTGEO_RASTER_BIN_KIND_HW = 1u;
 // Per (instance, surface): one byte per surface, indexed like the bucket table (bucket_base + surface).
 const uint NEXTGEO_RASTER_BIN_TABLE_WORDS_PER_RECORD = 8u;
-// A cull entry: visible-cluster index | kind << 21 | (bin - 1) << 22.
-const uint NEXTGEO_RASTER_BIN_ENTRY_INDEX_BITS = 21u;
-const uint NEXTGEO_RASTER_BIN_ENTRY_KIND_SHIFT = 21u;
-const uint NEXTGEO_RASTER_BIN_ENTRY_BIN_SHIFT = 22u;
+// A cull entry: absolute visible-cluster index | kind << 25 | (bin - 1) << 26.
+const uint NEXTGEO_RASTER_BIN_ENTRY_INDEX_BITS = 25u;
+const uint NEXTGEO_RASTER_BIN_ENTRY_KIND_SHIFT = 25u;
+const uint NEXTGEO_RASTER_BIN_ENTRY_BIN_SHIFT = 26u;
 // Words of the bin state buffer and the dedicated indirect-arguments buffer.
 const uint NEXTGEO_RASTER_BIN_STATE_COUNTS = 0u; // [phase][bin - 1][kind] cluster counts
 const uint NEXTGEO_RASTER_BIN_STATE_CURSORS = 256u; // [phase][bin - 1][kind] range starts in the phase's region

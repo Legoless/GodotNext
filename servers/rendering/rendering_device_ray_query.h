@@ -36,6 +36,27 @@
 // items 1, 4 and 5). RenderingDevice applies them, and the unit tests check them directly.
 namespace RDRayQuery {
 
+// A trace can still read the last CPU-built instance descriptors on frames
+// where the TLAS is reused. Keep both the last reader and the append cursor.
+struct InstanceBufferUsage {
+	uint64_t last_use = 0;
+	uint32_t used_bytes = 0;
+
+	bool reserve(uint64_t p_frame, uint32_t p_frame_count, uint32_t p_capacity, uint32_t p_bytes, uint32_t &r_offset) {
+		if (p_frame != last_use && p_frame - last_use < p_frame_count) {
+			return false;
+		}
+		const uint32_t offset = p_frame == last_use ? used_bytes : 0;
+		if (p_bytes > p_capacity || offset > p_capacity - p_bytes) {
+			return false;
+		}
+		last_use = p_frame;
+		used_bytes = offset + p_bytes;
+		r_offset = offset;
+		return true;
+	}
+};
+
 inline constexpr const char *ERROR_NO_RAYTRACING_PIPELINE = "The current rendering device has no raytracing pipeline support.";
 inline constexpr const char *ERROR_AS_INVALIDATED = "Acceleration structure either has not been built yet, or has been invalidated by an operation and needs to be rebuilt.";
 inline constexpr const char *ERROR_AS_RAY_QUERY_ONLY = "TLAS built with hit_sbt_range 0 is ray-query only. Bind it to a compute list, or rebuild it with hit shader binding table ranges.";

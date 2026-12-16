@@ -218,6 +218,30 @@ func _wait_frames(n: int) -> void:
 		await get_tree().process_frame
 
 
+func _wait_for_materials(phase: String) -> void:
+	# Dispatches can already be active while the asynchronous material
+	# compiler still supplies fallback hit groups. Start the denoiser's
+	# settling window once the real materials are available.
+	var deadline := Time.get_ticks_msec() + 60000
+	var frames := 0
+	var observed := {}
+	while Time.get_ticks_msec() < deadline:
+		await RenderingServer.frame_post_draw
+		frames += 1
+		var counters := RenderingServer.nextgi_get_counters()
+		var linked := int(counters.get("hit_groups_linked", 0))
+		var pending := int(counters.get("hit_groups_pending", -1))
+		var geometry := int(counters.get("hit_geometries", 0))
+		var fallback := int(counters.get("hit_fallback_geometries", -1))
+		observed = {"frames": frames, "linked": linked, "pending": pending, "geometry": geometry, "fallback": fallback}
+		if frames == 35:
+			_summary[phase + "_at_35"] = observed
+		if linked > 0 and pending == 0 and geometry > 0 and fallback == 0:
+			_summary[phase] = observed
+			return
+	_failures.append("%s timed out waiting for material hit groups: %s" % [phase, observed])
+
+
 func _capture_region_avg(img: Image, uv_rect: Rect2) -> Color:
 	var w := img.get_width()
 	var h := img.get_height()
@@ -363,7 +387,7 @@ func _run() -> void:
 	# Phase B: Hit Lighting for Reflections (1 bounce) - textured colors + glossy reflection + direct lighting with shadows.
 	_env.nextgi_ray_lighting_mode = Environment.NEXTGI_RAY_LIGHTING_MODE_HIT_LIGHTING_FOR_REFLECTIONS
 	ProjectSettings.set_setting(SETTING_BOUNCES, 1)
-	# Allow material hit groups to compile & link off-thread and denoiser history to settle.
+	await _wait_for_materials("phase_b_materials")
 	await _wait_frames(35)
 	await RenderingServer.frame_post_draw
 	# Capture GPU timestamps BEFORE get_image() (which flushes frames in flight and resets timestamps).
@@ -434,6 +458,7 @@ func _run() -> void:
 	# Phase D: Translucent tinted glass ahead of white/cyan reflector accumulates red tint.
 	var right_clear := _capture_region_avg(img_hl_b2, Rect2(0.58, 0.40, 0.06, 0.20))
 	_glass_pane.visible = true
+	await _wait_for_materials("phase_d_materials")
 	await _wait_frames(25)
 	await RenderingServer.frame_post_draw
 	var img_hl_glass := get_viewport().get_texture().get_image()

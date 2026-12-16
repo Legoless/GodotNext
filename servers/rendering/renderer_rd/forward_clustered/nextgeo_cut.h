@@ -161,7 +161,7 @@ struct NextGeoVSMInputs {
 	float lod_bias = 1.0f;
 	float sw_max_edge_texels = RendererRD::NEXTGEO_VSM_DEFAULT_SW_MAX_EDGE_TEXELS;
 	float min_caster_texels = 0.0f;
-	// GodotNext: vsm_overflow_retry (#336). Bounded GPU retry rounds (0..2) for pages dropped by cull overflow.
+	// GodotNext: vsm_overflow_retry (#336). Bounded GPU retry rounds for pages dropped by cull overflow.
 	uint32_t retry_rounds = RendererRD::NEXTGEO_VSM_RETRY_ROUNDS_DEFAULT;
 	bool hiz_enabled = true;
 	bool dynamic_layer_hook = false;
@@ -245,10 +245,17 @@ class NextGeoCut {
 public:
 	static constexpr uint32_t NODE_CAPACITY = 1u << 21;
 	static constexpr uint32_t GROUP_CAPACITY = 1u << 21;
-	// 1,966,080 clusters per phase (61,440 mesh task groups <= portable 65,535 limit) so dense
-	// 4K foliage scenes stay near adaptive_error_scale=1.0 instead of throttling at 1M clusters.
+	// Mesh tasks consume 32 clusters, while the cut hash and scatter consume 64.
+	// Keep the default and mesh limit at 61,440 task groups per phase. The
+	// vertex path can use a larger list without exceeding 65,535 workgroups.
 	static constexpr uint32_t PHASE2_CLUSTER_BASE = 1966080u;
 	static constexpr uint32_t CLUSTER_CAPACITY = PHASE2_CLUSTER_BASE * 2u;
+	static constexpr uint32_t MAX_PHASE_CLUSTERS = 65535u * 64u;
+	static uint32_t phase_capacity(int64_t p_requested, bool p_mesh) {
+		return p_mesh ? PHASE2_CLUSTER_BASE : uint32_t(CLAMP(p_requested, int64_t(PHASE2_CLUSTER_BASE), int64_t(MAX_PHASE_CLUSTERS)));
+	}
+	static_assert(MAX_PHASE_CLUSTERS * 2u <= (1u << RendererRD::NEXTGEO_RASTER_BIN_ENTRY_INDEX_BITS));
+	static_assert(MAX_PHASE_CLUSTERS * 2u - 1u <= RendererRD::NEXTGEO_VIS_NORMAL_MAX);
 	static constexpr uint32_t HIZ_MAX_MIPS = 16;
 	static constexpr uint32_t REQUEST_CAPACITY = 32768;
 	static constexpr uint32_t REQUEST_USED_WORDS = 2048;
@@ -274,7 +281,7 @@ public:
 	bool needs_dynamic_wind_step(const RendererVirtualMeshStorage *p_storage, bool p_force_based_active) const;
 	void dispatch_dynamic_wind(RendererVirtualMeshStorage *p_storage, const Vector3 &p_direction, float p_strength, float p_gust_frequency, float p_time, float p_dt, bool p_force_based_active);
 
-	bool dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, const Projection &p_view_projection, const Projection &p_prev_view_projection, const Vector3 &p_camera, const Size2i &p_internal_size, uint32_t p_cull_mask, float p_max_pixel_error, float p_lod_bias, bool p_occlusion, bool p_debug_stats, const NextGeoRasterInputs *p_raster = nullptr, bool p_is_main_view = true);
+	bool dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, const Projection &p_projection, const Transform3D &p_view, const Projection &p_prev_view_projection, const Vector3 &p_camera, const Size2i &p_internal_size, uint32_t p_cull_mask, float p_max_pixel_error, float p_lod_bias, bool p_occlusion, bool p_debug_stats, const NextGeoRasterInputs *p_raster = nullptr, bool p_is_main_view = true);
 	bool dispatch_shadows(RendererVirtualMeshStorage *p_storage, const NextGeoShadowViewDesc *p_views, uint32_t p_view_count, bool p_debug_stats);
 	bool draw_shadow_view(uint32_t p_shadow_view, RID p_framebuffer, const Rect2i &p_rect, bool p_dual_paraboloid);
 	// GodotNext: vsm_nanite (#217, plan §21.3 contract S4). Per-page multi-view cluster cull, hybrid
@@ -287,8 +294,22 @@ public:
 	void mark_vsm_dynamic_test(RID p_page_table, uint32_t p_table_maps, uint32_t p_pool_pages);
 	RID get_vsm_clusters_buffer(uint32_t p_chain) const { return p_chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT ? vsm_clusters[p_chain] : RID(); }
 	RID get_vsm_counters_buffer(uint32_t p_chain) const { return p_chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT ? vsm_counters[p_chain][0] : RID(); }
-	// GodotNext: vsm_partial_pages (#336). The shadow cull's cluster capacity, which its cluster list holds.
-	uint32_t get_vsm_cluster_capacity() const { return RendererRD::nextgeo_vsm_cull_capacity(RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY, vsm_cull_capacity_override); }
+	// GodotNext: vsm_partial_pages (#336). Large resident cuts can exhaust the retries on a clipmap scroll.
+	// Budget 64 group/page and cluster/page pairs per 64 KiB of geometry. Keep the original
+	// minimum and cap each chain at one main-view phase so the mesh task count still fits in 16 bits.
+	static uint32_t vsm_list_capacity_for_arena(uint32_t p_arena_bytes) {
+		static_assert(RendererRD::NEXTGEO_VSM_GROUP_CAPACITY == RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY);
+		return CLAMP(p_arena_bytes >> 10, RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY, PHASE2_CLUSTER_BASE);
+	}
+	// A foliage group reserves all its brick/page pairs together. Keep the
+	// original two-to-one ratio when the geometry cache grows. The two chains
+	// share this buffer and VSM raster addresses it with a 2D dispatch.
+	static uint32_t vsm_voxel_capacity_for_arena(uint32_t p_arena_bytes) {
+		static_assert(RendererRD::NEXTGEO_VSM_VOXEL_BRICK_CAPACITY == 2u * RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY);
+		static_assert(2u * PHASE2_CLUSTER_BASE <= RendererRD::NEXTGEO_VOXEL_BRICK_CAPACITY);
+		return 2u * vsm_list_capacity_for_arena(p_arena_bytes);
+	}
+	uint32_t get_vsm_cluster_capacity() const { return RendererRD::nextgeo_vsm_cull_capacity(vsm_list_slots, vsm_cull_capacity_override); }
 	uint32_t get_vsm_static_invalidation_budget() const { return RendererRD::nextgeo_vsm_static_invalidation_budget(vsm_learned_dir_slice, vsm_last_dir_redraw_marks); }
 	float get_vsm_coupled_max_texel_error() const { return vsm_coupled_max_texel_error; }
 	void begin_shadow_raster_timestamps();
@@ -296,6 +317,7 @@ public:
 	void free_resources();
 
 	RID get_clusters_buffer() const { return clusters; }
+	uint32_t get_cluster_capacity() const { return phase_slots * 2u; }
 	// GodotNext: nextgeo_product_surface (#157). Active per-(instance, surface) raster-bin table & raster flags for debug views.
 	RID get_raster_bin_table_buffer() const { return raster_bins_active ? raster_bin_table_buffer : RID(); }
 	uint32_t get_raster_bin_table_words() const { return raster_bins_active ? raster_bin_table_last_words : 0u; }
@@ -504,7 +526,11 @@ private:
 	bool failed = false;
 	uint32_t stats_tick = 0;
 	uint32_t stats_counter = 0;
+	uint32_t allocated_phase_slots = PHASE2_CLUSTER_BASE;
+	uint32_t phase_slots = PHASE2_CLUSTER_BASE;
 	uint64_t stats_ring_cpu_hash[3] = { 0, 0, 0 };
+	uint64_t stats_ring_frame[3] = { 0, 0, 0 };
+	uint32_t stats_ring_phase_slots[3] = { 0, 0, 0 };
 	Dictionary stats_ring_info[3];
 	bool stats_ring_publish[3] = { false, false, false };
 	float adaptive_error_scale = 1.0f;
@@ -606,6 +632,8 @@ private:
 	// GodotNext: vsm_partial_pages (#336). GODOT_DEV_VSM_CULL_CAPACITY (builds with DEBUG_ENABLED): 0, or the cap of the
 	// shadow cull's node, group and cluster capacities (nextgeo_vsm_cull_capacity()).
 	uint32_t vsm_cull_capacity_override = 0;
+	uint32_t vsm_list_slots = RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY;
+	uint32_t vsm_voxel_slots = RendererRD::NEXTGEO_VSM_VOXEL_BRICK_CAPACITY;
 	bool vsm_cull_capacity_env_read = false;
 	// GodotNext: vsm_overflow_retry (#336). GODOT_DEV_VSM_RETRY_ROUNDS (builds with DEBUG_ENABLED): -1 (unset),
 	// or 0..NEXTGEO_VSM_RETRY_ROUNDS_MAX to override the project setting for A/B checks.
@@ -646,6 +674,7 @@ private:
 	// GodotNext: nextgeo_voxels (#165). Lazily allocated ONLY when experimental/voxels == true.
 	bool voxels_ready = false;
 	bool voxels_active = false;
+	uint32_t voxel_brick_slots = 0;
 	uint32_t voxel_dispatches_last_frame = 0;
 	VoxelRasterShaderRD voxel_shader;
 	RID voxel_version;

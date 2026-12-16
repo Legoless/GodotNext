@@ -32,6 +32,7 @@
 
 TEST_FORCE_LINK(test_nextgi_view)
 
+#include "servers/rendering/dummy/rasterizer_scene_dummy.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_view.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_data_rd.h"
 
@@ -138,6 +139,34 @@ Vector2 _helper_history_uv(const RenderSceneDataRD &p_scene_data, const ForwardS
 }
 
 } // namespace
+
+TEST_CASE("[NextGI][View] Reflection fog uses linear light and the camera depth range") {
+	RasterizerSceneDummy renderer;
+	const RID environment = renderer.environment_allocate();
+	renderer.environment_initialize(environment);
+	renderer.environment_set_fog(environment, true, Color(0.5f, 0.25f, 1.0f), 1.75f, 0.0f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, RSE::ENV_FOG_MODE_DEPTH);
+	renderer.environment_set_fog_depth(environment, 1.2f, 10.0f, 0.0f);
+	RenderSceneDataRD *scene_data = memnew(RenderSceneDataRD);
+	scene_data->z_far = 400.0f;
+	RenderSceneDataRD::FogParameters fog = scene_data->get_fog_parameters(renderer, environment);
+	CHECK(fog.light_color.r == doctest::Approx(0.214041f));
+	CHECK(fog.light_color.g == doctest::Approx(0.050876f));
+	CHECK(fog.light_color.b == doctest::Approx(1.0f));
+	CHECK(fog.light_energy == doctest::Approx(1.75f));
+	CHECK(fog.depth_begin == doctest::Approx(10.0f));
+	CHECK(fog.depth_end == doctest::Approx(400.0f));
+	CHECK(fog.depth_curve == doctest::Approx(1.2f));
+
+	scene_data->z_far = 50.0f;
+	CHECK(scene_data->get_fog_parameters(renderer, environment).depth_end == doctest::Approx(50.0f));
+	renderer.environment_set_fog_depth(environment, 1.0f, 20.0f, 20.0f);
+	fog = scene_data->get_fog_parameters(renderer, environment);
+	CHECK(fog.depth_end == doctest::Approx(20.0f));
+	CHECK(fog.depth_begin < fog.depth_end);
+	CHECK(fog.depth_begin == doctest::Approx(19.999f));
+	memdelete(scene_data);
+	renderer.environment_free(environment);
+}
 
 TEST_CASE("[NextGI][View] Velocity and the previous view-projection reproject a static scene alike") {
 	const Vector2 viewport(1920.0f, 1080.0f);

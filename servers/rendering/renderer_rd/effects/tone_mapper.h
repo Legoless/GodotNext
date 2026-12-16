@@ -113,7 +113,7 @@ private:
 	};
 
 	struct PostProcessUBO {
-		float optics[4]; // vignette, ca_intensity, ca_start_offset, sharpen
+		float optics[4]; // vignette, ca_sampling_scale, ca_start_offset, sharpen
 		float grain[4]; // grain_intensity, grain_texel_size, frame_seed, lens_flare_intensity
 		float local_exp[4]; // highlight_contrast, shadow_contrast, detail_strength, middle_grey
 		float filmic_a[4]; // slope, toe, shoulder, black_clip

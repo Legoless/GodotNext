@@ -121,14 +121,17 @@ func _run_gpu_check(options: Dictionary, max_wait_frames: int = 180) -> Dictiona
 func _check_tier_and_legacy_off(failures: PackedStringArray) -> Dictionary:
 	var tier_info := RenderingServer.megalights_get_tier_info()
 	var is_metal := RenderingServer.get_current_rendering_driver_name() == "metal"
-	var expected_tier := "HWRT_INLINE_ONLY" if is_metal else "HWRT"
+	var inline_only := is_metal and not RenderingServer.get_rendering_device().has_feature(RenderingDevice.SUPPORTS_RAYTRACING_PIPELINE)
+	var expected_tier := "HWRT_INLINE_ONLY" if inline_only else "HWRT"
 	_check(failures, str(tier_info.get("tier", "")) == expected_tier,
 			"tier_info: expected %s tier, got %s" % [expected_tier, str(tier_info.get("tier", ""))])
 	_check(failures, bool(tier_info.get("experimental", not is_metal)) == is_metal,
 			"tier_info: unexpected experimental flag %s for driver %s" % [str(tier_info.get("experimental", false)), RenderingServer.get_current_rendering_driver_name()])
-	if not is_metal:
+	_check(failures, bool(tier_info.get("inline_ray_query_only", not inline_only)) == inline_only,
+			"tier_info: inline_ray_query_only disagrees with device capabilities")
+	if not inline_only:
 		_check(failures, bool(tier_info.get("retrace_supported", false)),
-				"tier_info: expected retrace_supported=true on Vulkan/D3D12 HWRT")
+				"tier_info: expected retrace_supported=true with hardware ray tracing pipelines")
 	else:
 		_check(failures, not bool(tier_info.get("retrace_supported", true)),
 				"tier_info: expected retrace_supported=false on Metal inline ray query tier")
@@ -534,11 +537,14 @@ func _check_swrt_continuation(failures: PackedStringArray) -> Dictionary:
 		"compare_bruteforce": false,
 		"wait_for_tlas": false,
 		"wait_for_swrt": true,
+		"min_swrt_instances": 2,
 	}, 240)
 	_check(failures, bool(res_swrt.get("done", false)) and not res_swrt.has("error"),
 			"swrt_continuation: check failed (%s)" % str(res_swrt.get("error", "")))
 	_check(failures, bool(res_swrt.get("swrt_ready", false)),
 			"swrt_continuation: global SDF SWRT did not become ready")
+	_check(failures, int(res_swrt.get("swrt_instances", 0)) == 2,
+			"swrt_continuation: expected distance fields for both receiver and occluder")
 	_check(failures, int(res_swrt.get("ray_count", 0)) > 0,
 			"swrt_continuation: expected ray_count > 0")
 	_check(failures, int(res_swrt.get("visible_samples", 0)) > 0 and int(res_swrt.get("occluded_samples", 0)) > 0,
@@ -558,6 +564,7 @@ func _check_swrt_continuation(failures: PackedStringArray) -> Dictionary:
 		"compare_bruteforce": false,
 		"wait_for_tlas": false,
 		"wait_for_swrt": true,
+		"min_swrt_instances": 2,
 	}, 240)
 	_check(failures, bool(res_swrt_st.get("done", false)) and not res_swrt_st.has("error"),
 			"swrt_continuation_st: check failed (%s)" % str(res_swrt_st.get("error", "")))

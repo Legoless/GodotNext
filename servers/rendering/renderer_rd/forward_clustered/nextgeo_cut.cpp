@@ -62,7 +62,7 @@ struct CutParams {
 	float prev_view_proj[16];
 	float frustum[6][4];
 	float camera[4];
-	float view[4];
+	float view[4]; // xy = viewport size, z = near plane, w = projected pixel scale including LOD bias.
 	uint32_t cull[4];
 	// GodotNext: nextgeo_sw_raster (#162). The triangle-size switch; zero for shadow views.
 	float raster_forward[4]; // xyz = camera forward axis, w = z_near.
@@ -169,6 +169,10 @@ static_assert(sizeof(ShadowRasterParams) == 160, "ShadowRasterParams must stay 1
 
 Mutex s_stats_mutex;
 Dictionary s_last_stats;
+int64_t s_last_cull_frame = -1;
+uint32_t s_last_cull_overflow = 0;
+uint32_t s_last_cull_clusters = 0;
+uint32_t s_last_phase_slots = NextGeoCut::PHASE2_CLUSTER_BASE;
 uint32_t s_resolve_active_buckets = 0;
 uint32_t s_resolve_compute_buckets = 0;
 uint32_t s_resolve_stage_a_draws = 0;
@@ -203,6 +207,7 @@ bool s_tess_have_gpu_stats = false;
 // GodotNext: nextgeo_voxels (#165). Voxel debug stats exposed via virtual_geometry_get_debug_stats().
 bool s_voxels_enabled = false;
 bool s_voxels_buffers_allocated = false;
+uint32_t s_voxel_brick_capacity = 0;
 uint32_t s_voxel_raster_dispatches = 0;
 uint32_t s_voxel_bricks_phase1 = 0;
 uint32_t s_voxel_bricks_phase2 = 0;
@@ -243,10 +248,8 @@ static uint64_t CPU_cut_hash(const RendererVirtualMeshStorage *p_storage, const 
 	const uint32_t cut_flags = p_cut.cull[3];
 	const bool is_shadow_view = (cut_flags & RendererRD::NEXTGEO_CUT_FLAG_SHADOW_VIEW) != 0;
 	const float tau = p_cut.camera[3];
-	const float height = p_cut.view[1];
 	const float znear = p_cut.view[2];
-	const float lod_bias = p_cut.view[3];
-	const float p11 = Math::abs(p_cut.view_proj[5]); // column-major [1][1]; the depth correction flips y
+	const float pixel_scale = p_cut.view[3];
 	const Vector3 eye(p_cut.camera[0], p_cut.camera[1], p_cut.camera[2]);
 	auto plane_distance = [&](const float p_plane[4], const Vector3 &p_point) {
 		return p_plane[0] * p_point.x + p_plane[1] * p_point.y + p_plane[2] * p_point.z + p_plane[3];
@@ -314,9 +317,10 @@ static uint64_t CPU_cut_hash(const RendererVirtualMeshStorage *p_storage, const 
 				spline_deform_bounds_sphere(spline_pose, local_center, local_radius);
 				eff_error = eff_error * spline_pose.up_max_stretch[3] + spline_deform_curvature_error(spline_pose, raw_radius);
 			}
-			const float eff_scale = scale * p_bone_scale;
+			// Instance LOD bias changes refinement, never the physical bounds.
+			const float eff_scale = scale * p_bone_scale * record.world_aabb_max[3];
 			if ((cut_flags & RendererRD::NEXTGEO_CUT_FLAG_ORTHOGRAPHIC) != 0) {
-				return eff_error * eff_scale * p_cut.view[0] * lod_bias;
+				return eff_error * eff_scale * pixel_scale;
 			}
 			float distance = znear;
 			if (p_use_world_aabb_dist) {
@@ -335,10 +339,7 @@ static uint64_t CPU_cut_hash(const RendererVirtualMeshStorage *p_storage, const 
 				const float radius = (local_radius + expand) * scale;
 				distance = MAX(center.distance_to(eye) - radius, znear);
 			}
-			if ((cut_flags & RendererRD::NEXTGEO_CUT_FLAG_DUAL_PARABOLOID) != 0) {
-				return eff_error * eff_scale * 0.5f * height / distance * lod_bias;
-			}
-			return eff_error * eff_scale * 0.5f * height * p11 / distance * lod_bias;
+			return eff_error * eff_scale * pixel_scale / distance;
 		};
 		auto skin_aabb_visible = [&](const Vector3 &p_lmin, const Vector3 &p_lmax) {
 			const float expand = MAX(record.prev_world_aabb_max[3], 0.0f) + wpo_bound + wind_sway;
@@ -663,7 +664,8 @@ bool NextGeoCut::_ensure() {
 	nodes = _storage(NODE_CAPACITY * 8);
 	phase2_nodes = _storage(NODE_CAPACITY * 8);
 	groups = _storage(GROUP_CAPACITY * 8);
-	clusters = _storage(CLUSTER_CAPACITY * 8);
+	allocated_phase_slots = phase_capacity(int64_t(GLOBAL_GET("rendering/limits/nextgeo/max_clusters_per_phase")), false);
+	clusters = _storage(allocated_phase_slots * 2u * 8u);
 	level_a = _storage(NODE_CAPACITY * 8);
 	level_b = _storage(NODE_CAPACITY * 8);
 	shadow_nodes = _storage(MAX_SHADOW_VIEWS * SHADOW_NODES_PER_VIEW * 8);
@@ -782,7 +784,7 @@ bool NextGeoCut::_ensure_hybrid(RenderingDevice *p_rd) {
 		vis64_raster_version = vis64_raster_shader.version_create();
 		raster_args = p_rd->storage_buffer_create(RASTER_ARGS_WORDS * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 		raster_counts = p_rd->storage_buffer_create(4 * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
-		raster_lists = _storage(CLUSTER_CAPACITY * sizeof(uint32_t));
+		raster_lists = _storage(allocated_phase_slots * 2u * sizeof(uint32_t));
 		if (sw_version.is_valid() && export_version.is_valid() && vis64_raster_version.is_valid() && raster_args.is_valid() && raster_counts.is_valid() && raster_lists.is_valid()) {
 			for (int storage = 0; storage < 2; storage++) {
 				const bool supported = storage == 0 ? image_int64 : buffer_int64;
@@ -1052,7 +1054,7 @@ bool NextGeoCut::_draw_hybrid_phase(uint32_t p_phase, uint32_t p_list_base, cons
 			RD::DrawListID dl = rd->draw_list_begin(fb, RD::DRAW_DEFAULT_ALL);
 			rd->draw_list_bind_render_pipeline(dl, pipeline);
 			rd->draw_list_bind_uniform_set(dl, set, 0);
-			const uint32_t push[4] = { p_list_base, PHASE2_CLUSTER_BASE, uint32_t(size.x), p_phase };
+			const uint32_t push[4] = { p_list_base, phase_slots, uint32_t(size.x), p_phase };
 			rd->draw_list_set_push_constant(dl, push, sizeof(push));
 			rd->draw_list_draw_mesh_tasks_indirect_count(dl, raster_args, raster_args_word(p_phase, 0u, 2u) * sizeof(uint32_t), raster_counts, p_phase * sizeof(uint32_t), RASTER_BIN_COUNT, RASTER_ARGS_KINDS * 4u * sizeof(uint32_t));
 			rd->draw_list_end();
@@ -1082,7 +1084,7 @@ bool NextGeoCut::_draw_hybrid_phase(uint32_t p_phase, uint32_t p_list_base, cons
 			RD::DrawListID dl = rd->draw_list_begin(fb, RD::DRAW_DEFAULT_ALL);
 			rd->draw_list_bind_render_pipeline(dl, pipeline);
 			rd->draw_list_bind_uniform_set(dl, set, 0);
-			const uint32_t push[4] = { p_list_base, PHASE2_CLUSTER_BASE, uint32_t(size.x), 0u };
+			const uint32_t push[4] = { p_list_base, phase_slots, uint32_t(size.x), 0u };
 			rd->draw_list_set_push_constant(dl, push, sizeof(push));
 			rd->draw_list_draw_indirect_count(dl, false, raster_args, raster_args_word(p_phase, 0u, 1u) * sizeof(uint32_t), raster_counts, p_phase * sizeof(uint32_t), RASTER_BIN_COUNT, RASTER_ARGS_KINDS * 4u * sizeof(uint32_t));
 			rd->draw_list_end();
@@ -1110,8 +1112,9 @@ bool NextGeoCut::_draw_hybrid_phase(uint32_t p_phase, uint32_t p_list_base, cons
 		vox_u.push_back(RD::Uniform(vis64_type, 6, p_raster.vis64));
 		const RID vset = uniform_set_cache->get_cache_vec(vshader, 0, vox_u);
 		if (vset.is_valid()) {
-			const uint32_t phase_cap = p_phase == 0u ? RendererRD::NEXTGEO_VOXEL_PHASE1_BRICK_CAPACITY : RendererRD::NEXTGEO_VOXEL_PHASE2_BRICK_CAPACITY;
-			const uint32_t voxel_list_base = p_phase == 0u ? 0u : RendererRD::NEXTGEO_VOXEL_PHASE1_BRICK_CAPACITY;
+			const uint32_t first = RendererRD::nextgeo_voxel_phase1_capacity(voxel_brick_slots);
+			const uint32_t phase_cap = p_phase == 0u ? first : voxel_brick_slots - first;
+			const uint32_t voxel_list_base = p_phase == 0u ? 0u : first;
 			const uint32_t vflags = p_stats ? 2u : 0u;
 			const uint32_t vpush[8] = { voxel_list_base, p_phase, vflags, phase_cap, uint32_t(size.x), uint32_t(size.y), p_raster.voxel_temporal_seed, 0u };
 			RD::ComputeListID vlist = rd->compute_list_begin();
@@ -1215,10 +1218,10 @@ bool NextGeoCut::_ensure_raster_bins(RenderingDevice *p_rd) {
 		raster_bin_hw_counts = p_rd->storage_buffer_create(RendererRD::NEXTGEO_RASTER_BIN_HW_COUNTS_WORDS * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 	}
 	if (raster_bin_append.is_null()) {
-		raster_bin_append = _storage(CLUSTER_CAPACITY * sizeof(uint32_t));
+		raster_bin_append = _storage(allocated_phase_slots * 2u * sizeof(uint32_t));
 	}
 	if (raster_bin_lists.is_null()) {
-		raster_bin_lists = _storage(CLUSTER_CAPACITY * sizeof(uint32_t));
+		raster_bin_lists = _storage(allocated_phase_slots * 2u * sizeof(uint32_t));
 	}
 	raster_bins_ready = raster_bin_prefix_pipeline.is_valid() && raster_bin_scatter_pipeline.is_valid() && raster_bin_state.is_valid() && raster_bin_args.is_valid() && raster_bin_hw_counts.is_valid() && raster_bin_append.is_valid() && raster_bin_lists.is_valid();
 	return raster_bins_ready;
@@ -1268,8 +1271,7 @@ void NextGeoCut::_compact_raster_bins(uint32_t p_phase, uint32_t p_list_base) {
 	if (prefix_set.is_null() || scatter_set.is_null()) {
 		return;
 	}
-	const uint32_t region_size = p_phase == 0u ? PHASE2_CLUSTER_BASE : CLUSTER_CAPACITY - PHASE2_CLUSTER_BASE;
-	const uint32_t push[4] = { p_phase, p_list_base, region_size, RendererRD::NEXTGEO_RASTER_VERTEX_COUNT };
+	const uint32_t push[4] = { p_phase, p_list_base, phase_slots, RendererRD::NEXTGEO_RASTER_VERTEX_COUNT };
 
 	RD::ComputeListID list = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(list, raster_bin_prefix_pipeline);
@@ -1486,7 +1488,7 @@ void NextGeoCut::_draw_raster_bins(uint32_t p_phase, uint32_t p_list_base, const
 		push.flags = flags;
 		push.size[0] = size.x;
 		push.size[1] = size.y;
-		push.cluster_capacity = CLUSTER_CAPACITY;
+		push.cluster_capacity = get_cluster_capacity();
 		push.wpo_max_bits = wpo_bits;
 		push.dicing_rate = tess_dicing_rate;
 		push.px_scale = tess_px_scale;
@@ -1666,11 +1668,16 @@ void NextGeoCut::_free_tessellation_resources() {
 // GodotNext: nextgeo_voxels (#165, plan §21.4 contract N10). Lazy main-view voxel buffers and
 // SW splat pipelines; 0 buffers are allocated while rendering/nextgeo/experimental/voxels is false.
 bool NextGeoCut::_ensure_voxels(RenderingDevice *p_rd) {
-	if (voxels_ready) {
-		return true;
-	}
 	if (p_rd == nullptr || !hybrid_ready) {
 		return false;
+	}
+	const uint32_t arena_bytes = RSG::virtual_mesh_storage != nullptr ? RSG::virtual_mesh_storage->get_page_arena_layout().arena_bytes : 0u;
+	const uint32_t slots = RendererRD::nextgeo_voxel_capacity_for_arena(arena_bytes);
+	if (voxels_ready) {
+		if (voxel_brick_slots == slots) {
+			return true;
+		}
+		_free_voxel_resources();
 	}
 	const bool image_int64 = p_rd->has_feature(RD::SUPPORTS_IMAGE_INT64_ATOMICS);
 	const bool buffer_int64 = p_rd->has_feature(RD::SUPPORTS_BUFFER_INT64_ATOMICS);
@@ -1692,7 +1699,8 @@ bool NextGeoCut::_ensure_voxels(RenderingDevice *p_rd) {
 		voxel_version = voxel_shader.version_create();
 	}
 	if (voxel_bricks.is_null()) {
-		voxel_bricks = _storage(RendererRD::NEXTGEO_VOXEL_BRICK_CAPACITY * sizeof(RendererRD::NextGeoVisibleVoxelBrick));
+		voxel_brick_slots = slots;
+		voxel_bricks = _storage(voxel_brick_slots * sizeof(RendererRD::NextGeoVisibleVoxelBrick));
 	}
 	if (voxel_raster_args.is_null()) {
 		voxel_raster_args = p_rd->storage_buffer_create(8u * sizeof(uint32_t), Vector<uint8_t>(), RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
@@ -1739,6 +1747,7 @@ void NextGeoCut::_free_voxel_resources() {
 	}
 	voxels_ready = false;
 	voxels_active = false;
+	voxel_brick_slots = 0;
 	voxel_dispatches_last_frame = 0;
 }
 
@@ -2137,17 +2146,20 @@ void NextGeoCut::_request_stats(uint32_t p_ring_slot, RID p_counters_buf, uint32
 		return;
 	}
 	stats_ring_publish[p_ring_slot] = p_publish_stats;
+	stats_ring_frame[p_ring_slot] = Engine::get_singleton()->get_frames_drawn();
+	stats_ring_phase_slots[p_ring_slot] = phase_slots;
 	Dictionary &info = stats_ring_info[p_ring_slot];
 	info.clear();
 	if (p_publish_stats) {
-		info["render_frame"] = int64_t(Engine::get_singleton()->get_frames_drawn());
+		info["render_frame"] = int64_t(stats_ring_frame[p_ring_slot]);
 		info["record_count"] = int64_t(p_record_count);
 		info["bvh_levels"] = int64_t(p_max_levels);
 		info["occlusion"] = p_occlusion;
 		info["hiz"] = p_have_prev;
 		info["hiz_mips"] = int64_t(hiz_mips);
-		info["cluster_capacity"] = int64_t(CLUSTER_CAPACITY);
+		info["cluster_capacity"] = int64_t(get_cluster_capacity());
 		info["raster_indirect_draws"] = int64_t(p_raster_draws);
+		info["page_streaming_pending"] = RSG::virtual_mesh_storage->has_pending_page_work();
 		{
 			MutexLock lock(s_stats_mutex);
 			info["raster_mode"] = s_raster_mode;
@@ -2237,10 +2249,20 @@ void NextGeoCut::_publish_stats(const PackedByteArray &p_data, uint32_t p_ring_s
 	}
 	const uint32_t max_groups = MAX(stats->group_count, stats->phase2_group_count);
 	const uint32_t max_phase_clusters = MAX(stats->phase1_clusters, stats->phase2_clusters);
-	const float peak_util = MAX(
-			float(max_phase_clusters) / float(PHASE2_CLUSTER_BASE),
-			MAX(float(max_groups) / float(GROUP_CAPACITY), float(max_nodes) / float(NODE_CAPACITY)));
-	adaptive_error_scale = RendererRD::nextgeo_update_adaptive_error_scale(adaptive_error_scale, adaptive_calm_frames, stats->overflow, peak_util);
+	const float cluster_util = float(max_phase_clusters) / float(stats_ring_phase_slots[p_ring_slot]);
+	const float traversal_util = MAX(float(max_groups) / float(GROUP_CAPACITY), float(max_nodes) / float(NODE_CAPACITY));
+	adaptive_error_scale = RendererRD::nextgeo_update_adaptive_error_scale(adaptive_error_scale, adaptive_calm_frames, stats->overflow, cluster_util, traversal_util);
+	// This readback already drives LOD selection. Keep the latest GPU pressure
+	// available independently of the less frequent CPU reference cut and hash.
+	{
+		MutexLock lock(s_stats_mutex);
+		s_last_cull_frame = int64_t(stats_ring_frame[p_ring_slot]);
+		s_last_cull_overflow = stats->overflow;
+		s_last_cull_clusters = max_phase_clusters;
+		s_last_phase_slots = stats_ring_phase_slots[p_ring_slot];
+		s_voxel_bricks_phase1 = stats->voxel_bricks[0];
+		s_voxel_bricks_phase2 = stats->voxel_bricks[1];
+	}
 	if (!stats_ring_publish[p_ring_slot]) {
 		stats_ring_info[p_ring_slot].clear();
 		return;
@@ -2323,8 +2345,6 @@ void NextGeoCut::_publish_stats(const PackedByteArray &p_data, uint32_t p_ring_s
 		info["tessellation_coarsened_tris"] = int64_t(s_tess_have_gpu_stats ? s_tess_gpu_stats[5] : 0u);
 		info["tessellation_diced_clusters"] = int64_t(s_tess_have_gpu_stats ? s_tess_gpu_stats[6] : 0u);
 		// GodotNext: nextgeo_voxels (#165).
-		s_voxel_bricks_phase1 = stats->voxel_bricks[0];
-		s_voxel_bricks_phase2 = stats->voxel_bricks[1];
 		info["voxels_enabled"] = s_voxels_enabled;
 		info["voxels_buffers_allocated"] = s_voxels_buffers_allocated;
 		info["voxel_raster_dispatches"] = int64_t(s_voxel_raster_dispatches);
@@ -2859,7 +2879,7 @@ void NextGeoCut::dispatch_dynamic_wind(RendererVirtualMeshStorage *p_storage, co
 	}
 }
 
-bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, const Projection &p_view_projection, const Projection &p_prev_view_projection, const Vector3 &p_camera, const Size2i &p_internal_size, uint32_t p_cull_mask, float p_max_pixel_error, float p_lod_bias, bool p_occlusion, bool p_debug_stats, const NextGeoRasterInputs *p_raster, bool p_is_main_view) {
+bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, const Projection &p_projection, const Transform3D &p_view, const Projection &p_prev_view_projection, const Vector3 &p_camera, const Size2i &p_internal_size, uint32_t p_cull_mask, float p_max_pixel_error, float p_lod_bias, bool p_occlusion, bool p_debug_stats, const NextGeoRasterInputs *p_raster, bool p_is_main_view) {
 	(void)p_storage;
 	if (!_ensure()) {
 		return false;
@@ -2892,6 +2912,8 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 	const float sw_raster_switch_px = hybrid ? RendererRD::nextgeo_sw_raster_switch_px(p_raster->sw_raster_max_edge_px) : 0.0f;
 	const bool mesh_hw_active = hybrid && p_raster->use_mesh_hw_raster &&
 			(p_raster->vis64_storage == RendererRD::NEXTGEO_VIS64_BUFFER ? vis64_mesh_buffer_ready : vis64_mesh_image_ready);
+	// Programmable bins may select a mesh material even if the fixed mesh pipeline is unavailable.
+	phase_slots = phase_capacity(allocated_phase_slots, p_raster != nullptr && p_raster->use_mesh_hw_raster);
 	const RendererRD::NextGeoHWRasterReason hw_reason = mesh_hw_active
 			? RendererRD::NEXTGEO_HW_RASTER_REASON_NONE
 			: ((hybrid && p_raster->use_mesh_hw_raster) ? RendererRD::NEXTGEO_HW_RASTER_REASON_SHADER_UNAVAILABLE : (p_raster != nullptr ? p_raster->hw_raster_reason : RendererRD::NEXTGEO_HW_RASTER_REASON_AUTO_PENDING_PQ));
@@ -2964,6 +2986,7 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 		}
 		s_voxels_enabled = voxels_setting;
 		s_voxels_buffers_allocated = voxels_ready;
+		s_voxel_brick_capacity = voxel_brick_slots;
 		if (!voxels_active) {
 			s_voxel_raster_dispatches = 0;
 			s_voxel_bricks_phase1 = 0;
@@ -2981,7 +3004,7 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 		rp.taa_jitter[1] = p_raster->taa_jitter.y;
 		rp.prev_taa_jitter[0] = p_raster->prev_taa_jitter.x;
 		rp.prev_taa_jitter[1] = p_raster->prev_taa_jitter.y;
-		rp.visible_capacity = CLUSTER_CAPACITY;
+		rp.visible_capacity = get_cluster_capacity();
 		rp.reset_velocity = p_raster->reset_velocity ? 1u : 0u;
 		rp.cull_sign = p_raster->reverse_cull ? -1.0f : 1.0f;
 		rp.bucket_table_words = p_raster->bucket_table.is_valid() ? p_raster->bucket_table_words : 0u;
@@ -2990,9 +3013,9 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 		RendererRD::MaterialStorage::store_camera(view_proj.inverse(), rp.inv_view_proj);
 		rp.size[0] = uint32_t(MAX(p_internal_size.x, 1));
 		rp.size[1] = uint32_t(MAX(p_internal_size.y, 1));
-		rp.raster_region = PHASE2_CLUSTER_BASE;
+		rp.raster_region = phase_slots;
 		rp.patch_capacity = tess_effective_patch_capacity;
-		rp.voxel_brick_capacity = voxels_active ? RendererRD::NEXTGEO_VOXEL_BRICK_CAPACITY : 0u;
+		rp.voxel_brick_capacity = voxels_active ? voxel_brick_slots : 0u;
 		rd->buffer_update(raster_params, 0, sizeof(RasterParams), &rp);
 		_clear_visibility_targets(p_raster->visibility, p_raster->instance_id, p_internal_size);
 		if (hybrid) {
@@ -3021,10 +3044,10 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 	const bool use_occlusion = p_is_main_view && p_occlusion;
 
 	CutParams cut;
-	memcpy(cut.view_proj, &p_view_projection.columns[0][0], 64);
-	memcpy(cut.prev_view_proj, &p_prev_view_projection.columns[0][0], 64);
+	const Projection m = p_projection * p_view;
+	RendererRD::MaterialStorage::store_camera(m, cut.view_proj);
+	RendererRD::MaterialStorage::store_camera(p_prev_view_projection, cut.prev_view_proj);
 	// Gribb-Hartmann planes from the view-projection.
-	const Projection &m = p_view_projection;
 	Vector4 rows[4];
 	for (int col = 0; col < 4; col++) {
 		rows[0][col] = m.columns[col][0];
@@ -3052,11 +3075,15 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 	cut.view[0] = float(p_internal_size.x);
 	cut.view[1] = float(p_internal_size.y);
 	cut.view[2] = 0.001f;
-	cut.view[3] = p_lod_bias;
 	cut.cull[0] = p_cull_mask;
 	cut.cull[1] = record_count;
 	cut.cull[2] = NODE_CAPACITY;
 	cut.cull[3] = (use_occlusion ? 1u : 0u) | (p_is_main_view ? 2u : 0u);
+	if (p_projection.is_orthogonal()) {
+		cut.cull[3] |= RendererRD::NEXTGEO_CUT_FLAG_ORTHOGRAPHIC;
+	}
+	const float vertical_scale = RendererRD::nextgeo_cut_pixel_scale(p_internal_size, p_projection, cut.cull[3]);
+	cut.view[3] = vertical_scale * p_lod_bias;
 	// GodotNext: nextgeo_sw_raster (#162). The triangle-size switch (N2).
 	memset(cut.raster_forward, 0, sizeof(cut.raster_forward));
 	memset(cut.raster_params, 0, sizeof(cut.raster_params));
@@ -3106,9 +3133,9 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 		// or adaptive backoff never fall into a dead zone between triangle cut and voxel swap.
 		if (voxels_active) {
 			cut.cull[3] |= RendererRD::NEXTGEO_CUT_FLAG_VOXELS;
-			const float vthresh = RendererRD::nextgeo_voxel_effective_screen_threshold_px(cut.camera[3]);
-			memcpy(&cut.raster_bin_tess_mask[2], &vthresh, sizeof(uint32_t));
-			cut.raster_bin_tess_mask[3] = RendererRD::NEXTGEO_VOXEL_BRICK_CAPACITY;
+			const float brick_limit = RendererRD::nextgeo_voxel_brick_limit(cut.camera[3], vertical_scale);
+			memcpy(&cut.raster_bin_tess_mask[2], &brick_limit, sizeof(uint32_t));
+			cut.raster_bin_tess_mask[3] = voxel_brick_slots;
 		}
 	}
 	rd->buffer_update(params, 0, sizeof(CutParams), &cut);
@@ -3228,7 +3255,7 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 		input = output;
 	}
 
-	// Phase 1 leaf groups to compacted clusters [0, PHASE2_CLUSTER_BASE).
+	// Phase 1 leaf groups to compacted clusters [0, phase_slots).
 	RENDER_TIMESTAMP("NextGeo Cluster Cull");
 	{
 		LocalVector<RD::Uniform> uniforms;
@@ -3242,7 +3269,7 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 			list = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(list, cluster_leaf);
 			rd->compute_list_bind_uniform_set(list, set, 0);
-			const uint32_t push[4] = { 0u, PHASE2_CLUSTER_BASE, 0u, 0u };
+			const uint32_t push[4] = { 0u, phase_slots, 0u, 0u };
 			rd->compute_list_set_push_constant(list, push, sizeof(push));
 			rd->compute_list_dispatch(list, (GROUP_CAPACITY + 63) / 64, 1, 1);
 			rd->compute_list_end();
@@ -3304,7 +3331,7 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 			list = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(list, cluster_bvh);
 			rd->compute_list_bind_uniform_set(list, set, 0);
-			const uint32_t push[4] = { level, NODE_CAPACITY, PHASE2_CLUSTER_BASE, 1u };
+			const uint32_t push[4] = { level, NODE_CAPACITY, phase_slots, 1u };
 			rd->compute_list_set_push_constant(list, push, sizeof(push));
 			rd->compute_list_dispatch_indirect(list, args_in, (9u + level) * 4 * sizeof(uint32_t));
 			rd->compute_list_end();
@@ -3322,7 +3349,7 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 			list = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(list, cluster_leaf);
 			rd->compute_list_bind_uniform_set(list, leaf_set, 0);
-			const uint32_t push[4] = { 0u, PHASE2_CLUSTER_BASE, PHASE2_CLUSTER_BASE, 1u };
+			const uint32_t push[4] = { 0u, phase_slots, phase_slots, 1u };
 			rd->compute_list_set_push_constant(list, push, sizeof(push));
 			rd->compute_list_dispatch(list, (GROUP_CAPACITY + 63) / 64, 1, 1);
 			rd->compute_list_end();
@@ -3349,7 +3376,7 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 
 	if (can_raster) {
 		RENDER_TIMESTAMP("NextGeo Raster P2");
-		if (hybrid ? _draw_hybrid_phase(1, PHASE2_CLUSTER_BASE, *p_raster, active_counters, p_internal_size, capture_stats) : _draw_raster_phase(1, PHASE2_CLUSTER_BASE, *p_raster)) {
+		if (hybrid ? _draw_hybrid_phase(1, phase_slots, *p_raster, active_counters, p_internal_size, capture_stats) : _draw_raster_phase(1, phase_slots, *p_raster)) {
 			raster_draws++;
 		}
 		if (build_hiz && hiz_texture[1].is_valid()) {
@@ -3376,7 +3403,9 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 					list = rd->compute_list_begin();
 					rd->compute_list_bind_compute_pipeline(list, cluster_hash);
 					rd->compute_list_bind_uniform_set(list, set, 0);
-					rd->compute_list_dispatch(list, (PHASE2_CLUSTER_BASE + 63) / 64, 1, 1);
+					const uint32_t push[4] = { phase_slots, 1u, 0u, 0u };
+					rd->compute_list_set_push_constant(list, push, sizeof(push));
+					rd->compute_list_dispatch(list, (phase_slots + 63u) / 64u, 1, 1);
 					rd->compute_list_end();
 				}
 			}
@@ -3495,10 +3524,10 @@ bool NextGeoCut::dispatch_shadows(RendererVirtualMeshStorage *p_storage, const N
 		cut.camera[2] = vd.light_position.z;
 		cut.camera[3] = vd.max_texel_error;
 		const uint32_t flags = (vd.cut_flags | RendererRD::NEXTGEO_CUT_FLAG_SHADOW_VIEW) & ~(RendererRD::NEXTGEO_CUT_FLAG_OCCLUSION | RendererRD::NEXTGEO_CUT_FLAG_MAIN_VIEW);
-		cut.view[0] = (flags & RendererRD::NEXTGEO_CUT_FLAG_ORTHOGRAPHIC) != 0 ? RendererRD::nextgeo_ortho_inv_texel_size(vd.tile_size, vd.projection) : float(MAX(1, vd.tile_size.x));
+		cut.view[0] = float(MAX(1, vd.tile_size.x));
 		cut.view[1] = float(MAX(1, vd.tile_size.y));
 		cut.view[2] = MAX(0.001f, vd.z_near);
-		cut.view[3] = vd.lod_bias;
+		cut.view[3] = RendererRD::nextgeo_cut_pixel_scale(vd.tile_size, vd.projection, flags) * vd.lod_bias;
 		cut.cull[0] = vd.cull_mask;
 		cut.cull[1] = record_count;
 		cut.cull[2] = SHADOW_NODES_PER_VIEW;
@@ -3832,9 +3861,14 @@ bool NextGeoCut::_ensure_vsm() {
 	vsm_hw_pipeline.setup(hw_sh, RD::RENDER_PRIMITIVE_TRIANGLES, hw_raster_state, RD::PipelineMultisampleState(), RD::PipelineDepthStencilState(), RD::PipelineColorBlendState::create_disabled(0));
 
 	vsm_empty_fb = rd->framebuffer_create_empty(Size2i(RendererVirtualShadowMapStorage::PAGE_SIZE, RendererVirtualShadowMapStorage::PAGE_SIZE));
+	// Size all consumers from the same device-clamped arena at allocation time. The hardware
+	// list grows backwards from the end of the buffer, including on the retry passes.
+	const uint32_t arena_bytes = RSG::virtual_mesh_storage != nullptr ? RSG::virtual_mesh_storage->get_page_arena_layout().arena_bytes : 0u;
+	vsm_list_slots = vsm_list_capacity_for_arena(arena_bytes);
+	vsm_voxel_slots = vsm_voxel_capacity_for_arena(arena_bytes);
 	for (uint32_t chain = 0; chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT; chain++) {
 		vsm_params_buffer[chain] = _storage(sizeof(RendererRD::NextGeoVSMParams));
-		vsm_clusters[chain] = _storage(RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY * 4u * sizeof(uint32_t));
+		vsm_clusters[chain] = _storage(vsm_list_slots * 4u * sizeof(uint32_t));
 		for (uint32_t round = 0; round < RendererRD::NEXTGEO_VSM_RETRY_BLOCK_COUNT; round++) {
 			vsm_counters[chain][round] = _storage(RendererRD::NEXTGEO_VSM_COUNTER_BUFFER_BYTES);
 			// Words 0..3: VSM_SEED dispatch; words 4..7: VSM_DEFER (round 0) or bin PREFIX (retry rounds).
@@ -3856,8 +3890,8 @@ bool NextGeoCut::_ensure_vsm() {
 	vsm_counters_ring_cursor = 0;
 	vsm_nodes_a = _storage(RendererRD::NEXTGEO_VSM_NODE_CAPACITY * 4u * sizeof(uint32_t));
 	vsm_nodes_b = _storage(RendererRD::NEXTGEO_VSM_NODE_CAPACITY * 4u * sizeof(uint32_t));
-	vsm_groups = _storage(RendererRD::NEXTGEO_VSM_GROUP_CAPACITY * 4u * sizeof(uint32_t));
-	vsm_raster_lists = _storage(RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY * sizeof(uint32_t));
+	vsm_groups = _storage(vsm_list_slots * 4u * sizeof(uint32_t));
+	vsm_raster_lists = _storage(vsm_list_slots * sizeof(uint32_t));
 
 	bool chains_ok = true;
 	for (uint32_t chain = 0; chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT; chain++) {
@@ -4070,10 +4104,10 @@ bool NextGeoCut::_ensure_vsm_bins(RenderingDevice *p_rd) {
 		vsm_bin_draw_count = p_rd->storage_buffer_create(sizeof(uint32_t), one_bytes, RD::STORAGE_BUFFER_USAGE_DISPATCH_INDIRECT);
 	}
 	if (vsm_bin_append.is_null()) {
-		vsm_bin_append = _storage(RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY * sizeof(uint32_t));
+		vsm_bin_append = _storage(vsm_list_slots * sizeof(uint32_t));
 	}
 	if (vsm_bin_lists.is_null()) {
-		vsm_bin_lists = _storage(RendererRD::NEXTGEO_VSM_CLUSTER_CAPACITY * sizeof(uint32_t));
+		vsm_bin_lists = _storage(vsm_list_slots * sizeof(uint32_t));
 	}
 	bool bin_chains_ok = true;
 	for (uint32_t chain = 0; chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT; chain++) {
@@ -4242,7 +4276,7 @@ bool NextGeoCut::_ensure_vsm_voxels(RenderingDevice *p_rd) {
 		}
 	}
 	if (vsm_voxel_bricks.is_null()) {
-		vsm_voxel_bricks = _storage(RendererRD::NEXTGEO_VSM_VOXEL_BRICK_CAPACITY * 4u * sizeof(uint32_t));
+		vsm_voxel_bricks = _storage(vsm_voxel_slots * 4u * sizeof(uint32_t));
 	}
 	bool voxel_args_ok = true;
 	for (uint32_t chain = 0; chain < RendererRD::NEXTGEO_VSM_CHAIN_COUNT; chain++) {
@@ -4664,9 +4698,9 @@ void NextGeoCut::_publish_vsm_stats(const PackedByteArray &p_data, uint32_t p_ri
 			vsm_learned_dir_slice,
 			dc,
 			RendererRD::nextgeo_vsm_cull_capacity(RendererRD::NEXTGEO_VSM_NODE_CAPACITY, vsm_cull_capacity_override),
-			RendererRD::nextgeo_vsm_cull_capacity(RendererRD::NEXTGEO_VSM_GROUP_CAPACITY, vsm_cull_capacity_override),
+			RendererRD::nextgeo_vsm_cull_capacity(vsm_list_slots, vsm_cull_capacity_override),
 			get_vsm_cluster_capacity(),
-			vsm_voxels_ready ? RendererRD::NEXTGEO_VSM_VOXEL_BRICK_CAPACITY : 0u,
+			vsm_voxels_ready ? vsm_voxel_slots : 0u,
 			vsm_dirty_page_slice_cap);
 	vsm_last_dir_redraw_marks = dc.redraw_marks;
 }
@@ -4931,7 +4965,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 		}
 	}
 	// GodotNext: vsm_overflow_retry (#336). Debug builds can override nanite_retry_rounds with
-	// GODOT_DEV_VSM_RETRY_ROUNDS (0..2), read once per process, for A/B checks.
+	// GODOT_DEV_VSM_RETRY_ROUNDS, read once per process, for A/B checks.
 	if (!vsm_retry_rounds_env_read) {
 		vsm_retry_rounds_env_read = true;
 		const String value = OS::get_singleton() != nullptr ? OS::get_singleton()->get_environment("GODOT_DEV_VSM_RETRY_ROUNDS").strip_edges() : String();
@@ -4945,9 +4979,9 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 		}
 	}
 #endif
-	// GodotNext: vsm_partial_pages (#336). The capacities the cull fills its lists to; the constants without the override.
+	// GodotNext: vsm_partial_pages (#336). Apply the debug cap to the lists actually allocated for this device.
 	const uint32_t vsm_node_capacity = RendererRD::nextgeo_vsm_cull_capacity(RendererRD::NEXTGEO_VSM_NODE_CAPACITY, vsm_cull_capacity_override);
-	const uint32_t vsm_group_capacity = RendererRD::nextgeo_vsm_cull_capacity(RendererRD::NEXTGEO_VSM_GROUP_CAPACITY, vsm_cull_capacity_override);
+	const uint32_t vsm_group_capacity = RendererRD::nextgeo_vsm_cull_capacity(vsm_list_slots, vsm_cull_capacity_override);
 	const uint32_t vsm_cluster_capacity = get_vsm_cluster_capacity();
 	const uint32_t active_retry_rounds = MIN(vsm_retry_rounds_override >= 0 ? uint32_t(vsm_retry_rounds_override) : p_inputs.retry_rounds, RendererRD::NEXTGEO_VSM_RETRY_ROUNDS_MAX);
 
@@ -4991,7 +5025,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 		if (vsm_voxels_active) {
 			const float vthresh = MAX(RendererRD::NEXTGEO_VOXEL_PROVISIONAL_SCREEN_THRESHOLD_PX, MAX(p_inputs.max_texel_error, 1.0f) * 16.0f);
 			memcpy(&vp.bin_features[65], &vthresh, sizeof(uint32_t));
-			vp.bin_features[66] = RendererRD::NEXTGEO_VSM_VOXEL_BRICK_CAPACITY;
+			vp.bin_features[66] = vsm_voxel_slots;
 		}
 		vp.dirty_page_slice_cap = vsm_dirty_page_slice_cap; // GodotNext: vsm_dirty_slice_order (#335). 0: no cap.
 		vp.retry_rounds = active_retry_rounds;
@@ -5310,7 +5344,7 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 				vu.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, vsm_counters[chain][p_round]));
 				const RID vset = uniform_set_cache->get_cache_vec(vox_sh, 0, vu);
 				if (vset.is_valid()) {
-					const uint32_t vpush[4] = { RendererRD::NEXTGEO_VSM_VOXEL_BRICK_CAPACITY, p_inputs.count_sw_writes ? 1u : 0u, 0u, 0u };
+					const uint32_t vpush[4] = { vsm_voxel_slots, p_inputs.count_sw_writes ? 1u : 0u, 0u, 0u };
 					RD::ComputeListID vlist = rd->compute_list_begin();
 					rd->compute_list_bind_compute_pipeline(vlist, vsm_voxel_pipeline);
 					rd->compute_list_bind_uniform_set(vlist, vset, 0);
@@ -5436,6 +5470,12 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 		stats["dirty_page_slice_cap"] = int64_t(vsm_dirty_page_slice_cap);
 		// GodotNext: vsm_partial_pages (#336). 0 without GODOT_DEV_VSM_CULL_CAPACITY.
 		stats["cull_capacity_override"] = int64_t(vsm_cull_capacity_override);
+		// The same partial page marker covers every cull list. Report the limits used by the
+		// shader next to the readback so a replay can identify which list actually filled up.
+		stats["node_capacity"] = int64_t(vsm_node_capacity);
+		stats["group_capacity"] = int64_t(vsm_group_capacity);
+		stats["cluster_capacity"] = int64_t(vsm_cluster_capacity);
+		stats["voxel_capacity"] = int64_t(vsm_voxels_active ? vsm_voxel_slots : 0u);
 		// GodotNext: vsm_overflow_retry (#336). Configured GPU retry rounds for cull-overflow recovery.
 		stats["retry_rounds_configured"] = int64_t(active_retry_rounds);
 		stats["gpu_counters_valid"] = vsm_have_gpu_counters;
@@ -5446,6 +5486,10 @@ bool NextGeoCut::dispatch_vsm(RendererVirtualMeshStorage *p_storage, const NextG
 			stats["local_dirty_pages"] = int64_t(lc.dirty_pages);
 			stats["directional_dirty_page_slice"] = int64_t(dc.dirty_page_slice);
 			stats["local_dirty_page_slice"] = int64_t(lc.dirty_page_slice);
+			stats["directional_peak_nodes"] = int64_t(RendererRD::nextgeo_vsm_peak_nodes(dc));
+			stats["local_peak_nodes"] = int64_t(RendererRD::nextgeo_vsm_peak_nodes(lc));
+			stats["directional_groups"] = int64_t(dc.group_count);
+			stats["local_groups"] = int64_t(lc.group_count);
 			stats["directional_clusters"] = int64_t(dc.cluster_count);
 			stats["local_clusters"] = int64_t(lc.cluster_count);
 			stats["sw_clusters"] = int64_t(dc.sw_clusters + lc.sw_clusters);
@@ -5740,6 +5784,10 @@ void NextGeoCut::free_resources() {
 	{
 		MutexLock lock(s_stats_mutex);
 		s_last_stats.clear();
+		s_last_cull_frame = -1;
+		s_last_cull_overflow = 0;
+		s_last_cull_clusters = 0;
+		s_last_phase_slots = PHASE2_CLUSTER_BASE;
 		s_resolve_active_buckets = 0;
 		s_resolve_stage_a_draws = 0;
 		s_resolve_stage_b_draws = 0;
@@ -5760,6 +5808,7 @@ void NextGeoCut::free_resources() {
 		memset(s_tess_gpu_stats, 0, sizeof(s_tess_gpu_stats));
 		s_voxels_enabled = false;
 		s_voxels_buffers_allocated = false;
+		s_voxel_brick_capacity = 0;
 		s_voxel_raster_dispatches = 0;
 		s_voxel_bricks_phase1 = 0;
 		s_voxel_bricks_phase2 = 0;
@@ -5798,6 +5847,10 @@ void NextGeoCut::set_shading_stats(const Dictionary &p_stats) {
 Dictionary NextGeoCut::get_last_stats() {
 	MutexLock lock(s_stats_mutex);
 	Dictionary stats = s_last_stats.duplicate();
+	stats["last_cull_frame"] = s_last_cull_frame;
+	stats["last_cull_overflow"] = int64_t(s_last_cull_overflow);
+	stats["last_cull_clusters"] = int64_t(s_last_cull_clusters);
+	stats["phase_cluster_capacity"] = int64_t(s_last_phase_slots);
 	// GodotNext: nextgeo_product_surface (#157). Ensure per-frame cluster, bin, WPO, dicing, and voxel
 	// stat keys are always present with consistent integer types even before the first async GPU readback.
 	if (!stats.has("sw_clusters")) {
@@ -5855,6 +5908,7 @@ Dictionary NextGeoCut::get_last_stats() {
 	// GodotNext: nextgeo_voxels (#165).
 	stats["voxels_enabled"] = s_voxels_enabled;
 	stats["voxels_buffers_allocated"] = s_voxels_buffers_allocated;
+	stats["voxel_brick_capacity"] = int64_t(s_voxel_brick_capacity);
 	stats["voxel_raster_dispatches"] = int64_t(s_voxel_raster_dispatches);
 	stats["voxel_bricks_phase1"] = int64_t(s_voxel_bricks_phase1);
 	stats["voxel_bricks_phase2"] = int64_t(s_voxel_bricks_phase2);

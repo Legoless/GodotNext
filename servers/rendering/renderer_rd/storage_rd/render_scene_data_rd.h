@@ -94,6 +94,15 @@ public:
 	virtual Vector3 get_view_eye_offset(uint32_t p_view) const override;
 	virtual Projection get_view_projection(uint32_t p_view) const override;
 
+	struct FogParameters {
+		Color light_color;
+		float light_energy;
+		float depth_begin;
+		float depth_end;
+		float depth_curve;
+	};
+	FogParameters get_fog_parameters(const RendererSceneRender &p_renderer, RID p_environment) const;
+
 	RID create_uniform_buffer();
 	void update_ubo(RID p_uniform_buffer, RSE::ViewportDebugDraw p_debug_mode, RID p_env, RID p_reflection_probe_instance, RID p_camera_attributes, bool p_pancake_shadows, const Size2i &p_screen_size, const Size2 &p_viewport_size, const Color &p_default_bg_color, float p_luminance_multiplier, bool p_opaque_render_buffers, bool p_apply_alpha_multiplier);
 	virtual RID get_uniform_buffer() const override;

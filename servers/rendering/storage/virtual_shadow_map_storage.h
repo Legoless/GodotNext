@@ -457,6 +457,9 @@ public:
 	static constexpr uint32_t DEFER_SKIPPED = 0xFFFFFFFEu;
 	static constexpr uint32_t PAGE_FLAG_HAS_DYNAMIC_PREV = 1u << 0;
 	static constexpr uint32_t PAGE_FLAG_HAS_DYNAMIC_CURR = 1u << 1;
+	// Six bits above the layer flags count consecutive deferrals of a requested static page.
+	static constexpr uint32_t PAGE_DEFER_SHIFT = 2;
+	static constexpr uint32_t PAGE_DEFER_MASK = (DEFER_BUCKET_COUNT - 1u) << PAGE_DEFER_SHIFT;
 	// The per-map state buffer: MAP_STATE_REGIONS regions of the page table's map count (uints).
 	enum MapStateRegion : uint32_t {
 		MAP_STATE_REQUESTS, // Entries first requested in the view, per map.
@@ -1113,9 +1116,7 @@ public:
 		MASK_TILE_CLASS_MAX = 6,
 	};
 	static constexpr uint32_t mask_preset_tile_budget(PoolQuality p_quality) {
-		return p_quality == POOL_QUALITY_LOW ? 16384u :
-				(p_quality == POOL_QUALITY_MEDIUM ? 32768u :
-				(p_quality == POOL_QUALITY_HIGH ? 65536u : 131072u));
+		return p_quality == POOL_QUALITY_LOW ? 16384u : (p_quality == POOL_QUALITY_MEDIUM ? 32768u : (p_quality == POOL_QUALITY_HIGH ? 65536u : 131072u));
 	}
 
 	// What the CPU models of the projection read. pool holds the physical pool as uint texels, layer 0

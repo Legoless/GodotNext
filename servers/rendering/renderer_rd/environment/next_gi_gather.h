@@ -210,7 +210,8 @@ class NextGIGather {
 	// ray query, so SWRT never constructs the hardware ShaderRD. Set 1 holds the SDF trace.
 	struct SWRTShaderState;
 	SWRTShaderState *swrt_shader = nullptr;
-	RID swrt_trace_set;
+	// Set 1 holds the extra arena chunks on hardware, or the SDF scene on software.
+	RID trace_set;
 	bool bound_swrt = false;
 	String bound_tier = "NONE";
 
@@ -377,7 +378,7 @@ class NextGIGather {
 	// The bound tier's pipeline for a variant (0 gather, 1 integrate, 2 feedback, 3 coverage,
 	// 4 hit-radiance reference, 5 reflect, 6 far field).
 	RID _pipeline(int p_variant) const;
-	void _bind_trace_set(int64_t p_list) const;
+	void _bind_trace_set(int64_t p_list, bool p_reads_arena = true) const;
 	bool _ensure_targets(uint32_t p_screen_w, uint32_t p_screen_h);
 	bool _bind(RenderDataRD *p_render_data, uint32_t p_feedback_count, uint32_t p_feedback_stride, bool p_rough_from_probes = false);
 	void _denoise_probes();

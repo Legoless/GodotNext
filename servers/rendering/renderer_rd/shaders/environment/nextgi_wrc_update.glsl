@@ -6,6 +6,11 @@
 
 #VERSION_DEFINES
 
+#if defined(NEXTGI_USE_ARENA_TABLE) && !defined(MODE_SH) && !defined(MODE_TRANSLUCENCY_VOLUME) && !defined(MODE_TRANSLUCENCY_MARK) && !defined(MODE_TRANSLUCENCY_PROJECT)
+#extension GL_EXT_nonuniform_qualifier : require
+#define NEXTGI_ARENA_TABLE
+#endif
+
 // World Radiance Cache update (#44, D15). 8x8, one probe per workgroup, one opaque proceed per ray.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;

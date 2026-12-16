@@ -55,7 +55,7 @@ private:
 		uint32_t flags;
 		uint32_t frame_index;
 		int32_t sample_count;
-		float pad;
+		int32_t tile_px;
 	};
 
 	MotionBlurShaderRD shader;
@@ -67,6 +67,7 @@ public:
 	struct Parameters {
 		Ref<RenderSceneBuffersRD> render_buffers;
 		RID source_color;
+		RID unfiltered_color; // Optional native color before temporal reconstruction.
 		RID depth;
 		RID velocity;
 		RID dest_color;

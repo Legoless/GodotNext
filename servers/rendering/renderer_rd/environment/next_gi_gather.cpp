@@ -274,7 +274,7 @@ NextGIGather::~NextGIGather() {
 void NextGIGather::_free_uniform_set() {
 	// GodotNext: nextgi_overhead (#316 item 2). Uniform sets are owned by UniformSetCacheRD and
 	// invalidated automatically when any bound resource or shader is freed; drop non-owning handles.
-	swrt_trace_set = RID();
+	trace_set = RID();
 	uniform_set = RID();
 	gather_hl_uniform_set = RID();
 	gather_wc_uniform_set = RID();
@@ -426,7 +426,7 @@ bool NextGIGather::_ensure_shader() {
 	}
 	ERR_FAIL_COND_V(!next_gi->can_initialize_ray_query_shaders(), false);
 	shader = memnew(ShaderState);
-	shader->shader.initialize(_nextgi_gather_variant_defines());
+	shader->shader.initialize(_nextgi_gather_variant_defines(), MeshStorage::mesh_nextgi_rt_chunk_defines());
 	// GodotNext: shader_baker_ray_query
 	// Embedded so the shader baker bakes or skips the ray-query version per target (#40).
 	shader->version = shader->shader.version_create(true);
@@ -477,7 +477,7 @@ bool NextGIGather::_ensure_detail_shader() {
 		defines.write[i] = String("#define NEXTGI_DETAIL_COUNTERS\n") + defines[i];
 	}
 	detail_shader = memnew(ShaderState);
-	detail_shader->shader.initialize(defines);
+	detail_shader->shader.initialize(defines, MeshStorage::mesh_nextgi_rt_chunk_defines());
 	detail_shader->version = detail_shader->shader.version_create(false);
 	if (!detail_shader->version.is_valid()) {
 		memdelete(detail_shader);
@@ -549,9 +549,9 @@ RID NextGIGather::_pipeline(int p_variant) const {
 	return shader != nullptr ? shader->pipelines[p_variant] : RID();
 }
 
-void NextGIGather::_bind_trace_set(int64_t p_list) const {
-	if (bound_swrt && swrt_trace_set.is_valid()) {
-		RenderingDevice::get_singleton()->compute_list_bind_uniform_set(p_list, swrt_trace_set, 1);
+void NextGIGather::_bind_trace_set(int64_t p_list, bool p_reads_arena) const {
+	if ((bound_swrt || p_reads_arena) && trace_set.is_valid()) {
+		RenderingDevice::get_singleton()->compute_list_bind_uniform_set(p_list, trace_set, 1);
 	}
 }
 
@@ -975,14 +975,14 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 			params.fog_density = scene->environment_get_fog_density(environment);
 			params.fog_height = scene->environment_get_fog_height(environment);
 			params.fog_height_density = scene->environment_get_fog_height_density(environment);
-			params.fog_depth_begin = scene->environment_get_fog_depth_begin(environment);
-			params.fog_depth_end = MAX(scene->environment_get_fog_depth_end(environment), params.fog_depth_begin + 0.001f);
-			params.fog_depth_curve = scene->environment_get_fog_depth_curve(environment);
-			const Color fog_light = scene->environment_get_fog_light_color(environment);
-			params.fog_light_color[0] = fog_light.r;
-			params.fog_light_color[1] = fog_light.g;
-			params.fog_light_color[2] = fog_light.b;
-			params.fog_light_color[3] = scene->environment_get_fog_light_energy(environment);
+			const RenderSceneDataRD::FogParameters fog = scene_data->get_fog_parameters(*scene, environment);
+			params.fog_depth_begin = fog.depth_begin;
+			params.fog_depth_end = fog.depth_end;
+			params.fog_depth_curve = fog.depth_curve;
+			params.fog_light_color[0] = fog.light_color.r;
+			params.fog_light_color[1] = fog.light_color.g;
+			params.fog_light_color[2] = fog.light_color.b;
+			params.fog_light_color[3] = fog.light_energy;
 		}
 	}
 	RID hiz_texture = dummy_color;
@@ -1276,13 +1276,13 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 		reflect_uniform_set = usc->get_cache_vec(swrt_shader->shader.version_get_shader(swrt_shader->version, 5), 0, swrt_uniforms);
 		swrt_tracer->prepare_view_params(p_render_data, voxel_lighting);
 		swrt_tracer->build_detail_froxels(p_render_data, voxel_lighting);
-		swrt_trace_set = swrt_tracer->get_cached_trace_uniform_set(swrt_rid, 1, true, voxel_lighting);
+		trace_set = swrt_tracer->get_cached_trace_uniform_set(swrt_rid, 1, true, voxel_lighting);
 		if (nextgi_uniform_set_record_reuse(recent_uniform_sets, uniform_set)) {
 			uniform_set_reuse_count++;
 		}
 		bound_detail = false;
 		bound_tier = "SWRT";
-		return uniform_set.is_valid() && swrt_trace_set.is_valid();
+		return uniform_set.is_valid() && trace_set.is_valid();
 	}
 	// GodotNext: timing_attribution (#310). Select the detail-counter sibling only when detail profiling is on.
 	const bool want_detail = GLOBAL_GET_CACHED(bool, "debug/settings/profiler/detail_timestamps");
@@ -1295,6 +1295,11 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 		last_gather_uniforms.push_back(uniforms[i]);
 	}
 	const RID shader_rid = active_hwrt->shader.version_get_shader(active_hwrt->version, 0);
+	if (rd->has_feature(RD::SUPPORTS_BINDLESS)) {
+		ERR_FAIL_NULL_V(mesh_storage, false);
+		trace_set = mesh_storage->mesh_nextgi_rt_get_chunk_set(shader_rid);
+		ERR_FAIL_COND_V(trace_set.is_null(), false);
+	}
 	uniform_set = usc->get_cache_vec(shader_rid, 0, last_gather_uniforms);
 	// GodotNext: nextgi_reflect (#60). The reflect variant takes the same set plus the reflection image.
 	const RID reflect_shader_rid = active_hwrt->shader.version_get_shader(active_hwrt->version, 5);
@@ -1610,6 +1615,7 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 		if (!bound_swrt) {
 			rd->compute_list_bind_compute_pipeline(list, _pipeline(11));
 			rd->compute_list_bind_uniform_set(list, uniform_set, 0);
+			_bind_trace_set(list);
 			rd->compute_list_dispatch(list, groups_x, groups_y, 1);
 			if (detail_stamps) {
 				rd->compute_list_end();
@@ -1641,7 +1647,7 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 			}
 			rd->compute_list_bind_compute_pipeline(list, _pipeline(10));
 			rd->compute_list_bind_uniform_set(list, uniform_set, 0);
-			_bind_trace_set(list);
+			_bind_trace_set(list, false);
 			rd->compute_list_dispatch(list, groups_x, groups_y, 1);
 		}
 		rd->compute_list_end();
@@ -1682,7 +1688,7 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 			const RD::ComputeListID list = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(list, _pipeline(10));
 			rd->compute_list_bind_uniform_set(list, uniform_set, 0);
-			_bind_trace_set(list);
+			_bind_trace_set(list, false);
 			rd->compute_list_dispatch(list, groups_x, groups_y, 1);
 			rd->compute_list_end();
 		}
@@ -1695,7 +1701,7 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 			const RD::ComputeListID list = rd->compute_list_begin();
 			rd->compute_list_bind_compute_pipeline(list, _pipeline(12));
 			rd->compute_list_bind_uniform_set(list, uniform_set, 0);
-			_bind_trace_set(list);
+			_bind_trace_set(list, false);
 			rd->compute_list_dispatch(list, groups_x, groups_y, 1);
 			rd->compute_list_end();
 			_denoise_probes();
@@ -1750,6 +1756,7 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 		const RD::ComputeListID list = rd->compute_list_begin();
 		rd->compute_list_bind_compute_pipeline(list, _pipeline(6));
 		rd->compute_list_bind_uniform_set(list, reflect_far_uniform_set, 0);
+		_bind_trace_set(list);
 		rd->compute_list_dispatch(list, reflect_groups_x, reflect_groups_y, 1);
 		rd->compute_list_end();
 		// GodotNext: ps_lumen_lite (#183)
@@ -2049,7 +2056,7 @@ void NextGIGather::integrate(RenderDataRD *p_render_data) {
 		return;
 	}
 	// GodotNext: ps_swrt_trace (#186). Readiness by the tier the gather was bound for.
-	if (bound_swrt ? (swrt_shader == nullptr || !swrt_trace_set.is_valid()) : (shader == nullptr || next_gi->get_rt_scene() == nullptr || !next_gi->get_rt_scene()->is_tlas_traceable())) {
+	if (bound_swrt ? (swrt_shader == nullptr || !trace_set.is_valid()) : (shader == nullptr || next_gi->get_rt_scene() == nullptr || !next_gi->get_rt_scene()->is_tlas_traceable())) {
 		return;
 	}
 	uint32_t width = last_screen_w;
@@ -2065,7 +2072,7 @@ void NextGIGather::integrate(RenderDataRD *p_render_data) {
 	const RD::ComputeListID list = rd->compute_list_begin();
 	rd->compute_list_bind_compute_pipeline(list, _pipeline(1));
 	rd->compute_list_bind_uniform_set(list, uniform_set, 0);
-	_bind_trace_set(list);
+	_bind_trace_set(list, false);
 	rd->compute_list_dispatch(list, groups_x, groups_y, 1);
 	rd->compute_list_end();
 	_stabilize_ambient(p_render_data->render_buffers);

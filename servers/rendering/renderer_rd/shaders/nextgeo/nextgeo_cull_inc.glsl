@@ -42,12 +42,12 @@ struct NextGeoCullParamsData {
 	mat4 prev_view_proj;
 	vec4 frustum[6];
 	vec4 camera; // xyz, w = max pixel error
-	vec4 view; // x = internal width (or ortho inv_texel_size), y = internal height, z = z_near, w = lod bias
+	vec4 view; // xy = viewport size, z = z_near, w = projected pixel scale including LOD bias
 	uvec4 cull; // x = layer mask, y = instance count, z = list capacity, w = flags (bit 0 = occlusion, bit 1 = main view, bit 2 = ortho, bit 3 = dual_paraboloid, bit 4 = shadow_view, bit 5 = hybrid raster, bit 6 = programmable raster bins, bit 7 = tessellation #163)
 	vec4 raster_forward; // #162: camera forward axis (xyz), w = z_near of the triangle-size switch
 	vec4 raster_params; // #162/#163: x = T px, y = px scale, z = 1 for an orthographic view, w = tessellation dicing rate px
 	uvec4 raster_bin_demote_mask; // #153/#164: xy = pixel-programmable bins (1..64) demotable past programmable_raster_distance; zw = vertex-offset bins (1..64) demotable past vertex_offset_disable_distance
-	uvec4 raster_bin_tess_mask; // #163/#165: xy = tessellated displaced bins (1..64); z = floatBitsToUint(voxel_threshold_px); w = voxel_brick_capacity
+	uvec4 raster_bin_tess_mask; // #163/#165: xy = tessellated displaced bins (1..64); z = floatBitsToUint(brick_limit_at_unit_depth); w = voxel_brick_capacity
 };
 
 struct NextGeoCountersData {
@@ -89,12 +89,12 @@ layout(set = 0, binding = 3, std430) buffer restrict readonly CullParams {
 	mat4 prev_view_proj;
 	vec4 frustum[6];
 	vec4 camera; // xyz, w = max pixel error
-	vec4 view; // x = internal width (or ortho inv_texel_size), y = internal height, z = z_near, w = lod bias
+	vec4 view; // xy = viewport size, z = z_near, w = projected pixel scale including LOD bias
 	uvec4 cull; // x = layer mask, y = instance count, z = list capacity, w = flags (bit 0 = occlusion, bit 1 = main view, bit 2 = ortho, bit 3 = dual_paraboloid, bit 4 = shadow_view, bit 5 = hybrid raster, bit 6 = programmable raster bins, bit 7 = tessellation #163, bit 8 = voxels #165)
 	vec4 raster_forward; // #162: camera forward axis (xyz), w = z_near of the triangle-size switch
 	vec4 raster_params; // #162/#163: x = T px, y = px scale, z = 1 for an orthographic view, w = tessellation dicing rate px
 	uvec4 raster_bin_demote_mask; // #153/#164: xy = pixel-programmable bins (1..64) demotable past programmable_raster_distance; zw = vertex-offset bins (1..64) demotable past vertex_offset_disable_distance
-	uvec4 raster_bin_tess_mask; // #163/#165: xy = tessellated displaced bins (1..64); z = floatBitsToUint(voxel_threshold_px); w = voxel_brick_capacity
+	uvec4 raster_bin_tess_mask; // #163/#165: xy = tessellated displaced bins (1..64); z = floatBitsToUint(brick_limit_at_unit_depth); w = voxel_brick_capacity
 }
 cull;
 #endif

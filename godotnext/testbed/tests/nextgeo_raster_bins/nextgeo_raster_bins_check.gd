@@ -28,6 +28,7 @@ const ProbeScript = preload("res://tests/nextgeo_sw_raster/nextgeo_sw_raster_pro
 const SENTINEL := -1 # 0xFFFFFFFF read as int32.
 const CAPTURE_FRAMES: Array[int] = [40, 41]
 const STATS_FRAME := 46
+const MAX_STREAMING_WAIT_MS := 120000
 const VERTEX_SCALE := 1.25
 # Functional bounds, per capture: stripe and checker edges and silhouettes may flip a pixel where the
 # forward pass's hardware interpolation and the raster target's analytic barycentrics round apart.
@@ -207,6 +208,7 @@ var _records: Dictionary = {} # instance name -> NextGeo record index
 var _report: Dictionary = {}
 var _failures: Array[String] = []
 var _expect_bins := false
+var _streaming_start := -1
 
 
 func _ready() -> void:
@@ -399,6 +401,7 @@ func _apply_phase() -> void:
 		_clear_extra_bins()
 	_reassign_materials()
 	_phase_frame = 0
+	_streaming_start = -1
 	_captures[phase["name"]] = []
 
 
@@ -418,6 +421,19 @@ func _route(p_instance: MeshInstance3D) -> Array:
 func _process(_delta: float) -> void:
 	var phase: Dictionary = _phases[_phase_idx]
 	var phase_name: String = phase["name"]
+	# A cold pipeline build can delay the page reads beyond both capture
+	# frames. Compare the raster paths only after the same meshes have loaded.
+	if _phase_frame < CAPTURE_FRAMES[0]:
+		var stats := RenderingServer.virtual_geometry_get_debug_stats(get_viewport().get_viewport_rid())
+		if stats.get("page_streaming_pending", false):
+			if _streaming_start < 0:
+				_streaming_start = Time.get_ticks_msec()
+			elif Time.get_ticks_msec() - _streaming_start > MAX_STREAMING_WAIT_MS:
+				_failures.append("%s: timed out waiting for geometry pages" % phase_name)
+				print("GODOTNEXT_RESULT " + JSON.stringify({"pass": false, "failures": _failures}))
+				get_tree().quit(1)
+			_phase_frame = 0
+			return
 	if CAPTURE_FRAMES.has(_phase_frame - 1):
 		var capture: Dictionary = _probe.get("capture")
 		if capture.is_empty():

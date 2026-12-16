@@ -24,6 +24,10 @@ extends Node3D
 const SETTLE_FRAMES := 14
 
 var _phases: Array[Dictionary] = [
+	# Exercise tile quads before taking the compute baselines. On a cold Metal
+	# cache, compiling this path between the two off captures can let the ground
+	# switch from the fallback pipeline to its specialization mid-comparison.
+	{ "name": "plain_off_tiles", "use_voxels_mesh": false, "voxels": false, "close": false, "shading": 2, "vis64_buf": false, "check_static": false },
 	{ "name": "plain_off", "use_voxels_mesh": false, "voxels": false, "close": false, "shading": 1, "vis64_buf": false, "check_static": false },
 	{ "name": "voxels_off", "use_voxels_mesh": true, "voxels": false, "close": false, "shading": 1, "vis64_buf": false, "check_static": false },
 	{ "name": "voxels_on_far_compute", "use_voxels_mesh": true, "voxels": true, "close": false, "shading": 1, "vis64_buf": false, "check_static": true },
@@ -309,6 +313,8 @@ func _image_diff_stats(p_a: Image, p_b: Image) -> Dictionary:
 	var max_diff := 0.0
 	var sum_diff := 0.0
 	var diff_pixels := 0
+	var unequal_pixels := 0
+	var peak := {}
 	for y in range(h):
 		for x in range(w):
 			var ca := p_a.get_pixel(x, y)
@@ -316,6 +322,9 @@ func _image_diff_stats(p_a: Image, p_b: Image) -> Dictionary:
 			var d := maxf(absf(ca.r - cb.r), maxf(absf(ca.g - cb.g), absf(ca.b - cb.b)))
 			if d > max_diff:
 				max_diff = d
+				peak = {"x": x, "y": y, "before": ca.to_html(false), "after": cb.to_html(false)}
+			if d > 0.0:
+				unequal_pixels += 1
 			if d > 0.004:
 				diff_pixels += 1
 			sum_diff += d
@@ -323,6 +332,8 @@ func _image_diff_stats(p_a: Image, p_b: Image) -> Dictionary:
 		"max_diff": max_diff,
 		"mean_diff": sum_diff / float(maxi(w * h, 1)),
 		"diff_pixels": diff_pixels,
+		"unequal_pixels": unequal_pixels,
+		"peak": peak,
 	}
 
 
@@ -357,6 +368,12 @@ func _process(_delta: float) -> void:
 	if _phase_frame >= 1 and _phase_frame <= SETTLE_FRAMES:
 		var vst_now: Dictionary = RenderingServer.virtual_shadow_maps_get_debug_info()
 		var vn_now: Dictionary = vst_now.get("nanite", {})
+		if bool(vn_now.get("voxels_enabled", false)) and bool(vn_now.get("gpu_counters_valid", false)):
+			var capacity := int(vn_now.get("voxel_capacity", 0))
+			for chain in ["directional", "local"]:
+				var used := int(vn_now.get("vsm_%s_voxel_bricks" % chain, -1))
+				if capacity <= 0 or used < 0 or used > capacity:
+					_failures.push_back("%s shadow voxel list used %d of %d slots" % [chain, used, capacity])
 		_vsm_phase_bricks_sum[pname] = int(_vsm_phase_bricks_sum.get(pname, 0)) + int(vn_now.get("vsm_voxel_bricks", 0))
 		_vsm_phase_writes_sum[pname] = int(_vsm_phase_writes_sum.get(pname, 0)) + int(vn_now.get("vsm_voxel_writes", 0))
 		_vsm_phase_dirty_sum[pname] = int(_vsm_phase_dirty_sum.get(pname, 0)) + int(vn_now.get("directional_dirty_pages", 0))
@@ -392,6 +409,7 @@ func _evaluate_and_quit() -> void:
 			"voxels_enabled": st.get("voxels_enabled", false),
 			"voxels_buffers_allocated": st.get("voxels_buffers_allocated", false),
 			"voxel_raster_dispatches": st.get("voxel_raster_dispatches", 0),
+			"voxel_brick_capacity": st.get("voxel_brick_capacity", 0),
 			"voxel_bricks": st.get("voxel_bricks", 0),
 			"clusters": st.get("clusters", 0),
 			"vis64_storage": st.get("vis64_storage", "none"),
@@ -400,6 +418,7 @@ func _evaluate_and_quit() -> void:
 			"shading_stage_b_reason": st.get("shading_stage_b_reason", ""),
 			"vsm_voxels_enabled": vn.get("voxels_enabled", false),
 			"vsm_voxels_buffers_allocated": vn.get("voxels_buffers_allocated", false),
+			"vsm_voxel_capacity": vn.get("voxel_capacity", 0),
 			"vsm_voxel_dispatches": vn.get("vsm_voxel_dispatches", 0),
 			"vsm_voxel_bricks_sum": int(_vsm_phase_bricks_sum.get(pname, 0)),
 			"vsm_voxel_writes_sum": int(_vsm_phase_writes_sum.get(pname, 0)),
@@ -410,6 +429,11 @@ func _evaluate_and_quit() -> void:
 	_report["phases"] = phases_out
 
 	# 1. Off invariant: voxels_off must allocate 0 buffers, run 0 dispatches, and be byte-identical to plain_off.
+	var plain_tiles: Dictionary = phases_out["plain_off_tiles"]
+	if int(plain_tiles["shading_stage_b_tile_quads"]) <= 0 or int(plain_tiles["clusters"]) <= 0:
+		_failures.push_back("Plain mesh did not render with tile quads: %s" % str(plain_tiles))
+	if bool(plain_tiles["voxels_buffers_allocated"]) or int(plain_tiles["voxel_raster_dispatches"]) != 0 or bool(plain_tiles["vsm_voxels_buffers_allocated"]) or int(plain_tiles["vsm_voxel_dispatches"]) != 0:
+		_failures.push_back("Plain tile quads unexpectedly used voxels: %s" % str(plain_tiles))
 	var off_st: Dictionary = phases_out["voxels_off"]
 	if bool(off_st["voxels_enabled"]) or bool(off_st["voxels_buffers_allocated"]) or int(off_st["voxel_raster_dispatches"]) != 0 or int(off_st["voxel_bricks"]) != 0:
 		_failures.push_back("voxels_off broke zero-allocation / zero-dispatch invariant: %s" % str(off_st))

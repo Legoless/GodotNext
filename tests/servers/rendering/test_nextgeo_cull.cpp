@@ -34,6 +34,8 @@ TEST_FORCE_LINK(test_nextgeo_cull)
 
 #include "core/io/file_access.h"
 #include "servers/rendering/renderer_rd/environment/nextgeo_cull.h"
+#include "servers/rendering/renderer_rd/forward_clustered/nextgeo_sw_raster.h"
+#include "servers/rendering/renderer_rd/forward_clustered/nextgeo_voxels.h"
 
 using namespace RendererRD;
 
@@ -65,6 +67,74 @@ TEST_CASE("[NextGeo][Cull] Projected error") {
 	// The cut accepts at most the pixel budget.
 	CHECK_FALSE(nextgeo_cut_passes(px, 1.0f));
 	CHECK(nextgeo_cut_passes(0.5f, 1.0f));
+}
+
+TEST_CASE("[NextGeo][Cull] Pixel scale uses the camera lens before view rotation") {
+	const Size2i size(1280, 720);
+	Projection lens = Projection::create_perspective(60.0f, 16.0f / 9.0f, 0.1f, 1000.0f);
+	const float expected = 360.0f * lens.columns[1][1];
+	lens.columns[1][1] = -lens.columns[1][1]; // Corrected projection.
+	lens.columns[2][1] = 0.2f; // Off-axis frustum.
+	const Projection rolled = lens * Transform3D(Basis(Vector3(0, 0, 1), Math::deg_to_rad(90.0f)), Vector3());
+	CHECK(Math::is_zero_approx(rolled.columns[1][1]));
+	CHECK(Math::is_equal_approx(nextgeo_cut_pixel_scale(size, lens, NEXTGEO_CUT_FLAG_MAIN_VIEW), expected));
+	CHECK(Math::is_equal_approx(nextgeo_cut_pixel_scale(size, lens, NEXTGEO_CUT_FLAG_SHADOW_VIEW), expected));
+	CHECK(Math::is_equal_approx(nextgeo_projected_error(Vector3(0, 0, -11), 1.0f, Transform3D(), Vector3(), 1.0f, size.y, lens), expected / 10.0f));
+
+	// Orthographic cameras use the vertical scale. Directional shadows
+	// preserve the coarser of the two texel densities on non-square tiles.
+	const Projection ortho = Projection::create_orthogonal(-64.0f, 64.0f, -18.0f, 18.0f, 0.1f, 1000.0f);
+	CHECK(Math::is_equal_approx(nextgeo_cut_pixel_scale(size, ortho, NEXTGEO_CUT_FLAG_ORTHOGRAPHIC), 20.0f));
+	CHECK(Math::is_equal_approx(nextgeo_cut_pixel_scale(size, ortho, NEXTGEO_CUT_FLAG_ORTHOGRAPHIC | NEXTGEO_CUT_FLAG_SHADOW_VIEW), 10.0f));
+	CHECK(Math::is_equal_approx(nextgeo_cut_pixel_scale(size, lens, NEXTGEO_CUT_FLAG_DUAL_PARABOLOID | NEXTGEO_CUT_FLAG_SHADOW_VIEW), 360.0f));
+}
+
+TEST_CASE("[NextGeo][Cull][Voxels] A projected disk keeps its route when the viewport widens") {
+	const Size2i narrow(1920, 2160);
+	const Size2i wide(3840, 2160);
+	const Projection a = Projection::create_perspective(60.0f, narrow.aspect(), 0.1f, 1000.0f);
+	const Projection b = Projection::create_perspective(60.0f, wide.aspect(), 0.1f, 1000.0f);
+	const float vertical_scale = nextgeo_cut_pixel_scale(wide, b, NEXTGEO_CUT_FLAG_MAIN_VIEW);
+	const float limit = nextgeo_voxel_brick_limit(10.0f, vertical_scale);
+	CHECK_EQ(limit, doctest::Approx(nextgeo_voxel_brick_limit(10.0f, nextgeo_cut_pixel_scale(narrow, a, NEXTGEO_CUT_FLAG_MAIN_VIEW))));
+
+	// A 4 px splat fits both views, although a triangle of the same size
+	// stretching at the wide view's corner exceeds the 24 px brick budget.
+	const float depth = 400.0f;
+	const float voxel_size = 4.0f * depth / vertical_scale;
+	const float brick_size = NEXTGEO_VOXEL_BRICK_DIM * voxel_size;
+	CHECK_LT(brick_size, limit * depth);
+	CHECK_LT(nextgeo_sw_raster_px_scale(a, narrow.x, narrow.y, false) * brick_size / depth, 24.0f);
+	CHECK_GT(nextgeo_sw_raster_px_scale(b, wide.x, wide.y, false) * brick_size / depth, 24.0f);
+	CHECK_EQ(nextgeo_voxel_projected_brick_px(voxel_size, 1.0f, 5.0f, depth + 5.0f, 0.1f, vertical_scale, false), doctest::Approx(16.0f));
+	CHECK_EQ(limit * vertical_scale / NEXTGEO_VOXEL_BRICK_DIM, doctest::Approx(6.0f));
+	CHECK_GT(brick_size * 1.51f, limit * depth);
+	CHECK_EQ(nextgeo_voxel_brick_limit(1.0f, 0.0f), 0.0f);
+}
+
+TEST_CASE("[NextGeo][Cull][Voxels] The main view progressively reveals triangles at the brick size limit") {
+	const uint32_t header = nextgeo_voxel_pack_brick_meta(64u, 31u, true);
+	CHECK_EQ(nextgeo_voxel_fade_coverage(header), 255u);
+	CHECK_EQ(nextgeo_voxel_triangle_fade(0.1f, 0.0f), NEXTGEO_VOXEL_FADE_MAX);
+	for (float limit : { 8.0f, 13.5f, 24.0f }) {
+		CHECK_EQ(nextgeo_voxel_triangle_fade(0.875f * limit, limit), 0u);
+		CHECK_EQ(nextgeo_voxel_triangle_fade(0.9375f * limit, limit), 64u);
+		CHECK_EQ(nextgeo_voxel_triangle_fade(limit, limit), NEXTGEO_VOXEL_FADE_MAX);
+		uint32_t previous = 255u;
+		for (uint32_t i = 0u; i <= 128u; i++) {
+			const float width = limit * (0.875f + float(i) / 1024.0f);
+			const uint32_t fade = nextgeo_voxel_triangle_fade(width, limit);
+			const uint32_t packed = header | (fade << NEXTGEO_VOXEL_FADE_SHIFT);
+			CHECK_EQ(packed & ((1u << NEXTGEO_VOXEL_FADE_SHIFT) - 1u), header);
+			const uint32_t coverage = nextgeo_voxel_fade_coverage(packed);
+			CHECK_LE(coverage, previous);
+			CHECK_LE(previous - coverage, 3u);
+			previous = coverage;
+		}
+		CHECK_EQ(previous, 0u);
+	}
+	// A subpixel step crossing the limit no longer drops an entire group.
+	CHECK_EQ(nextgeo_voxel_triangle_fade(23.999f, 24.0f), nextgeo_voxel_triangle_fade(24.018f, 24.0f));
 }
 
 TEST_CASE("[NextGeo][Cull] Indirect dispatch group counts") {
@@ -278,6 +348,47 @@ TEST_CASE("[NextGeo][Cull] Adaptive overflow error backoff and recovery") {
 	scale = 30.0f;
 	scale = nextgeo_update_adaptive_error_scale(scale, calm, 1u, 1.0f);
 	CHECK(Math::is_equal_approx(scale, 32.0f));
+}
+
+TEST_CASE("[NextGeo][Cull] A gradual camera move leaves room for the next cluster cut") {
+	// Drive the feedback with a slowly increasing triangle footprint, then
+	// reverse the move. Dropping clusters even for one frame opens holes.
+	float scale = 1.0f;
+	uint32_t calm = 0;
+	uint32_t dropped = 0;
+	uint32_t changes = 0;
+	for (int frame = 0; frame <= 240; frame++) {
+		const float demand = 0.80f + float(MIN(frame, 240 - frame)) * 0.003f;
+		const float utilization = demand / scale;
+		const uint32_t overflow = utilization > 1.0f ? 1u : 0u;
+		dropped += overflow;
+		const float next = nextgeo_update_adaptive_error_scale(scale, calm, overflow, utilization);
+		changes += !Math::is_equal_approx(scale, next) ? 1u : 0u;
+		scale = next;
+	}
+	CHECK_EQ(dropped, 0u);
+	CHECK_GT(changes, 0u);
+	CHECK_LT(changes, 20u);
+	CHECK(Math::is_equal_approx(scale, 1.0f));
+
+	// A 12% recovery step at 84.9% usage can consume all the available
+	// headroom. Approach the requested detail in smaller steps here.
+	scale = 1.6f;
+	calm = 0;
+	for (int frame = 0; frame < 6; frame++) {
+		scale = nextgeo_update_adaptive_error_scale(scale, calm, 0u, 0.849f);
+	}
+	CHECK_GT(scale, 1.5f);
+	CHECK_LT(scale, 1.6f);
+
+	// Only cluster pressure predicts a preventable draw-list overflow.
+	calm = 5;
+	CHECK_EQ(nextgeo_update_adaptive_error_scale(1.0f, calm, 0u, 0.50f, 0.99f), 1.0f);
+	CHECK_EQ(calm, 0u);
+	CHECK_EQ(nextgeo_update_adaptive_error_scale(1.3f, calm, 0u, 0.50f, 0.99f), 1.3f);
+	CHECK_EQ(calm, 0u);
+	CHECK_GT(nextgeo_update_adaptive_error_scale(1.0f, calm, 0u, 0.96f), 1.0f);
+	CHECK_EQ(nextgeo_update_adaptive_error_scale(31.5f, calm, 0u, 0.98f), 32.0f);
 }
 
 TEST_CASE("[NextGeo][Cull] Conservative Hi-Z occlusion keeps near/eye-plane straddling boxes and NPOT mips") {

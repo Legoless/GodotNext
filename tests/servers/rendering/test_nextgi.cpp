@@ -3020,6 +3020,52 @@ TEST_CASE("[NextGI] SRC cards: the shelf packer fills the atlas and places a car
 	CHECK_EQ(short_second.position.y, short_first.position.y);
 }
 
+TEST_CASE("[NextGI] SRC cards: short cards stack in a tall shelf without dropping the next mesh") {
+	// One full-height card and four short cards with one-texel gutters fill this atlas.
+	RendererRD::NextGIShelfPacker packer(33, 35);
+	Rect2i tall;
+	REQUIRE(packer.allocate(16, 35, tall));
+	REQUIRE_EQ(tall, Rect2i(0, 0, 16, 35));
+	Rect2i first;
+	REQUIRE(packer.allocate(16, 8, first));
+	CHECK_EQ(first, Rect2i(17, 0, 16, 8));
+
+	LocalVector<Vector2i> sizes;
+	LocalVector<Rect2i> rects;
+	for (int i = 0; i < 4; i++) {
+		sizes.push_back(Vector2i(16, 8));
+	}
+	CHECK_FALSE(packer.allocate_all(sizes, rects));
+	CHECK_EQ(packer.get_used_texels(), 16u * (35u + 8u));
+	sizes.resize(3);
+	REQUIRE(packer.allocate_all(sizes, rects));
+	CHECK_EQ(rects.size(), 3u);
+	for (uint32_t i = 0; i < rects.size(); i++) {
+		CHECK_EQ(rects[i], Rect2i(17, (i + 1) * 9, 16, 8));
+	}
+	CHECK_EQ(packer.get_used_texels(), 16u * (35u + 4u * 8u));
+	Rect2i extra;
+	CHECK_FALSE(packer.allocate(1, 1, extra));
+	packer.reset();
+	CHECK(packer.allocate(33, 35, extra));
+}
+
+TEST_CASE("[NextGI] SRC cards: dense capture priority keeps the original order within each angular radius") {
+	LocalVector<RendererRD::NextGISRCInstancePriority> order;
+	// Interleave equal-size foliage with larger foreground instances, up to a full RT feed.
+	constexpr uint32_t count = 100000;
+	order.resize(count);
+	for (uint32_t i = 0; i < count; i++) {
+		order[i] = { i, float(i % 4) * 0.25f };
+	}
+	order.sort();
+	for (uint32_t i = 0; i < count; i++) {
+		const uint32_t group = 3 - i / (count / 4);
+		const uint32_t expected = 4 * (i % (count / 4)) + group;
+		REQUIRE_EQ(order[i].index, expected);
+	}
+}
+
 TEST_CASE("[NextGI] SRC cards: atlas memory is under the 128 MiB High budget") {
 	// D16 framebuffer depth: 26 bytes per texel at 2048x2048 is 104 MiB.
 	CHECK_EQ(RendererRD::nextgi_src_atlas_memory_bytes(2048, 2), uint64_t(104) * 1024 * 1024);
@@ -3812,6 +3858,50 @@ TEST_CASE("[NextGI] MultiMesh classification, element expansion and Q18") {
 	CHECK_EQ(RendererRD::nextgi_rt_coverage_percent(coverage), 95);
 	coverage.denominator = 0;
 	CHECK_EQ(RendererRD::nextgi_rt_coverage_percent(coverage), 0);
+}
+
+TEST_CASE("[NextGI] Split static BLAS parts get whole instances in angular priority order") {
+	using namespace RendererRD;
+	NextGIRTPartDemand demand[] = {
+		{ 0.1f, 2 }, // First in the scene feed, smallest on screen.
+		{ 0.5f, 3 },
+		{ 0.3f, 2 },
+		{ 0.3f, 1 },
+		{ 0.9f, 0 }, // Not resident. No slot reserved and no cap exclusion.
+	};
+	nextgi_rt_apply_part_cap(demand, 5, 5);
+	CHECK(demand[0].excluded);
+	CHECK_FALSE(demand[1].excluded);
+	CHECK_FALSE(demand[2].excluded);
+	CHECK(demand[3].excluded);
+	CHECK_FALSE(demand[4].excluded);
+	CHECK(demand[1].fits(3));
+	CHECK_FALSE(demand[1].fits(2)); // A deformed instance used the last spare slot.
+	CHECK_FALSE(demand[0].fits(5));
+
+	// Leave room for smaller whole objects when a large split mesh cannot fit.
+	nextgi_rt_apply_part_cap(demand, 5, 4);
+	CHECK_FALSE(demand[1].excluded);
+	CHECK(demand[2].excluded);
+	CHECK_FALSE(demand[3].excluded);
+	nextgi_rt_apply_part_cap(demand, 5, 8);
+	for (const NextGIRTPartDemand &item : demand) {
+		CHECK_FALSE(item.excluded);
+	}
+}
+
+TEST_CASE("[NextGI] Static part admission handles empty and oversized demands without wrapping") {
+	using namespace RendererRD;
+	nextgi_rt_apply_part_cap(nullptr, 0, 0);
+	NextGIRTPartDemand demand[] = { { 1.0f, UINT32_MAX }, { 0.25f, 1 }, { 0.1f, 0 } };
+	nextgi_rt_apply_part_cap(demand, 3, 1);
+	CHECK(demand[0].excluded);
+	CHECK_FALSE(demand[1].excluded);
+	CHECK_FALSE(demand[2].excluded);
+	nextgi_rt_apply_part_cap(demand, 3, 0);
+	CHECK(demand[0].excluded);
+	CHECK(demand[1].excluded);
+	CHECK_FALSE(demand[2].excluded);
 }
 
 TEST_CASE("[NextGI] SRC work streams: sweeps, bake filter and both caps") {
@@ -6266,6 +6356,14 @@ TEST_CASE("[NextGI] Translucency probe mapping and temporal history") {
 	CHECK_EQ(RendererRD::nextgi_translucency_volume_level(8.0f, true), 1u);
 	CHECK_EQ(RendererRD::nextgi_translucency_volume_level(32.0f, true), 3u);
 	CHECK_EQ(RendererRD::nextgi_translucency_volume_level(8.0f, false), 0u);
+	for (float distance : { 0.0f, 8.0f, 8.01f, 12.0f, 16.0f }) {
+		const int32_t probe = RendererRD::nextgi_translucency_probe_index(Vector3(distance, 0, 0), Vector3(), Vector3());
+		REQUIRE_GE(probe, 0);
+		CHECK_EQ(uint32_t(probe) / 4096u, RendererRD::nextgi_translucency_volume_level(distance, false));
+	}
+	CHECK_EQ(RendererRD::nextgi_translucency_volume_level(16.01f, false), 2u);
+	CHECK_EQ(RendererRD::nextgi_translucency_volume_level(32.01f, false), 3u);
+	CHECK_EQ(RendererRD::nextgi_translucency_volume_level(12.0f, true), 2u);
 	CHECK(Math::is_equal_approx(RendererRD::nextgi_translucency_history_weight(true, Vector2(0.5, 0.5)), 0.9f));
 	CHECK(Math::is_equal_approx(RendererRD::nextgi_translucency_history_weight(false, Vector2(0.5, 0.5)), 0.0f));
 	CHECK(Math::is_equal_approx(RendererRD::nextgi_translucency_history_weight(true, Vector2(-0.1, 0.5)), 0.0f));
@@ -6640,7 +6738,7 @@ TEST_CASE("[NextGI][Denoise] The diffuse probe denoiser runs on probe means and 
 	const int spatial_end = spatial.find("return;", spatial_guard);
 	REQUIRE_GT(spatial_end, spatial_guard);
 	CHECK(spatial.substr(spatial_guard, spatial_end - spatial_guard).contains("imageStore(probe_radiance_out, texel, vec4(0.0));"));
-	// ... and spatial neighbours like it are skipped, so they add no weight.
+	// ... and spatial neighbors like it are skipped, so they add no weight.
 	CHECK(spatial.contains("if (q_depth <= 0.0 || q_radiance.a <= 0.0) {\n\t\t\tcontinue;"));
 
 	// The temporal mode also resets the probe's history there.

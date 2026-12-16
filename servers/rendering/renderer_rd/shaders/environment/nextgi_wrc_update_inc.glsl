@@ -9,7 +9,9 @@
 #define NEXTGI_WRC_UPDATE_INC_GLSL
 
 // GodotNext: nextgi_view_math. One reconstruction for every NextGI pass.
+#include "nextgi_sky_inc.glsl"
 #include "nextgi_view_inc.glsl"
+#include "nextgi_wrc_grid_inc.glsl"
 
 #if defined(MODE_TRANSLUCENCY_TRACE) || defined(MODE_TRANSLUCENCY_PROJECT)
 layout(rgba16f, set = 0, binding = 1) uniform image2D radiance_image;
@@ -152,23 +154,7 @@ void nextgi_sdf_note_wrc() {
 #endif
 
 #ifndef NEXTGI_TRACE_SDF
-uint nextgi_wrc_chunk_uint(uint chunk, uint byte_offset) {
-	uint word = byte_offset >> 2u;
-	if (chunk == 0u) {
-		return chunk0.data[word];
-	}
-	if (chunk == 1u) {
-		return chunk1.data[word];
-	}
-	if (chunk == 2u) {
-		return chunk2.data[word];
-	}
-	return chunk3.data[word];
-}
-
-vec3 nextgi_wrc_chunk_vec3(uint chunk, uint byte_offset) {
-	return vec3(uintBitsToFloat(nextgi_wrc_chunk_uint(chunk, byte_offset)), uintBitsToFloat(nextgi_wrc_chunk_uint(chunk, byte_offset + 4u)), uintBitsToFloat(nextgi_wrc_chunk_uint(chunk, byte_offset + 8u)));
-}
+#include "nextgi_arena_inc.glsl"
 
 bool nextgi_wrc_hit_pos_normal(NextGIHit hit, out vec3 object_pos, out vec3 face_normal) {
 	if (!hit.hit || hit.custom_index >= params.dispatch.w) {
@@ -179,13 +165,12 @@ bool nextgi_wrc_hit_pos_normal(NextGIHit hit, out vec3 object_pos, out vec3 face
 		return false;
 	}
 	NextGISurfaceRecord surface = surfaces.data[rec.surface_base + hit.geometry_index];
-	uint index_byte = surface.index_offset + hit.primitive * 12u;
-	uint i0 = nextgi_wrc_chunk_uint(rec.arena_chunk, index_byte);
-	uint i1 = nextgi_wrc_chunk_uint(rec.arena_chunk, index_byte + 4u);
-	uint i2 = nextgi_wrc_chunk_uint(rec.arena_chunk, index_byte + 8u);
-	vec3 p0 = nextgi_wrc_chunk_vec3(rec.arena_chunk, surface.vertex_offset + i0 * 12u);
-	vec3 p1 = nextgi_wrc_chunk_vec3(rec.arena_chunk, surface.vertex_offset + i1 * 12u);
-	vec3 p2 = nextgi_wrc_chunk_vec3(rec.arena_chunk, surface.vertex_offset + i2 * 12u);
+	vec3 p0;
+	vec3 p1;
+	vec3 p2;
+	if (!nextgi_arena_triangle(rec.arena_chunk, surface, hit.primitive, surface.vertex_offset, p0, p1, p2)) {
+		return false;
+	}
 	object_pos = p0 * (1.0 - hit.bary.x - hit.bary.y) + p1 * hit.bary.x + p2 * hit.bary.y;
 	face_normal = normalize(cross(p1 - p0, p2 - p0));
 	if (!hit.front_face) {
@@ -302,7 +287,7 @@ bool nextgi_src_lookup(NextGIHit hit, out vec3 radiance, out bool uncovered) {
 	if ((surface.flags & 2u) != 0u) {
 		// GodotNext: nextgi_nextgeo (#77). Stage-2 cards keyed by proxy-cut cluster group + dominant axis.
 		uint group_byte = (surface.flags & ~15u) + hit.primitive * 2u;
-		uint word = nextgi_wrc_chunk_uint(rec.arena_chunk, group_byte & ~3u);
+		uint word = nextgi_arena_uint(rec.arena_chunk, group_byte & ~3u);
 		uint hit_group = ((group_byte & 2u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
 		uint target_tag = hit_group + 1u;
 		uint lo = 0u;
@@ -456,11 +441,7 @@ vec3 nextgi_wrc_miss_radiance(vec3 direction) {
 	if (params.sky.w <= 0.0) {
 		return params.sky.rgb;
 	}
-	vec3 n = direction / max(abs(direction.x) + abs(direction.y) + abs(direction.z), 1e-6);
-	if (n.z < 0.0) {
-		n.xy = (1.0 - abs(n.yx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
-	}
-	return textureLod(sky_radiance_tex, n.xy * 0.5 + 0.5, 0.0).rgb * params.sky.w;
+	return textureLod(sky_radiance_tex, NEXTGI_SKY_UV(sky_radiance_tex, direction), 0.0).rgb * params.sky.w;
 }
 
 vec3 nextgi_wrc_oct_dir(ivec2 texel) {
@@ -763,6 +744,23 @@ void nextgi_wrc_trace() {
 	}
 }
 
+// GodotNext: the two halves of each octahedral edge represent the same directions
+// in reverse order. A bilinear tap across the fold must fetch its mirrored neighbor.
+void nextgi_wrc_pad_radiance(uvec2 tile) {
+	ivec2 origin = ivec2(tile) * 10;
+	for (int i = 0; i < 8; i++) {
+		imageStore(radiance_image, origin + ivec2(0, 1 + i), imageLoad(radiance_image, origin + ivec2(1, 8 - i)));
+		imageStore(radiance_image, origin + ivec2(9, 1 + i), imageLoad(radiance_image, origin + ivec2(8, 8 - i)));
+		imageStore(radiance_image, origin + ivec2(1 + i, 0), imageLoad(radiance_image, origin + ivec2(8 - i, 1)));
+		imageStore(radiance_image, origin + ivec2(1 + i, 9), imageLoad(radiance_image, origin + ivec2(8 - i, 8)));
+	}
+	// Corners cross both folds.
+	imageStore(radiance_image, origin, imageLoad(radiance_image, origin + ivec2(8, 8)));
+	imageStore(radiance_image, origin + ivec2(9, 0), imageLoad(radiance_image, origin + ivec2(1, 8)));
+	imageStore(radiance_image, origin + ivec2(0, 9), imageLoad(radiance_image, origin + ivec2(8, 1)));
+	imageStore(radiance_image, origin + ivec2(9, 9), imageLoad(radiance_image, origin + ivec2(1, 1)));
+}
+
 void nextgi_wrc_project() {
 	if (gl_LocalInvocationIndex != 0u) {
 		return;
@@ -820,17 +818,7 @@ void nextgi_wrc_project() {
 			imageStore(mip2_image, ivec2(tile) * 4 + ivec2(1, 1) + ivec2(x, y), vec4(block, 1.0));
 		}
 	}
-	ivec2 origin = ivec2(tile) * 10;
-	for (int i = 0; i < 8; i++) {
-		imageStore(radiance_image, origin + ivec2(0, 1 + i), imageLoad(radiance_image, origin + ivec2(1, 1 + i)));
-		imageStore(radiance_image, origin + ivec2(9, 1 + i), imageLoad(radiance_image, origin + ivec2(8, 1 + i)));
-		imageStore(radiance_image, origin + ivec2(1 + i, 0), imageLoad(radiance_image, origin + ivec2(1 + i, 1)));
-		imageStore(radiance_image, origin + ivec2(1 + i, 9), imageLoad(radiance_image, origin + ivec2(1 + i, 8)));
-	}
-	imageStore(radiance_image, origin, imageLoad(radiance_image, origin + ivec2(1, 1)));
-	imageStore(radiance_image, origin + ivec2(9, 0), imageLoad(radiance_image, origin + ivec2(8, 1)));
-	imageStore(radiance_image, origin + ivec2(0, 9), imageLoad(radiance_image, origin + ivec2(1, 8)));
-	imageStore(radiance_image, origin + ivec2(9, 9), imageLoad(radiance_image, origin + ivec2(8, 8)));
+	nextgi_wrc_pad_radiance(tile);
 }
 
 #ifdef MODE_TRANSLUCENCY_MARK
@@ -848,13 +836,8 @@ void nextgi_translucency_mark_main() {
 	if (distance > 16.0) {
 		return;
 	}
-	uint level = distance <= 8.0 ? 0u : 1u;
-	float spacing = params.origin_spacing.w * float(1u << level);
-	ivec3 origin_cell = ivec3(floor(params.origin_spacing.xyz / spacing));
-	vec3 level_origin = vec3(origin_cell) * spacing;
-	ivec3 logical_cell = clamp(ivec3(round((world.xyz - level_origin) / spacing + 7.5)), ivec3(0), ivec3(15));
-	ivec3 slot = (origin_cell + logical_cell) & ivec3(15);
-	uint probe = level * 4096u + uint(slot.x + slot.y * 16 + slot.z * 256);
+	ivec3 slot = nextgi_wrc_volume_cell(world.xyz, params.origin_spacing, distance, false);
+	uint probe = uint(slot.x + slot.y * 16 + slot.z * 256);
 	atomicOr(translucency_marks.data[probe / 32u], 1u << (probe % 32u));
 }
 #endif
@@ -870,6 +853,21 @@ layout(set = 0, binding = 31) uniform texture3D translucency_history_r;
 layout(set = 0, binding = 32) uniform texture3D translucency_history_g;
 layout(set = 0, binding = 33) uniform texture3D translucency_history_b;
 
+// Behind the previous camera nextgi_view_project returns (0, 0, -1). The UV
+// alone would accept that as a real history sample in the top left corner.
+bool nextgi_wrc_history_coordinate(vec3 screen, out vec3 coord) {
+	if (!(screen.z >= 0.0 && all(greaterThanEqual(screen.xy, vec2(0.0))) && all(lessThanEqual(screen.xy, vec2(1.0))))) {
+		return false;
+	}
+	vec2 depth_range = params.volume.zw;
+	float depth = nextgi_view_linear_depth(params.depth_coefficients, screen.z);
+	if (!(depth >= depth_range.x && depth <= depth_range.y)) {
+		return false;
+	}
+	coord = vec3(screen.xy, log(depth / depth_range.x) / log(depth_range.y / depth_range.x));
+	return true;
+}
+
 void nextgi_translucency_volume_main() {
 	ivec3 froxel = ivec3(gl_GlobalInvocationID.xyz);
 	ivec2 size = ivec2(params.volume.xy);
@@ -882,45 +880,31 @@ void nextgi_translucency_volume_main() {
 	// GodotNext: nextgi_view_math. The slice is a view distance; reconstruct through its stored depth.
 	vec3 world = nextgi_view_reconstruct(params.inv_view_proj, uv, nextgi_view_depth_from_linear(params.depth_coefficients, depth));
 	float cam_distance = length(world - params.camera.xyz);
-	float base_level = clamp(floor(log2(max(cam_distance / 8.0, 1.0))), 0.0, 3.0);
-	float level = min(base_level + (params.history.y > 0.5 ? 1.0 : 0.0), 3.0);
-	float spacing = params.origin_spacing.w * exp2(level);
-	ivec3 origin_cell = ivec3(floor(params.origin_spacing.xyz / spacing));
-	vec3 level_origin = vec3(origin_cell) * spacing;
-	vec3 rel = (world - level_origin) / spacing + 7.5;
-	ivec3 logical_cell = clamp(ivec3(round(rel)), ivec3(0), ivec3(15));
-	ivec3 cell = (origin_cell + logical_cell) & ivec3(15);
-	uint probe = uint(level) * 4096u + uint(cell.x + cell.y * 16 + cell.z * 256);
-	bool traced = params.history.y < 0.5 && level < 2.0 && (translucency_marks.data[probe / 32u] & (1u << (probe % 32u))) != 0u;
+	ivec3 cell = nextgi_wrc_volume_cell(world, params.origin_spacing, cam_distance, params.history.y > 0.5);
+	uint probe = uint(cell.x + cell.y * 16 + cell.z * 256);
+	bool traced = params.history.y < 0.5 && cam_distance <= 16.0 && (translucency_marks.data[probe / 32u] & (1u << (probe % 32u))) != 0u;
 	vec4 red;
 	vec4 green;
 	vec4 blue;
 	if (traced) {
-		cell.z += int(level) * 16;
 		red = imageLoad(translucency_sh_r_image, cell);
 		green = imageLoad(translucency_sh_g_image, cell);
 		blue = imageLoad(translucency_sh_b_image, cell);
 	} else {
-		cell.z += int(level) * 16;
 		red = imageLoad(sh_r_image, cell);
 		green = imageLoad(sh_g_image, cell);
 		blue = imageLoad(sh_b_image, cell);
 	}
 	vec3 previous_screen = nextgi_view_project(params.previous_view_proj, world);
-	vec3 history_coord = vec3(0.0);
-	if (previous_screen.z >= 0.0) {
-		vec2 previous_uv = previous_screen.xy;
-		float previous_depth = nextgi_view_linear_depth(params.depth_coefficients, previous_screen.z);
-		float previous_slice = clamp(log(max(previous_depth, params.volume.z) / params.volume.z) / log(params.volume.w / params.volume.z), 0.0, 1.0);
-		history_coord = vec3(previous_uv, previous_slice);
+	vec3 history_coord;
+	if (params.history.z > 0.5 && nextgi_wrc_history_coordinate(previous_screen, history_coord)) {
+		red = mix(red, textureLod(sampler3D(translucency_history_r, translucency_sampler), history_coord, 0.0), params.history.x);
+		green = mix(green, textureLod(sampler3D(translucency_history_g, translucency_sampler), history_coord, 0.0), params.history.x);
+		blue = mix(blue, textureLod(sampler3D(translucency_history_b, translucency_sampler), history_coord, 0.0), params.history.x);
 	}
-	float weight = params.history.z > 0.5 && all(greaterThanEqual(history_coord.xy, vec2(0.0))) && all(lessThanEqual(history_coord.xy, vec2(1.0))) ? params.history.x : 0.0;
-	vec4 history_r = texture(sampler3D(translucency_history_r, translucency_sampler), history_coord);
-	vec4 history_g = texture(sampler3D(translucency_history_g, translucency_sampler), history_coord);
-	vec4 history_b = texture(sampler3D(translucency_history_b, translucency_sampler), history_coord);
-	imageStore(translucency_r_image, froxel, mix(red, history_r, weight));
-	imageStore(translucency_g_image, froxel, mix(green, history_g, weight));
-	imageStore(translucency_b_image, froxel, mix(blue, history_b, weight));
+	imageStore(translucency_r_image, froxel, red);
+	imageStore(translucency_g_image, froxel, green);
+	imageStore(translucency_b_image, froxel, blue);
 }
 #endif
 

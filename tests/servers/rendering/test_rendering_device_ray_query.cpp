@@ -46,6 +46,32 @@ TEST_FORCE_LINK(test_rendering_device_ray_query)
 
 namespace TestRenderingDeviceRayQuery {
 
+TEST_CASE("[RenderingDevice][RayQuery] Instance descriptors live through traces that reuse the TLAS") {
+	const uint32_t stride = 72; // Indirect instance descriptors on Metal.
+	const uint32_t capacity = 1024 * stride;
+	RDRayQuery::InstanceBufferUsage usage = { 56, 214 * stride };
+	uint32_t offset = UINT32_MAX;
+
+	// No rebuild for three frames. The previous dispatch is still using
+	// its 214 SBT offsets when the scene grows to 475 instances.
+	usage.last_use = 59;
+	CHECK_FALSE(usage.reserve(60, 2, capacity, 475 * stride, offset));
+	CHECK_EQ(offset, UINT32_MAX);
+	CHECK_EQ(usage.used_bytes, 214 * stride);
+	CHECK(usage.reserve(61, 2, capacity, 475 * stride, offset));
+	CHECK_EQ(offset, 0u);
+
+	// Multiple builds submitted within one frame must not overwrite one another.
+	CHECK(usage.reserve(61, 2, capacity, 549 * stride, offset));
+	CHECK_EQ(offset, 475 * stride);
+	CHECK_FALSE(usage.reserve(61, 2, capacity, stride, offset));
+	CHECK_FALSE(usage.reserve(61, 2, capacity, UINT32_MAX, offset));
+	CHECK_EQ(usage.used_bytes, capacity);
+	CHECK_FALSE(usage.reserve(63, 3, capacity, stride, offset));
+	CHECK(usage.reserve(64, 3, capacity, stride, offset));
+	CHECK_EQ(offset, 0u);
+}
+
 // Records the errors printed while it is alive.
 struct ErrorCapture {
 	ErrorHandlerList handler;

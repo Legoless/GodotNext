@@ -4363,14 +4363,14 @@ void RenderingServer::init() {
 		// GodotNext: vsm_fog_translucency (#215, plan §21.3 contract S6, GV-7). Forward translucent VSM quality:
 		// 0 = coarse (one tap on coarse pages, no SMRT), 1 = full SMRT.
 		GLOBAL_DEF(PropertyInfo(Variant::INT, VSM::SETTING_TRANSLUCENT_QUALITY, PROPERTY_HINT_ENUM, "Coarse,Full SMRT"), int(VSM::DEFAULT_TRANSLUCENT_QUALITY));
-		// GodotNext: vsm_overflow_retry (#336). Bounded GPU retry rounds (0..2) that re-cull and rasterize
+		// GodotNext: vsm_overflow_retry (#336). Bounded GPU retry rounds that re-cull and rasterize
 		// only dirty pages whose casters overflowed the NextGeo shadow cull queues in round 0.
-		GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/virtual_shadows/nanite_retry_rounds", PROPERTY_HINT_RANGE, "0,2,1"), 2);
+		GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/lights_and_shadows/virtual_shadows/nanite_retry_rounds", PROPERTY_HINT_RANGE, "0,8,1"), 2);
 		// GodotNext: vsm_nanite (#217, plan §21.3 contract S4). Provisional SW/HW triangle-edge switch in
 		// shadow texels of the target page's mip (0 sends every cluster to HW; measured and tuned in PQ).
 		GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/lights_and_shadows/virtual_shadows/nanite_sw_raster_max_edge_texels", PROPERTY_HINT_RANGE, "0,64,0.25,suffix:tx"), 8.0);
 		// GodotNext: nextgeo_tessellation (#163, plan §21.4 contract N11). Per-chain VSM tessellation toggles
-		// (honoured only when rendering/nextgeo/experimental/tessellation is enabled).
+		// (honored only when rendering/nextgeo/experimental/tessellation is enabled).
 		GLOBAL_DEF("rendering/lights_and_shadows/virtual_shadows/tessellation_directional", true);
 		GLOBAL_DEF("rendering/lights_and_shadows/virtual_shadows/tessellation_local", false);
 		// GodotNext: vsm_caching (#212, plan §21.3 contract S5). Deferred static invalidation budget in
@@ -4454,6 +4454,7 @@ void RenderingServer::init() {
 	GLOBAL_DEF_RST("rendering/textures/default_filters/use_nearest_mipmap_filter", false);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/textures/default_filters/anisotropic_filtering_level", PROPERTY_HINT_ENUM, String::utf8("Disabled (Fastest),2× (Faster),4× (Fast),8× (Average),16× (Slow)")), 2);
 
+	GLOBAL_DEF_RST("rendering/camera/auto_exposure/use_histogram", false);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/camera/depth_of_field/depth_of_field_bokeh_shape", PROPERTY_HINT_ENUM, "Box (Fast),Hexagon (Average),Circle (Slowest)"), 1);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/camera/depth_of_field/depth_of_field_bokeh_quality", PROPERTY_HINT_ENUM, "Very Low (Fastest),Low (Fast),Medium (Average),High (Slow)"), 1);
 	GLOBAL_DEF("rendering/camera/depth_of_field/depth_of_field_use_jitter", false);
@@ -4541,6 +4542,7 @@ void RenderingServer::init() {
 	GLOBAL_DEF("rendering/nextgeo/gbuffer_resolve", true);
 	// GodotNext: nextgeo_residency (#78).
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/limits/nextgeo/geometry_cache_mb", PROPERTY_HINT_RANGE, "16,2047,1,suffix:MiB"), 512);
+	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/limits/nextgeo/max_clusters_per_phase", PROPERTY_HINT_RANGE, "1966080,4194240,1"), 1966080);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/limits/nextgeo/page_upload_kib_per_frame", PROPERTY_HINT_RANGE, "64,65536,64,suffix:KiB"), 4096);
 	GLOBAL_DEF("rendering/nextgeo/streaming/debug_io_delay_ms", Vector2(0, 0));
 	// GodotNext: nextgeo_rt_native (#156). EXPERIMENTAL native Nanite ray tracing; Fallback (the

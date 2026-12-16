@@ -3330,6 +3330,7 @@ struct ProjectionScene {
 	float slab_x = 0.0f;
 	float slab_height = 1.0f;
 	float slab_half = 0.5f;
+	float lower_slab_height = 0.0f; // Optional continuous layer under the directional caster.
 	LocalVector<VSM::MapData> maps;
 	LocalVector<uint32_t> table;
 	LocalVector<Page> pages;
@@ -3413,7 +3414,7 @@ private:
 		const Vector3 axis_x = Vector3(map.rows[0][0], map.rows[0][1], map.rows[0][2]) * scale;
 		const Vector3 axis_y = Vector3(map.rows[1][0], map.rows[1][1], map.rows[1][2]) * scale;
 		const Vector3 column = axis_x * float(cx) + axis_y * float(cy);
-		const float top = covers(float(column.x), float(column.z)) ? slab_height : 0.0f;
+		const float top = covers(float(column.x), float(column.z)) ? slab_height : lower_slab_height;
 		return VSM::depth_pack(VSM::row_dot(map.rows[2], Vector3(column.x, top, column.z)));
 	}
 	// A face's texel: the nearest hit of the ray from the light through the texel's center.
@@ -3696,6 +3697,37 @@ TEST_CASE("[VSM] SMRT: the penumbra widens with the sun's angular size and with 
 	CHECK(wide > 1.4f * wide_low);
 }
 
+TEST_CASE("[VSM] Directional SMRT keeps the shadow continuous across overlapping casters") {
+	using namespace TestVirtualShadowMapProjection;
+	// A wide roof lies under a taller slab. The nearest stored depth jumps at the
+	// edge of the slab, but the ground under the roof has no view of the sun.
+	const uint32_t count = 4;
+	ProjectionScene scene;
+	scene.slab_height = 2.0f;
+	scene.lower_slab_height = 0.625f;
+	scene.set_maps(sun_levels(count));
+	scene.allocate(0, 2);
+	scene.fill();
+	VSM::ProjectionInput in = scene.input();
+	in.footprint = std::ldexp(1.0f, -8);
+	in.rays = VSM::smrt_preset_rays(VSM::POOL_QUALITY_EPIC);
+	const float tan_half = VSM::directional_tan_half_angle(1.0f - Math::cos(Math::deg_to_rad(1.0f)));
+	for (uint32_t steps : { VSM::smrt_preset_steps(VSM::POOL_QUALITY_EPIC), VSM::SMRT_MAX_STEPS }) {
+		in.steps = steps;
+		float peak = 0.0f;
+		for (int32_t i = -16; i <= 16; i++) {
+			peak = MAX(peak, ground_shadow_directional(in, count, scene.slab_half + i * 0.002f, 0.0f, tan_half));
+		}
+		CAPTURE(steps);
+		CHECK(peak == 0.0f);
+		// The top of the roof itself must still see both light and shadow.
+		const uint32_t flags = VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count);
+		const Vector3 up(0, 1, 0);
+		CHECK(VSM::shadow_directional(in, 0, flags, Vector3(0, scene.lower_slab_height, 0), up, tan_half) == 0.0f);
+		CHECK(VSM::shadow_directional(in, 0, flags, Vector3(1, scene.lower_slab_height, 0), up, tan_half) == 1.0f);
+	}
+}
+
 TEST_CASE("[VSM] SMRT for a spot light: shadow under the caster, and a penumbra that widens with the light's radius (#222)") {
 	using namespace TestVirtualShadowMapProjection;
 	auto make_scene = [](ProjectionScene &r_scene) {
@@ -3753,6 +3785,33 @@ TEST_CASE("[VSM] SMRT for a spot light: shadow under the caster, and a penumbra 
 			0.4f, 1.4f, 0.003f);
 	MESSAGE(vformat("Area SMRT penumbra width (0.6 m square): %.4f m", area));
 	CHECK(area > 2.0f * narrow);
+}
+
+TEST_CASE("[VSM] Distant filtering respects the depth range of overlapping casters") {
+	using namespace TestVirtualShadowMapProjection;
+	const uint32_t count = 3;
+	ProjectionScene scene;
+	scene.slab_x = 3.0f;
+	scene.lower_slab_height = 0.25f;
+	scene.set_maps(sun_levels(count));
+	scene.allocate(1, 2);
+	scene.fill();
+	VSM::ProjectionInput in = scene.input();
+	in.footprint = std::ldexp(1.0f, -7);
+	in.prefiltered_distant = true;
+	const uint32_t flags = VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count);
+	const Vector3 up(0, 1, 0);
+	const Vector3 edge(scene.slab_x + scene.slab_half, 0, 0);
+	// Each half of the filter sees a different caster. Neither sees the ground.
+	CHECK(VSM::shadow_directional(in, 0, flags, edge, up, 0.0f) == doctest::Approx(0.0f));
+	CHECK(VSM::shadow_directional(in, 0, flags, Vector3(3.75f, scene.lower_slab_height, 0), up, 0.0f) == doctest::Approx(1.0f));
+	// Keep the empty taps lit even when every remaining tap is in shadow.
+	for (uint32_t &value : scene.pool) {
+		if (value == VSM::depth_pack(-scene.lower_slab_height)) {
+			value = 0;
+		}
+	}
+	CHECK(VSM::shadow_directional(in, 0, flags, edge, up, 0.0f) == doctest::Approx(0.5f));
 }
 
 TEST_CASE("[VSM] Prefiltered Distant: the moments filter of the last levels shadows under the caster and is lit in the open (#222)") {
@@ -3854,6 +3913,54 @@ TEST_CASE("[VSM] Omni projection picks the face that holds the point (#222)") {
 	// Past the table's map count: nothing.
 	float w = 0.0f;
 	CHECK(VSM::face_projection_select(maps.ptr(), 3, 0, flags, light.origin + directions[5] * 2.0f, w) == VSM::MAP_NONE);
+}
+
+TEST_CASE("[VSM] A directional filter crossing back into the finer clipmap stays in shadow") {
+	using namespace TestVirtualShadowMapProjection;
+	ProjectionScene scene;
+	scene.set_maps(sun_levels(2));
+	// Physical page 0 is an uninterrupted occluder one meter above the
+	// receiver. Page 1 is an empty coarse fallback, as used for distant fog.
+	scene.pool_width = 2 * VSM::PAGE_SIZE;
+	scene.pool_height = VSM::PAGE_SIZE;
+	scene.pool.resize_initialized(2 * scene.pool_width * scene.pool_height);
+	for (uint32_t y = 0; y < VSM::PAGE_SIZE; y++) {
+		for (uint32_t x = 0; x < VSM::PAGE_SIZE; x++) {
+			scene.pool[y * scene.pool_width + x] = VSM::depth_pack(-1.0f);
+		}
+	}
+	const uint32_t blocker = VSM::entry_pack(0, 0, VSM::ENTRY_ALLOCATED);
+	const uint32_t empty = VSM::entry_pack(1, 0, VSM::ENTRY_ALLOCATED);
+	const uint32_t side = VSM::PAGES_PER_SIDE;
+	for (uint32_t y = 0; y < side; y++) {
+		for (uint32_t x = 0; x < side; x++) {
+			// Level 0 covers [-2, 2). Level 1's middle half in world X
+			// is unrequested because the finer level covers those pixels.
+			scene.table[VSM::entry_index(0, 0, x, y)] = blocker;
+			if (x >= side / 4 && x < 3 * side / 4) {
+				scene.table[VSM::entry_index(1, 0, x, y)] = blocker;
+			}
+		}
+	}
+	const uint32_t coarse = VSM::entry_index(1, VSM::MIP_COUNT - 1, 0, 0);
+	VSM::ProjectionInput in = scene.input();
+	in.footprint = std::ldexp(1.0f, VSM::CLIPMAP_TEXEL0_EXPONENT);
+	in.rays = VSM::SMRT_MAX_RAYS;
+	in.steps = VSM::SMRT_MAX_STEPS;
+	const float radius = Math::tan(Math::deg_to_rad(0.35f));
+	for (uint32_t fallback : { 0u, empty }) {
+		scene.table[coarse] = fallback;
+		for (float x : { 2.0001f, -2.0001f }) {
+			CHECK(ground_shadow_directional(in, 2, x, 0.0f, radius) < 0.01f);
+			CHECK(ground_shadow_directional(in, 2, x, 0.0f, 0.0f) < 0.01f);
+		}
+	}
+	// A scrolled finer page is not usable. The clear fallback must
+	// remain visible, even though its old physical page contains a caster.
+	for (uint32_t y = 0; y < side; y++) {
+		scene.table[VSM::entry_index(0, 0, side / 2 - 1, y)] = blocker | VSM::ENTRY_SCROLLED;
+	}
+	CHECK(ground_shadow_directional(in, 2, 2.0001f, 0.0f, radius) > 0.15f);
 }
 
 TEST_CASE("[VSM] SMRT inner penumbra, edge symmetry, resolution independence, thin-caster vanishing umbra, and no-leak bounds") {
@@ -5088,6 +5195,56 @@ TEST_CASE("[VSM][NextGeo] Partly rendered pages: the marker, its writers, its co
 	}
 }
 
+TEST_CASE("[VSM][NextGeo] Extra retries drain a dense shadow burst without redrawing successful pages") {
+	using namespace RendererRD;
+	constexpr uint32_t count = 96u;
+	constexpr uint32_t cost = 5u;
+	constexpr uint32_t capacity = count * cost / 4u;
+	const uint32_t maps[] = { 0u };
+	const uint32_t offsets[] = { 0u };
+	VSM::DirtyPageRecord dirty[count] = {};
+	NextGeoVSMRetryBlock rounds[NEXTGEO_VSM_RETRY_BLOCK_COUNT] = {};
+	NextGeoVSMRetryBlock &main = rounds[0];
+	main.counters.dirty_pages = count;
+	main.counters.dirty_page_slice = count;
+	main.counters.cluster_count = count * cost;
+	main.retry[NEXTGEO_VSM_RETRY_HDR_ACTIVE] = 1u;
+	main.retry[NEXTGEO_VSM_RETRY_HDR_SLICE] = count;
+	LocalVector<uint32_t> table;
+	table.resize_initialized(VSM::ENTRIES_PER_MAP);
+	for (uint32_t i = 0u; i < count; i++) {
+		dirty[i].packed_page = i << 8u;
+		dirty[i].flags = VSM::ENTRY_DIRTY_STATIC;
+		table[VSM::entry_index(0u, 0u, i, 0u)] = VSM::entry_pack(i, 0u, VSM::ENTRY_ALLOCATED | VSM::ENTRY_DIRTY_STATIC);
+		nextgeo_vsm_retry_note_overflow(main, NEXTGEO_VSM_RETRY_ROUNDS_MAX, dirty[i], i, 1u, table.ptr());
+	}
+	bool drawn[count] = {};
+	uint32_t total = 0u;
+	for (uint32_t r = 1u; r < NEXTGEO_VSM_RETRY_BLOCK_COUNT; r++) {
+		NextGeoVSMRetryBlock &round = rounds[r];
+		const bool active = nextgeo_vsm_retry_setup(r, rounds[r - 1u], round, dirty, maps, offsets, 1u, 0u, 1u, capacity, capacity, capacity, 0u);
+		CHECK_EQ(active, total < count);
+		for (uint32_t i = 0u; i < count; i++) {
+			if (active && (round.retry[NEXTGEO_VSM_RETRY_S_BASE + (i >> 5u)] & (1u << (i & 31u))) != 0u) {
+				CHECK_FALSE(drawn[i]);
+				drawn[i] = true;
+				round.counters.cluster_count += cost;
+				total++;
+			}
+		}
+		CHECK_LE(round.counters.cluster_count, capacity);
+		if (r == NEXTGEO_VSM_RETRY_ROUNDS_DEFAULT) {
+			CHECK_LT(total, count);
+		}
+	}
+	CHECK_EQ(total, count);
+	CHECK_EQ(nextgeo_vsm_retry_commit(rounds[NEXTGEO_VSM_RETRY_ROUNDS_MAX], main, dirty, 1u, table.ptr()), 0u);
+	CHECK_EQ(main.counters.retry_pages, count);
+	CHECK_GT(main.counters.retry_rounds_active, NEXTGEO_VSM_RETRY_ROUNDS_DEFAULT);
+	CHECK_LT(main.counters.retry_rounds_active, NEXTGEO_VSM_RETRY_ROUNDS_MAX);
+	CHECK_EQ(main.counters.partial_pages, 0u);
+}
+
 TEST_CASE("[VSM][NextGeo] GPU overflow retry rounds absorb bursts and prioritize COARSE fallback pages (#336)") {
 	using namespace RendererRD;
 
@@ -5103,7 +5260,9 @@ TEST_CASE("[VSM][NextGeo] GPU overflow retry rounds absorb bursts and prioritize
 	CHECK_EQ(nextgeo_vsm_parse_retry_rounds(" 2 "), 2);
 	CHECK_EQ(nextgeo_vsm_parse_retry_rounds(""), -1);
 	CHECK_EQ(nextgeo_vsm_parse_retry_rounds("-1"), -1);
-	CHECK_EQ(nextgeo_vsm_parse_retry_rounds("3"), -1);
+	CHECK_EQ(nextgeo_vsm_parse_retry_rounds("3"), 3);
+	CHECK_EQ(nextgeo_vsm_parse_retry_rounds("8"), 8);
+	CHECK_EQ(nextgeo_vsm_parse_retry_rounds("9"), -1);
 	CHECK_EQ(nextgeo_vsm_parse_retry_rounds("abc"), -1);
 
 	// 1. Clean frame: zero retry rounds active, zero residual pages, zero partial marks.
@@ -6257,6 +6416,54 @@ TEST_CASE("[VSM] Deferred invalidation budget: 0 renders every dirty static page
 		counts = run.frame(5, 2);
 		CHECK(counts.dirty == 0u);
 		CHECK(counts.deferred_static == 0u);
+	}
+
+	// A streaming mesh can invalidate all its instances every view. Even a small
+	// receiver must eventually replace a cached depth from the old geometry.
+	{
+		Run run;
+		run.frame(1, 2);
+		uint32_t refreshed[6] = {};
+		for (uint32_t view = 2; view < 66; view++) {
+			run.invalidate();
+			const VSM::AllocationCounts counts = run.frame(view, 2);
+			CHECK(counts.dirty_static == 2u);
+			CHECK(counts.deferred_static == 4u);
+			CHECK(counts.dirty_dynamic == 1u);
+			for (uint32_t i = 0; i < 6; i++) {
+				if ((run.table[i] & VSM::ENTRY_DIRTY_STATIC) == 0u) {
+					refreshed[i]++;
+				}
+			}
+		}
+		for (uint32_t i = 0; i < 6; i++) {
+			CHECK_MESSAGE(refreshed[i] > 1u, "repeatedly deferred entry ", i);
+		}
+		CHECK(refreshed[5] > refreshed[0]);
+		// Once all work has been serviced, a new wave starts with clean priorities.
+		CHECK(run.frame(66, 0).deferred_static == 0u);
+		run.invalidate();
+		run.frame(67, 2);
+		CHECK((run.table[5] & VSM::ENTRY_DIRTY_STATIC) == 0u);
+		CHECK((run.table[4] & VSM::ENTRY_DIRTY_STATIC) == 0u);
+	}
+
+	// Mandatory redraws can consume the whole budget for a long scroll. Saturate
+	// the counter without wrapping or losing the independent dynamic layer flags.
+	{
+		Run run;
+		run.frame(1, 1);
+		const uint32_t page = run.page_of(2);
+		run.pages[page].pad = VSM::PAGE_FLAG_HAS_DYNAMIC_PREV;
+		for (uint32_t view = 2; view < 82; view++) {
+			run.table[2] |= VSM::ENTRY_DIRTY_STATIC;
+			run.table[6] |= VSM::ENTRY_SCROLLED;
+			CHECK(run.frame(view, 1).deferred_static == 1u);
+		}
+		CHECK(run.pages[page].pad == (VSM::PAGE_DEFER_MASK | VSM::PAGE_FLAG_HAS_DYNAMIC_PREV));
+		run.table[2] |= VSM::ENTRY_SCROLLED;
+		CHECK(run.frame(82, 1).deferred_static == 0u);
+		CHECK((run.pages[page].pad & VSM::PAGE_DEFER_MASK) == 0u);
 	}
 
 	// New pages and scrolled pages are never deferred, even with a budget of 1. They use the budget first, so
