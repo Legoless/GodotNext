@@ -63,3 +63,44 @@ opened.
 | License | Epic Games public documentation. Consulted, not copied |
 | Consulted by | The #228 fixer |
 | How used | Only to record that UE 5.9 Preview documentation is now public, so #228's UE 5.9 pass can start. No 5.9 setting was taken from it |
+
+## Shadow parity investigation, 2026-12-18
+
+The lead asked on 2026-12-17 to look at how Unreal Engine renders shadows for hints. Under §19 that
+means public material only: the pages below were read on 2026-12-18 by the shadow parity
+investigation, together with the cvar dumps and light exports of the black-box UE 5.9 captures. No
+Unreal Engine source, shader, plugin source or decompile was opened, nothing was recalled from such
+source, and search queries named no project. Third-party cvar wikis, gists and forums that came up in
+searches were not opened. They inform UE-side settings and exports: colour grading, exposure, fog, sky and the sample levels' setup. No code has been written from these inputs yet; the findings are
+investigation notes. Copied files: none.
+
+| What | Upstream | Version | License |
+|---|---|---|---|
+| Color Grading and the Filmic Tonemapper: Offset, scene-linear grading, Toe and Black Clip, caption defaults | https://dev.epicgames.com/documentation/en-us/unreal-engine/color-grading-and-the-filmic-tonemapper-in-unreal-engine | UE 5.9 docs | Public documentation; consulted, not copied |
+| Auto Exposure: min = max disables it, luminance units, local exposure, Pixel Inspector | https://dev.epicgames.com/documentation/en-us/unreal-engine/auto-exposure-in-unreal-engine | UE 5.9 docs | Public documentation; consulted, not copied |
+| Sky Atmosphere Component: additive height-fog contribution, LUT cvars | https://dev.epicgames.com/documentation/en-us/unreal-engine/sky-atmosphere-component-in-unreal-engine | UE 5.9 docs | Public documentation; consulted, not copied |
+| Sky Atmosphere Component Properties: aerial perspective start depth | https://dev.epicgames.com/documentation/en-us/unreal-engine/sky-atmosphere-component-properties-in-unreal-engine | UE 5.9 docs | Public documentation; consulted, not copied |
+| Exponential Height Fog: ambient contribution needs the project setting | https://dev.epicgames.com/documentation/en-us/unreal-engine/exponential-height-fog-in-unreal-engine | UE 5.9 docs | Public documentation; consulted, not copied |
+| Volumetric Fog: supported lights (directional light with light function, one sky light) | https://dev.epicgames.com/documentation/en-us/unreal-engine/volumetric-fog-in-unreal-engine | UE 5.9 docs | Public documentation; consulted, not copied |
+| Sky Lights: lower hemisphere, real-time capture, cloud AO, Indirect Lighting Intensity | https://dev.epicgames.com/documentation/en-us/unreal-engine/sky-lights-in-unreal-engine | UE 5.9 docs | Public documentation; consulted, not copied |
+| Volumetric Cloud Component: Cloud Ambient Occlusion, Cast Cloud Shadows | https://dev.epicgames.com/documentation/en-us/unreal-engine/volumetric-cloud-component-in-unreal-engine | UE 5.9 docs | Public documentation; consulted, not copied |
+| UE 5.9 release notes: Tone Curve setting ("Existing content keeps Filmic.") | https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-engine-5-9-release-notes | UE 5.9 | Public documentation; consulted, not copied |
+| Electric Dreams Environment: keypress sequences, World Partition with streaming disabled | https://dev.epicgames.com/documentation/en-us/unreal-engine/electric-dreams-environment-in-unreal-engine | UE 5.9 docs | Public documentation; consulted, not copied |
+| Animate Materials in Cinematics: an MPC track drives every referencing material | https://dev.epicgames.com/documentation/en-us/unreal-engine/animate-materials-in-unreal-engine-cinematic | UE 5.9 docs | Public documentation; consulted, not copied |
+| World Partition: Enable Streaming, unloaded cells | https://dev.epicgames.com/documentation/en-us/unreal-engine/world-partition-in-unreal-engine | UE 5.9 docs | Public documentation; consulted, not copied |
+| Viewport Show Flags: Light Functions flag | https://dev.epicgames.com/documentation/en-us/unreal-engine/viewport-show-flags-in-unreal-engine | UE 5.9 docs | Public documentation; consulted, not copied |
+| Python API, LightComponent, DirectionalLightComponent, PrimitiveComponent: property names for the export asks (`cast_hidden_shadow` etc.) | https://dev.epicgames.com/documentation/en-us/unreal-engine/python-api/class/PrimitiveComponent (and `.../class/LightComponent`, `.../class/DirectionalLightComponent`) | Unreal Python 5.8 (Experimental) | Public API reference; consulted, not copied |
+
+## Shadow replay and receiver diagnostics, 2026-12-19 and 2026-12-20
+
+The comparison used the UE 5.9 binary, public runtime properties and the following Epic documentation.
+The cache settings isolate diagnostic runs. A secondary camera can inspect geometry and shading
+attributes separately from the original colour recordings.
+
+| What the investigation checked | Public reference | Version | Use |
+|---|---|---|---|
+| Project-specific derived data cache graphs | [Using Derived Data Cache](https://dev.epicgames.com/documentation/en-us/unreal-engine/using-derived-data-cache-in-unreal-engine) | 5.9 | Isolate the cache after service restarts invalidated a recording |
+| Per-launch configuration overrides | [Configuration Files](https://dev.epicgames.com/documentation/en-us/unreal-engine/configuration-files-in-unreal-engine) | 5.9 | Preserve the sample projects during diagnosis |
+| Local cache placement | [Using Zen Storage Server as Cooked Output Store](https://dev.epicgames.com/documentation/en-us/unreal-engine/using-zen-storage-server-as-cooked-output-store-for-unreal-engine) | 5.9 | Check the cache directory in the runtime log |
+| Capture channel identifiers | [SceneCaptureSource](https://dev.epicgames.com/documentation/en-us/unreal-engine/python-api/class/SceneCaptureSource?application_version=5.0) | Python API 5.0 | Identify depth, base colour and normal capture modes |
+| Raw render target pixel and rectangle readback | [RenderingLibrary](https://dev.epicgames.com/documentation/en-us/unreal-engine/python-api/class/RenderingLibrary) | Python API 5.8 | Check signed measurements at the same image coordinates |

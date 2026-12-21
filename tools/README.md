@@ -20,6 +20,14 @@ The scripts work out their paths when they run. These environment variables over
 
 The Blender and Unreal scripts read the same variables. The capture runners start the Unreal scripts from this folder and pass them `GODOTNEXT_TOOLS_DIR`.
 
+## Diagnosing shadow differences
+
+For a black-box UE game capture, call `shadow_survey.export_world(unreal, world, directory)` at a settled camera pose. Use a fresh directory under the ignored `local/` tree for each pose. The survey reads public component properties, including hidden primitives. It records light settings in `summary.json` and world bounds and transform ranges in `groups.jsonl`. Each range starts at record `begin` in `placement.bin` and spans `count` records. A bounds intersection only identifies a candidate caster. Confirm it with a controlled render. Reject incomplete surveys and exclude frames with streaming failures from image comparisons.
+
+To separate display grading from shadow visibility, `ue59-real-scenes/shadow_grade.gd` provides an optional 1D curve for a private copy of the GodotNext camera environment. Call `apply(environment, levels)` with a `Vector3` of display RGB minimums in 8-bit levels. It enables adjustments and replaces the color correction texture. Keep the levels fixed for the take and retain an unmodified control. Compare local shadow detail alongside the full-frame scores.
+
+Run `python3 -m unittest discover -s tools/ue59-real-scenes -p 'test_shadow_survey.py'` for the survey tests. Run the GodotNext editor with `--headless --path <test-project> --script <absolute-path-to-test_shadow_grade.gd>` for the curve checks. Neither test needs Epic sample content.
+
 ## Reviewing two recordings
 
 Use the same camera transforms, field of view, resolution and frame order in both engines. Confirm the capture settings and camera poses from the run manifests before comparing. Keep the frames and reports in `local/`.
@@ -45,6 +53,8 @@ Use `--flicker-threshold 10` to find small patches that alternate between bright
 Use `--channel-flicker-threshold 12` to check for repeated changes in individual color channels. A pulsing red reflection can appear steady in the brightness check. The `channel_flicker_candidates` list names the affected channel for each interval. Like the luma check, it follows moving blocks and discounts corresponding changes in the reference.
 
 Use `--spot-threshold 96` to flag brief colored specks that can disappear in a block average. The check compares each native RGB channel to the range within five pixels in both adjacent frames. It subtracts any matching change in the reference within one pixel, using the same channel and direction. `spot_candidates` ranks frames by the number of pixels with at least the requested excess. Check the peak coordinates in `native_spots` at full resolution. Fast motion and newly visible highlights can also trigger this check.
+
+Add `--track-spots` to inspect fast motion without changing the original counts or ranking. Each interior frame gains a `native_spots.motion` record with matched and unresolved pixel counts and the median travel of matched samples in pixels per frame. The tracker follows each flagged pixel into both neighbors. A match needs a reliable round trip within 1.5 pixels and a difference below half the spot threshold in all three color channels in at least one neighbor. A match suggests motion. An unresolved point may also be a disocclusion or a feature leaving the frame. Review both groups before calling a flash a rendering defect.
 
 Use `--region-threshold 32` to find larger patches that flicker for a single frame, such as a gap in a cliff. The `region_candidates` list ranks frames by the area of their largest connected patch, including diagonal neighbors. Each frame’s `native_spots.largest_region` gives the pixel count and the bounding box as `[x, y, width, height]`, or `null` if no patch qualified. With both options, the spot and region lists use their own thresholds. With only the region option, both lists use the region threshold. Check the surrounding frames for fast foreground motion before attributing a patch to a rendering error.
 

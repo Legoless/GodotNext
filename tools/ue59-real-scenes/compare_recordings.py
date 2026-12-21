@@ -261,11 +261,55 @@ class StepHistory:
         return events
 
 
+def spot_motion(
+    frames: tuple[Frame, Frame, Frame], mask: NDArray[np.uint8], threshold: int
+) -> dict[str, int | float | None]:
+    """Test flagged samples against motion in either neighbor. Never remove a flag from the original metric."""
+    before, center, after = frames
+    height, width = mask.shape
+    count = cv2.countNonZero(mask)
+    if not count or min(height, width) < 17:
+        return {"matched": 0, "unresolved": count, "median_travel_px": None}
+
+    gray = cv2.cvtColor(center, cv2.COLOR_BGR2GRAY)
+    adjacent = [cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) for image in (before, after)]
+    indices = np.flatnonzero(mask)
+    speeds = np.full(count, np.inf, dtype=np.float32)
+    # OpenCV remap limits the destination height. Batch points across rows
+    # so a few widely spaced spots need only one set of flow pyramids.
+    for start in range(0, count, 16384):
+        part = slice(start, start + 16384)
+        y, x = np.divmod(indices[part], width)
+        points = np.column_stack((x, y)).astype(np.float32)
+        colors = center[y, x].astype(np.int16)
+        travel = speeds[part]
+        for other, image in zip(adjacent, (before, after), strict=True):
+            found, ok, error = cv2.calcOpticalFlowPyrLK(gray, other, points, None, winSize=(17, 17), maxLevel=4)
+            back, returned, _ = cv2.calcOpticalFlowPyrLK(other, gray, found, None, winSize=(17, 17), maxLevel=4)
+            valid = (ok.ravel() != 0) & (returned.ravel() != 0) & (error.ravel() < 30)
+            valid &= np.linalg.norm(back - points, axis=1) < 1.5
+            # Require the full tracking window to lie within each image.
+            for coords in (points, found):
+                valid &= (coords >= 8).all(axis=1) & (coords <= (width - 9, height - 9)).all(axis=1)
+            sampled = cv2.remap(image, found[:, None], None, cv2.INTER_LINEAR)[:, 0]
+            valid &= np.abs(colors - sampled).max(axis=1) < threshold * 0.5
+            # Prefer the following frame for a consistent travel estimate when both match.
+            travel[valid] = np.linalg.norm(found[valid] - points[valid], axis=1)
+    speeds = speeds[np.isfinite(speeds)]
+    return {
+        "matched": len(speeds),
+        "unresolved": count - len(speeds),
+        "median_travel_px": float(np.median(speeds)) if len(speeds) else None,
+    }
+
+
 def native_spots(
     reference: tuple[Frame, Frame, Frame],
     candidate: tuple[Frame, Frame, Frame],
     threshold: int,
     region_threshold: int | None = None,
+    *,
+    track_spots: bool = False,
 ) -> dict[str, Any]:
     """Find single-frame color changes too small for the block luminance tests."""
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 11))
@@ -302,6 +346,10 @@ def native_spots(
         "candidate": describe(test_up, test_down),
         "excess": describe(excess_up, excess_down),
     }
+    if track_spots:
+        score = cv2.max(excess_up, excess_down)
+        mask = cv2.bitwise_not(cv2.inRange(score, (0, 0, 0), (threshold - 1,) * 3))
+        result["motion"] = spot_motion(candidate, mask, threshold)
     if region_threshold is not None:
         # A patch of missing geometry can be less intense than isolated
         # specular pixels. Rank its connected area independently of the peak.
@@ -330,6 +378,7 @@ def compare(
     channel_flicker_threshold: float | None = None,
     region_threshold: int | None = None,
     detail_frames: list[int] | None = None,
+    track_spots: bool = False,
 ) -> dict[str, Any]:
     if not reference.exists() or not candidate.exists():
         raise ValueError("Both input recordings must exist")
@@ -348,6 +397,7 @@ def compare(
         channel_flicker_threshold=channel_flicker_threshold,
         region_threshold=region_threshold,
         detail_frames=detail_frames,
+        track_spots=track_spots,
     )
     return {
         "reference": reference.name,
@@ -375,6 +425,7 @@ def compare_frame_pairs(
     region_threshold: int | None = None,
     detail_frames: list[int] | None = None,
     on_measurement: Callable[[dict[str, Any]], None] | None = None,
+    track_spots: bool = False,
 ) -> dict[str, Any]:
     """Measure a single pass of synchronized (reference, candidate) BGR8 arrays.
 
@@ -400,6 +451,8 @@ def compare_frame_pairs(
             raise ValueError("Region threshold must be an integer from 1 through 255")
         if spot_threshold is None:
             spot_threshold = region_threshold
+    if track_spots and spot_threshold is None:
+        raise ValueError("Tracking spots requires a spot or region threshold")
     if count < 3 or not (math.isfinite(fps) and fps > 0 and 0 < threshold <= 255):
         raise ValueError("Need at least three frames, positive fps and a threshold in (0, 255]")
     if detail_frames and any(type(i) is not int or not 0 <= i < count for i in detail_frames):
@@ -488,7 +541,11 @@ def compare_frame_pairs(
                 assert older_ref is not None and older_test is not None
                 assert previous_ref is not None and previous_test is not None
                 records[i - 1]["native_spots"] = native_spots(
-                    (older_ref, previous_ref, ref), (older_test, previous_test, test), spot_threshold, region_threshold
+                    (older_ref, previous_ref, ref),
+                    (older_test, previous_test, test),
+                    spot_threshold,
+                    region_threshold,
+                    track_spots=track_spots,
                 )
             history.pop(0)
         if spot_threshold is not None:
@@ -571,6 +628,9 @@ def main() -> None:
     )
     parser.add_argument("--region-threshold", type=int, help="Rank connected areas of unmatched RGB changes (1 to 255)")
     parser.add_argument(
+        "--track-spots", action="store_true", help="Check if optical flow explains flagged pixels in adjacent frames"
+    )
+    parser.add_argument(
         "--track-steps", action="store_true", help="Also check persistent brightness steps using optical flow"
     )
     parser.add_argument(
@@ -599,6 +659,7 @@ def main() -> None:
             args.channel_flicker_threshold,
             args.region_threshold,
             args.detail_frames,
+            track_spots=args.track_spots,
         )
         print(json.dumps(report, indent=2, allow_nan=False))
     except (ValueError, OSError, cv2.error) as error:

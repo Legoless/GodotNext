@@ -50,3 +50,26 @@ Engine source, shader, plugin, NvRTX sample, or decompile was opened.
 - D14 scenario light set filtering, physical light energy conversion, and omni/spot attenuation (`next_gi_relight.cpp`, `next_gi_src_relight.h`).
 - SRC indirect texture and WRC probe sampling (`next_gi_src.h`, `next_gi_relight.h`, `next_gi_wrc.h`, `nextgi_wrc_sample_inc.glsl`).
 - Forward+ GGX PBR BRDF formulation (Trowbridge-Reitz NDF, height-correlated Smith-GGX visibility, Schlick Fresnel, Lambertian diffuse) and reflection fog (`nextgi_gather_body_inc.glsl`).
+
+## Shadow parity investigation, 2026-12-18
+
+The lead asked on 2026-12-17 to look at how Unreal Engine renders shadows for hints. Under §19 that
+means public material only: the pages below were read on 2026-12-18 by the shadow parity
+investigation, together with the cvar dumps and light exports of the black-box UE 5.9 captures. No
+Unreal Engine source, shader, plugin source or decompile was opened, nothing was recalled from such
+source, and search queries named no project. Third-party cvar wikis, gists and forums that came up in
+searches were not opened. They inform the foliage GI gaps: masked foliage in GI rays, two-sided foliage back-face lighting, and hit lighting on foliage. No code has been written from these inputs yet; the findings are
+investigation notes. Copied files: none.
+
+| What | Upstream | Version | License |
+|---|---|---|---|
+| Lumen GI and Reflections: Two-Sided Foliage backface gather, hit lighting for GI, Skylight Leaking, light functions | https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-global-illumination-and-reflections-in-unreal-engine?application_version=5.9 | UE 5.9 docs (updated 2026-11-11) | Public documentation; consulted, not copied |
+| Lumen Technical Details: foliage in the surface cache needs Nanite, coverage colours, Indirect Lighting Scale, culling radius and Max Trace Distance, HWRT platforms | https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine?application_version=5.9 | UE 5.9 docs | Public documentation; consulted, not copied |
+| Lumen Performance Guide: Two-Sided Foliage and Subsurface pixels classed as foliage | https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-performance-guide-for-unreal-engine?application_version=5.9 | UE 5.9 docs | Public documentation; consulted, not copied |
+| Ray Tracing Performance Guide: culling modes, coverage gaps | https://dev.epicgames.com/documentation/en-us/unreal-engine/ray-tracing-performance-guide-in-unreal-engine?application_version=5.9 | UE 5.9 docs | Public documentation; consulted, not copied |
+| Shading Models: Subsurface Color as transmission mask | https://dev.epicgames.com/documentation/en-us/unreal-engine/shading-models-in-unreal-engine | UE 5.9 docs | Public documentation; consulted, not copied |
+| Substrate overview: Two-Sided Wrap equals legacy Two-Sided Foliage | https://dev.epicgames.com/documentation/en-us/unreal-engine/overview-of-substrate-materials-in-unreal-engine | UE 5.9 docs | Public documentation; consulted, not copied |
+| Release notes 5.0, 5.1, 5.2, 5.3, 5.5, 5.6, 5.7, 5.8: foliage backface, screen-trace skip, AO cap, hit-lighting foliage, AHS, surface-cache alpha removal | https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-engine-5.0-release-notes?application_version=5.0 (and the same pattern with `5.1`, `5.2`, `5.3`, `5.5`; `5-6`, `5-7`, `5-8` with matching `application_version`) | UE 5.0-5.8 | Public documentation; consulted, not copied |
+| Wright, Narkowicz, Kelly, Lumen course (new read; already logged) | https://advances.realtimerendering.com/s2022/SIGGRAPH2022-Advances-Lumen-Wright%20et%20al.pdf | SIGGRAPH 2022 (UE 5.0 era) | Public course slides; consulted, not copied |
+| Wright, Radiance Caching for Real-time GI: screen probes on pixels, adaptive 16/8/4 placement | https://advances.realtimerendering.com/s2021/Radiance%20Caching%20for%20real-time%20Global%20Illumination%20(SIGGRAPH%202021).pptx | SIGGRAPH 2021 (UE5 early access) | Public course slides; consulted, not copied |
+| Console Variables Reference (cross-reference to the `vsm.md` row) | as above | as above | Public documentation; consulted, not copied |

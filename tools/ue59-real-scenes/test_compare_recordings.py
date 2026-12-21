@@ -387,6 +387,61 @@ class TestRecordings(unittest.TestCase):
         result = compare(self.a, self.b, 3, 30, 48, 32, 18, spot_threshold=75)
         self.assertEqual(result["frames"][1]["native_spots"]["excess"]["pixels"], 2)
 
+    def test_motion_attribution_preserves_fast_foreground_flags(self):
+        rng = np.random.default_rng(7)
+        patch = rng.integers(30, 100, (128, 160, 3), dtype=np.uint8)
+        patch[50:68, 64:82] = rng.integers(220, 256, (18, 18, 3), dtype=np.uint8)
+        test = [
+            cv2.warpAffine(
+                patch,
+                np.array([[1, 0, dx], [0, 1, 0]], dtype=np.float32),
+                (160, 128),
+                borderMode=cv2.BORDER_REPLICATE,
+            )
+            for dx in (-20, 0, 20)
+        ]
+        self.write([patch] * 3, test)
+        original = compare(self.a, self.b, 3, 30, 160, 128, 18, spot_threshold=96)
+        tracked = compare(self.a, self.b, 3, 30, 160, 128, 18, spot_threshold=96, track_spots=True)
+        spot = tracked["frames"][1]["native_spots"]
+        motion = spot.pop("motion")
+        self.assertEqual(original, tracked)
+        self.assertGreater(spot["excess"]["pixels"], 100)
+        self.assertEqual(motion["matched"] + motion["unresolved"], spot["excess"]["pixels"])
+        self.assertGreater(motion["matched"], 0.9 * spot["excess"]["pixels"])
+        self.assertAlmostEqual(motion["median_travel_px"], 20.0, delta=0.25)
+
+    def test_motion_attribution_keeps_isolated_flashes_and_edges_unresolved(self):
+        ref = self.image
+        bright = ref.copy()
+        bright[0, 0, 2] = 255
+        bright[16, 24] = 255
+        result = compare_frame_pairs(
+            ((ref, image) for image in (ref, bright, ref)), 3, 30, 48, 32, 18, region_threshold=96, track_spots=True
+        )
+        spots = result["frames"][1]["native_spots"]
+        self.assertEqual(spots["motion"], {"matched": 0, "unresolved": 2, "median_travel_px": None})
+        self.assertIn("largest_region", spots)
+        json.dumps(result, allow_nan=False)
+
+    def test_motion_attribution_no_excess_or_missing_threshold(self):
+        pairs = [(self.image, self.image)] * 3
+        with self.assertRaisesRegex(ValueError, "spot or region threshold"):
+            compare_frame_pairs(pairs, 3, 30, 48, 32, 18, track_spots=True)
+        result = compare_frame_pairs(pairs, 3, 30, 48, 32, 18, spot_threshold=96, track_spots=True)
+        motion = result["frames"][1]["native_spots"]["motion"]
+        self.assertEqual(motion, {"matched": 0, "unresolved": 0, "median_travel_px": None})
+
+    def test_motion_attribution_preserves_a_full_screen_flash_across_batches(self):
+        dark = np.zeros((256, 256, 3), dtype=np.uint8)
+        bright = np.full_like(dark, 255)
+        result = compare_frame_pairs(
+            ((dark, frame) for frame in (dark, bright, dark)), 3, 30, 256, 256, 18, spot_threshold=96, track_spots=True
+        )
+        spots = result["frames"][1]["native_spots"]
+        self.assertEqual(spots["excess"]["pixels"], 256 * 256)
+        self.assertEqual(spots["motion"], {"matched": 0, "unresolved": 256 * 256, "median_travel_px": None})
+
     def test_connected_excursions_rank_a_hole_above_isolated_pixels(self):
         test = [self.image.copy() for _ in range(5)]
         test[1][::3, ::3, 0] = 220
