@@ -80,6 +80,26 @@ _FORCE_INLINE_ float nextgi_screen_probe_directional_scale(const Vector3 &p_dipo
 	return CLAMP(g_pix / g_ref, 0.25f, 1.85f);
 }
 
+// CPU model of nextgi_gtao_slice_integral() / normalized slice visibility in nextgi_gather_body_inc.glsl.
+_FORCE_INLINE_ float nextgi_short_range_gtao_slice_visibility(float p_h1, float p_h2, float p_n_angle) {
+	auto half_int = [](float p_h, float p_n) -> float {
+		return 0.25f * (-Math::cos(2.0f * p_h - p_n) + Math::cos(p_n) + 2.0f * p_h * Math::sin(p_n));
+	};
+	auto slice_int = [&](float p_a, float p_b) -> float {
+		const float pos_a = MAX(p_a, 0.0f);
+		const float pos_b = MAX(p_b, 0.0f);
+		const float neg_a = MAX(-p_b, 0.0f);
+		const float neg_b = MAX(-p_a, 0.0f);
+		const float vp = pos_b > pos_a ? (half_int(pos_b, p_n_angle) - half_int(pos_a, p_n_angle)) : 0.0f;
+		const float vn = neg_b > neg_a ? (half_int(neg_b, -p_n_angle) - half_int(neg_a, -p_n_angle)) : 0.0f;
+		return MAX(vp + vn, 0.0f);
+	};
+	const float half_pi = float(Math::PI) * 0.5f;
+	const float full = slice_int(p_n_angle - half_pi, p_n_angle + half_pi);
+	const float act = slice_int(p_h1, p_h2);
+	return CLAMP(act / MAX(full, 1.0e-4f), 0.0f, 1.0f);
+}
+
 _FORCE_INLINE_ RenderingDevice::DataFormat nextgi_probe_mean_format() {
 	return RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT;
 }

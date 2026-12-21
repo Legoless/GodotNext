@@ -3652,9 +3652,11 @@ void RenderForwardClustered::_render_vsm_shadow_mask(const RenderDataRD *p_rende
 	// Upload view params, lights, work list, lookup headers, and clear stats.
 	VSMMaskViewParamsGPU vp;
 	const Projection inv_proj = NextGIView::inv_projection(*p_render_data->scene_data);
+	const Projection view_proj = NextGIView::view_projection(*p_render_data->scene_data);
 	for (int row = 0; row < 4; row++) {
 		for (int col = 0; col < 4; col++) {
 			vp.inv_projection[row][col] = float(inv_proj.columns[col][row]);
+			vp.view_proj[row][col] = float(view_proj.columns[col][row]);
 		}
 	}
 	const Transform3D &cam = p_render_data->scene_data->cam_transform;

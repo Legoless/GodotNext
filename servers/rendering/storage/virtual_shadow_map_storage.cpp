@@ -3483,6 +3483,26 @@ float RendererVirtualShadowMapStorage::local_horizon_offset(float p_radius, floa
 	return MAX(1.0f - 1.0f / std::sqrt(1.0f + t * t), 0.0f);
 }
 
+bool RendererVirtualShadowMapStorage::screen_space_receiver_sample_occluded(float p_ray_lin_z, float p_buf_lin_z, float p_footprint, float p_n_dot_v, float p_n_dot_l) {
+	if (!(p_ray_lin_z > 0.0f) || !(p_buf_lin_z > 0.0f)) {
+		return false;
+	}
+	const float dz = p_ray_lin_z - p_buf_lin_z;
+	const float pixel_z_tol = CLAMP(p_footprint / MAX(p_n_dot_v, 0.15f), 0.002f, 0.10f * p_ray_lin_z);
+	const float min_dz = MAX(0.0008f * p_ray_lin_z, 0.002f) + 0.60f * pixel_z_tol + (1.0f - CLAMP(p_n_dot_l, 0.0f, 1.0f)) * 0.55f * p_footprint;
+	const float max_dz = CLAMP(0.030f * p_ray_lin_z, 0.04f, 1.0f);
+	return dz > min_dz && dz < max_dz;
+}
+
+float RendererVirtualShadowMapStorage::screen_space_smart_bias_advance(float p_clear_dist, float p_footprint, float &r_bias_scale) {
+	if (!(p_clear_dist > 0.0f)) {
+		r_bias_scale = 1.0f;
+		return 0.0f;
+	}
+	r_bias_scale = 0.45f;
+	return MIN(p_clear_dist * 0.50f, p_footprint * 2.0f);
+}
+
 bool RendererVirtualShadowMapStorage::clipmap_projection_select(const MapData *p_maps, uint32_t p_table_maps, const uint32_t *p_map_bias, uint32_t p_first, uint32_t p_count, const Vector2i &p_texel0, float p_footprint, int32_t p_lod_bias, uint32_t &r_level, uint32_t &r_mip, uint32_t p_light_flags) {
 	// The same choice as mark_directional_point()'s fine request, with the light's moving bias (#221) held by
 	// level 0 and per-light resolution bias (#216).

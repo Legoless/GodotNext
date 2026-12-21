@@ -1088,6 +1088,9 @@ public:
 	// omni/spot lights, matching vsm_dir_horizon_offset() / vsm_local_horizon_offset() (#319).
 	static float directional_horizon_offset(float p_tan_half_angle);
 	static float local_horizon_offset(float p_radius, float p_distance);
+	// CPU model of vsm_screen_space_receiver_trace()'s depth-comparison and smart-bias rules in vsm_shadow_mask.glsl.
+	static bool screen_space_receiver_sample_occluded(float p_ray_lin_z, float p_buf_lin_z, float p_footprint, float p_n_dot_v, float p_n_dot_l);
+	static float screen_space_smart_bias_advance(float p_clear_dist, float p_footprint, float &r_bias_scale);
 	// The level and mip the projection reads for a receiver: the marking pass's fine request
 	// (mark_directional_point()), so the sample finds the page the view asked for.
 	static bool clipmap_projection_select(const MapData *p_maps, uint32_t p_table_maps, const uint32_t *p_map_bias, uint32_t p_first, uint32_t p_count, const Vector2i &p_texel0, float p_footprint, int32_t p_lod_bias, uint32_t &r_level, uint32_t &r_mip, uint32_t p_light_flags = 0);

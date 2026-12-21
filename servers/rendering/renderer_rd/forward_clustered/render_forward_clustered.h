@@ -1436,12 +1436,13 @@ private:
 	// GodotNext: vsm_projection (#319, plan §21.3 contract S6). Tile-classified shadow-mask compute pass.
 	struct VSMMaskViewParamsGPU {
 		float inv_projection[4][4] = {};
+		float view_proj[4][4] = {}; // NextGIView::view_projection(*scene_data) rows 0..3 (world -> clip).
 		float cam_to_world[3][4] = {};
 		uint32_t screen[4] = {}; // width, height, has_normal_roughness, local_tile_budget.
 		uint32_t counts[4] = {}; // work_count, light_count, groups per dispatch row (X), unused.
 		float frame_info[4] = {}; // taa_frame_count, unused.
 	};
-	static_assert(sizeof(VSMMaskViewParamsGPU) == 160, "VSMMaskViewParamsGPU must match VSMMaskViewParams in vsm_shadow_mask.glsl.");
+	static_assert(sizeof(VSMMaskViewParamsGPU) == 224, "VSMMaskViewParamsGPU must match VSMMaskViewParams in vsm_shadow_mask.glsl.");
 	struct VSMMaskLightGPU {
 		uint32_t meta[4] = {}; // type, map_base, vsm_flags, dir_layer_or_tile_base.
 		float pos_range[4] = {};

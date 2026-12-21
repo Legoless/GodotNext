@@ -8491,3 +8491,27 @@ TEST_CASE("[VSM] Adaptive SMRT rays and N.L facing skip (#319)") {
 		CHECK(traced == 0u);
 	}
 }
+
+TEST_CASE("[VSM] Screen-space smart shadow bias catches contact occluders without flat-wall self-shadowing or far halos") {
+	using VSM = RendererVirtualShadowMapStorage;
+	// Close rock/root contact occluder (8 cm in front of a 10 m ray) is caught immediately.
+	CHECK(VSM::screen_space_receiver_sample_occluded(10.0f, 9.92f, 0.01f, 0.8f, 0.7f));
+	// Sub-millimeter depth jitter on the receiver's own plane does not self-shadow.
+	CHECK_FALSE(VSM::screen_space_receiver_sample_occluded(10.0f, 9.995f, 0.01f, 0.8f, 0.7f));
+	// Steep grazing wall (n_dot_v = 0.15, footprint = 0.02 m -> pixel_z_tol ~ 0.13 m) rejects a 5 cm depth step.
+	CHECK_FALSE(VSM::screen_space_receiver_sample_occluded(10.0f, 9.95f, 0.02f, 0.15f, 0.7f));
+	// Foreground occluder 2 m in front of a 10 m background rock exceeds surface thickness (0.25 m) -> no false halo.
+	CHECK_FALSE(VSM::screen_space_receiver_sample_occluded(10.0f, 8.0f, 0.01f, 0.8f, 0.7f));
+	// Surface behind the ray never occludes.
+	CHECK_FALSE(VSM::screen_space_receiver_sample_occluded(10.0f, 10.2f, 0.01f, 0.8f, 0.7f));
+
+	// Smart bias advance tightens SMRT bias to 0.45 and caps receiver advance by footprint when clear_dist > 0.
+	float bias_scale = 0.0f;
+	CHECK(VSM::screen_space_smart_bias_advance(0.0f, 0.02f, bias_scale) == doctest::Approx(0.0f));
+	CHECK(bias_scale == doctest::Approx(1.0f));
+	const float adv = VSM::screen_space_smart_bias_advance(0.15f, 0.02f, bias_scale);
+	CHECK(bias_scale == doctest::Approx(0.45f));
+	CHECK(adv == doctest::Approx(0.04f)); // capped at 2.0 * footprint = 0.04 m
+	const float small_adv = VSM::screen_space_smart_bias_advance(0.04f, 0.02f, bias_scale);
+	CHECK(small_adv == doctest::Approx(0.02f)); // 0.50 * 0.04 m
+}

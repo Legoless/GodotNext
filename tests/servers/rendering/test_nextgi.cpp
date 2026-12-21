@@ -7118,7 +7118,23 @@ TEST_CASE("[NextGI][Gather] Screen-probe directional L1-SH irradiance preserves 
 	}
 	for (const String &src : { integrate_src, sw_integrate_src }) {
 		CHECK(src.contains("vec4 p_dir = imageLoad(probe_dir_image, id);"));
-		CHECK(src.contains("nextgi_probe_dir_scale(p_dir, normal, p_normal)"));
+		CHECK(src.contains("nextgi_probe_dir_scale(p_dir, bent_normal, p_normal)"));
+		CHECK(src.contains("nextgi_short_range_ao("));
 	}
+}
+
+TEST_CASE("[NextGI][Gather] Integrated short-range horizon AO preserves flat planes at all view angles and occludes corners") {
+	const float half_pi = float(Math::PI) * 0.5f;
+	// Open flat plane evaluates to identically 1.0 regardless of view tilt (0 deg to 85 deg).
+	for (float deg : { -80.0f, -45.0f, 0.0f, 30.0f, 60.0f, 85.0f }) {
+		const float n = Math::deg_to_rad(deg);
+		CHECK(RendererRD::nextgi_short_range_gtao_slice_visibility(n - half_pi, n + half_pi, n) == doctest::Approx(1.0f).epsilon(1e-4));
+	}
+	// Front-facing 90-degree corner (one half blocked up to view vector): exact 0.50 visibility.
+	CHECK(RendererRD::nextgi_short_range_gtao_slice_visibility(0.0f, half_pi, 0.0f) == doctest::Approx(0.5f).epsilon(1e-4));
+	// Deep pit (both horizons at view vector): 0.0 visibility.
+	CHECK(RendererRD::nextgi_short_range_gtao_slice_visibility(0.0f, 0.0f, 0.0f) == doctest::Approx(0.0f).epsilon(1e-4));
+	// Asymmetric overhang blocking past V into +T side (h1 = +45 deg, h2 = +90 deg): exact 0.25 visibility.
+	CHECK(RendererRD::nextgi_short_range_gtao_slice_visibility(half_pi * 0.5f, half_pi, 0.0f) == doctest::Approx(0.25f).epsilon(1e-4));
 }
 #endif // RD_ENABLED

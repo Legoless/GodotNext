@@ -260,6 +260,7 @@ struct VSMDirSMRTState {
 	float scale;
 	float texels_per_meter;
 	float depth;
+	float depth_bias_scale;
 	float first_height;
 	float level_extent;
 	float tan_half_angle;
@@ -289,7 +290,9 @@ float vsm_local_horizon_offset(float p_radius, float p_distance) {
 
 // Prepares directional SMRT state. Returns true if SMRT ray marching is required (r_state valid);
 // returns false when resolved immediately into r_immediate (unmapped, facing away, prefiltered distant, or 2x2 tap).
-bool vsm_smrt_dir_prepare(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, float p_tan_half_angle, float p_view_depth, vec2 p_noise, bool p_skip_backface, out VSMDirSMRTState r_state, out float r_immediate) {
+// p_bias_scale tightens normal bias and first-step height when a preceding screen-space receiver trace
+// verified an unoccluded segment away from the receiver (smart shadow bias).
+bool vsm_smrt_dir_prepare_ex(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, float p_tan_half_angle, float p_view_depth, vec2 p_noise, bool p_skip_backface, float p_bias_scale, out VSMDirSMRTState r_state, out float r_immediate) {
 	r_immediate = 1.0;
 	uint table_maps = vsm_projection.data.counts.x;
 	uint count = (p_light_flags >> VSM_LIGHT_FLAGS_COUNT_SHIFT) & VSM_LIGHT_FLAGS_COUNT_MASK;
@@ -321,8 +324,9 @@ bool vsm_smrt_dir_prepare(uint p_map_base, uint p_light_flags, vec3 p_world, vec
 	}
 	level = resident_level;
 	mip = probe.mip;
+	float bias_scale = clamp(p_bias_scale, 0.25, 1.0);
 	float texel = exp2(float(int(level + mip) + VSM_CLIPMAP_TEXEL0_EXPONENT));
-	float offset = texel * VSM_SMRT_NORMAL_BIAS_TEXELS * sqrt(max(1.0 - n_dot_l * n_dot_l, 0.0));
+	float offset = texel * VSM_SMRT_NORMAL_BIAS_TEXELS * bias_scale * sqrt(max(1.0 - n_dot_l * n_dot_l, 0.0));
 	vec3 receiver = p_world + p_normal * offset;
 	vec2 t = vec2(vsm_row(level0.row0, receiver), vsm_row(level0.row1, receiver));
 	float depth = vsm_row(level0.row2, receiver);
@@ -370,7 +374,8 @@ bool vsm_smrt_dir_prepare(uint p_map_base, uint p_light_flags, vec3 p_world, vec
 	r_state.scale = scale;
 	r_state.texels_per_meter = texels_per_meter;
 	r_state.depth = depth;
-	r_state.first_height = texel * VSM_SMRT_FIRST_STEP_TEXELS;
+	r_state.depth_bias_scale = mix(1.0, bias_scale, 0.5);
+	r_state.first_height = texel * VSM_SMRT_FIRST_STEP_TEXELS * bias_scale;
 	r_state.level_extent = VSM_CLIPMAP_LEVEL0_EXTENT * exp2(float(level));
 	r_state.tan_half_angle = p_tan_half_angle;
 	r_state.sub_scale = clamp((n_dot_l - 0.15) * 2.5, 0.0, 1.0);
@@ -378,6 +383,10 @@ bool vsm_smrt_dir_prepare(uint p_map_base, uint p_light_flags, vec3 p_world, vec
 	r_state.rp_slope = rp_slope;
 	r_state.sub_noise = fract(p_noise + vec2(0.381966, 0.754878));
 	return true;
+}
+
+bool vsm_smrt_dir_prepare(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, float p_tan_half_angle, float p_view_depth, vec2 p_noise, bool p_skip_backface, out VSMDirSMRTState r_state, out float r_immediate) {
+	return vsm_smrt_dir_prepare_ex(p_map_base, p_light_flags, p_world, p_normal, p_tan_half_angle, p_view_depth, p_noise, p_skip_backface, 1.0, r_state, r_immediate);
 }
 
 // Traces one directional SMRT ray (index p_ray of p_state.rays). Returns true when lit.
@@ -394,7 +403,7 @@ bool vsm_smrt_dir_trace_ray(VSMDirSMRTState p_state, uint p_ray, vec2 p_noise) {
 		vec2 init_center = (floor(ray_t / init_scale) + vec2(0.5)) * init_scale;
 		vec2 init_delta_tx = (init_center - ray_t) / init_scale;
 		float init_depth = ray_depth + min(dot(p_state.rp_slope, init_delta_tx), 0.0) * init_texel;
-		prev_behind = init_stored < init_depth - init_texel * VSM_SMRT_DEPTH_BIAS_TEXELS;
+		prev_behind = init_stored < init_depth - init_texel * VSM_SMRT_DEPTH_BIAS_TEXELS * p_state.depth_bias_scale;
 		z_prev = init_depth;
 	}
 	vec2 slope = vsm_smrt_disk(p_ray, p_state.rays, p_noise) * p_state.tan_half_angle;
@@ -413,7 +422,7 @@ bool vsm_smrt_dir_trace_ray(VSMDirSMRTState p_state, uint p_ray, vec2 p_noise) {
 		float stored;
 		float sample_texel;
 		if (vsm_smrt_clipmap_depth(p_state.first, p_state.count, sample_t, p_state.level, p_state.mip, stored, sample_texel)) {
-			float bias = sample_texel * VSM_SMRT_DEPTH_BIAS_TEXELS;
+			float bias = sample_texel * VSM_SMRT_DEPTH_BIAS_TEXELS * p_state.depth_bias_scale;
 			float step_dz = max(z_prev - z_curr, 0.0);
 			float thickness = max(step_dz * 0.5, sample_texel * 2.0);
 			bool behind = stored < z_curr - bias;
@@ -510,6 +519,8 @@ struct VSMLocalSMRTState {
 	uint rays;
 	uint steps;
 	float texel;
+	float first_step_scale;
+	float depth_bias_scale;
 	float rw;
 	float light_distance;
 	float radius;
@@ -523,7 +534,7 @@ struct VSMLocalSMRTState {
 	vec3 area_b;
 };
 
-bool vsm_smrt_local_prepare(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, vec3 p_light_position, float p_radius, vec3 p_area_a, vec3 p_area_b, float p_view_depth, bool p_skip_backface, out VSMLocalSMRTState r_state, out float r_immediate) {
+bool vsm_smrt_local_prepare_ex(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, vec3 p_light_position, float p_radius, vec3 p_area_a, vec3 p_area_b, float p_view_depth, bool p_skip_backface, float p_bias_scale, out VSMLocalSMRTState r_state, out float r_immediate) {
 	r_immediate = 1.0;
 	vec3 to_light = p_light_position - p_world;
 	float light_distance = length(to_light);
@@ -561,8 +572,9 @@ bool vsm_smrt_local_prepare(uint p_map_base, uint p_light_flags, vec3 p_world, v
 		return false;
 	}
 	mip = probe.mip;
+	float bias_scale = clamp(p_bias_scale, 0.25, 1.0);
 	float texel = face.texel_scale * w * float(1u << mip);
-	float offset = texel * VSM_SMRT_NORMAL_BIAS_TEXELS * sqrt(max(1.0 - n_dot_l * n_dot_l, 0.0));
+	float offset = texel * VSM_SMRT_NORMAL_BIAS_TEXELS * bias_scale * sqrt(max(1.0 - n_dot_l * n_dot_l, 0.0));
 	vec3 receiver = p_world + p_normal * offset;
 
 	float x;
@@ -623,6 +635,8 @@ bool vsm_smrt_local_prepare(uint p_map_base, uint p_light_flags, vec3 p_world, v
 	r_state.rays = rays;
 	r_state.steps = clamp(vsm_projection.data.counts.w, 1u, VSM_SMRT_MAX_STEPS);
 	r_state.texel = texel;
+	r_state.first_step_scale = bias_scale;
+	r_state.depth_bias_scale = mix(1.0, bias_scale, 0.5);
 	r_state.rw = rw;
 	r_state.light_distance = light_distance;
 	r_state.radius = p_radius;
@@ -635,6 +649,10 @@ bool vsm_smrt_local_prepare(uint p_map_base, uint p_light_flags, vec3 p_world, v
 	r_state.area_a = p_area_a;
 	r_state.area_b = p_area_b;
 	return true;
+}
+
+bool vsm_smrt_local_prepare(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, vec3 p_light_position, float p_radius, vec3 p_area_a, vec3 p_area_b, float p_view_depth, bool p_skip_backface, out VSMLocalSMRTState r_state, out float r_immediate) {
+	return vsm_smrt_local_prepare_ex(p_map_base, p_light_flags, p_world, p_normal, p_light_position, p_radius, p_area_a, p_area_b, p_view_depth, p_skip_backface, 1.0, r_state, r_immediate);
 }
 
 bool vsm_smrt_local_trace_ray(VSMLocalSMRTState p_state, uint p_ray, vec2 p_noise) {
@@ -651,7 +669,7 @@ bool vsm_smrt_local_trace_ray(VSMLocalSMRTState p_state, uint p_ray, vec2 p_nois
 	if (!(ray_length > 0.0)) {
 		return true;
 	}
-	float first = min(p_state.texel * VSM_SMRT_FIRST_STEP_TEXELS / ray_length, VSM_SMRT_LOCAL_MAX_REACH);
+	float first = min(p_state.texel * VSM_SMRT_FIRST_STEP_TEXELS * p_state.first_step_scale / ray_length, VSM_SMRT_LOCAL_MAX_REACH);
 	float offset_length = length(light_offset);
 	float last = VSM_SMRT_LOCAL_MAX_REACH;
 	if (offset_length > 0.0) {
@@ -676,7 +694,7 @@ bool vsm_smrt_local_trace_ray(VSMLocalSMRTState p_state, uint p_ray, vec2 p_nois
 			float sample_texel;
 			if (vsm_smrt_face_depth(point_map, px, py, pw, p_state.mip, stored, sample_texel)) {
 				float z_prev = (point_map == prev_map) ? prev_w : vsm_row(vsm_maps.data[point_map].row3, prev_point);
-				float bias = sample_texel * VSM_SMRT_DEPTH_BIAS_TEXELS;
+				float bias = sample_texel * VSM_SMRT_DEPTH_BIAS_TEXELS * p_state.depth_bias_scale;
 				float step_dz = max(z_prev - pw, 0.0);
 				float thickness = max(step_dz * 0.5, sample_texel * 2.0);
 				bool behind = stored < pw - bias;

@@ -77,6 +77,7 @@ struct VSMProjectionParams {
 
 struct VSMMaskViewParams {
 	vec4 inv_projection[4]; // NextGIView::inv_projection(*scene_data) rows 0..3.
+	vec4 view_proj[4]; // NextGIView::view_projection(*scene_data) rows 0..3 (world -> clip).
 	vec4 cam_to_world[3]; // cam_transform rows 0..2 (view -> world).
 	uvec4 screen; // x: width, y: height, z: has_normal_roughness, w: local_tile_budget.
 	uvec4 counts; // x: work_count, y: light_count, z: groups per dispatch row (X), w: unused.
@@ -251,6 +252,105 @@ vec3 mask_geometric_normal(uvec2 p_pixel, float p_depth, vec3 p_view_pos, vec3 p
 	return mask_view_normal_to_world(vec3(0.0, 0.0, 1.0));
 }
 
+// Short screen-space receiver trace ("smart shadow bias") before VSM/SMRT lookup.
+// Marches a short perspective-exact ray in vsm_depth_tex from the receiver toward the light to:
+// 1. Catch sub-texel / contact shadows (roots, rock ledges, crevices, pebbles) within VSM's bias zone.
+// 2. Return the verified unobstructed clear distance r_clear_dist so SMRT can tighten its bias without acne.
+bool vsm_screen_space_receiver_trace(vec3 p_world, vec3 p_normal, vec3 p_to_light, float p_view_depth, float p_max_world_len, vec2 p_noise, out float r_clear_dist) {
+	r_clear_dist = 0.0;
+	float ray_len = min(clamp(p_view_depth * 0.022, 0.02, 3.5), p_max_world_len);
+	if (!(ray_len > 1.0e-4)) {
+		return false;
+	}
+	float n_dot_l = dot(p_normal, p_to_light);
+	if (n_dot_l <= 0.02) {
+		return false;
+	}
+	vec3 cam_origin = vec3(mask_view.data.cam_to_world[0].w, mask_view.data.cam_to_world[1].w, mask_view.data.cam_to_world[2].w);
+	vec3 cam_z = vec3(mask_view.data.cam_to_world[0].z, mask_view.data.cam_to_world[1].z, mask_view.data.cam_to_world[2].z);
+	vec3 to_cam = cam_origin - p_world;
+	float to_cam_len = length(to_cam);
+	float n_dot_v = to_cam_len > 1.0e-5 ? max(dot(p_normal, to_cam / to_cam_len), 0.08) : 1.0;
+	float footprint = p_view_depth * vsm_projection.data.footprint.x + vsm_projection.data.footprint.y;
+
+	float start_bias = max(0.0005 * p_view_depth, 0.0015);
+	vec3 p0 = p_world + p_normal * start_bias;
+	vec3 p1 = p0 + p_to_light * ray_len;
+
+	vec4 c0 = vec4(
+			vsm_row(mask_view.data.view_proj[0], p0),
+			vsm_row(mask_view.data.view_proj[1], p0),
+			vsm_row(mask_view.data.view_proj[2], p0),
+			vsm_row(mask_view.data.view_proj[3], p0));
+	vec4 c1 = vec4(
+			vsm_row(mask_view.data.view_proj[0], p1),
+			vsm_row(mask_view.data.view_proj[1], p1),
+			vsm_row(mask_view.data.view_proj[2], p1),
+			vsm_row(mask_view.data.view_proj[3], p1));
+	if (!(c0.w > 1.0e-5)) {
+		return false;
+	}
+	float t_max = 1.0;
+	if (c1.w < 0.05) {
+		float denom = c0.w - c1.w;
+		if (!(denom > 1.0e-5)) {
+			return false;
+		}
+		t_max = clamp((c0.w - 0.05) / denom, 0.0, 1.0);
+		if (!(t_max > 0.05)) {
+			return false;
+		}
+	}
+	vec4 c_end = mix(c0, c1, t_max);
+	vec2 size = max(vec2(mask_view.data.screen.xy), vec2(1.0));
+	vec2 ndc0 = c0.xy / c0.w;
+	vec2 ndc_end = c_end.xy / c_end.w;
+	float pix_len = length((ndc_end - ndc0) * 0.5 * size);
+	const float MAX_SS_PIXELS = 32.0;
+	float t_end = (pix_len > MAX_SS_PIXELS) ? (t_max * (MAX_SS_PIXELS / pix_len)) : t_max;
+	float t_start = (pix_len > 1.25) ? min(t_max * (1.25 / pix_len), t_end * 0.5) : (t_end * 0.12);
+	if (!(t_end > t_start + 1.0e-4)) {
+		return false;
+	}
+
+	float lin_z0 = -dot(p0 - cam_origin, cam_z);
+	float lin_z1 = -dot(p1 - cam_origin, cam_z);
+	float clear_t = 0.0;
+	const uint STEPS = 12u;
+	float jitter = (p_noise.x - 0.5) * 0.75;
+	for (uint s = 0u; s < STEPS; s++) {
+		float u = (float(s) + 0.5 + jitter) / float(STEPS);
+		float t = mix(t_start, t_end, clamp(u, 0.0, 1.0));
+		vec4 c = mix(c0, c1, t);
+		if (!(c.w > 1.0e-5)) {
+			break;
+		}
+		vec2 ndc = c.xy / c.w;
+		vec2 uv = ndc * 0.5 + 0.5;
+		if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) {
+			break;
+		}
+		ivec2 sp = clamp(ivec2(uv * size), ivec2(0), ivec2(mask_view.data.screen.xy) - ivec2(1));
+		float buf_depth = texelFetch(sampler2D(vsm_depth_tex, vsm_sampler_nearest_clamp), sp, 0).r;
+		if (buf_depth > 0.0) {
+			float buf_z_num = vsm_row(mask_view.data.inv_projection[2], vec3(ndc, buf_depth));
+			float buf_z_den = vsm_row(mask_view.data.inv_projection[3], vec3(ndc, buf_depth));
+			float buf_lin_z = -buf_z_num / buf_z_den;
+			float ray_lin_z = mix(lin_z0, lin_z1, t);
+			float dz = ray_lin_z - buf_lin_z;
+			float pixel_z_tol = clamp(footprint / max(n_dot_v, 0.15), 0.002, 0.10 * ray_lin_z);
+			float min_dz = max(0.0008 * ray_lin_z, 0.002) + 0.60 * pixel_z_tol + (1.0 - n_dot_l) * 0.55 * footprint;
+			float max_dz = clamp(0.030 * ray_lin_z, 0.04, 1.0);
+			if (dz > min_dz && dz < max_dz) {
+				return true;
+			}
+		}
+		clear_t = t;
+	}
+	r_clear_dist = ray_len * clear_t;
+	return false;
+}
+
 shared uint s_flags; // bit0: non_sky, bit1: in_range, bit2: facing, bit3: any_lit, bit4: any_shadowed.
 shared uint s_atlas_tile;
 shared uint s_tile_rays;
@@ -381,42 +481,69 @@ void main() {
 
 	if (active_px) {
 		float immediate = 1.0;
+		float footprint = view_depth * vsm_projection.data.footprint.x + vsm_projection.data.footprint.y;
 		if (is_dir) {
-			if (!vsm_smrt_dir_prepare(light.meta.y, light.meta.z, world_pos, world_normal, light.dir_size.w, view_depth, noise, false, dir_state, immediate)) {
-				pixel_shadow = immediate;
-			} else if (dir_state.rays <= 2u) {
-				for (uint r = 0u; r < dir_state.rays; r++) {
-					probe_lit += vsm_smrt_dir_trace_ray(dir_state, r, noise) ? 1u : 0u;
-				}
-				local_rays = dir_state.rays;
-				pixel_shadow = float(probe_lit) / float(dir_state.rays);
+			float ss_clear = 0.0;
+			bool ss_hit = vsm_screen_space_receiver_trace(world_pos, world_normal, light.dir_size.xyz, view_depth, 1.0e9, noise, ss_clear);
+			if (ss_hit) {
+				pixel_shadow = 0.0;
 			} else {
-				bool p0 = vsm_smrt_dir_trace_ray(dir_state, 0u, noise);
-				bool p1 = vsm_smrt_dir_trace_ray(dir_state, dir_state.rays - 1u, noise);
-				probe_lit = (p0 ? 1u : 0u) + (p1 ? 1u : 0u);
-				local_rays = 2u;
-				needs_refine = true;
-				pixel_shadow = float(probe_lit) * 0.5;
+				vec3 smrt_world = world_pos;
+				float bias_scale = 1.0;
+				if (ss_clear > 0.0) {
+					smrt_world += light.dir_size.xyz * min(ss_clear * 0.50, footprint * 2.0);
+					bias_scale = 0.45;
+				}
+				if (!vsm_smrt_dir_prepare_ex(light.meta.y, light.meta.z, smrt_world, world_normal, light.dir_size.w, view_depth, noise, false, bias_scale, dir_state, immediate)) {
+					pixel_shadow = immediate;
+				} else if (dir_state.rays <= 2u) {
+					for (uint r = 0u; r < dir_state.rays; r++) {
+						probe_lit += vsm_smrt_dir_trace_ray(dir_state, r, noise) ? 1u : 0u;
+					}
+					local_rays = dir_state.rays;
+					pixel_shadow = float(probe_lit) / float(dir_state.rays);
+				} else {
+					bool p0 = vsm_smrt_dir_trace_ray(dir_state, 0u, noise);
+					bool p1 = vsm_smrt_dir_trace_ray(dir_state, dir_state.rays - 1u, noise);
+					probe_lit = (p0 ? 1u : 0u) + (p1 ? 1u : 0u);
+					local_rays = 2u;
+					needs_refine = true;
+					pixel_shadow = float(probe_lit) * 0.5;
+				}
 			}
 		} else {
 			vec3 area_a = (light_type == VSM_MASK_TYPE_AREA) ? light.area_a.xyz : vec3(0.0);
 			vec3 area_b = (light_type == VSM_MASK_TYPE_AREA) ? light.area_b.xyz : vec3(0.0);
 			float radius = (light_type == VSM_MASK_TYPE_AREA) ? 0.0 : light.dir_size.w;
-			if (!vsm_smrt_local_prepare(light.meta.y, light.meta.z, world_pos, world_normal, light.pos_range.xyz, radius, area_a, area_b, view_depth, false, local_state, immediate)) {
-				pixel_shadow = immediate;
-			} else if (local_state.rays <= 2u) {
-				for (uint r = 0u; r < local_state.rays; r++) {
-					probe_lit += vsm_smrt_local_trace_ray(local_state, r, noise) ? 1u : 0u;
-				}
-				local_rays = local_state.rays;
-				pixel_shadow = float(probe_lit) / float(local_state.rays);
+			vec3 to_local = light.pos_range.xyz - world_pos;
+			float local_dist = length(to_local);
+			float ss_clear = 0.0;
+			bool ss_hit = local_dist > 0.03 && vsm_screen_space_receiver_trace(world_pos, world_normal, to_local / local_dist, view_depth, max(local_dist - 0.02, 0.0), noise, ss_clear);
+			if (ss_hit) {
+				pixel_shadow = 0.0;
 			} else {
-				bool p0 = vsm_smrt_local_trace_ray(local_state, 0u, noise);
-				bool p1 = vsm_smrt_local_trace_ray(local_state, local_state.rays - 1u, noise);
-				probe_lit = (p0 ? 1u : 0u) + (p1 ? 1u : 0u);
-				local_rays = 2u;
-				needs_refine = true;
-				pixel_shadow = float(probe_lit) * 0.5;
+				vec3 smrt_world = world_pos;
+				float bias_scale = 1.0;
+				if (ss_clear > 0.0 && local_dist > 0.03) {
+					smrt_world += (to_local / local_dist) * min(ss_clear * 0.50, footprint * 2.0);
+					bias_scale = 0.45;
+				}
+				if (!vsm_smrt_local_prepare_ex(light.meta.y, light.meta.z, smrt_world, world_normal, light.pos_range.xyz, radius, area_a, area_b, view_depth, false, bias_scale, local_state, immediate)) {
+					pixel_shadow = immediate;
+				} else if (local_state.rays <= 2u) {
+					for (uint r = 0u; r < local_state.rays; r++) {
+						probe_lit += vsm_smrt_local_trace_ray(local_state, r, noise) ? 1u : 0u;
+					}
+					local_rays = local_state.rays;
+					pixel_shadow = float(probe_lit) / float(local_state.rays);
+				} else {
+					bool p0 = vsm_smrt_local_trace_ray(local_state, 0u, noise);
+					bool p1 = vsm_smrt_local_trace_ray(local_state, local_state.rays - 1u, noise);
+					probe_lit = (p0 ? 1u : 0u) + (p1 ? 1u : 0u);
+					local_rays = 2u;
+					needs_refine = true;
+					pixel_shadow = float(probe_lit) * 0.5;
+				}
 			}
 		}
 		uint vote = (pixel_shadow > 0.002 ? 8u : 0u) | (pixel_shadow < 0.998 ? 16u : 0u);

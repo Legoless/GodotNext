@@ -1046,6 +1046,143 @@ float nextgi_probe_dir_scale(vec4 p_dir, vec3 p_pixel_normal, vec3 p_probe_norma
 	return clamp(g_pix / g_ref, 0.25, 1.85);
 }
 
+// Analytical cosine-weighted GTAO half-arc integral over [0, h] for h >= 0:
+// integral_0^h cos(theta - n) * sin(theta) dtheta.
+float nextgi_gtao_half_integral(float p_h, float p_n) {
+	return 0.25 * (-cos(2.0 * p_h - p_n) + cos(p_n) + 2.0 * p_h * sin(p_n));
+}
+
+// Exact signed-interval integral of cos(theta - n) * |sin(theta)| over [p_h1, p_h2] (p_h1 <= p_h2).
+float nextgi_gtao_slice_integral(float p_h1, float p_h2, float p_n) {
+	float pos_a = max(p_h1, 0.0);
+	float pos_b = max(p_h2, 0.0);
+	float neg_a = max(-p_h2, 0.0);
+	float neg_b = max(-p_h1, 0.0);
+	float vis_pos = pos_b > pos_a ? (nextgi_gtao_half_integral(pos_b, p_n) - nextgi_gtao_half_integral(pos_a, p_n)) : 0.0;
+	float vis_neg = neg_b > neg_a ? (nextgi_gtao_half_integral(neg_b, -p_n) - nextgi_gtao_half_integral(neg_a, -p_n)) : 0.0;
+	return max(vis_pos + vis_neg, 0.0);
+}
+
+// Integrated per-pixel Short-Range Screen-Space Horizon AO & Bent Normal for NextGI MODE_INTEGRATE.
+// Covers the < 16px sub-probe contact band (crevices, overhangs, roots, branches, rock cracks)
+// that 16x16 screen probes cannot resolve. Returns visibility in [0, 1] (identically 1.0 on open
+// flat planes at any view angle) and an unoccluded bent normal in world space.
+float nextgi_short_range_ao(vec2 p_full, ivec2 p_ipixel, ivec2 p_screen_i, float p_depth, vec3 p_world, vec3 p_normal, float p_view_dist, out vec3 r_bent_normal) {
+	r_bent_normal = p_normal;
+	if (p_screen_i.x < 32 || p_screen_i.y < 32) {
+		return 1.0;
+	}
+	vec3 to_cam = params.camera_pos.xyz - p_world;
+	float to_cam_len = length(to_cam);
+	if (!(to_cam_len > 1.0e-4)) {
+		return 1.0;
+	}
+	vec3 V = to_cam / to_cam_len;
+	float r_world = clamp(p_view_dist * 0.042, 0.16, 1.35);
+	vec2 px_step_pos = vec2(min(p_full.x + 1.0, float(p_screen_i.x - 1)), p_full.y);
+	float px_world = max(length(nextgi_unproject(px_step_pos, p_depth) - p_world), 1.0e-4);
+	float r_px = clamp(r_world / px_world, 3.0, 42.0);
+	vec2 bn = nextgi_blue_noise_sample(p_ipixel, params.frame);
+	float base_phi = bn.x * PI;
+	float step_jitter = bn.y;
+
+	float vis_sum = 0.0;
+	float weight_sum = 0.0;
+	vec3 bent_accum = vec3(0.0);
+	const uint SLICES = 3u;
+	const uint STEPS = 4u;
+	for (uint s = 0u; s < SLICES; s++) {
+		float phi = base_phi + float(s) * (PI / float(SLICES));
+		vec2 dir_px = vec2(cos(phi), sin(phi));
+		vec3 t_raw = nextgi_unproject(p_full + dir_px, p_depth) - p_world;
+		vec3 t_ortho = t_raw - V * dot(t_raw, V);
+		float t_len = length(t_ortho);
+		if (!(t_len > 1.0e-6)) {
+			continue;
+		}
+		vec3 T = t_ortho / t_len;
+		vec3 plane_n = cross(V, T);
+		vec3 proj_n = p_normal - plane_n * dot(p_normal, plane_n);
+		float proj_n_len = length(proj_n);
+		if (!(proj_n_len > 1.0e-4)) {
+			continue;
+		}
+		vec3 proj_n_unit = proj_n / proj_n_len;
+		float cos_n = clamp(dot(proj_n_unit, V), -1.0, 1.0);
+		float n_angle = (dot(proj_n_unit, T) >= 0.0 ? 1.0 : -1.0) * acos(cos_n);
+		n_angle = clamp(n_angle, -0.49 * PI, 0.49 * PI);
+
+		float h_pos_max = n_angle + 0.5 * PI;
+		float h_neg_max = 0.5 * PI - n_angle;
+		float init_cos_pos = cos(h_pos_max);
+		float init_cos_neg = cos(h_neg_max);
+		float max_cos_pos = init_cos_pos;
+		float max_cos_neg = init_cos_neg;
+
+		for (uint step_i = 0u; step_i < STEPS; step_i++) {
+			float frac = (float(step_i) + 0.25 + 0.75 * step_jitter) / float(STEPS);
+			float radius = max(1.5, frac * frac * r_px);
+
+			// Positive slice direction (+T).
+			ivec2 sp_pos = clamp(ivec2(round(p_full + dir_px * radius)), ivec2(0), p_screen_i - ivec2(1));
+			float sd_pos = texelFetch(depth_tex, sp_pos, 0).r;
+			if (sd_pos > 0.0) {
+				vec3 delta = nextgi_unproject(vec2(sp_pos), sd_pos) - p_world;
+				float d2 = dot(delta, delta);
+				if (d2 > 1.0e-6 && d2 < r_world * r_world) {
+					float d = sqrt(d2);
+					if (dot(delta, T) > 0.0) {
+						float falloff = 1.0 - (d2 / (r_world * r_world));
+						float c = mix(init_cos_pos, dot(delta / d, V) - 0.035, falloff);
+						max_cos_pos = max(max_cos_pos, c);
+					}
+				}
+			}
+
+			// Negative slice direction (-T).
+			ivec2 sp_neg = clamp(ivec2(round(p_full - dir_px * radius)), ivec2(0), p_screen_i - ivec2(1));
+			float sd_neg = texelFetch(depth_tex, sp_neg, 0).r;
+			if (sd_neg > 0.0) {
+				vec3 delta = nextgi_unproject(vec2(sp_neg), sd_neg) - p_world;
+				float d2 = dot(delta, delta);
+				if (d2 > 1.0e-6 && d2 < r_world * r_world) {
+					float d = sqrt(d2);
+					if (dot(delta, T) < 0.0) {
+						float falloff = 1.0 - (d2 / (r_world * r_world));
+						float c = mix(init_cos_neg, dot(delta / d, V) - 0.035, falloff);
+						max_cos_neg = max(max_cos_neg, c);
+					}
+				}
+			}
+		}
+
+		float h2 = clamp(min(acos(clamp(max_cos_pos, -1.0, 1.0)), h_pos_max), n_angle - 0.5 * PI, n_angle + 0.5 * PI);
+		float h1 = clamp(-min(acos(clamp(max_cos_neg, -1.0, 1.0)), h_neg_max), n_angle - 0.5 * PI, h2);
+		float vis_full = nextgi_gtao_slice_integral(n_angle - 0.5 * PI, n_angle + 0.5 * PI, n_angle);
+		float vis_act = nextgi_gtao_slice_integral(h1, h2, n_angle);
+		float vis_slice = clamp(vis_act / max(vis_full, 1.0e-4), 0.0, 1.0);
+		vis_sum += vis_slice * proj_n_len;
+		weight_sum += proj_n_len;
+
+		float bent_ang = 0.5 * (h1 + h2);
+		vec3 bent_slice = V * cos(bent_ang) + T * sin(bent_ang);
+		bent_accum += bent_slice * (proj_n_len * max(vis_slice, 0.05));
+	}
+
+	if (!(weight_sum > 1.0e-4)) {
+		return 1.0;
+	}
+	float srao = clamp(vis_sum / weight_sum, 0.0, 1.0);
+	float bent_len = length(bent_accum);
+	if (bent_len > 1.0e-4) {
+		vec3 bent_dir = bent_accum / bent_len;
+		if (dot(bent_dir, p_normal) > 0.0) {
+			r_bent_normal = normalize(mix(p_normal, bent_dir, 0.72));
+		}
+	}
+	return srao;
+}
+
 // GodotNext: nextgi_probe_mean (#313). Reduce each probe's denoised texels to its mean once per
 // probe in 32-bit float in texel order so integration matches the inline sum bit-for-bit, and
 // compute its world-space L1-SH directional dipole for per-pixel normal-mapped GI integration.
@@ -1133,6 +1270,8 @@ void nextgi_integrate_main() {
 	vec3 normal = nextgi_surface_normal(ipixel, depth, world);
 	float view_dist = max(length(world - params.camera_pos.xyz), 0.05);
 	ivec2 screen_i = ivec2(screen);
+	vec3 bent_normal = normal;
+	float short_range_ao = nextgi_short_range_ao(full, ipixel, screen_i, depth, world, normal, view_dist, bent_normal);
 	vec2 probe_f = (full - 8.0) / 16.0;
 	ivec2 base = ivec2(floor(probe_f));
 	vec2 fract_p = probe_f - vec2(base);
@@ -1164,7 +1303,7 @@ void nextgi_integrate_main() {
 			float depth_weight = 1.0 / (1.0 + (plane_dist / (0.05 * view_dist)) + abs(view_dist - probe.a) * 0.5);
 			float normal_weight = pow(max(dot(normal, p_normal), 0.0), 2.0);
 			vec4 p_dir = imageLoad(probe_dir_image, id);
-			vec3 irradiance = probe.rgb * nextgi_probe_dir_scale(p_dir, normal, p_normal);
+			vec3 irradiance = probe.rgb * nextgi_probe_dir_scale(p_dir, bent_normal, p_normal);
 			float probe_confidence = confidence_data.data[uint(id.y) * params.probes_x + uint(id.x)];
 			float w = bilinear * depth_weight * normal_weight;
 			accum += irradiance * w;
@@ -1202,7 +1341,7 @@ void nextgi_integrate_main() {
 				float plane_dist = abs(dot(p_world - world, normal));
 				float depth_weight = 1.0 / (1.0 + (plane_dist / (0.05 * view_dist)) + abs(view_dist - probe.a) * 0.5);
 				vec4 p_dir = imageLoad(probe_dir_image, id);
-				vec3 irradiance = probe.rgb * nextgi_probe_dir_scale(p_dir, normal, p_normal);
+				vec3 irradiance = probe.rgb * nextgi_probe_dir_scale(p_dir, bent_normal, p_normal);
 				float probe_confidence = confidence_data.data[uint(id.y) * params.probes_x + uint(id.x)];
 				fallback_accum += irradiance * depth_weight;
 				fallback_conf += probe_confidence * depth_weight;
@@ -1229,6 +1368,8 @@ void nextgi_integrate_main() {
 		out_irr = accum / weight;
 		out_confidence = conf_accum / weight;
 	}
+	// Apply integrated per-pixel short-range screen-space horizon occlusion for sub-probe crevices.
+	out_irr *= mix(1.0, short_range_ao, 0.78);
 	// Cosine-weighted ray mean is already E / PI, matching scene_forward_clustered.glsl (ambient_light *= albedo.rgb)
 	// and nextgi_irradiance_field.glsl (Lumen Lite).
 	imageStore(ambient_image, pixel, vec4(out_irr, out_confidence));
