@@ -71,6 +71,8 @@ page_rects;
 layout(rgba16f, set = 0, binding = 15) uniform image2D probe_image;
 // GodotNext: nextgi_probe_mean (#313 Part B). Per-probe RGBA16F mean irradiance (rgb) and probe distance (a).
 layout(rgba16f, set = 0, binding = 21) uniform image2D probe_mean_image;
+// GodotNext: per-probe RGBA16F normalized world-space L1-SH directional dipole (xyz) and probe distance (a).
+layout(rgba16f, set = 0, binding = 50) uniform image2D probe_dir_image;
 layout(rgba16f, set = 0, binding = 16) uniform image2D ambient_image;
 layout(rgba16f, set = 0, binding = 17) uniform image2D indirect_image;
 

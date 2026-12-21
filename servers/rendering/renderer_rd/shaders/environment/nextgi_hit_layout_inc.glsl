@@ -402,6 +402,9 @@ struct NextGIHitPayload {
 // trace (no any-hit stage) still reaches. It comes with the fallback flag: fragment() stopped at the discard, so the
 // material outputs are incomplete, and the caller shades the hit as it shades a fallback-group hit.
 #define NEXTGI_HIT_PAYLOAD_DISCARDED 16u
+// GodotNext: two-sided foliage hit lighting. Bit 5: payload.shading.w holds backlight (R11G11B10F)
+// instead of emission (set only for non-emissive backlit surfaces, so emission is 0).
+#define NEXTGI_HIT_PAYLOAD_BACKLIGHT 32u
 
 // NextGIHitCheckCounter (next_gi_hit_materials.h); the per-material sample counts follow the counters.
 #define NEXTGI_HIT_CHECK_SAMPLES_COUNTER 0u

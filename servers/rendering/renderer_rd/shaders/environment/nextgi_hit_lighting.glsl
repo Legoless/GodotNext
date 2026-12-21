@@ -272,21 +272,21 @@ bool hl_world_cache_lookup(vec3 p_world_pos, vec3 p_world_normal, out vec3 r_rad
 }
 
 // Primary hit re-trace using SER when supported, reordering by hit object + 16-bit material key.
-void hl_trace_primary(vec3 p_origin, vec3 p_dir, float p_tmax, uint p_cull_mask, uint p_material_key, vec2 p_cone) {
+void hl_trace_primary(vec3 p_origin, vec3 p_dir, float p_tmax, uint p_cull_mask, uint p_ray_flags, uint p_material_key, vec2 p_cone) {
 	payload.shading = uvec4(0u);
 	payload.hit = uvec4(floatBitsToUint(p_cone.x), floatBitsToUint(p_cone.y), 0u, 0u);
 #if defined(NEXTGI_HIT_SER_EXT)
 	hitObjectEXT ho;
-	hitObjectTraceRayEXT(ho, hit_tlas, gl_RayFlagsOpaqueEXT, p_cull_mask, 0u, 1u, 0u, p_origin, 0.0, p_dir, p_tmax, 0);
+	hitObjectTraceRayEXT(ho, hit_tlas, p_ray_flags, p_cull_mask, 0u, 1u, 0u, p_origin, 0.0, p_dir, p_tmax, 0);
 	reorderThreadEXT(ho, p_material_key, 16u);
 	hitObjectExecuteShaderEXT(ho, 0);
 #elif defined(NEXTGI_HIT_SER_NV)
 	hitObjectNV ho;
-	hitObjectTraceRayNV(ho, hit_tlas, gl_RayFlagsOpaqueEXT, p_cull_mask, 0u, 1u, 0u, p_origin, 0.0, p_dir, p_tmax, 0);
+	hitObjectTraceRayNV(ho, hit_tlas, p_ray_flags, p_cull_mask, 0u, 1u, 0u, p_origin, 0.0, p_dir, p_tmax, 0);
 	reorderThreadNV(ho, p_material_key, 16u);
 	hitObjectExecuteShaderNV(ho, 0);
 #else
-	traceRayEXT(hit_tlas, gl_RayFlagsOpaqueEXT, p_cull_mask, 0u, 1u, 0u, p_origin, 0.0, p_dir, p_tmax, 0);
+	traceRayEXT(hit_tlas, p_ray_flags, p_cull_mask, 0u, 1u, 0u, p_origin, 0.0, p_dir, p_tmax, 0);
 #endif
 }
 
@@ -308,6 +308,7 @@ vec3 hl_shade_surface(
 		float p_metallic,
 		float p_ao,
 		vec3 p_emission,
+		vec3 p_backlight,
 		uvec3 p_hit_ids, // geometry, primitive, instance
 		float p_hit_eps,
 		ivec2 p_pixel,
@@ -317,6 +318,8 @@ vec3 hl_shade_surface(
 		bool p_diffuse_gi) {
 	vec3 direct = vec3(0.0);
 	float eval_roughness = p_diffuse_gi ? max(p_roughness, 0.25) : p_roughness;
+	bool use_backlight = max(p_backlight.r, max(p_backlight.g, p_backlight.b)) > 1e-4;
+	vec3 diffuse_color = p_albedo * (1.0 - p_metallic);
 	uint cell = nextgi_light_grid_world_to_cell(p_hit_pos, hit_light_params.grid_min_inv_cell.xyz, hit_light_params.grid_min_inv_cell.w);
 	uint light_count_total = hit_light_params.counts0.y;
 	if (cell != 0xFFFFFFFFu && light_count_total > 0u) {
@@ -325,7 +328,9 @@ vec3 hl_shade_surface(
 		uint shadowed_used = 0u;
 		uint unshadowed_extra = 0u;
 		uint traced_shadows = 0u;
-		vec3 shadow_origin = p_hit_pos + p_normal * max(p_hit_eps, 0.01);
+		float offset_dist = max(p_hit_eps, 0.01);
+		vec3 shadow_origin = p_hit_pos + p_normal * offset_dist;
+		vec3 back_shadow_origin = p_hit_pos - p_normal * offset_dist;
 		// Reserve the final shadow-ray slot for luminance-weighted reservoir importance sampling (RIS)
 		// over any remaining facing shadowed lights so shadowed lights beyond p_max_shadowed_lights
 		// (e.g. downstairs point lights when GI budget is 1 ray) never leak unshadowed through solid walls.
@@ -338,6 +343,7 @@ vec3 hl_shade_surface(
 		float ris_atten = 0.0;
 		float ris_ndotl = 0.0;
 		bool ris_is_dir = false;
+		bool ris_backlit = false;
 
 		for (uint i = 0u; i < cell_count; i++) {
 			uint packed = hit_light_grid.data[cell_base + 1u + (i >> 1u)];
@@ -373,7 +379,9 @@ vec3 hl_shade_surface(
 				atten *= light.indirect_energy;
 			}
 			float n_dot_l = dot(p_normal, to_light);
-			if (!(n_dot_l > 0.0) || !(atten > 0.0)) {
+			bool backlit = use_backlight && (n_dot_l < 0.0);
+			float eff_ndotl = backlit ? (-n_dot_l) : n_dot_l;
+			if (!(eff_ndotl > 0.0) || !(atten > 0.0)) {
 				continue;
 			}
 
@@ -382,16 +390,19 @@ vec3 hl_shade_surface(
 					vec2 bn = hl_blue_noise(p_pixel, hit_light_params.counts0.w + shadowed_used * 17u + p_bounce * 53u);
 					vec3 shadow_dir;
 					float shadow_tmax;
-					nextgi_hl_area_shadow_ray(to_light, max(dist - max(p_hit_eps, 0.01), 0.0), light.spot_atten_radius.w, is_dir, bn, shadow_dir, shadow_tmax);
-					float vis = trace_shadow(shadow_origin, shadow_dir, shadow_tmax, light.shadow_flags.y, light.shadow_flags.z);
+					nextgi_hl_area_shadow_ray(to_light, max(dist - offset_dist, 0.0), light.spot_atten_radius.w, is_dir, bn, shadow_dir, shadow_tmax);
+					float vis = trace_shadow(backlit ? back_shadow_origin : shadow_origin, shadow_dir, shadow_tmax, light.shadow_flags.y, light.shadow_flags.z);
 					shadowed_used++;
 					traced_shadows++;
 					if (vis > 0.0) {
-						vec3 brdf = nextgi_hl_eval_brdf(p_albedo, p_metallic, eval_roughness, p_normal, p_view_dir, to_light);
-						direct += brdf * (light.color_energy.rgb * light.color_energy.a * atten * n_dot_l * vis);
+						vec3 brdf = backlit
+								? (diffuse_color * p_backlight * (1.0 / NEXTGI_HL_PI))
+								: nextgi_hl_eval_brdf(p_albedo, p_metallic, eval_roughness, p_normal, p_view_dir, to_light);
+						direct += brdf * (light.color_energy.rgb * light.color_energy.a * atten * eff_ndotl * vis);
 					}
 				} else {
-					float w = max(dot(light.color_energy.rgb * light.color_energy.a * atten * n_dot_l, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
+					vec3 weight_tint = backlit ? p_backlight : vec3(1.0);
+					float w = max(dot(light.color_energy.rgb * light.color_energy.a * atten * eff_ndotl * weight_tint, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
 					ris_w_sum += w;
 					float u = hl_light_rand(p_pixel, hit_light_params.counts0.w, p_bounce, i);
 					if (ris_light_idx == 0xFFFFFFFFu || u * ris_w_sum < w) {
@@ -400,13 +411,16 @@ vec3 hl_shade_surface(
 						ris_to_light = to_light;
 						ris_dist = dist;
 						ris_atten = atten;
-						ris_ndotl = n_dot_l;
+						ris_ndotl = eff_ndotl;
 						ris_is_dir = is_dir;
+						ris_backlit = backlit;
 					}
 				}
 			} else {
-				vec3 brdf = nextgi_hl_eval_brdf(p_albedo, p_metallic, eval_roughness, p_normal, p_view_dir, to_light);
-				direct += brdf * (light.color_energy.rgb * light.color_energy.a * atten * n_dot_l);
+				vec3 brdf = backlit
+						? (diffuse_color * p_backlight * (1.0 / NEXTGI_HL_PI))
+						: nextgi_hl_eval_brdf(p_albedo, p_metallic, eval_roughness, p_normal, p_view_dir, to_light);
+				direct += brdf * (light.color_energy.rgb * light.color_energy.a * atten * eff_ndotl);
 			}
 		}
 
@@ -415,12 +429,14 @@ vec3 hl_shade_surface(
 			vec2 bn = hl_blue_noise(p_pixel, hit_light_params.counts0.w + shadowed_used * 17u + p_bounce * 53u);
 			vec3 shadow_dir;
 			float shadow_tmax;
-			nextgi_hl_area_shadow_ray(ris_to_light, max(ris_dist - max(p_hit_eps, 0.01), 0.0), light.spot_atten_radius.w, ris_is_dir, bn, shadow_dir, shadow_tmax);
-			float vis = trace_shadow(shadow_origin, shadow_dir, shadow_tmax, light.shadow_flags.y, light.shadow_flags.z);
+			nextgi_hl_area_shadow_ray(ris_to_light, max(ris_dist - offset_dist, 0.0), light.spot_atten_radius.w, ris_is_dir, bn, shadow_dir, shadow_tmax);
+			float vis = trace_shadow(ris_backlit ? back_shadow_origin : shadow_origin, shadow_dir, shadow_tmax, light.shadow_flags.y, light.shadow_flags.z);
 			shadowed_used++;
 			traced_shadows++;
 			if (vis > 0.0) {
-				vec3 brdf = nextgi_hl_eval_brdf(p_albedo, p_metallic, eval_roughness, p_normal, p_view_dir, ris_to_light);
+				vec3 brdf = ris_backlit
+						? (diffuse_color * p_backlight * (1.0 / NEXTGI_HL_PI))
+						: nextgi_hl_eval_brdf(p_albedo, p_metallic, eval_roughness, p_normal, p_view_dir, ris_to_light);
 				float ris_scale = ris_w_sum / max(ris_picked_w, 1e-6);
 				direct += brdf * (light.color_energy.rgb * light.color_energy.a * ris_atten * ris_ndotl * vis * ris_scale);
 			}
@@ -447,7 +463,6 @@ vec3 hl_shade_surface(
 	}
 
 	// Indirect light at the hit from SRC indirect texture (D6) or WRC / World Cache / ambient fallback.
-	vec3 diffuse_color = p_albedo * (1.0 - p_metallic);
 	vec3 indirect = vec3(0.0);
 	vec3 src_irr;
 	if (hl_src_indirect_lookup(p_hit_ids, p_hit_pos, p_normal, src_irr) && max(src_irr.r, max(src_irr.g, src_irr.b)) > 0.0) {
@@ -465,6 +480,11 @@ vec3 hl_shade_surface(
 				indirect = diffuse_color * hit_light_params.ambient_color_sky.rgb * p_ao;
 			}
 		}
+	}
+	if (use_backlight) {
+		vec3 back_origin = p_hit_pos - p_normal * max(p_hit_eps, 0.01);
+		vec3 back_rad = hl_miss_radiance(back_origin, -p_normal);
+		indirect += sqrt(max(diffuse_color, vec3(0.0))) * p_backlight * back_rad * mix(1.0, p_ao, 0.7);
 	}
 
 	// On a mirror's final bounce (or single-bounce mirror hit), add rough/WRC specular fallback so metals stay lit.
@@ -522,7 +542,7 @@ void main() {
 	// GodotNext: nextgi_hit_lighting_gi (#128). Diffuse GI hits share the raygen and world light grid
 	// with 1 shadowed light per hit, replacing SRC radiance in probe_image (bound at slot 52) before filtering.
 	if (is_gi_pass) {
-		hl_trace_primary(cur_origin, ray_dir, world_tmax, NEXTGI_HL_MASK_GI, material_key, cone);
+		hl_trace_primary(cur_origin, ray_dir, world_tmax, NEXTGI_HL_MASK_GI, gl_RayFlagsOpaqueEXT, material_key, cone);
 		uint pflags = payload.shading.z >> 24u;
 		vec3 gi_radiance;
 		if ((pflags & NEXTGI_HIT_PAYLOAD_HIT) == 0u) {
@@ -542,7 +562,10 @@ void main() {
 			float roughness = float(payload.shading.z & 0xFFu) / 255.0;
 			float metallic = float((payload.shading.z >> 8u) & 0xFFu) / 255.0;
 			float ao = float((payload.shading.z >> 16u) & 0xFFu) / 255.0;
-			vec3 emission = nextgi_hit_unpack_r11g11b10(payload.shading.w);
+			bool has_backlight = (pflags & NEXTGI_HIT_PAYLOAD_BACKLIGHT) != 0u;
+			vec3 packed_w = nextgi_hit_unpack_r11g11b10(payload.shading.w);
+			vec3 emission = has_backlight ? vec3(0.0) : packed_w;
+			vec3 hit_backlight = has_backlight ? packed_w : vec3(0.0);
 
 			gi_radiance = hl_shade_surface(
 					hit_pos,
@@ -553,6 +576,7 @@ void main() {
 					metallic,
 					ao,
 					emission,
+					hit_backlight,
 					payload.hit.yzw,
 					hit_eps,
 					pixel,
@@ -593,7 +617,7 @@ void main() {
 
 		for (uint seg = 0u; seg <= NEXTGI_HL_MAX_TRANSLUCENT_SKIPS; seg++) {
 			if (bounce == 0u && seg == 0u) {
-				hl_trace_primary(cur_origin, ray_dir, seg_remaining, primary_mask, material_key, cone);
+				hl_trace_primary(cur_origin, ray_dir, seg_remaining, primary_mask, gl_RayFlagsOpaqueEXT, material_key, cone);
 			} else {
 				uint mask = (has_translucent && translucent_skips < NEXTGI_HL_MAX_TRANSLUCENT_SKIPS)
 						? (NEXTGI_HL_MASK_GI | NEXTGI_HL_MASK_TRANSLUCENT)
@@ -626,13 +650,16 @@ void main() {
 			float roughness = float(payload.shading.z & 0xFFu) / 255.0;
 			float metallic = float((payload.shading.z >> 8u) & 0xFFu) / 255.0;
 			float ao = float((payload.shading.z >> 16u) & 0xFFu) / 255.0;
-			vec3 emission = nextgi_hit_unpack_r11g11b10(payload.shading.w);
+			bool has_backlight = (pflags & NEXTGI_HIT_PAYLOAD_BACKLIGHT) != 0u;
+			vec3 packed_w = nextgi_hit_unpack_r11g11b10(payload.shading.w);
+			vec3 emission = has_backlight ? vec3(0.0) : packed_w;
+			vec3 hit_backlight = has_backlight ? packed_w : vec3(0.0);
 
 			bool hit_is_translucent = hit_custom < hit_params.record_count &&
 					(hit_records.data[hit_custom].rt_flags & NEXTGI_HL_RT_FLAG_TRANSLUCENT) != 0u;
 
 			if (hit_is_translucent && translucent_skips < NEXTGI_HL_MAX_TRANSLUCENT_SKIPS) {
-				vec3 layer_rad = hl_shade_surface(hit_pos, -ray_dir, albedo, normal, roughness, metallic, ao, emission, payload.hit.yzw, hit_eps, pixel, bounce, false, NEXTGI_HL_MAX_SHADOWED_LIGHTS, false);
+				vec3 layer_rad = hl_shade_surface(hit_pos, -ray_dir, albedo, normal, roughness, metallic, ao, emission, hit_backlight, payload.hit.yzw, hit_eps, pixel, bounce, false, NEXTGI_HL_MAX_SHADOWED_LIGHTS, false);
 				accum_radiance += throughput * layer_rad * clamp(opacity, 0.0, 1.0);
 				throughput *= nextgi_hl_translucent_transmittance(albedo, opacity);
 				translucent_skips++;
@@ -670,7 +697,7 @@ void main() {
 			}
 
 			bool will_bounce = (bounce + 1u < max_bounces) && (roughness < NEXTGI_HL_MIRROR_ROUGHNESS);
-			vec3 surf_rad = hl_shade_surface(hit_pos, -ray_dir, albedo, normal, roughness, metallic, ao, emission, payload.hit.yzw, hit_eps, pixel, bounce, !will_bounce && roughness < 0.25, NEXTGI_HL_MAX_SHADOWED_LIGHTS, false);
+			vec3 surf_rad = hl_shade_surface(hit_pos, -ray_dir, albedo, normal, roughness, metallic, ao, emission, hit_backlight, payload.hit.yzw, hit_eps, pixel, bounce, !will_bounce && roughness < 0.25, NEXTGI_HL_MAX_SHADOWED_LIGHTS, false);
 			accum_radiance += throughput * surf_rad;
 
 			if (will_bounce) {

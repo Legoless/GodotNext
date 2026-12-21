@@ -498,10 +498,15 @@ void main() {
 		flags |= NEXTGI_HIT_PAYLOAD_FALLBACK | NEXTGI_HIT_PAYLOAD_DISCARDED; // GodotNext: nextgi_hit_discard (#304)
 	}
 #endif
+	vec3 packed_w = emission;
+	if (max(backlight.r, max(backlight.g, backlight.b)) > 1e-4 && max(emission.r, max(emission.g, emission.b)) <= 1e-4) {
+		flags |= NEXTGI_HIT_PAYLOAD_BACKLIGHT;
+		packed_w = clamp(backlight, vec3(0.0), vec3(1.0));
+	}
 	payload.shading.x = packUnorm4x8(vec4(clamp(albedo_highp, vec3(0.0), vec3(1.0)), clamp(alpha, 0.0, 1.0)));
 	payload.shading.y = packSnorm2x16(nextgi_hit_oct_encode(normal));
 	payload.shading.z = uint(round(clamp(roughness_highp, 0.0, 1.0) * 255.0)) | (uint(round(clamp(metallic_highp, 0.0, 1.0) * 255.0)) << 8u) | (uint(round(clamp(ao, 0.0, 1.0) * 255.0)) << 16u) | (flags << 24u);
-	payload.shading.w = nextgi_hit_pack_r11g11b10(emission);
+	payload.shading.w = nextgi_hit_pack_r11g11b10(packed_w);
 	payload.hit = uvec4(floatBitsToUint(gl_HitTEXT), nextgi_hit_result_ids(material_index, hit_record.shader_slot, uint(gl_GeometryIndexEXT), uint(gl_PrimitiveID)), uint(gl_InstanceCustomIndexEXT));
 #endif
 }

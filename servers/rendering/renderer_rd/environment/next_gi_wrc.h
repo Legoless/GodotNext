@@ -131,6 +131,29 @@ int32_t nextgi_translucency_probe_index(const Vector3 &p_world, const Vector3 &p
 uint32_t nextgi_translucency_volume_level(float p_distance, bool p_lite);
 float nextgi_translucency_history_weight(bool p_valid, const Vector2 &p_previous_uv);
 
+// Evaluates Lambertian hemispherical irradiance / pi from WRC L0/L1 moments (L0 = mean(L),
+// L1 = mean(dir * L)): E(n) / pi = max(L0 + 2 * (n . L1), 0). Mirrors nextgi_translucency_volume_pair().
+_FORCE_INLINE_ Vector3 nextgi_translucency_sh_eval(const Vector4 &p_sh_r, const Vector4 &p_sh_g, const Vector4 &p_sh_b, const Vector3 &p_direction) {
+	const Vector3 dir = p_direction.normalized();
+	const Vector3 l0(p_sh_r.x, p_sh_g.x, p_sh_b.x);
+	const Vector3 l1(
+			dir.x * p_sh_r.y + dir.y * p_sh_r.z + dir.z * p_sh_r.w,
+			dir.x * p_sh_g.y + dir.y * p_sh_g.z + dir.z * p_sh_g.w,
+			dir.x * p_sh_b.y + dir.y * p_sh_b.z + dir.z * p_sh_b.w);
+	const Vector3 irr = l0 + l1 * 2.0f;
+	return Vector3(MAX(irr.x, 0.0f), MAX(irr.y, 0.0f), MAX(irr.z, 0.0f));
+}
+
+// Per-pixel local visibility factor applied to coarse WRC back-side foliage irradiance, matching
+// scene_forward_clustered.glsl's LIGHT_BACKLIGHT_USED modulation.
+_FORCE_INLINE_ float nextgi_foliage_backlight_visibility(const Vector3 &p_front_gi, const Vector3 &p_front_wrc, float p_gi_confidence) {
+	const Vector3 luma_weights(0.2126f, 0.7152f, 0.0722f);
+	const float front_wrc_lum = p_front_wrc.dot(luma_weights);
+	const float front_gi_lum = p_front_gi.dot(luma_weights);
+	const float local_vis = (front_wrc_lum > 1e-4f) ? CLAMP(front_gi_lum / front_wrc_lum, 0.0f, 1.0f) : 1.0f;
+	return Math::lerp(1.0f, local_vis, CLAMP(p_gi_confidence, 0.0f, 1.0f));
+}
+
 // One cache per view (#253). The frame block's "WRC update" slot traces a budget of probes.
 class NextGIWRC {
 	static NextGIWRC *singleton;

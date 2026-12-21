@@ -1033,8 +1033,22 @@ void nextgi_gather_main() {
 	imageStore(probe_image, ivec2(gid), vec4(radiance, queued_hl ? -1.0 : ray_confidence));
 }
 
+// GodotNext: screen-probe directional L1-SH irradiance modulation. Evaluates the energy-conserving
+// positive-definite L1-SH irradiance ratio (1 + 0.85 * dot(dipole, n)) for a normal-mapped pixel
+// normal relative to the probe's tile normal using the probe's solid-angle luminance dipole.
+// Equals 1.0 identically when normal == p_normal.
+float nextgi_probe_dir_scale(vec4 p_dir, vec3 p_pixel_normal, vec3 p_probe_normal) {
+	if (!(p_dir.a > 0.0)) {
+		return 1.0;
+	}
+	float g_pix = max(1.0 + 0.85 * dot(p_dir.xyz, p_pixel_normal), 0.25);
+	float g_ref = max(1.0 + 0.85 * dot(p_dir.xyz, p_probe_normal), 0.35);
+	return clamp(g_pix / g_ref, 0.25, 1.85);
+}
+
 // GodotNext: nextgi_probe_mean (#313). Reduce each probe's denoised texels to its mean once per
-// probe in 32-bit float in texel order so integration matches the inline sum bit-for-bit.
+// probe in 32-bit float in texel order so integration matches the inline sum bit-for-bit, and
+// compute its world-space L1-SH directional dipole for per-pixel normal-mapped GI integration.
 void nextgi_probe_mean_main() {
 	ivec2 id = ivec2(gl_GlobalInvocationID.xy);
 	if (id.x >= int(params.probes_x) || id.y >= int(params.probes_y)) {
@@ -1044,18 +1058,61 @@ void nextgi_probe_mean_main() {
 	float probe_dist = imageLoad(probe_image, probe_base).a;
 	if (probe_dist <= 0.0) {
 		imageStore(probe_mean_image, id, vec4(0.0, 0.0, 0.0, probe_dist));
+		imageStore(probe_dir_image, id, vec4(0.0, 0.0, 0.0, 0.0));
 		return;
 	}
+	ivec2 screen_i = ivec2(max(params.screen_jitter.xy, vec2(1.0)));
+	ivec2 ipixel = clamp(id * 16 + ivec2(8), ivec2(0), screen_i - ivec2(1));
+	float depth = texelFetch(depth_tex, ipixel, 0).r;
+	vec3 probe_normal = vec3(0.0, 1.0, 0.0);
+	bool has_normal = depth > 0.0;
+	if (has_normal) {
+		vec3 world = nextgi_unproject(vec2(ipixel), depth);
+		probe_normal = nextgi_probe_tile_normal(id, ipixel, depth, world);
+	}
+	vec2 stratum_jitter = fract(float(params.frame) * vec2(0.75487766, 0.56984029));
+	if (params.sampling_mode == 0u) {
+		stratum_jitter = nextgi_blue_noise_sample(id, params.frame);
+	}
+	const uint rstride = max(params.ray_stride, 1u);
+	const uint rcount = max(params.ray_count, 1u);
+	const vec3 luma_weights = vec3(0.2126, 0.7152, 0.0722);
 	vec3 irradiance = vec3(0.0);
-	for (uint i = 0u; i < params.ray_stride * params.ray_stride; i++) {
-		vec3 texel_rad = imageLoad(probe_image, probe_base + ivec2(i % params.ray_stride, i / params.ray_stride)).rgb;
+	float m0 = 0.0;
+	vec3 m1 = vec3(0.0);
+	for (uint i = 0u; i < rstride * rstride; i++) {
+		uint ix = i % rstride;
+		uint iy = i / rstride;
+		vec3 texel_rad = imageLoad(probe_image, probe_base + ivec2(int(ix), int(iy))).rgb;
 		if (any(isnan(texel_rad)) || any(isinf(texel_rad))) {
 			texel_rad = vec3(0.0);
 		}
-		irradiance += max(texel_rad, vec3(0.0));
+		texel_rad = max(texel_rad, vec3(0.0));
+		irradiance += texel_rad;
+		if (has_normal && i < rcount) {
+			float r2 = (float(iy) + stratum_jitter.y) / float(rstride);
+			float disk_r = sqrt(r2);
+			float disk_phi = ((float(ix) + stratum_jitter.x) / float(rstride)) * (2.0 * PI);
+			float cos_t = sqrt(max(1.0 - r2, 0.0));
+			vec3 local_dir = vec3(disk_r * cos(disk_phi), disk_r * sin(disk_phi), cos_t);
+			vec3 dir = nextgi_orient(probe_normal, local_dir);
+			float lum = dot(texel_rad, luma_weights);
+			float sw = 1.0 / max(cos_t, 0.25);
+			m0 += sw * lum;
+			m1 += (sw * lum) * dir;
+		}
 	}
-	irradiance /= float(params.ray_stride * params.ray_stride);
+	irradiance /= float(rstride * rstride);
 	imageStore(probe_mean_image, id, vec4(irradiance, probe_dist));
+	vec3 dipole = has_normal ? (0.5 * probe_normal) : vec3(0.0);
+	if (has_normal && m0 > 1e-5) {
+		dipole = m1 / m0;
+		float dlen = length(dipole);
+		if (dlen > 1.0) {
+			dipole /= dlen;
+		}
+	}
+	imageStore(probe_dir_image, id, vec4(dipole, has_normal ? probe_dist : 0.0));
 }
 
 void nextgi_integrate_main() {
@@ -1106,7 +1163,8 @@ void nextgi_integrate_main() {
 			float plane_dist = min(abs(dot(p_world - world, normal)), abs(dot(p_world - world, p_normal)));
 			float depth_weight = 1.0 / (1.0 + (plane_dist / (0.05 * view_dist)) + abs(view_dist - probe.a) * 0.5);
 			float normal_weight = pow(max(dot(normal, p_normal), 0.0), 2.0);
-			vec3 irradiance = probe.rgb;
+			vec4 p_dir = imageLoad(probe_dir_image, id);
+			vec3 irradiance = probe.rgb * nextgi_probe_dir_scale(p_dir, normal, p_normal);
 			float probe_confidence = confidence_data.data[uint(id.y) * params.probes_x + uint(id.x)];
 			float w = bilinear * depth_weight * normal_weight;
 			accum += irradiance * w;
@@ -1140,9 +1198,11 @@ void nextgi_integrate_main() {
 					continue;
 				}
 				vec3 p_world = nextgi_unproject(vec2(p_anchor), p_depth);
+				vec3 p_normal = nextgi_probe_tile_normal(id, p_anchor, p_depth, p_world);
 				float plane_dist = abs(dot(p_world - world, normal));
 				float depth_weight = 1.0 / (1.0 + (plane_dist / (0.05 * view_dist)) + abs(view_dist - probe.a) * 0.5);
-				vec3 irradiance = probe.rgb;
+				vec4 p_dir = imageLoad(probe_dir_image, id);
+				vec3 irradiance = probe.rgb * nextgi_probe_dir_scale(p_dir, normal, p_normal);
 				float probe_confidence = confidence_data.data[uint(id.y) * params.probes_x + uint(id.x)];
 				fallback_accum += irradiance * depth_weight;
 				fallback_conf += probe_confidence * depth_weight;
@@ -1324,7 +1384,7 @@ vec3 nextgi_reflection_fog(vec3 p_radiance, vec3 p_world, float p_distance) {
 // GodotNext: nextgi_rough_from_probes (#312). Shade rough reflection pixels from the denoised
 // screen-probe means using the same 2x2 depth/normal interpolation and 3x3 ring fallback as
 // nextgi_integrate_main(). Returns false when no valid probe covers the pixel (caller falls back to WRC).
-bool nextgi_sample_rough_probes(vec2 p_full, vec3 p_world, vec3 p_normal, out vec3 r_irradiance) {
+bool nextgi_sample_rough_probes(vec2 p_full, vec3 p_world, vec3 p_normal, vec3 p_refl_dir, out vec3 r_irradiance) {
 	float view_dist = max(length(p_world - params.camera_pos.xyz), 0.05);
 	ivec2 screen_i = ivec2(max(params.screen_jitter.xy, vec2(1.0)));
 	vec2 probe_f = (p_full - 8.0) / 16.0;
@@ -1355,11 +1415,13 @@ bool nextgi_sample_rough_probes(vec2 p_full, vec3 p_world, vec3 p_normal, out ve
 			float plane_dist = min(abs(dot(p_world_anchor - p_world, p_normal)), abs(dot(p_world_anchor - p_world, p_normal_anchor)));
 			float depth_weight = 1.0 / (1.0 + (plane_dist / (0.05 * view_dist)) + abs(view_dist - probe.a) * 0.5);
 			float normal_weight = pow(max(dot(p_normal, p_normal_anchor), 0.0), 2.0);
+			vec4 p_dir = imageLoad(probe_dir_image, id);
+			vec3 irradiance = probe.rgb * nextgi_probe_dir_scale(p_dir, p_refl_dir, p_normal_anchor);
 			float w = bilinear * depth_weight * normal_weight;
-			accum += probe.rgb * w;
+			accum += irradiance * w;
 			weight += w;
 			float fw = bilinear * depth_weight;
-			fallback_accum += probe.rgb * fw;
+			fallback_accum += irradiance * fw;
 			fallback_weight += fw;
 		}
 	}
@@ -1383,9 +1445,12 @@ bool nextgi_sample_rough_probes(vec2 p_full, vec3 p_world, vec3 p_normal, out ve
 					continue;
 				}
 				vec3 p_world_anchor = nextgi_unproject(vec2(p_anchor), p_depth);
+				vec3 p_normal_anchor = nextgi_probe_tile_normal(id, p_anchor, p_depth, p_world_anchor);
 				float plane_dist = abs(dot(p_world_anchor - p_world, p_normal));
 				float depth_weight = 1.0 / (1.0 + (plane_dist / (0.05 * view_dist)) + abs(view_dist - probe.a) * 0.5);
-				fallback_accum += probe.rgb * depth_weight;
+				vec4 p_dir = imageLoad(probe_dir_image, id);
+				vec3 irradiance = probe.rgb * nextgi_probe_dir_scale(p_dir, p_refl_dir, p_normal_anchor);
+				fallback_accum += irradiance * depth_weight;
 				fallback_weight += depth_weight;
 			}
 		}
@@ -1559,7 +1624,8 @@ void nextgi_reflect_main() {
 		// layer, Lumen Lite, or when no nearby probe has nonzero weight.
 		bool shaded_from_probes = false;
 		if (params.rough_from_probes != 0u) {
-			shaded_from_probes = nextgi_sample_rough_probes(vec2(full), world, normal, radiance);
+			vec3 refl_dir = normalize(mix(reflect(-view_dir, normal), normal, roughness * roughness));
+			shaded_from_probes = nextgi_sample_rough_probes(vec2(full), world, normal, refl_dir, radiance);
 		}
 		if (!shaded_from_probes) {
 			vec3 direction = reflect(-view_dir, normal);

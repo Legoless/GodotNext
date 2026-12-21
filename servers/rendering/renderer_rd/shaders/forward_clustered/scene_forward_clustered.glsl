@@ -3372,8 +3372,8 @@ void fragment_shader(in SceneData scene_data) {
 					back_ambient = mix(back_ambient, back_cubemap * scene_data.ambient_light_color_energy.a, scene_data.ambient_color_sky_mix);
 				}
 			}
-			vec3 leaf_chroma = albedo.rgb / max(max(albedo.r, max(albedo.g, albedo.b)), 0.08);
-			ambient_light += back_ambient * backlight * leaf_chroma * mix(ao, 1.0, 0.65);
+			vec3 leaf_transmittance = sqrt(max(albedo.rgb, vec3(0.0)));
+			ambient_light += back_ambient * backlight * leaf_transmittance * mix(1.0, ao, 0.7);
 		}
 #endif // LIGHT_BACKLIGHT_USED
 

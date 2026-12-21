@@ -101,6 +101,8 @@ enum : uint32_t {
 	NEXTGI_HL_PARAM_FLAG_SRC_INDIRECT = 1u << 3,
 	// GodotNext: nextgi_world_cache (#294). World Cache replaces SRC as indirect source.
 	NEXTGI_HL_PARAM_FLAG_WORLD_CACHE = 1u << 4,
+	// GodotNext: alpha-tested foliage GI. GI hit lighting traces NEXTGI_RT_MASK_ALPHA_GI with any-hit active.
+	NEXTGI_HL_PARAM_FLAG_ALPHA_GI = 1u << 5,
 };
 
 NextGIRayLightingMode nextgi_ray_lighting_mode_from_setting(int p_setting);
@@ -147,6 +149,20 @@ NextGIHitLightingGIVerdict nextgi_hit_lighting_gi_evaluate(
 // Cutoff distance for diffuse GI hit lighting: 1.5x WRC handoff distance, clamped to rt_scene_radius.
 _FORCE_INLINE_ float nextgi_hit_light_gi_cutoff(float p_wrc_handoff_distance, float p_rt_radius) {
 	return p_wrc_handoff_distance > 0.0f ? MIN(NEXTGI_HIT_LIGHT_GI_HANDOFF_SCALE * p_wrc_handoff_distance, p_rt_radius) : p_rt_radius;
+}
+
+// CPU mirror of two-sided Lambertian backlit transmission in hl_shade_surface() (nextgi_hit_lighting.glsl):
+// when a light hits the back side of a thin backlit leaf (n_dot_l < 0), transmitted radiance is
+// albedo * (1 - metallic) * backlight * (-n_dot_l / PI) * light_radiance.
+_FORCE_INLINE_ Vector3 nextgi_hit_light_eval_backlight_transmission(const Vector3 &p_albedo, float p_metallic, const Vector3 &p_backlight, float p_n_dot_l, const Vector3 &p_light_radiance) {
+	if (!(p_n_dot_l < 0.0f)) {
+		return Vector3();
+	}
+	const float factor = (1.0f - CLAMP(p_metallic, 0.0f, 1.0f)) * (-p_n_dot_l) / float(Math::PI);
+	return Vector3(
+			p_albedo.x * p_backlight.x * p_light_radiance.x * factor,
+			p_albedo.y * p_backlight.y * p_light_radiance.y * factor,
+			p_albedo.z * p_backlight.z * p_light_radiance.z * factor);
 }
 
 // std430 compact per-ray hit record (48 bytes, matches nextgi_hit_lighting_common_inc.glsl).

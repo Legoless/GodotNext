@@ -985,7 +985,7 @@ float avboit_transmittance_front(ivec2 p_cell, float p_depth, float p_self_optic
 	return exp(-(in_front + max(same - p_self_optical_depth, 0.0)));
 }
 
-vec3 nextgi_translucency_volume(vec2 p_screen_uv, float p_linear_depth, vec3 p_world_direction) {
+void nextgi_translucency_volume_pair(vec2 p_screen_uv, float p_linear_depth, vec3 p_world_direction, out vec3 r_front, out vec3 r_back) {
 	const float near = nextgi_wrc_fwd.volume.z;
 	const float far = nextgi_wrc_fwd.volume.w;
 	float slice = clamp(log(max(p_linear_depth, near) / near) / log(far / near), 0.0, 1.0);
@@ -999,12 +999,22 @@ vec3 nextgi_translucency_volume(vec2 p_screen_uv, float p_linear_depth, vec3 p_w
 	vec4 green = texture(sampler3D(nextgi_translucency_g, SAMPLER_LINEAR_CLAMP), coord);
 	vec4 blue = texture(sampler3D(nextgi_translucency_b, SAMPLER_LINEAR_CLAMP), coord);
 #endif
+	// nextgi_wrc_project() stores raw sphere moments L0 = mean(L) and L1 = mean(dir * L).
+	// Lambertian hemispherical irradiance / pi for direction n is L0 + 2 * (n . L1).
 	vec3 direction = normalize(p_world_direction);
-	vec3 irradiance = vec3(red.r, green.r, blue.r);
-	irradiance += direction.x * vec3(red.g, green.g, blue.g);
-	irradiance += direction.y * vec3(red.b, green.b, blue.b);
-	irradiance += direction.z * vec3(red.a, green.a, blue.a);
-	return max(irradiance, vec3(0.0));
+	vec3 l0 = vec3(red.r, green.r, blue.r);
+	vec3 l1 = 2.0 * (direction.x * vec3(red.g, green.g, blue.g) +
+			direction.y * vec3(red.b, green.b, blue.b) +
+			direction.z * vec3(red.a, green.a, blue.a));
+	r_front = max(l0 + l1, vec3(0.0));
+	r_back = max(l0 - l1, vec3(0.0));
+}
+
+vec3 nextgi_translucency_volume(vec2 p_screen_uv, float p_linear_depth, vec3 p_world_direction) {
+	vec3 front;
+	vec3 back;
+	nextgi_translucency_volume_pair(p_screen_uv, p_linear_depth, p_world_direction, front, back);
+	return front;
 }
 
 #if !defined(MODE_RENDER_SDF) && !defined(MODE_VSM)

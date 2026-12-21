@@ -2180,6 +2180,11 @@ void MDCommandBuffer::_raytracing_encode_trace(const RDD::ShaderBindingTable &p_
 		}
 	}
 
+	// Allocate a per-dispatch MTL::IntersectionFunctionTable because setBuffer() below mutates
+	// the table's argument-buffer bindings immediately on the CPU. Reusing a cached table across
+	// multiple dispatches in the same command buffer (e.g. reflections + diffuse GI) or overlapping
+	// in-flight frames overwrites buffer pointers while Metal any-hit shaders are still executing.
+	NS::SharedPtr<MTL::IntersectionFunctionTable> dispatch_ift;
 	MTL::IntersectionFunctionTable *active_ift = entry.intersection_table.get();
 	if (p_hit_sbt.buffer.id != 0) {
 		const RDM::BufferInfo *hit_info = reinterpret_cast<const RDM::BufferInfo *>(p_hit_sbt.buffer.id);
@@ -2189,7 +2194,7 @@ void MDCommandBuffer::_raytracing_encode_trace(const RDD::ShaderBindingTable &p_
 			params.hit_sbt_count = p_hit_sbt.stride > 0 ? p_hit_sbt.size / p_hit_sbt.stride : 0;
 			enc->useResource(hit_info->buffer.get(), MTL::ResourceUsageRead);
 
-			// Build or reuse an SBT-slot-indexed MTL::IntersectionFunctionTable so TLAS instances
+			// Build an SBT-slot-indexed MTL::IntersectionFunctionTable so TLAS instances
 			// with intersectionFunctionTableOffset == hit_sbt_offset invoke the right any-hit
 			// function even when SBT slots outnumber pipeline hit groups (e.g. 256 materials).
 			if (params.hit_sbt_count > 0 && params.hit_sbt_stride >= RDD::METAL_RT_SHADER_GROUP_HANDLE_SIZE) {
@@ -2197,57 +2202,57 @@ void MDCommandBuffer::_raytracing_encode_trace(const RDD::ShaderBindingTable &p_
 				const bool has_shadow = device_driver->sbt_shadow_get_version(hit_info, sbt_version);
 				const bool is_shared = !has_shadow && hit_info->buffer->storageMode() == MTL::StorageModeShared && hit_info->buffer->contents() != nullptr;
 				if (has_shadow || is_shared) {
-					const bool cache_hit = has_shadow &&
-							entry.sbt_intersection_table &&
-							entry.sbt_ift_buffer == hit_info &&
-							entry.sbt_ift_offset == p_hit_sbt.offset &&
-							entry.sbt_ift_stride == params.hit_sbt_stride &&
-							entry.sbt_ift_count == params.hit_sbt_count &&
-							entry.sbt_ift_version == sbt_version;
-					if (!cache_hit) {
-						LocalVector<uint8_t> shadow_bytes;
-						const uint8_t *sbt_ptr = nullptr;
-						uint64_t sbt_size = 0;
-						if (has_shadow && device_driver->sbt_shadow_copy_out(hit_info, shadow_bytes, sbt_version)) {
-							sbt_ptr = shadow_bytes.ptr();
-							sbt_size = shadow_bytes.size();
-						} else if (is_shared) {
-							sbt_ptr = reinterpret_cast<const uint8_t *>(hit_info->buffer->contents());
-							sbt_size = hit_info->buffer->length();
-						}
-						if (sbt_ptr != nullptr) {
-							NS::SharedPtr<MTL::IntersectionFunctionTableDescriptor> ift_desc = NS::TransferPtr(MTL::IntersectionFunctionTableDescriptor::alloc()->init());
-							ift_desc->setFunctionCount(params.hit_sbt_count);
-							NS::SharedPtr<MTL::IntersectionFunctionTable> sbt_ift = NS::TransferPtr(entry.state->newIntersectionFunctionTable(ift_desc.get()));
-							if (sbt_ift) {
-								const uint32_t hit_group_count = entry.hit_anyhit_handles.size();
-								for (uint32_t slot = 0; slot < params.hit_sbt_count; slot++) {
-									const uint32_t ift_idx = RDD::metal_rt_hit_sbt_intersection_function_index(sbt_ptr, sbt_size, p_hit_sbt.offset, params.hit_sbt_stride, slot, hit_group_count);
-									if (ift_idx < hit_group_count && entry.hit_anyhit_handles[ift_idx]) {
-										sbt_ift->setFunction(entry.hit_anyhit_handles[ift_idx].get(), slot);
-									} else {
-										sbt_ift->setOpaqueTriangleIntersectionFunction(entry.opaque_sig, slot);
-									}
-								}
-								if (entry.sbt_intersection_table) {
-									entry.sbt_intersection_table->retain();
-									device_driver->defer_release(reinterpret_cast<CFTypeRef>(entry.sbt_intersection_table.get()));
-								}
-								entry.sbt_intersection_table = std::move(sbt_ift);
-								entry.sbt_ift_buffer = has_shadow ? hit_info : nullptr;
-								entry.sbt_ift_offset = p_hit_sbt.offset;
-								entry.sbt_ift_stride = params.hit_sbt_stride;
-								entry.sbt_ift_count = params.hit_sbt_count;
-								entry.sbt_ift_version = sbt_version;
-							}
-						}
+					LocalVector<uint8_t> shadow_bytes;
+					const uint8_t *sbt_ptr = nullptr;
+					uint64_t sbt_size = 0;
+					if (has_shadow && device_driver->sbt_shadow_copy_out(hit_info, shadow_bytes, sbt_version)) {
+						sbt_ptr = shadow_bytes.ptr();
+						sbt_size = shadow_bytes.size();
+					} else if (is_shared) {
+						sbt_ptr = reinterpret_cast<const uint8_t *>(hit_info->buffer->contents());
+						sbt_size = hit_info->buffer->length();
 					}
-					if (entry.sbt_intersection_table) {
-						active_ift = entry.sbt_intersection_table.get();
+					if (sbt_ptr != nullptr) {
+						NS::SharedPtr<MTL::IntersectionFunctionTableDescriptor> ift_desc = NS::TransferPtr(MTL::IntersectionFunctionTableDescriptor::alloc()->init());
+						ift_desc->setFunctionCount(params.hit_sbt_count);
+						NS::SharedPtr<MTL::IntersectionFunctionTable> sbt_ift = NS::TransferPtr(entry.state->newIntersectionFunctionTable(ift_desc.get()));
+						if (sbt_ift) {
+							const uint32_t hit_group_count = entry.hit_anyhit_handles.size();
+							for (uint32_t slot = 0; slot < params.hit_sbt_count; slot++) {
+								const uint32_t ift_idx = RDD::metal_rt_hit_sbt_intersection_function_index(sbt_ptr, sbt_size, p_hit_sbt.offset, params.hit_sbt_stride, slot, hit_group_count);
+								if (ift_idx < hit_group_count && entry.hit_anyhit_handles[ift_idx]) {
+									sbt_ift->setFunction(entry.hit_anyhit_handles[ift_idx].get(), slot);
+								} else {
+									sbt_ift->setOpaqueTriangleIntersectionFunction(entry.opaque_sig, slot);
+								}
+							}
+							dispatch_ift = std::move(sbt_ift);
+						}
 					}
 				}
 			}
 		}
+	}
+	if (!dispatch_ift) {
+		const uint32_t fn_count = MAX(entry.hit_anyhit_handles.size(), 1u);
+		NS::SharedPtr<MTL::IntersectionFunctionTableDescriptor> ift_desc = NS::TransferPtr(MTL::IntersectionFunctionTableDescriptor::alloc()->init());
+		ift_desc->setFunctionCount(fn_count);
+		NS::SharedPtr<MTL::IntersectionFunctionTable> fallback_ift = NS::TransferPtr(entry.state->newIntersectionFunctionTable(ift_desc.get()));
+		if (fallback_ift) {
+			for (uint32_t slot = 0; slot < fn_count; slot++) {
+				if (slot < entry.hit_anyhit_handles.size() && entry.hit_anyhit_handles[slot]) {
+					fallback_ift->setFunction(entry.hit_anyhit_handles[slot].get(), slot);
+				} else {
+					fallback_ift->setOpaqueTriangleIntersectionFunction(entry.opaque_sig, slot);
+				}
+			}
+			dispatch_ift = std::move(fallback_ift);
+		}
+	}
+	if (dispatch_ift) {
+		active_ift = dispatch_ift.get();
+		dispatch_ift->retain();
+		device_driver->defer_release(reinterpret_cast<CFTypeRef>(dispatch_ift.get()));
 	}
 
 	MTL::Buffer *indirect_mtl_buffer = nullptr;

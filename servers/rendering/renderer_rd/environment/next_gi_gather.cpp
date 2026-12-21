@@ -196,7 +196,7 @@ static HashMap<uint64_t, NextGIGather *> nextgi_gather_counter_registry;
 static uint64_t nextgi_gather_counter_next_token = 1;
 
 static constexpr int NEXTGI_GATHER_VARIANT_COUNT = 13;
-static constexpr uint32_t NEXTGI_GATHER_BASE_UNIFORM_COUNT = 40;
+static constexpr uint32_t NEXTGI_GATHER_BASE_UNIFORM_COUNT = 41;
 
 struct NextGIGather::ShaderState {
 	NextgiGatherShaderRD shader;
@@ -354,7 +354,7 @@ void NextGIGather::free_resources() {
 		rd->free_rid(readback_buffer);
 		readback_buffer = RID();
 	}
-	RID resources[38] = { blue_noise_texture, specular_debug_variance, specular_debug_rejected, probe_image, probe_mean_image, probe_scratch, probe_history, history_length, history_length_prev, probe_normal_cur, probe_normal_prev, debug_raw, debug_variance, debug_history, debug_rejected, reflect_counter_buffer, specular_debug, clamp_totals_buffer, specular_raw, specular_history, specular_scratch, specular_denoised, specular_history_length, front_hit_distance, reset_mask_buffer, ambient_scratch, prev_ambient, ambient_dist_cur, ambient_dist_prev, params_buffer, counter_buffer, feedback_buffer, confidence_buffer, dummy_color, dummy_3d, dummy_storage, dummy_buffer, dummy_rw_buffer };
+	RID resources[39] = { blue_noise_texture, specular_debug_variance, specular_debug_rejected, probe_image, probe_mean_image, probe_dir_image, probe_scratch, probe_history, history_length, history_length_prev, probe_normal_cur, probe_normal_prev, debug_raw, debug_variance, debug_history, debug_rejected, reflect_counter_buffer, specular_debug, clamp_totals_buffer, specular_raw, specular_history, specular_scratch, specular_denoised, specular_history_length, front_hit_distance, reset_mask_buffer, ambient_scratch, prev_ambient, ambient_dist_cur, ambient_dist_prev, params_buffer, counter_buffer, feedback_buffer, confidence_buffer, dummy_color, dummy_3d, dummy_storage, dummy_buffer, dummy_rw_buffer };
 	for (RID resource : resources) {
 		if (resource.is_valid()) {
 			rd->free_rid(resource);
@@ -368,6 +368,7 @@ void NextGIGather::free_resources() {
 	}
 	probe_image = RID();
 	probe_mean_image = RID();
+	probe_dir_image = RID();
 	probe_scratch = RID();
 	probe_history = RID();
 	history_length = RID();
@@ -654,11 +655,11 @@ bool NextGIGather::_ensure_targets(uint32_t p_screen_w, uint32_t p_screen_h) {
 		ambient_history_valid = false;
 	}
 
-	if (probe_image.is_valid() && probe_mean_image.is_valid() && probe_w == probes_x && probe_h == probes_y && target_stride == ray_stride) {
+	if (probe_image.is_valid() && probe_mean_image.is_valid() && probe_dir_image.is_valid() && probe_w == probes_x && probe_h == probes_y && target_stride == ray_stride) {
 		if (!confidence_buffer.is_valid()) {
 			confidence_buffer = rd->storage_buffer_create(sizeof(float) * MAX(probes_x * probes_y, 1u));
 		}
-		return probe_image.is_valid() && probe_mean_image.is_valid() && confidence_buffer.is_valid();
+		return probe_image.is_valid() && probe_mean_image.is_valid() && probe_dir_image.is_valid() && confidence_buffer.is_valid();
 	}
 	_free_uniform_set();
 	if (probe_image.is_valid()) {
@@ -667,6 +668,10 @@ bool NextGIGather::_ensure_targets(uint32_t p_screen_w, uint32_t p_screen_h) {
 	if (probe_mean_image.is_valid()) {
 		rd->free_rid(probe_mean_image);
 		probe_mean_image = RID();
+	}
+	if (probe_dir_image.is_valid()) {
+		rd->free_rid(probe_dir_image);
+		probe_dir_image = RID();
 	}
 	if (probe_scratch.is_valid()) {
 		rd->free_rid(probe_scratch);
@@ -738,6 +743,9 @@ bool NextGIGather::_ensure_targets(uint32_t p_screen_w, uint32_t p_screen_h) {
 	probe_mean_image = rd->texture_create(tf_mean, RD::TextureView());
 	ERR_FAIL_COND_V(probe_mean_image.is_null(), false);
 	rd->texture_clear(probe_mean_image, Color(0, 0, 0, 0), 0, 1, 0, 1);
+	probe_dir_image = rd->texture_create(tf_mean, RD::TextureView());
+	ERR_FAIL_COND_V(probe_dir_image.is_null(), false);
+	rd->texture_clear(probe_dir_image, Color(0, 0, 0, 0), 0, 1, 0, 1);
 	probe_scratch = rd->texture_create(tf_mean, RD::TextureView());
 	ERR_FAIL_COND_V(probe_scratch.is_null(), false);
 	rd->texture_clear(probe_scratch, Color(0, 0, 0, 0), 0, 1, 0, 1);
@@ -1257,6 +1265,7 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 37, clamp_totals_buffer.is_valid() ? clamp_totals_buffer : dummy_rw_buffer),
 		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 38, Vector<RID>({ sampler_nearest, blue_noise_texture.is_valid() ? blue_noise_texture : dummy_color })),
 		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 46, Vector<RID>({ sampler_nearest, probe_normal_cur.is_valid() ? probe_normal_cur : dummy_color })),
+		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 50, probe_dir_image),
 		RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 39, far_tlas),
 	};
 	UniformSetCacheRD *usc = UniformSetCacheRD::get_singleton();

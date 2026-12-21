@@ -66,6 +66,20 @@ _FORCE_INLINE_ Size2i nextgi_probe_mean_size(uint32_t p_width, uint32_t p_height
 // GodotNext: nextgi_probe_mean (#313 Part B). Per-probe RGBA16F mean irradiance (rgb) + distance (a),
 // matching nextgi_denoise_diffuse.glsl's rgba16f image layout so probe-resolution spatial and temporal
 // denoising run directly on probe_mean_image (1/64 the work at Epic).
+// GodotNext: screen-probe directional L1-SH irradiance modulation (matches nextgi_probe_dir_scale()
+// in nextgi_gather_body_inc.glsl). Given a probe's normalized solid-angle luminance dipole vector
+// (|dipole| <= 1, e.g. 0.5 * probe_normal for an isotropic upper hemisphere, ~1.0 * dir for a canopy gap),
+// returns the energy-conserving Ramamoorthi-Hanrahan irradiance ratio for a normal-mapped pixel normal
+// relative to the probe's tile normal. Equals 1.0 identically on flat surfaces (p_pixel_normal == p_probe_normal).
+_FORCE_INLINE_ float nextgi_screen_probe_directional_scale(const Vector3 &p_dipole, float p_probe_dist, const Vector3 &p_pixel_normal, const Vector3 &p_probe_normal) {
+	if (!(p_probe_dist > 0.0f)) {
+		return 1.0f;
+	}
+	const float g_pix = MAX(1.0f + 0.85f * p_dipole.dot(p_pixel_normal), 0.25f);
+	const float g_ref = MAX(1.0f + 0.85f * p_dipole.dot(p_probe_normal), 0.35f);
+	return CLAMP(g_pix / g_ref, 0.25f, 1.85f);
+}
+
 _FORCE_INLINE_ RenderingDevice::DataFormat nextgi_probe_mean_format() {
 	return RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT;
 }
@@ -216,7 +230,8 @@ class NextGIGather {
 	String bound_tier = "NONE";
 
 	RID probe_image;
-	RID probe_mean_image; // GodotNext: nextgi_probe_mean (#313). Per-probe RGBA32F mean irradiance + distance.
+	RID probe_mean_image; // GodotNext: nextgi_probe_mean (#313). Per-probe RGBA16F mean irradiance + distance.
+	RID probe_dir_image; // GodotNext: per-probe RGBA16F world-space L1-SH directional dipole (xyz) + probe distance (a).
 	RID probe_scratch;
 	RID probe_history;
 	RID history_length;

@@ -7051,4 +7051,74 @@ TEST_CASE("[NextGI][Denoise] Diffuse probe denoiser uses 16x16 precomputed tile 
 	CHECK(Math::is_equal_approx(dp.normal_power, 4.0f));
 	CHECK(Math::is_equal_approx(tp.normal_tolerance, 0.75f));
 }
+
+TEST_CASE("[NextGI][WRC] Translucency L1-SH irradiance and foliage indirect backlight local visibility") {
+	// Uniform upper-hemisphere sky (L = 1 for y > 0, 0 for y <= 0): L0 = 0.5, L1y = 0.25.
+	// Exact Lambertian hemispherical irradiance / pi is L0 + 2 * (n . L1): 1.0 facing +Y and 0.0 facing -Y.
+	const Vector4 upper_sky(0.5f, 0.0f, 0.25f, 0.0f);
+	const Vector3 up_irr = RendererRD::nextgi_translucency_sh_eval(upper_sky, upper_sky, upper_sky, Vector3(0.0f, 1.0f, 0.0f));
+	const Vector3 down_irr = RendererRD::nextgi_translucency_sh_eval(upper_sky, upper_sky, upper_sky, Vector3(0.0f, -1.0f, 0.0f));
+	const Vector3 horiz_irr = RendererRD::nextgi_translucency_sh_eval(upper_sky, upper_sky, upper_sky, Vector3(1.0f, 0.0f, 0.0f));
+	CHECK(Math::is_equal_approx(up_irr.x, 1.0f));
+	CHECK(Math::is_equal_approx(down_irr.x, 0.0f));
+	CHECK(Math::is_equal_approx(horiz_irr.x, 0.5f));
+
+	// Isotropic radiance field (L0 = c, L1 = 0) preserves c in every direction.
+	const Vector4 iso_r(0.4f, 0.0f, 0.0f, 0.0f);
+	const Vector4 iso_g(0.8f, 0.0f, 0.0f, 0.0f);
+	const Vector4 iso_b(0.2f, 0.0f, 0.0f, 0.0f);
+	const Vector3 iso_irr = RendererRD::nextgi_translucency_sh_eval(iso_r, iso_g, iso_b, Vector3(0.3f, -0.7f, 0.6f));
+	CHECK(Math::is_equal_approx(iso_irr.x, 0.4f));
+	CHECK(Math::is_equal_approx(iso_irr.y, 0.8f));
+	CHECK(Math::is_equal_approx(iso_irr.z, 0.2f));
+
+	// Local visibility attenuates coarse WRC back-side irradiance inside occluded foliage clumps,
+	// preserves unoccluded open-canopy lighting, and avoids false darkening when front WRC is zero.
+	CHECK(Math::is_equal_approx(RendererRD::nextgi_foliage_backlight_visibility(Vector3(0.5f, 0.5f, 0.5f), Vector3(0.5f, 0.5f, 0.5f), 1.0f), 1.0f));
+	CHECK(Math::is_equal_approx(RendererRD::nextgi_foliage_backlight_visibility(Vector3(0.1f, 0.1f, 0.1f), Vector3(0.5f, 0.5f, 0.5f), 1.0f), 0.2f));
+	CHECK(Math::is_equal_approx(RendererRD::nextgi_foliage_backlight_visibility(Vector3(0.1f, 0.1f, 0.1f), Vector3(0.5f, 0.5f, 0.5f), 0.5f), 0.6f));
+	CHECK(Math::is_equal_approx(RendererRD::nextgi_foliage_backlight_visibility(Vector3(0.1f, 0.1f, 0.1f), Vector3(0.5f, 0.5f, 0.5f), 0.0f), 1.0f));
+	CHECK(Math::is_equal_approx(RendererRD::nextgi_foliage_backlight_visibility(Vector3(1.5f, 1.5f, 1.5f), Vector3(0.5f, 0.5f, 0.5f), 1.0f), 1.0f));
+	CHECK(Math::is_equal_approx(RendererRD::nextgi_foliage_backlight_visibility(Vector3(0.0f, 0.0f, 0.0f), Vector3(0.0f, 0.0f, 0.0f), 1.0f), 1.0f));
+}
+
+TEST_CASE("[NextGI][Gather] Screen-probe directional L1-SH irradiance preserves flat-surface energy and modulates normal-mapped relief") {
+	// Flat surface (pixel normal == probe normal) always evaluates to exact 1.0 regardless of dipole direction.
+	const Vector3 up(0.0f, 1.0f, 0.0f);
+	const Vector3 iso_dipole(0.0f, 0.5f, 0.0f);
+	const Vector3 gap_dipole = Vector3(0.6f, 0.8f, 0.0f).normalized() * 0.9f;
+	CHECK(Math::is_equal_approx(RendererRD::nextgi_screen_probe_directional_scale(iso_dipole, 3.0f, up, up), 1.0f));
+	CHECK(Math::is_equal_approx(RendererRD::nextgi_screen_probe_directional_scale(gap_dipole, 3.0f, up, up), 1.0f));
+
+	// Invalid probe distance (<= 0) falls back to neutral 1.0.
+	CHECK(Math::is_equal_approx(RendererRD::nextgi_screen_probe_directional_scale(iso_dipole, 0.0f, Vector3(1.0f, 0.0f, 0.0f), up), 1.0f));
+
+	// Isotropic upper-hemisphere dipole (0.5 * probe_normal): 90-degree normal bump receives ~0.70 irradiance,
+	// while an undercut normal attenuates smoothly to ~0.40 without crushing drooping surfaces to black.
+	CHECK(RendererRD::nextgi_screen_probe_directional_scale(iso_dipole, 3.0f, Vector3(1.0f, 0.0f, 0.0f), up) == doctest::Approx(1.0f / 1.425f));
+	CHECK(RendererRD::nextgi_screen_probe_directional_scale(iso_dipole, 3.0f, Vector3(0.0f, -1.0f, 0.0f), up) == doctest::Approx(0.575f / 1.425f));
+
+	// Directional canopy gap tilted toward +X: micro-facet facing the gap brightens (> 1.08),
+	// micro-facet facing away darkens (< 0.65), and an opposing crevice clamps at the 0.25 floor.
+	const float toward = RendererRD::nextgi_screen_probe_directional_scale(gap_dipole, 3.0f, Vector3(0.6f, 0.8f, 0.0f).normalized(), up);
+	const float away = RendererRD::nextgi_screen_probe_directional_scale(gap_dipole, 3.0f, Vector3(-0.8f, 0.6f, 0.0f).normalized(), up);
+	const float opposite = RendererRD::nextgi_screen_probe_directional_scale(gap_dipole, 3.0f, Vector3(-0.6f, -0.8f, 0.0f).normalized(), up);
+	CHECK(toward > 1.08f);
+	CHECK(away < 0.65f);
+	CHECK(opposite == doctest::Approx(0.25f));
+
+	// Verify shader wiring in MODE_PROBE_MEAN (12) and MODE_INTEGRATE (1) for both HWRT and SWRT.
+	const String probe_mean_src = RendererRD::NextGIGather::build_shader_source(12);
+	const String integrate_src = RendererRD::NextGIGather::build_shader_source(1);
+	const String sw_probe_mean_src = RendererRD::NextGIGather::build_swrt_shader_source(12);
+	const String sw_integrate_src = RendererRD::NextGIGather::build_swrt_shader_source(1);
+	for (const String &src : { probe_mean_src, sw_probe_mean_src }) {
+		CHECK(src.contains("layout(rgba16f, set = 0, binding = 50) uniform image2D probe_dir_image;"));
+		CHECK(src.contains("imageStore(probe_dir_image, id, vec4(dipole, has_normal ? probe_dist : 0.0));"));
+	}
+	for (const String &src : { integrate_src, sw_integrate_src }) {
+		CHECK(src.contains("vec4 p_dir = imageLoad(probe_dir_image, id);"));
+		CHECK(src.contains("nextgi_probe_dir_scale(p_dir, normal, p_normal)"));
+	}
+}
 #endif // RD_ENABLED

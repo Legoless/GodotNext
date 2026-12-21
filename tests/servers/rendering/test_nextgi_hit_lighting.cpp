@@ -669,4 +669,23 @@ TEST_CASE("[NextGI][HitLighting] Hit lighting and the gather select Stage-2 card
 	CHECK(gather_source.contains("uvec3 range = nextgi_src_card_range(card_set, surface, hit.primitive, rec.arena_chunk);"));
 }
 
+TEST_CASE("[NextGI][HitLighting] Two-sided foliage backlight BRDF and payload flag") {
+	// Two-sided Lambertian backlit transmission: zero on front hemisphere, proportional to -NdotL/PI on back side.
+	const Vector3 albedo(0.2f, 0.4f, 0.1f);
+	const Vector3 backlight(0.5f, 0.6f, 0.25f);
+	const Vector3 sun(10.0f, 9.0f, 8.0f);
+	CHECK_EQ(nextgi_hit_light_eval_backlight_transmission(albedo, 0.0f, backlight, 0.7f, sun), Vector3());
+	CHECK_EQ(nextgi_hit_light_eval_backlight_transmission(albedo, 0.0f, backlight, 0.0f, sun), Vector3());
+	const Vector3 back_lit = nextgi_hit_light_eval_backlight_transmission(albedo, 0.0f, backlight, -0.5f, sun);
+	CHECK(Math::is_equal_approx(back_lit.x, 0.2f * 0.5f * 10.0f * (0.5f / float(Math::PI)), 1e-4f));
+	CHECK(Math::is_equal_approx(back_lit.y, 0.4f * 0.6f * 9.0f * (0.5f / float(Math::PI)), 1e-4f));
+	CHECK(Math::is_equal_approx(back_lit.z, 0.1f * 0.25f * 8.0f * (0.5f / float(Math::PI)), 1e-4f));
+	CHECK_EQ(nextgi_hit_light_eval_backlight_transmission(albedo, 1.0f, backlight, -1.0f, sun), Vector3());
+
+	// Hit lighting shader carries NEXTGI_HIT_PAYLOAD_BACKLIGHT.
+	const String hit_source = RendererRD::NextGIHitMaterials::build_hit_lighting_shader_source();
+	REQUIRE_FALSE(hit_source.is_empty());
+	CHECK(hit_source.contains("NEXTGI_HIT_PAYLOAD_BACKLIGHT"));
+}
+
 } // namespace TestNextGIHitLighting
