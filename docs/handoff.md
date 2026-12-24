@@ -2,6 +2,24 @@
 
 The current state of the build and what to do next. It is written for any agent: Claude, Gemini or another. Update this file whenever work stops and after each landing, in the same change set as the landing or the tracker refresh. Machine-specific details (exact local paths, VM names and zones, private library folders, saved lane results) are in the git-ignored companion `local/handoff-private.md`.
 
+## 2026-12-24 · VSM interval SMRT sun ray march and NextGI occlusion/probe fixes
+
+**Committed to `master` (`6b71eee7`), covering the multi-day shadow/NextGI worktree pass (`m1`–`m5`).** Pre-PQ results against black-box UE 5.9; **UE 5.9 parity unverified** (formal PQ gates remain open).
+
+- **What landed:**
+  - **VSM SMRT interval sun ray march (`vsm_smrt_inc.glsl`, `virtual_shadow_map_storage.{h,cpp}`, `scene_forward_clustered.glsl`):** marches between shadow-map checks so rays no longer step over distant occluders, plus horizon-near sun ray handling without plane rejection. Verified fixes baked in: texel-center coordinate wrap for very large world offsets, continuous texel start height (`0.75 × height_per_texel` plus decorrelated sub-texel jitter) so clipmap level seams and texel borders do not pop, coarse-fallback bias clamp (`min(bias, prev_bias)`), and slope-aware two-texel-clamped mid-occluder hits.
+  - **NextGI indirect and denoise updates (`next_gi*.{h,cpp}`, `nextgi_*.glsl`, `denoise.{h,cpp}`):** 4×4 Catmull-Rom probe history lookup for moving-camera contrast retention, near-field horizon/crevice occlusion and probe visibility gating (`nextgi_near_visibility_inc.glsl`, `nextgi_probe_gate_inc.glsl`, `nextgi_probe_inc.glsl`), shared blue-noise header and generator updates, diffuse/specular denoise and hit-lighting fallback fixes.
+  - **Directional shadow bias, page invalidation and residency (`render_forward_clustered.{h,cpp}`, `virtual_mesh_storage.{h,cpp}`, `mesh_storage.{h,cpp}`, `renderer_scene_cull.{h,cpp}`, `vsm_allocate_pages.glsl`, `vsm_invalidate.glsl`):** corrected directional shadow bias, geometry-error-driven page invalidation, and non-Nanite residency updates.
+  - **Tests and docs:** added CPU GLSL test shim (`tests/servers/rendering/glsl_shim.h`), four new shader include headers, and expanded VSM, NextGI, hit-lighting and NextGeo residency CPU tests; updated `vsm.md` and `nextgi-hit-lighting.md` source logs and `ProjectSettings.xml`.
+- **Verification:**
+  - **CPU doctests:** `799/799` `*VSM*,*NextGI*,*NextGeo*` passed (`75,953,689` assertions, `0` failed) on the exact landed sources. Note: run source-string tests from the checkout root that owns the sources.
+  - **Metal GPU checks:** `14/14` VSM and MegaLights Metal checks passed with `MTL_DEBUG_LAYER=1` (`0` Metal validation errors, `0` leaks).
+  - **Path-traced sun-shadow bench (`m5` vs prior `master` `4b51ee55` MAE, 5 synthetic views):** all 5 improved — `reft` `3.33 → 2.61`, `reftg` `7.56 → 5.43`, `ref` `1.76 → 1.16`, `refw` `1.06 → 0.79`, `refg` `7.13 → 4.59`.
+  - **Pre-PQ 4K frame-47 stills vs black-box UE 5.9 (UE 5.9 parity unverified):** Overlook full (`ov-final-all`) MAE `9.10`, FLIP `0.1890` (vs `4b51ee55` `12.39` / `0.2314`); Drone full (`vd-final-all`) MAE `10.55`, FLIP `0.2167` (vs earlier `f09e7a4de7` baseline `15.40` / `0.2859`); Drone linear full (`vd-lin-all`) mean RGB ratio `[1.023, 1.014, 0.997]`. Full-scene still runs recorded `0` Metal API/shader validation errors, **but logged 2 shutdown-only `ERROR:` lines for 4 unfreed `SceneForwardClusteredShaderRD` shaders / 4 leaked shader RIDs at exit** — investigate this exit-only shader cleanup before PQ.
+- **Still queued / next steps:**
+  - `vd-val-all` (4K Drone full Metal API + shader validation, `editor-shadows22-m5`) has not completed a full settled run yet: earlier reached `100,000` RT instances with `0` Metal validation errors before external memory pressure stopped it. An automated quiet-window waiter is finishing `vd-val-all` and then the 180-frame 4K side-by-side UE 5.9 vs `m5` flight captures for Overlook and Drone once other projects' Unreal jobs stop and boot-volume headroom clears the memory guard.
+  - Open follow-ups from the reviews: scene-level bent-rock normal mismatch (`SM_NatureRock_062` asset normals, not renderer) and `ModularButte_05` bake normals; three pre-existing GPU check failures were confirmed identical on committed `HEAD`.
+
 ## 2026-12-21 · VSM smart shadow bias and NextGI short-range horizon AO
 
 **Two engine-native shadow parity upgrades landed on `master`.** Both passed full Metal debug and shader validation (`MTL_DEBUG_LAYER=1` + `MTL_SHADER_VALIDATION=1`, `val_errs=0`) across *Valley of the Ancient* Overlook, *Valley of the Ancient* Drone, and *Electric Dreams* Forest Floor, plus all `540/540` `*VSM*,*NextGI*,*Metal*` doctests (`75,167,270` assertions, `0` failed). **UE 5.9 parity unverified** (formal PQ gates remain open).

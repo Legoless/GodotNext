@@ -430,3 +430,6 @@ oidnDenoise.exe
 # Local working files (pages, exports, sample benches), never committed.
 /local/
 /temp/
+
+# Local git worktrees.
+/.worktrees/
