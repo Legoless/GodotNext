@@ -37,6 +37,27 @@ float nextgi_wrc_handoff(vec3 origin) {
 	return 1.5 * spacing;
 }
 
+// Whether p has probes of the coarsest level on every side (next_gi_wrc.h: nextgi_wrc_covers()).
+// nextgi_wrc_sample() still returns data up to one cell further out, from the probes on one side only.
+bool nextgi_wrc_covers(vec3 p) {
+	vec3 local = (p - floor(nextgi_wrc.origin_spacing.xyz / 8.0) * 8.0) / 8.0 + vec3(7.5);
+	return all(greaterThanEqual(local, vec3(0.0))) && all(lessThanEqual(local, vec3(15.0)));
+}
+
+// The handoff for a ray that will trace p_scale times that distance. A ray that would end outside the
+// cache has nothing to hand off to: it returns -1 as for an invalid cache, so the caller traces its own
+// tmax. Otherwise everything past the end of that short ray would count as open sky.
+// The software tier keeps the short ray: it has no light for a hit that far away, only black.
+float nextgi_wrc_handoff(vec3 origin, vec3 direction, float p_scale) {
+	float handoff = nextgi_wrc_handoff(origin);
+#ifndef NEXTGI_TRACE_SDF
+	if (handoff > 0.0 && !nextgi_wrc_covers(origin + direction * (handoff * p_scale))) {
+		return -1.0;
+	}
+#endif
+	return handoff;
+}
+
 vec2 nextgi_wrc_oct_uv(vec3 direction) {
 	vec3 d = normalize(direction);
 	float sum = abs(d.x) + abs(d.y) + abs(d.z);

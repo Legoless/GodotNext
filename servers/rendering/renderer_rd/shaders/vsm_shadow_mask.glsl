@@ -157,6 +157,8 @@ bool sc_use_vsm_coarse() {
 
 #include "vsm_page_table_inc.glsl"
 #include "vsm_raster_inc.glsl"
+
+// Uses the page table and raster helpers above.
 #include "vsm_coarse_inc.glsl"
 #include "vsm_smrt_inc.glsl"
 
@@ -258,7 +260,15 @@ vec3 mask_geometric_normal(uvec2 p_pixel, float p_depth, vec3 p_view_pos, vec3 p
 // 2. Return the verified unobstructed clear distance r_clear_dist so SMRT can tighten its bias without acne.
 bool vsm_screen_space_receiver_trace(vec3 p_world, vec3 p_normal, vec3 p_to_light, float p_view_depth, float p_max_world_len, vec2 p_noise, out float r_clear_dist) {
 	r_clear_dist = 0.0;
-	float ray_len = min(clamp(p_view_depth * 0.022, 0.02, 3.5), p_max_world_len);
+	float footprint = p_view_depth * vsm_projection.data.footprint.x + vsm_projection.data.footprint.y;
+	// Lengths are shares of the view's height at the receiver (screen_space_receiver_reach()), not of its depth, so a
+	// long lens does not trace, or take a surface to be, longer than a wide one does for the same picture. Perspective
+	// views wider than 75 degrees keep the depth.
+	float reach = footprint * float(mask_view.data.screen.y) / VSM_SCREEN_TRACE_VIEW_HEIGHT;
+	if (vsm_projection.data.footprint.x > 0.0) {
+		reach = min(reach, p_view_depth);
+	}
+	float ray_len = min(clamp(reach * 0.022, 0.02, 3.5), p_max_world_len);
 	if (!(ray_len > 1.0e-4)) {
 		return false;
 	}
@@ -271,9 +281,8 @@ bool vsm_screen_space_receiver_trace(vec3 p_world, vec3 p_normal, vec3 p_to_ligh
 	vec3 to_cam = cam_origin - p_world;
 	float to_cam_len = length(to_cam);
 	float n_dot_v = to_cam_len > 1.0e-5 ? max(dot(p_normal, to_cam / to_cam_len), 0.08) : 1.0;
-	float footprint = p_view_depth * vsm_projection.data.footprint.x + vsm_projection.data.footprint.y;
 
-	float start_bias = max(0.0005 * p_view_depth, 0.0015);
+	float start_bias = max(0.0005 * reach, 0.0015);
 	vec3 p0 = p_world + p_normal * start_bias;
 	vec3 p1 = p0 + p_to_light * ray_len;
 
@@ -339,8 +348,8 @@ bool vsm_screen_space_receiver_trace(vec3 p_world, vec3 p_normal, vec3 p_to_ligh
 			float ray_lin_z = mix(lin_z0, lin_z1, t);
 			float dz = ray_lin_z - buf_lin_z;
 			float pixel_z_tol = clamp(footprint / max(n_dot_v, 0.15), 0.002, 0.10 * ray_lin_z);
-			float min_dz = max(0.0008 * ray_lin_z, 0.002) + 0.60 * pixel_z_tol + (1.0 - n_dot_l) * 0.55 * footprint;
-			float max_dz = clamp(0.030 * ray_lin_z, 0.04, 1.0);
+			float min_dz = max(0.0008 * reach, 0.002) + 0.60 * pixel_z_tol + (1.0 - n_dot_l) * 0.55 * footprint;
+			float max_dz = clamp(0.030 * reach, 0.04, 1.0);
 			if (dz > min_dz && dz < max_dz) {
 				return true;
 			}

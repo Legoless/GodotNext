@@ -19,6 +19,7 @@ if "RD_GLSL" in env["BUILDERS"]:
     forward_clustered_deps = (
         ["../forward_clustered/scene_forward_clustered.glsl"]
         + [str(f) for f in Glob("../forward_clustered/*_inc.glsl")]
+        + [str(f) for f in Glob("../environment/*_inc.glsl")]
         + [str(f) for f in Glob("../*_inc.glsl")]
     )
     env.Depends("resolve_compute.glsl.gen.h", forward_clustered_deps)

@@ -43,7 +43,10 @@ TEST_FORCE_LINK(test_nextgi_hit_materials)
 #include "servers/rendering/renderer_rd/environment/next_gi.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_hit_materials.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_rt_scene.h"
+#include "servers/rendering/renderer_rd/shaders/environment/nextgi_hit_base.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/nextgi_hit_lighting.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_hit_material.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/nextgi_world_cache_trace.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/path_tracer_hit.glsl.gen.h"
 #include "servers/rendering/rendering_server_enums.h"
 #include "servers/rendering/rendering_shader_container.h"
@@ -1516,6 +1519,44 @@ void fragment() {
 #ifdef D3D12_ENABLED
 	FreeLibrary(lib_d3d12);
 #endif
+#endif // MODULE_GLSLANG_ENABLED
+}
+
+#ifdef MODULE_GLSLANG_ENABLED
+static void _check_hit_layout_stages(ShaderRD &p_shader, const String &p_name, int p_stage_count, const String &p_defines = "") {
+	p_shader.initialize({ p_defines });
+	const RID version = p_shader.version_create(false);
+	REQUIRE(version.is_valid());
+	const Vector<String> stage_sources = p_shader.version_build_variant_stage_sources(version, 0);
+	p_shader.version_free(version);
+	for (const String &source : stage_sources) {
+		if (source.is_empty()) {
+			continue;
+		}
+		// Pipeline libraries link only when every stage declares the whole set.
+		CHECK_MESSAGE(source.contains("layout(set = 0, binding = 68) uniform texture3D hit_light_wrc_offset;"), p_name);
+	}
+#ifdef VULKAN_ENABLED
+	RenderingShaderContainerFormatVulkan vk_format;
+	const Vector<RenderingDeviceCommons::ShaderStageSPIRVData> spirv = _hit_spirv(vk_format, stage_sources);
+	CHECK_MESSAGE(spirv.size() == p_stage_count, p_name);
+	Ref<RenderingShaderContainer> container = vk_format.create_container();
+	CHECK_MESSAGE(container->set_code_from_spirv(p_name, spirv), p_name);
+#endif
+}
+#endif // MODULE_GLSLANG_ENABLED
+
+TEST_CASE("[NextGIHit] The stages that share the hit layout declare the cache's probe offsets and compile for Vulkan") {
+#ifdef MODULE_GLSLANG_ENABLED
+	// NextGIHitMaterials picks one of these by the device's shader execution reordering and the profiler setting.
+	for (const char *defines : { "", "#define NEXTGI_DETAIL_COUNTERS\n", "#define NEXTGI_HIT_SER_EXT\n", "#define NEXTGI_HIT_SER_NV\n" }) {
+		NextgiHitLightingShaderRD hit_lighting;
+		_check_hit_layout_stages(hit_lighting, String("NextgiHitLighting ") + defines, 1, defines);
+	}
+	NextgiWorldCacheTraceShaderRD world_cache;
+	_check_hit_layout_stages(world_cache, "NextgiWorldCacheTrace", 1);
+	NextgiHitBaseShaderRD base;
+	_check_hit_layout_stages(base, "NextgiHitBase", 3);
 #endif // MODULE_GLSLANG_ENABLED
 }
 

@@ -1036,6 +1036,11 @@ void RendererVirtualMeshStorage::mesh_set_virtual_geometry(RID p_mesh, const Ren
 		_mark_dirty(slot);
 		_sync_record_skin_info(slot);
 	}
+	if (existing != nullptr) {
+		// GodotNext: vsm_caching (#212). Shadows cached with the old geometry, at any texel size, are out of date.
+		residency_changed_mesh_errors[index] = REFINED_ERROR_UNBOUNDED;
+		residency_changed_meshes.insert(index);
+	}
 	if (RSG::mesh_storage != nullptr) {
 		RSG::mesh_storage->mesh_on_virtual_geometry_changed(p_mesh);
 		RSG::mesh_storage->mesh_notify_dependency_changed(p_mesh);
@@ -1924,20 +1929,8 @@ void RendererVirtualMeshStorage::process_streaming() {
 		}
 		residency_data_dirty = false;
 	}
-	if (!residency_changed_meshes.is_empty()) {
-		bool added = false;
-		for (uint32_t slot = 0; slot < used_slots; slot++) {
-			if (slot_states[slot].allocated && !slot_states[slot].gpu_managed && residency_changed_meshes.has(records[slot].virtual_mesh)) {
-				if (!residency_changed_records.has(slot)) {
-					residency_changed_records.push_back(slot);
-					added = true;
-				}
-			}
-		}
-		residency_changed_meshes.clear();
-		if (added) {
-			residency_event_epoch++;
-		}
+	if (_publish_residency_changes()) {
+		residency_event_epoch++;
 	}
 }
 
@@ -2741,9 +2734,7 @@ bool RendererVirtualMeshStorage::_evict_slot(uint32_t p_slot, bool p_record_even
 		}
 
 		if (p_record_event) {
-			_recompute_mesh_refine_ok(*info);
-			residency_data_dirty = true;
-			residency_changed_meshes.insert(info->mesh_index);
+			_note_residency_change(*info);
 			total_page_evictions++;
 		}
 	}
@@ -2940,9 +2931,7 @@ bool RendererVirtualMeshStorage::_install_page_in_slot(MeshInfo &r_info, uint32_
 	}
 
 	if (p_record_event) {
-		_recompute_mesh_refine_ok(r_info);
-		residency_data_dirty = true;
-		residency_changed_meshes.insert(r_info.mesh_index);
+		_note_residency_change(r_info);
 		total_page_uploads++;
 		total_page_upload_bytes += uint32_t(p_raw.size());
 	}
@@ -3064,6 +3053,85 @@ void RendererVirtualMeshStorage::_recompute_mesh_refine_ok(MeshInfo &r_info) {
 			resident_bytes.ptr(),
 			r_info.total_page_count,
 			r_info.refine_ok_bitset);
+}
+
+float RendererVirtualMeshStorage::changed_group_error(const Vector<uint8_t> &p_dag_header, const LocalVector<uint32_t> &p_before, const LocalVector<uint32_t> &p_after) {
+	float error = 0.0f;
+	for (uint32_t w = 0; w < p_after.size(); w++) {
+		uint32_t changed = p_after[w] ^ (w < p_before.size() ? p_before[w] : 0u);
+		while (changed != 0u) {
+			const uint32_t bit = changed & (0u - changed);
+			changed ^= bit;
+			const uint32_t group = w * 32u + uint32_t(Math::get_shift_from_power_of_2(bit));
+			// DAG group table: 60 bytes per group after the 8-byte header, the parent error at byte 32.
+			const uint64_t offset = 8ull + uint64_t(group) * 60ull + 32ull;
+			float group_error = REFINED_ERROR_UNBOUNDED;
+			if (offset + sizeof(float) <= uint64_t(p_dag_header.size())) {
+				memcpy(&group_error, p_dag_header.ptr() + offset, sizeof(float));
+			}
+			if (!(group_error < REFINED_ERROR_UNBOUNDED)) {
+				return REFINED_ERROR_UNBOUNDED;
+			}
+			error = MAX(error, group_error);
+		}
+	}
+	return error;
+}
+
+void RendererVirtualMeshStorage::_note_residency_change(MeshInfo &r_info) {
+	const LocalVector<uint32_t> drawable_before(r_info.refine_ok_bitset);
+	_recompute_mesh_refine_ok(r_info);
+	float &error = residency_changed_mesh_errors[r_info.mesh_index];
+	// Voxel groups carry an error of their own.
+	error = MAX(error, r_info.has_voxels ? REFINED_ERROR_UNBOUNDED : changed_group_error(r_info.desc.dag_header, drawable_before, r_info.refine_ok_bitset));
+	residency_data_dirty = true;
+	residency_changed_meshes.insert(r_info.mesh_index);
+}
+
+// Publishes the record slots whose virtual mesh, or a part of whose assembly, changed its resident page set (#78 step
+// 7, #82). A slot this frame already published keeps the larger error. True when the lists changed.
+bool RendererVirtualMeshStorage::_publish_residency_changes() {
+	if (residency_changed_meshes.is_empty()) {
+		return false;
+	}
+	bool changed = false;
+	const bool published_before = !residency_changed_records.is_empty();
+	for (uint32_t slot = 0; slot < used_slots; slot++) {
+		if (!slot_states[slot].allocated || slot_states[slot].gpu_managed) {
+			continue;
+		}
+		const uint32_t mesh_index = records[slot].virtual_mesh;
+		bool affected = residency_changed_meshes.has(mesh_index);
+		const float *own_error = affected ? residency_changed_mesh_errors.getptr(mesh_index) : nullptr;
+		float error = own_error != nullptr ? *own_error : 0.0f;
+		if ((records[slot].flags & RECORD_HAS_ASSEMBLY) != 0u && mesh_index < mesh_order.size()) {
+			// The parts' pages belong to the part meshes; their leaf records exist only on the GPU.
+			const LocalVector<RID> *parts = mesh_get_assembly_unique_part_meshes(mesh_order[mesh_index]);
+			for (uint32_t i = 0; parts != nullptr && i < parts->size(); i++) {
+				const MeshInfo *part = meshes.getptr((*parts)[i]);
+				if (part != nullptr && residency_changed_meshes.has(part->mesh_index)) {
+					const float *part_error = residency_changed_mesh_errors.getptr(part->mesh_index);
+					error = MAX(error, part_error != nullptr ? *part_error : 0.0f);
+					affected = true;
+				}
+			}
+		}
+		if (!affected) {
+			continue;
+		}
+		const int64_t published = published_before ? residency_changed_records.find(slot) : -1;
+		if (published < 0) {
+			residency_changed_records.push_back(slot);
+			residency_changed_errors.push_back(error);
+			changed = true;
+		} else if (error > residency_changed_errors[published]) {
+			residency_changed_errors[published] = error;
+			changed = true;
+		}
+	}
+	residency_changed_meshes.clear();
+	residency_changed_mesh_errors.clear();
+	return changed;
 }
 
 void RendererVirtualMeshStorage::mesh_set_page_parents(RID p_mesh, const LocalVector<LocalVector<uint32_t>> &p_page_parents) {
@@ -3719,6 +3787,7 @@ void RendererVirtualMeshStorage::_sync_residency_gpu_mesh(const MeshInfo &p_info
 
 void RendererVirtualMeshStorage::_process_streaming_frame() {
 	residency_changed_records.clear();
+	residency_changed_errors.clear();
 	last_frame_upload_bytes = 0;
 
 	if (!meshes.is_empty()) {
@@ -3896,17 +3965,8 @@ void RendererVirtualMeshStorage::_process_streaming_frame() {
 		residency_data_dirty = false;
 	}
 
-	// Publish instance record slots whose virtual mesh changed its resident page set (#78 step 7, #82).
-	if (!residency_changed_meshes.is_empty()) {
-		for (uint32_t slot = 0; slot < used_slots; slot++) {
-			if (slot_states[slot].allocated && !slot_states[slot].gpu_managed && residency_changed_meshes.has(records[slot].virtual_mesh)) {
-				residency_changed_records.push_back(slot);
-			}
-		}
-		residency_changed_meshes.clear();
-		if (!residency_changed_records.is_empty()) {
-			residency_event_epoch++;
-		}
+	if (_publish_residency_changes()) {
+		residency_event_epoch++;
 	}
 }
 

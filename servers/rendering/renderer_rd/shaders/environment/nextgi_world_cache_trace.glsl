@@ -43,6 +43,7 @@
 // the previous frame's World Cache, and accumulates surface exitant radiance into the sparse
 // 8-way set-associative world-space hash table.
 
+#include "nextgi_blue_noise_inc.glsl"
 #include "nextgi_hit_layout_inc.glsl"
 #include "nextgi_sky_inc.glsl"
 #include "nextgi_view_inc.glsl"
@@ -79,9 +80,7 @@ float wc_rand(inout uint p_state) {
 }
 
 vec2 wc_blue_noise(ivec2 p_pixel, uint p_frame) {
-	vec2 offset = fract(vec2(p_frame) * vec2(0.7548776662, 0.5698402910)) * 64.0;
-	ivec2 coord = (p_pixel + ivec2(offset)) & ivec2(63);
-	return texelFetch(hit_light_blue_noise, coord, 0).rg;
+	return nextgi_blue_noise_value(texelFetch(hit_light_blue_noise, nextgi_blue_noise_texel(p_pixel, p_frame), 0).rg);
 }
 
 vec3 wc_sample_cosine_hemisphere(vec3 p_normal, vec2 p_u) {
@@ -277,7 +276,7 @@ bool wc_trace_hit(vec3 p_origin, vec3 p_dir, float p_tmax, vec2 p_cone, out vec3
 	vec3 albedo = unpackUnorm4x8(payload.shading.x).rgb;
 	float metallic = float((payload.shading.z >> 8u) & 0xFFu) / 255.0;
 	r_diffuse_albedo = clamp(albedo * (1.0 - metallic), vec3(0.0), vec3(0.95));
-	r_emission = nextgi_hit_unpack_r11g11b10(payload.shading.w);
+	r_emission = nextgi_hit_payload_emission(payload.shading);
 	r_normal = nextgi_hit_oct_decode(unpackSnorm2x16(payload.shading.y));
 	if (dot(r_normal, -p_dir) < 0.0) {
 		r_normal = -r_normal;
@@ -293,7 +292,7 @@ void main() {
 	uint frame = hit_wc_params.counts1.x;
 	uint stride = max(hit_wc_params.counts1.z, 1u);
 	ivec2 screen_size = ivec2(hit_wc_params.counts0.xy);
-	vec2 tile_jitter = fract(vec2(frame) * vec2(0.7548776662, 0.5698402910));
+	vec2 tile_jitter = fract(nextgi_noise_frame(frame) * vec2(0.7548776662, 0.5698402910));
 	ivec2 pixel = ivec2(gid * stride) + ivec2(floor(tile_jitter * float(stride)));
 	pixel = clamp(pixel, ivec2(0), screen_size - ivec2(1));
 

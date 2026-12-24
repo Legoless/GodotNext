@@ -513,6 +513,38 @@ inline float nextgeo_vsm_instance_scale(const float p_transform[3][4]) {
 	return Math::sqrt(MAX(float(c0.dot(c0)) + d01 + d02, MAX(float(c1.dot(c1)) + d01 + d12, float(c2.dot(c2)) + d02 + d12)));
 }
 
+// GodotNext: vsm_caching (#212). p_error (RendererVirtualMeshStorage::get_residency_changed_errors()) in meters for a
+// record: the directional shadow cull draws the detail only into pages whose texels are smaller, because its limit is
+// NEXTGEO_VSM_DEFAULT_MAX_TEXEL_ERROR (1 texel) or more. An upper bound of the cull's own product, over all elements
+// for a MultiMesh parent (p_element_scale: RendererMeshStorage::multimesh_get_max_element_scale()).
+inline float nextgeo_vsm_refined_texel_limit(const RendererVirtualMeshStorage::Record &p_record, float p_error, float p_element_scale) {
+	constexpr float UNBOUNDED = RendererVirtualMeshStorage::REFINED_ERROR_UNBOUNDED;
+	// These scale the error per bone, along a spline or per assembly part.
+	constexpr uint32_t UNBOUNDED_FLAGS = RendererVirtualMeshStorage::RECORD_HAS_SKELETON | RendererVirtualMeshStorage::RECORD_RT_SKINNED | RendererVirtualMeshStorage::RECORD_SKINNED_PALETTE | RendererVirtualMeshStorage::RECORD_HAS_SPLINE | RendererVirtualMeshStorage::RECORD_HAS_ASSEMBLY;
+	if (!(p_error > 0.0f)) {
+		return 0.0f;
+	}
+	if (p_error >= UNBOUNDED || (p_record.flags & UNBOUNDED_FLAGS) != 0u) {
+		return UNBOUNDED;
+	}
+	float scale = nextgeo_vsm_instance_scale(p_record.transform);
+	if ((p_record.flags & RendererVirtualMeshStorage::RECORD_MULTIMESH_PARENT) != 0u) {
+		if (!(p_element_scale < UNBOUNDED)) {
+			return UNBOUNDED;
+		}
+		// The cull takes nextgeo_vsm_instance_scale() of parent * element. For a parent that scales evenly that is the
+		// product of the two. Otherwise it is at most 3^(1/4) times the product: the scale is the square root of the
+		// largest row sum of M^T * M, which lies between that matrix' largest eigenvalue and sqrt(3) times it.
+		float shortest = UNBOUNDED;
+		for (int axis = 0; axis < 3; axis++) {
+			shortest = MIN(shortest, float(Vector3(p_record.transform[0][axis], p_record.transform[1][axis], p_record.transform[2][axis]).length()));
+		}
+		scale *= p_element_scale * (scale <= shortest * 1.0005f ? 1.0f : 1.3160741f);
+	}
+	const float limit = p_error * scale * p_record.world_aabb_max[3] * 1.002f; // The margin covers rounding.
+	return limit < UNBOUNDED ? limit : UNBOUNDED;
+}
+
 // Reconstructs the light origin of a perspective local face from MapData (matches vsm_map_view()).
 inline Vector3 nextgeo_vsm_light_origin(const RendererVirtualShadowMapStorage::MapData &p_md) {
 	const Vector3 r0(p_md.rows[0][0], p_md.rows[0][1], p_md.rows[0][2]);

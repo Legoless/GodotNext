@@ -17,7 +17,9 @@
 #   an explicit SHADOW_METHOD_ATLAS spot light still runs its atlas pass and redraws when a caster moves;
 # - multimesh: MultiMesh slabs with a custom AABB (AUTO by instance transform, AUTO by buffer, RIGID) move their
 #   shadows when moved, after settling and when moved back, read from the image;
-# - range_swap: two slabs swapped by their visibility ranges swap their shadows, read from the image.
+# - range_swap: two slabs swapped by their visibility ranges swap their shadows, read from the image;
+# - streaming: a NextGeo caster's pages stream in: only shadow pages fine enough to show the new detail are
+#   invalidated, and once no more pages arrive the image equals one with every shadow page drawn anew.
 #
 # Usage:
 #   run_vsm_caching_check.sh [--work=<dir>] [--cases=<case,case,...>] [--frames=<n>] [--budget=<n>] \
@@ -40,7 +42,7 @@ set -uo pipefail
 export GODOTNEXT_BACKGROUND="${GODOTNEXT_BACKGROUND:-1}"
 
 work=""
-cases="off,static,actor,static_mode,always,materials,move_toggle,budget,fog_atlas,multimesh,range_swap"
+cases="off,static,actor,static_mode,always,materials,move_toggle,budget,fog_atlas,multimesh,range_swap,streaming"
 frames=600
 budget=512
 lod_bias=""

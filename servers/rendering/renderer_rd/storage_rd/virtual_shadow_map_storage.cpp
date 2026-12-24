@@ -2067,6 +2067,7 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 		check.frame = view_frame;
 		check.cache_frames = active_cache_frames;
 		check.deferred_budget = defer_budget;
+		check.error_level = page_error_level(p_input.max_texel_error);
 		check.omni_count = p_input.omni_count;
 		check.spot_count = p_input.spot_count;
 		check.area_count = p_input.area_count;
@@ -2284,6 +2285,7 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 	push.grid_width = uint32_t(grid.x);
 	push.request_capacity = request_buffer_capacity;
 	push.deferred_budget = defer_budget;
+	push.error_level = page_error_level(p_input.max_texel_error);
 	auto bind = [&](RD::ComputeListID p_list, AllocateMode p_mode) {
 		const RID shader_rid = allocate_shader.version_get_shader(allocate_version, p_mode);
 		rd->compute_list_bind_compute_pipeline(p_list, allocate_pipelines[p_mode]);
@@ -2493,6 +2495,7 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 			entry["max"] = Vector3(box.max_pos[0], box.max_pos[1], box.max_pos[2]);
 			entry["layer_mask"] = int64_t(box.layer_mask);
 			entry["dirty_flags"] = int64_t(box.dirty_flags);
+			entry["texel_limit"] = box.texel_limit;
 			box_list.push_back(entry);
 		}
 		invalidation["box_list"] = box_list;
@@ -2515,11 +2518,17 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 				map_counts.dynamic_pages += c.dynamic_pages;
 			}
 			InvalidationCounts box_counts;
+			// The same boxes without their texel limits, so a test can tell the pages a limit kept.
+			uint32_t unlimited_static = 0;
+			LocalVector<uint32_t> unlimited_table(model_table);
 			const uint32_t *cull_masks = check.map_cull_masks.size() >= table_maps ? check.map_cull_masks.ptr() : nullptr;
 			for (const InvalidationBox &box : check.invalidation_boxes) {
 				const InvalidationCounts c = invalidate_box_model(model_table.ptr(), table_maps, maps, cull_masks, model_pages.ptr(), check.pool_pages, check.grid_width, box);
 				box_counts.static_pages += c.static_pages;
 				box_counts.dynamic_pages += c.dynamic_pages;
+				InvalidationBox unlimited = box;
+				unlimited.texel_limit = InvalidationBox().texel_limit;
+				unlimited_static += invalidate_box_model(unlimited_table.ptr(), table_maps, maps, cull_masks, nullptr, check.pool_pages, check.grid_width, unlimited).static_pages;
 			}
 			uint32_t entry_mismatches = 0;
 			for (uint64_t i = 0; i < table_entries; i++) {
@@ -2537,6 +2546,7 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 			invalidation["dynamic_pages_model"] = int64_t(dynamic_model);
 			invalidation["map_static_pages_model"] = int64_t(map_counts.static_pages);
 			invalidation["box_static_pages_model"] = int64_t(box_counts.static_pages);
+			invalidation["box_static_pages_unlimited"] = int64_t(unlimited_static);
 			invalidation["box_dynamic_pages_model"] = int64_t(box_counts.dynamic_pages);
 			invalidation["entry_mismatches"] = int64_t(entry_mismatches);
 			invalidation["pad_mismatches"] = int64_t(pad_mismatches);
@@ -2918,7 +2928,7 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 		model_pages[p].pad = pages_before[p * 4 + 3];
 	}
 	const uint32_t *coverage_ptr = (check.deferred_budget > 0u && page_coverage.size() >= check.pool_pages) ? page_coverage.ptr() : nullptr;
-	const AllocationCounts model = allocate_model(model_table.ptr(), table_entries, model_pages.ptr(), check.pool_pages, check.grid_width, request_list.ptr(), MIN(listed, request_list.size()), check.frame, check.cache_frames, resident_listed, check.deferred_budget, coverage_ptr);
+	const AllocationCounts model = allocate_model(model_table.ptr(), table_entries, model_pages.ptr(), check.pool_pages, check.grid_width, request_list.ptr(), MIN(listed, request_list.size()), check.frame, check.cache_frames, resident_listed, check.deferred_budget, coverage_ptr, check.error_level);
 	Dictionary counts;
 	const struct {
 		const char *name;
@@ -3028,6 +3038,21 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 	memset(page_users.ptr(), 0, check.pool_pages * sizeof(uint32_t));
 	uint32_t deferred_flagged = 0;
 	uint32_t wait_mismatches = 0;
+	uint32_t error_mismatches = 0; // A page that does not carry the geometry error its static layer was drawn with.
+	// The error level of an allocated entry's page before the pass, whether MODE_UPDATE picked the requested page to be
+	// drawn again for a level above the view's, and whether the budget then held it back (only the wait count tells).
+	auto error_level_before = [&](uint32_t p_entry) {
+		const uint32_t p = entry_page_y(p_entry) * check.grid_width + entry_page_x(p_entry);
+		return p < check.pool_pages ? (pages_before[p * 4 + 3] & PAGE_ERROR_MASK) >> PAGE_ERROR_SHIFT : 0u;
+	};
+	auto refresh_due = [&](uint32_t p_before) {
+		const uint32_t p = entry_page_y(p_before) * check.grid_width + entry_page_x(p_before);
+		return (p_before & ENTRY_ALLOCATED) != 0u && (p_before & ENTRY_REQUESTED) != 0u && (p_before & (ENTRY_DIRTY_STATIC | ENTRY_SCROLLED | ENTRY_UNCACHED)) == 0u && error_level_before(p_before) > check.error_level && page_refresh_due(p, check.frame);
+	};
+	auto refresh_deferred = [&](uint32_t p_before) {
+		const uint32_t p = entry_page_y(p_before) * check.grid_width + entry_page_x(p_before);
+		return check.deferred_budget > 0u && refresh_due(p_before) && (pages_after[p * 4 + 3] & PAGE_DEFER_MASK) != 0u;
+	};
 	uint32_t lowest_refreshed = DEFER_BUCKET_COUNT;
 	uint32_t highest_deferred = 0;
 	for (uint64_t i = 0; i < table_entries; i++) {
@@ -3040,7 +3065,7 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 			disallowed |= ENTRY_DIRTY_DYNAMIC;
 			if (check.deferred_budget == 0u) {
 				disallowed |= ENTRY_DIRTY_STATIC;
-			} else if (entry & ENTRY_DIRTY_STATIC) {
+			} else if ((entry & ENTRY_DIRTY_STATIC) || refresh_deferred(before)) {
 				deferred_flagged++;
 			}
 		} else {
@@ -3083,10 +3108,16 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 			// actual grant order between buckets and the counter for each outcome.
 			const uint32_t previous = (pages_before[p * 4 + 3] & PAGE_DEFER_MASK) >> PAGE_DEFER_SHIFT;
 			const uint32_t current = (pages_after[p * 4 + 3] & PAGE_DEFER_MASK) >> PAGE_DEFER_SHIFT;
-			const bool deferred = (entry & ENTRY_DIRTY_STATIC) != 0u;
-			const uint32_t expected = deferred ? MIN(previous + 1u, DEFER_BUCKET_COUNT - 1u) : 0u;
+			const bool refresh = refresh_due(before);
+			const bool deferred = (entry & ENTRY_DIRTY_STATIC) != 0u || refresh_deferred(before);
+			// A held back refresh keeps its count until the static layer is drawn, whenever it is due again.
+			const bool drawn = !deferred && (refresh || (before & ENTRY_ALLOCATED) == 0u || (before & (ENTRY_DIRTY_STATIC | ENTRY_SCROLLED | ENTRY_UNCACHED)) != 0u);
+			const uint32_t expected = deferred ? MIN(previous + 1u, DEFER_BUCKET_COUNT - 1u) : (drawn ? 0u : previous);
 			wait_mismatches += current != expected ? 1 : 0;
-			if (coverage_ptr != nullptr && (before & (ENTRY_ALLOCATED | ENTRY_DIRTY_STATIC | ENTRY_SCROLLED | ENTRY_UNCACHED)) == (ENTRY_ALLOCATED | ENTRY_DIRTY_STATIC)) {
+			const uint32_t error_before = error_level_before(before);
+			const uint32_t error_after = (pages_after[p * 4 + 3] & PAGE_ERROR_MASK) >> PAGE_ERROR_SHIFT;
+			error_mismatches += error_after != (drawn ? check.error_level : error_before) ? 1 : 0;
+			if (coverage_ptr != nullptr && (refresh || (before & (ENTRY_ALLOCATED | ENTRY_DIRTY_STATIC | ENTRY_SCROLLED | ENTRY_UNCACHED)) == (ENTRY_ALLOCATED | ENTRY_DIRTY_STATIC))) {
 				const uint32_t priority = MIN(coverage_bucket(coverage_ptr[p]) + previous, DEFER_BUCKET_COUNT - 1u);
 				if (deferred) {
 					highest_deferred = MAX(highest_deferred, priority);
@@ -3127,10 +3158,13 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 		failures.push_back(vformat("allocation: %d requested entries carry the overflow flag, the counter says %d", overflow_flagged, state_after[STATE_OVERFLOW]));
 	}
 	if (deferred_flagged != state_after[STATE_DEFERRED_STATIC]) {
-		failures.push_back(vformat("allocation: %d requested entries kept ENTRY_DIRTY_STATIC, the deferred counter says %d", deferred_flagged, state_after[STATE_DEFERRED_STATIC]));
+		failures.push_back(vformat("allocation: %d requested entries still wait for their static layer, the deferred counter says %d", deferred_flagged, state_after[STATE_DEFERRED_STATIC]));
 	}
 	if (wait_mismatches != 0u) {
 		failures.push_back(vformat("allocation: %d requested pages have an incorrect static deferral count", wait_mismatches));
+	}
+	if (error_mismatches != 0u) {
+		failures.push_back(vformat("allocation: %d requested pages do not carry the geometry error they were drawn with", error_mismatches));
 	}
 	if (highest_deferred > lowest_refreshed) {
 		failures.push_back(vformat("allocation: deferred priority %d while refreshing lower priority %d", highest_deferred, lowest_refreshed));
@@ -3186,7 +3220,8 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 		// and is omitted from the dirty list unless its dynamic layer is also dirty.
 		const bool deferred_static = (after & ENTRY_DIRTY_STATIC) != 0u;
 		const uint32_t effective_before = deferred_static ? (before & ~uint32_t(ENTRY_DIRTY_STATIC)) : before;
-		if (!(before & ENTRY_ALLOCATED) || (effective_before & (ENTRY_SCROLLED | ENTRY_UNCACHED | ENTRY_DIRTY_MASK))) {
+		const bool refreshed = refresh_due(before) && !refresh_deferred(before);
+		if (!(before & ENTRY_ALLOCATED) || refreshed || (effective_before & (ENTRY_SCROLLED | ENTRY_UNCACHED | ENTRY_DIRTY_MASK))) {
 			expected_dirty.insert(index);
 		}
 	}

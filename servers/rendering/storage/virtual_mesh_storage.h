@@ -896,6 +896,13 @@ public:
 
 	// Residency events (#78 step 7, #82): record slots whose virtual mesh changed residency this frame.
 	const LocalVector<uint32_t> &get_residency_changed_records() const { return residency_changed_records; }
+	// GodotNext: vsm_caching (#212). What the change does to a cached shadow: the mesh-space error of the coarsest
+	// cluster group that became drawable or stopped being so, one per changed record. 0 = none (a group still waits
+	// for another page): what is cached stays valid. REFINED_ERROR_UNBOUNDED = no bound is known.
+	static constexpr float REFINED_ERROR_UNBOUNDED = 3.4e38f;
+	const LocalVector<float> &get_residency_changed_errors() const { return residency_changed_errors; }
+	// The largest parent error among the groups drawable in only one of p_before and p_after (refine_ok bit sets).
+	static float changed_group_error(const Vector<uint8_t> &p_dag_header, const LocalVector<uint32_t> &p_before, const LocalVector<uint32_t> &p_after);
 	uint64_t get_residency_event_epoch() const { return residency_event_epoch; }
 
 	// Residency & streaming counters / diagnostics.
@@ -1197,6 +1204,8 @@ protected:
 	bool _all_parent_pages_resident(const MeshInfo &p_info, uint32_t p_page_id) const;
 	void _rebuild_page_children_and_depths(MeshInfo &r_info);
 	void _recompute_mesh_refine_ok(MeshInfo &r_info);
+	void _note_residency_change(MeshInfo &r_info); // After a page of a live mesh came or went.
+	bool _publish_residency_changes();
 	void _rebuild_residency_gpu_table();
 	void _sync_residency_gpu_mesh(const MeshInfo &p_info);
 	void _process_streaming_frame();
@@ -1340,6 +1349,8 @@ protected:
 
 	HashSet<uint32_t> residency_changed_meshes;
 	LocalVector<uint32_t> residency_changed_records;
+	LocalVector<float> residency_changed_errors; // Parallel to residency_changed_records.
+	HashMap<uint32_t, float> residency_changed_mesh_errors; // Mesh index -> error, until its records are published.
 	uint64_t residency_event_epoch = 0;
 
 	uint64_t io_delay_seed = DEFAULT_IO_DELAY_SEED;

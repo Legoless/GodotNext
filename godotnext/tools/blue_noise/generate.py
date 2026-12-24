@@ -72,11 +72,10 @@ def _license_header(filename: str) -> list[str]:
 def kernel():
     import numpy as np
 
-    coords = np.arange(SIZE, dtype=np.float64)
-    dx = np.abs(coords[:, None] - coords[None, :])
-    dx = np.minimum(dx, SIZE - dx)
-    dy = dx.T
-    return np.exp(-(dx * dx + dy * dy) / (2.0 * SIGMA * SIGMA))
+    # Periodic distance from texel (0, 0) along each axis.
+    distance = np.arange(SIZE, dtype=np.float64)
+    distance = np.minimum(distance, SIZE - distance)
+    return np.exp(-(distance[:, None] ** 2 + distance[None, :] ** 2) / (2.0 * SIGMA * SIGMA))
 
 
 def rank_tile(seed: int):
@@ -92,8 +91,9 @@ def rank_tile(seed: int):
         score = field + noise * 1e-6
         y, x = np.unravel_index(np.argmin(score), score.shape)
         ranks[y, x] = step
-        # Add this point's periodic Gaussian contribution.
+        # Add this point's periodic Gaussian contribution. A placed texel never counts as a void again.
         field += np.roll(kernel_weights, (y, x), axis=(0, 1))
+        field[y, x] = np.inf
     return ranks
 
 

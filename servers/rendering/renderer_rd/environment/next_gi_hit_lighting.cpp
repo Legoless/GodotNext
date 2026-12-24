@@ -42,6 +42,7 @@
 #include "servers/rendering/renderer_rd/environment/next_gi_src_relight.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_view.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_wrc.h"
+#include "servers/rendering/renderer_rd/environment/nextgi_blue_noise.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_hit_sort.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_light_grid.glsl.gen.h"
@@ -285,6 +286,12 @@ uint32_t nextgi_light_grid_world_to_cell(const Vector3 &p_world, const Vector3 &
 	return uint32_t(cx) + uint32_t(cy) * NEXTGI_LIGHT_GRID_DIM + uint32_t(cz) * NEXTGI_LIGHT_GRID_DIM * NEXTGI_LIGHT_GRID_DIM;
 }
 
+Vector3 nextgi_light_grid_clamp(const Vector3 &p_world, const Vector3 &p_grid_min, float p_inv_cell_size) {
+	const float cell_size = 1.0f / p_inv_cell_size;
+	const Vector3 half_cell(0.5f * cell_size, 0.5f * cell_size, 0.5f * cell_size);
+	return p_world.clamp(p_grid_min + half_cell, p_grid_min + half_cell * float(2 * NEXTGI_LIGHT_GRID_DIM - 1));
+}
+
 static float _cell_light_priority_cpu(const NextGIHitLightGPU &p_light, const Vector3 &p_box_min, const Vector3 &p_box_max, bool &r_intersects) {
 	const uint32_t ltype = uint32_t(p_light.direction_type[3] + 0.5f);
 	const float e = p_light.color_energy[3];
@@ -407,6 +414,68 @@ bool nextgi_hit_light_accumulate_translucent(const Color &p_albedo, float p_alph
 	r_throughput *= nextgi_hit_light_translucent_transmittance(p_albedo, a);
 	r_skips++;
 	return MAX(r_throughput.x, MAX(r_throughput.y, r_throughput.z)) >= 1e-3f;
+}
+
+float nextgi_hl_wrc_gain_scale(const Color &p_albedo, const Color &p_backlight) {
+	float gain = 0.0f;
+	for (int i = 0; i < 3; i++) {
+		gain = MAX(gain, p_albedo[i] + Math::sqrt(MAX(p_albedo[i], 0.0f)) * p_backlight[i]);
+	}
+	return MIN(1.0f, 0.95f / MAX(gain, 1e-4f));
+}
+
+uint32_t nextgi_hit_light_wrc_irradiance_taps(const Vector3 &p_normal, Vector3 r_taps[16]) {
+	uint32_t count = 0;
+	float weight_sum = 0.0f;
+	for (uint32_t b = 0; b < 16; b++) {
+		const Vector2 corner = Vector2(float(b & 3u), float(b >> 2)) * 2.0f;
+		Vector2 split;
+		float weight = 0.0f;
+		for (uint32_t t = 0; t < 4; t++) {
+			const Vector2 offset(float(t & 1u), float(t >> 1));
+			const Vector2 uv = (corner + offset + Vector2(0.5f, 0.5f)) * 0.25f - Vector2(1.0f, 1.0f);
+			Vector3 p(uv.x, uv.y, 1.0f - Math::abs(uv.x) - Math::abs(uv.y));
+			if (p.z < 0.0f) {
+				p.x = (1.0f - Math::abs(uv.y)) * SIGN(uv.x);
+				p.y = (1.0f - Math::abs(uv.x)) * SIGN(uv.y);
+			}
+			const float length_sq = p.length_squared();
+			const float w = MAX(float(p_normal.dot(p)), 0.0f) / (length_sq * length_sq);
+			split += offset * w;
+			weight += w;
+		}
+		if (weight > 0.0f) {
+			const Vector2 position = corner + Vector2(0.5f, 0.5f) + split / weight;
+			r_taps[count] = Vector3(position.x, position.y, weight);
+			weight_sum += weight;
+			count++;
+		}
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		r_taps[i].z /= weight_sum;
+	}
+	return count;
+}
+
+Vector3 nextgi_hit_light_blocker_radiance(const Vector3 &p_diffuse_color, const NextGIHitBlockerLight *p_lights, const float *p_random, uint32_t p_light_count, const Vector3 &p_indirect, float p_ao) {
+	Vector3 open_light;
+	Vector3 picked_light;
+	float weight_sum = 0.0f;
+	for (uint32_t i = 0; i < p_light_count; i++) {
+		const NextGIHitBlockerLight &light = p_lights[i];
+		const Vector3 reflected = p_diffuse_color * light.irradiance * float(1.0 / Math::PI);
+		if (!light.casts_shadow) {
+			open_light += reflected;
+			continue;
+		}
+		const float w = MAX(float(reflected.dot(Vector3(0.2126f, 0.7152f, 0.0722f))), 1e-6f);
+		const bool first = weight_sum == 0.0f;
+		weight_sum += w;
+		if (first || p_random[i] * weight_sum < w) {
+			picked_light = reflected * (light.visibility / w);
+		}
+	}
+	return open_light + picked_light * weight_sum + p_diffuse_color * p_indirect * p_ao;
 }
 
 /* NextGIHitLighting GPU manager */
@@ -546,6 +615,7 @@ void NextGIHitLighting::free_resources() {
 			hl_params_buffer,
 			readback_buffer,
 			dummy_probe_mean,
+			blue_noise_texture,
 		};
 		for (const RID &b : buffers) {
 			if (b.is_valid()) {
@@ -565,6 +635,7 @@ void NextGIHitLighting::free_resources() {
 	hl_params_buffer = RID();
 	readback_buffer = RID();
 	dummy_probe_mean = RID();
+	blue_noise_texture = RID();
 	ray_capacity = 0;
 	light_capacity = 0;
 }
@@ -712,6 +783,23 @@ bool NextGIHitLighting::_ensure_buffers(uint32_t p_max_rays, uint32_t p_light_co
 			block_sums_buffer.is_valid() && indirect_buffer.is_valid() && light_buffer.is_valid() &&
 			light_grid_buffer.is_valid() && counter_buffer.is_valid() && mark_params_buffer.is_valid() &&
 			hl_params_buffer.is_valid();
+}
+
+bool NextGIHitLighting::_ensure_blue_noise() {
+	if (blue_noise_texture.is_null()) {
+		RD::TextureFormat noise_format;
+		noise_format.width = 64;
+		noise_format.height = 64;
+		noise_format.format = RD::DATA_FORMAT_R8G8_UNORM;
+		noise_format.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_UPDATE_BIT;
+		Vector<Vector<uint8_t>> noise_data;
+		Vector<uint8_t> noise;
+		noise.resize(64 * 64 * 2);
+		memcpy(noise.ptrw(), nextgi_blue_noise_tile, 64 * 64 * 2);
+		noise_data.push_back(noise);
+		blue_noise_texture = RD::get_singleton()->texture_create(noise_format, RD::TextureView(), noise_data);
+	}
+	return blue_noise_texture.is_valid();
 }
 
 // GodotNext: sun_angular_size (#337).
@@ -866,7 +954,12 @@ bool NextGIHitLighting::_dispatch_light_grid(const ExecuteParams &p_params, uint
 	return true;
 }
 
-bool NextGIHitLighting::_dispatch_mark(const ExecuteParams &p_params, uint32_t p_max_rays) {
+uint32_t NextGIHitLighting::mark_flags(const ExecuteParams &p_params, MarkPixels p_pixels, bool p_has_translucent) {
+	const bool use_probe_mean = p_params.probe_mean_valid && p_params.probe_mean_image.is_valid() && !p_params.front_layer;
+	return (p_params.blue_noise_mode ? 1u : 0u) | (p_params.front_layer ? 2u : 0u) | (p_has_translucent ? 4u : 0u) | (use_probe_mean ? 8u : 0u) | (p_pixels == MARK_PIXELS_TRACED ? 16u : 0u) | (p_pixels == MARK_PIXELS_ROUGH ? 32u : 0u);
+}
+
+bool NextGIHitLighting::_dispatch_mark(const ExecuteParams &p_params, uint32_t p_max_rays, MarkPixels p_pixels) {
 	RenderingDevice *rd = RenderingDevice::get_singleton();
 	ERR_FAIL_NULL_V(rd, false);
 	const uint32_t trace_w = uint32_t(p_params.trace_size.width);
@@ -906,15 +999,15 @@ bool NextGIHitLighting::_dispatch_mark(const ExecuteParams &p_params, uint32_t p
 	mp.counts0[1] = p_params.hit_materials->get_record_count();
 	mp.counts0[2] = p_params.hit_materials->get_material_count();
 	mp.counts0[3] = p_max_rays;
-	const bool use_probe_mean = p_params.probe_mean_valid && p_params.probe_mean_image.is_valid() && !p_params.front_layer;
 	mp.counts1[0] = p_params.reflect_enabled ? 1u : 0u;
 	mp.counts1[1] = p_params.reflect_debug ? 1u : 0u;
-	mp.counts1[2] = (p_params.blue_noise_mode ? 1u : 0u) | (p_params.front_layer ? 2u : 0u) | (has_translucent ? 4u : 0u) | (use_probe_mean ? 8u : 0u);
+	mp.counts1[2] = mark_flags(p_params, p_pixels, has_translucent);
 	mp.counts1[3] = p_params.hiz_max_mip;
 	rd->buffer_update(mark_params_buffer, 0, sizeof(mp), &mp);
 
 	RID probe_mean_tex = p_params.probe_mean_image;
-	if (!probe_mean_tex.is_valid()) {
+	RID probe_dir_tex = p_params.probe_dir_image;
+	if (!probe_mean_tex.is_valid() || !probe_dir_tex.is_valid()) {
 		if (!dummy_probe_mean.is_valid()) {
 			RD::TextureFormat tf;
 			tf.width = 1;
@@ -926,7 +1019,8 @@ bool NextGIHitLighting::_dispatch_mark(const ExecuteParams &p_params, uint32_t p
 				rd->texture_clear(dummy_probe_mean, Color(0, 0, 0, 0), 0, 1, 0, 1);
 			}
 		}
-		probe_mean_tex = dummy_probe_mean;
+		probe_mean_tex = probe_mean_tex.is_valid() ? probe_mean_tex : dummy_probe_mean;
+		probe_dir_tex = probe_dir_tex.is_valid() ? probe_dir_tex : dummy_probe_mean;
 	}
 
 	const RID wrc_rad = (p_params.wrc != nullptr && p_params.wrc->is_ready() && p_params.wrc->get_radiance().is_valid()) ? p_params.wrc->get_radiance() : p_params.dummy_color;
@@ -936,7 +1030,7 @@ bool NextGIHitLighting::_dispatch_mark(const ExecuteParams &p_params, uint32_t p
 	const RID hit_surf_buf = p_params.hit_materials->get_hit_surface_buffer().is_valid() ? p_params.hit_materials->get_hit_surface_buffer() : p_params.dummy_buffer;
 	const RID hit_mat_buf = p_params.hit_materials->get_material_table_buffer().is_valid() ? p_params.hit_materials->get_material_table_buffer() : p_params.dummy_buffer;
 
-	RD::Uniform mark_uniforms[22] = {
+	RD::Uniform mark_uniforms[23] = {
 		RD::Uniform(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 0, p_params.rt_scene->get_tlas()),
 		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ p_params.sampler_nearest, p_params.depth })),
 		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ p_params.sampler_nearest, p_params.normal_roughness })),
@@ -959,11 +1053,12 @@ bool NextGIHitLighting::_dispatch_mark(const ExecuteParams &p_params, uint32_t p
 		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 19, p_params.debug_out.is_valid() ? p_params.debug_out : p_params.reflection_out),
 		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 20, probe_mean_tex),
 		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 21, Vector<RID>({ p_params.sampler_nearest, p_params.probe_normal_tex.is_valid() ? p_params.probe_normal_tex : p_params.dummy_color })),
+		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 22, probe_dir_tex),
 	};
 	const bool detail_counters = GLOBAL_GET_CACHED(bool, "debug/settings/profiler/detail_timestamps") && _ensure_mark_detail_shader();
 	const RID active_mark_shader = detail_counters ? shaders->mark_detail_shader_rid : shaders->mark_shader_rid;
 	const RID active_mark_pipeline = detail_counters ? shaders->mark_detail_pipeline : shaders->mark_pipeline;
-	const RID mark_set = rd->uniform_set_create(VectorView<RD::Uniform>(mark_uniforms, 22), active_mark_shader, 0);
+	const RID mark_set = rd->uniform_set_create(VectorView<RD::Uniform>(mark_uniforms, 23), active_mark_shader, 0);
 	ERR_FAIL_COND_V(mark_set.is_null(), false);
 	rd->draw_command_begin_label("NextGI Hit Mark");
 	const RD::ComputeListID list = rd->compute_list_begin();
@@ -976,7 +1071,7 @@ bool NextGIHitLighting::_dispatch_mark(const ExecuteParams &p_params, uint32_t p
 	return true;
 }
 
-bool NextGIHitLighting::_dispatch_sort(uint32_t p_max_rays) {
+bool NextGIHitLighting::_dispatch_sort(uint32_t p_max_rays, bool p_probe_hits) {
 	RenderingDevice *rd = RenderingDevice::get_singleton();
 	ERR_FAIL_NULL_V(rd, false);
 	struct SortPush {
@@ -1040,7 +1135,12 @@ bool NextGIHitLighting::_dispatch_sort(uint32_t p_max_rays) {
 		}
 	}
 
-	RENDER_TIMESTAMP("NextGI Hit Sort");
+	if (p_probe_hits) {
+		// A detail stamp, so the "NextGI: WRC update" slot keeps its whole time.
+		RENDER_TIMESTAMP_DETAIL("NextGI: WRC update: Hit sort");
+	} else {
+		RENDER_TIMESTAMP("NextGI Hit Sort");
+	}
 	rd->draw_command_begin_label("NextGI Hit Sort");
 
 	// 3a. Clear histogram & write indirect dispatch arguments.
@@ -1190,8 +1290,11 @@ bool NextGIHitLighting::_dispatch_raygen(const ExecuteParams &p_params, bool p_g
 	trace.src_indirect = p_params.relight != nullptr ? p_params.relight->get_indirect_texture() : RID();
 	trace.wc_keys = p_params.wc_keys;
 	trace.wc_radiance = p_params.wc_radiance;
-	trace.wrc_radiance = (p_params.wrc != nullptr && p_params.wrc->is_ready()) ? p_params.wrc->get_radiance() : RID();
-	trace.wrc_visibility = (p_params.wrc != nullptr && p_params.wrc->is_ready()) ? p_params.wrc->get_visibility() : RID();
+	if (p_params.wrc != nullptr && p_params.wrc->is_ready()) {
+		trace.wrc_radiance = p_params.wrc->get_radiance();
+		trace.wrc_visibility = p_params.wrc->get_visibility();
+		trace.wrc_offsets = p_params.wrc->get_offsets();
+	}
 	trace.sky = p_params.sky_tex;
 	trace.blue_noise = p_params.blue_noise;
 	trace.reflection_out = p_output_image;
@@ -1236,7 +1339,7 @@ bool NextGIHitLighting::execute(const ExecuteParams &p_params) {
 	if (!_dispatch_light_grid(p_params, light_count)) {
 		return false;
 	}
-	if (!_dispatch_mark(p_params, max_rays)) {
+	if (!_dispatch_mark(p_params, max_rays, MARK_PIXELS_ALL)) {
 		return false;
 	}
 	if (!_dispatch_sort(max_rays)) {
@@ -1309,7 +1412,8 @@ bool NextGIHitLighting::mark_sort_and_shade_gi(const ExecuteParams &p_params, RI
 	if (combined_max_rays == 0u || !p_probe_image.is_valid()) {
 		return false;
 	}
-	if (!_dispatch_mark(p_params, combined_max_rays)) {
+	// The probes have no light yet. shade_reflections_combined() writes the pixels that read them.
+	if (!_dispatch_mark(p_params, combined_max_rays, MARK_PIXELS_TRACED)) {
 		return false;
 	}
 	if (!_dispatch_sort(combined_max_rays)) {
@@ -1326,15 +1430,18 @@ bool NextGIHitLighting::mark_sort_and_shade_gi(const ExecuteParams &p_params, RI
 	return true;
 }
 
-// Step F: after _denoise_probes(), shade the sorted reflection hit slice using the already-sorted
-// indices, world light grid, and hl_params_buffer.
+// Step F: after _denoise_probes(), shade the pixels too rough to trace from the finished probes, and the sorted
+// reflection hit slice using the already-sorted indices, world light grid, and hl_params_buffer.
 bool NextGIHitLighting::shade_reflections_combined(const ExecuteParams &p_params) {
 	if (combined_max_rays == 0u || !p_params.reflection_out.is_valid()) {
 		return false;
 	}
+	RENDER_TIMESTAMP("NextGI Hit Lighting");
+	if (!_dispatch_mark(p_params, combined_max_rays, MARK_PIXELS_ROUGH)) {
+		return false;
+	}
 	const uint32_t max_bounces = nextgi_clamp_max_reflection_bounces(int(p_params.max_reflection_bounces));
 
-	RENDER_TIMESTAMP("NextGI Hit Lighting");
 	if (!_dispatch_raygen(p_params, false, p_params.reflection_out, combined_reflect_max_rays, 0u)) {
 		return false;
 	}
@@ -1345,6 +1452,38 @@ bool NextGIHitLighting::shade_reflections_combined(const ExecuteParams &p_params
 	counters.indirect_dispatch = indirect_rt_supported;
 	_request_counters();
 	return true;
+}
+
+bool NextGIHitLighting::begin_probe_hits(const ExecuteParams &p_params, uint32_t p_capacity) {
+	RenderingDevice *rd = RenderingDevice::get_singleton();
+	if (rd == nullptr || p_params.rt_scene == nullptr || p_params.hit_materials == nullptr || p_capacity == 0u || !p_params.rt_scene->is_tlas_traceable() || !p_params.hit_materials->can_trace_hit_lighting()) {
+		return false;
+	}
+	if (!_ensure_shaders() || !_ensure_blue_noise() || !_ensure_buffers(p_capacity, MAX(light_capacity, 1u))) {
+		return false;
+	}
+
+	probe_light_count = _upload_lights(p_params.render_data, p_params.rt_scene);
+
+	NextGIHitLightCountersGPU zero_counters;
+	rd->buffer_update(counter_buffer, 0, sizeof(zero_counters), &zero_counters);
+	return _dispatch_light_grid(p_params, probe_light_count);
+}
+
+bool NextGIHitLighting::shade_probe_hits(const ExecuteParams &p_params, RID p_scratch, uint32_t p_max_rays) {
+	if (!p_scratch.is_valid() || p_max_rays == 0u || p_max_rays > ray_capacity) {
+		return false;
+	}
+	if (!_dispatch_sort(p_max_rays, true)) {
+		return false;
+	}
+	ExecuteParams params = p_params;
+	params.blue_noise = blue_noise_texture;
+	_upload_hl_params(params, p_max_rays, probe_light_count, 1u);
+
+	RENDER_TIMESTAMP_DETAIL("NextGI: WRC update: Hit lighting");
+	// The counters stay the gather's: nothing here counts a dispatch or requests a readback.
+	return _dispatch_raygen(params, true, p_scratch, p_max_rays, 32u);
 }
 
 void NextGIHitLighting::_request_counters() {

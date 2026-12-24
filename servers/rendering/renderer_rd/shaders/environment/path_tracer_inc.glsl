@@ -170,7 +170,7 @@ void path_tracer_prepare_hit(PathTracerHit p_hit, vec3 p_dir, uint p_ray_mask, i
 	}
 	vec4 albedo = unpackUnorm4x8(payload.shading.x);
 	path_tracer_material.albedo_metal = vec4(albedo.rgb, float((payload.shading.z >> 8u) & 0xFFu) / 255.0);
-	path_tracer_material.emission_roughness = vec4(nextgi_hit_unpack_r11g11b10(payload.shading.w), float(payload.shading.z & 0xFFu) / 255.0);
+	path_tracer_material.emission_roughness = vec4(nextgi_hit_payload_emission(payload.shading), float(payload.shading.z & 0xFFu) / 255.0);
 	vec3 shading = nextgi_hit_oct_decode(unpackSnorm2x16(payload.shading.y));
 	if (dot(shading, r_normal) < 0.0) {
 		shading = -shading;

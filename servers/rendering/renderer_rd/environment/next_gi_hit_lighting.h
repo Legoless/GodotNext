@@ -93,6 +93,8 @@ enum : uint32_t {
 	NEXTGI_HL_RECORD_FLAG_TRANSLUCENT = 1u << 25,
 	NEXTGI_HL_RECORD_FLAG_MIRROR = 1u << 26,
 	NEXTGI_HL_RECORD_FLAG_DIFFUSE_GI = 1u << 27,
+	// A World Radiance Cache probe texel (set with DIFFUSE_GI): resume_bits holds its blend weight.
+	NEXTGI_HL_RECORD_FLAG_WRC = 1u << 28,
 	NEXTGI_HL_LIGHT_FLAG_SHADOW = 1u << 0,
 	NEXTGI_HL_LIGHT_FLAG_STATIC = 1u << 1,
 	NEXTGI_HL_PARAM_FLAG_TRANSLUCENT = 1u << 0,
@@ -165,6 +167,26 @@ _FORCE_INLINE_ Vector3 nextgi_hit_light_eval_backlight_transmission(const Vector
 			p_albedo.z * p_backlight.z * p_light_radiance.z * factor);
 }
 
+// CPU mirror of the scale nextgi_hit_lighting.glsl puts on a World Radiance Cache hit's material. The lit hit is
+// stored in the cache it reads its indirect light from, so one bounce's gain, albedo + sqrt(albedo) * backlight, must
+// stay below 1 for the feedback to converge: this scale keeps it at or below 0.95.
+float nextgi_hl_wrc_gain_scale(const Color &p_albedo, const Color &p_backlight);
+
+// CPU mirror of hl_wrc_irradiance_taps() (nextgi_hit_lighting.glsl): the bilinear taps of a World Radiance Cache probe's
+// 8x8 radiance tile whose weighted sum is E / PI on a surface facing p_normal. Returns their number, at most 16: x and y
+// are the position in the tile's texels, z the weight.
+uint32_t nextgi_hit_light_wrc_irradiance_taps(const Vector3 &p_normal, Vector3 r_taps[16]);
+
+// One light on the surface that blocks a hit's sky ray: its unshadowed irradiance there, and whether its shadow ray is clear.
+struct NextGIHitBlockerLight {
+	Vector3 irradiance;
+	float visibility = 1.0f;
+	bool casts_shadow = true;
+};
+// CPU mirror of hl_blocker_radiance() (nextgi_hit_lighting.glsl): the diffuse radiance that surface reflects. p_random
+// holds one number in [0, 1) per light, for the pick of the one light that gets the shadow ray. p_indirect is E / PI.
+Vector3 nextgi_hit_light_blocker_radiance(const Vector3 &p_diffuse_color, const NextGIHitBlockerLight *p_lights, const float *p_random, uint32_t p_light_count, const Vector3 &p_indirect, float p_ao);
+
 // std430 compact per-ray hit record (48 bytes, matches nextgi_hit_lighting_common_inc.glsl).
 struct NextGIHitLightRecord {
 	float origin[3] = {};
@@ -176,7 +198,7 @@ struct NextGIHitLightRecord {
 	uint32_t bary_f16 = 0; // 2x f16 barycentrics.
 	uint32_t ray_dir_oct = 0; // 2x snorm16 octahedral ray direction.
 	uint32_t cone_f16 = 0; // 2x f16 ray cone (width, spread).
-	uint32_t resume_bits = 0; // float bits of screen-trace resume distance.
+	uint32_t resume_bits = 0; // float bits of screen-trace resume distance, or of the blend weight for FLAG_WRC.
 };
 static_assert(sizeof(NextGIHitLightRecord) == 48, "NextGIHitLightRecord must be 48 bytes (nextgi_hit_lighting_common_inc.glsl).");
 
@@ -245,6 +267,8 @@ static_assert(sizeof(NextGIHitLightCountersGPU) == 64, "NextGIHitLightCountersGP
 
 // Maps a world-space point into the 64^3 world light grid, or UINT32_MAX when outside.
 uint32_t nextgi_light_grid_world_to_cell(const Vector3 &p_world, const Vector3 &p_grid_min, float p_inv_cell_size);
+// A point in the cell nearest to p_world: its own cell inside the grid, a border cell outside.
+Vector3 nextgi_light_grid_clamp(const Vector3 &p_world, const Vector3 &p_grid_min, float p_inv_cell_size);
 // CPU mirror of nextgi_light_grid.glsl's deterministic <= 32 lights/cell selection and overflow keeping.
 uint32_t nextgi_light_grid_fill_cell_cpu(const NextGIHitLightGPU *p_lights, uint32_t p_light_count, const Vector3 &p_box_min, const Vector3 &p_box_max, uint16_t r_indices[NEXTGI_LIGHT_GRID_CELL_CAP], uint32_t &r_overflow);
 // Shared D14 scenario light collector used by both Hit Lighting (#129) and World Cache (#294).
@@ -263,6 +287,14 @@ bool nextgi_hit_light_accumulate_translucent(const Color &p_albedo, float p_alph
 // Surface Cache mode never constructs it or allocates any of its shaders/buffers.
 class NextGIHitLighting {
 public:
+	// Which pixels a mark dispatch writes. Traced pixels get a ray. Rough ones, above the roughness limit, read the
+	// screen probes, which hold this frame's light only after the diffuse hits are shaded and denoised.
+	enum MarkPixels {
+		MARK_PIXELS_ALL,
+		MARK_PIXELS_TRACED,
+		MARK_PIXELS_ROUGH,
+	};
+
 	struct ExecuteParams {
 		RenderDataRD *render_data = nullptr;
 		NextGIRTScene *rt_scene = nullptr;
@@ -291,6 +323,7 @@ public:
 		RID reflect_counter_buffer;
 		// GodotNext: nextgi_rough_from_probes (#312). Denoised per-probe mean irradiance (RGBA32F).
 		RID probe_mean_image;
+		RID probe_dir_image; // GodotNext: nextgi_probe_l1. The probes' dipoles, valid with probe_mean_image.
 		RID probe_normal_tex;
 		bool probe_mean_valid = false;
 
@@ -365,6 +398,8 @@ private:
 	RID hl_params_buffer;
 	RID readback_buffer;
 	RID dummy_probe_mean;
+	// The WRC slot runs before the gather creates its own tile.
+	RID blue_noise_texture;
 
 	uint32_t ray_capacity = 0;
 	uint32_t light_capacity = 0;
@@ -375,6 +410,8 @@ private:
 	uint32_t combined_gi_max_rays = 0;
 	uint32_t combined_reflect_max_rays = 0;
 	uint32_t combined_light_count = 0;
+	// Carried from begin_probe_hits() to shade_probe_hits().
+	uint32_t probe_light_count = 0;
 
 	uint64_t counter_token = 0;
 	bool counters_pending = false;
@@ -384,10 +421,11 @@ private:
 	// GodotNext: timing_attribution (#310). Lazy mark sibling with NEXTGI_DETAIL_COUNTERS enabled.
 	bool _ensure_mark_detail_shader();
 	bool _ensure_buffers(uint32_t p_max_rays, uint32_t p_light_count);
+	bool _ensure_blue_noise();
 	uint32_t _upload_lights(RenderDataRD *p_render_data, NextGIRTScene *p_rt_scene);
 	bool _dispatch_light_grid(const ExecuteParams &p_params, uint32_t p_light_count);
-	bool _dispatch_mark(const ExecuteParams &p_params, uint32_t p_max_rays);
-	bool _dispatch_sort(uint32_t p_max_rays);
+	bool _dispatch_mark(const ExecuteParams &p_params, uint32_t p_max_rays, MarkPixels p_pixels);
+	bool _dispatch_sort(uint32_t p_max_rays, bool p_probe_hits = false);
 	void _upload_hl_params(const ExecuteParams &p_params, uint32_t p_max_rays, uint32_t p_light_count, uint32_t p_max_bounces);
 	bool _dispatch_raygen(const ExecuteParams &p_params, bool p_gi_pass, RID p_output_image, uint32_t p_max_rays, uint32_t p_indirect_offset);
 	void _request_counters();
@@ -401,6 +439,12 @@ public:
 	bool begin_combined(const ExecuteParams &p_params, uint32_t p_gi_max_rays);
 	bool mark_sort_and_shade_gi(const ExecuteParams &p_params, RID p_probe_image);
 	bool shade_reflections_combined(const ExecuteParams &p_params);
+	// The World Radiance Cache's probe hits without SRC radiance, lit in the WRC slot. That slot is before
+	// begin_combined(), which resets every buffer the two share. p_capacity sizes the shared record buffer (a constant,
+	// so it does not follow the frame's ray count), p_max_rays bounds the records the probe trace queued in between.
+	bool begin_probe_hits(const ExecuteParams &p_params, uint32_t p_capacity);
+	// Writes each record's radiance and blend weight to its texel of p_scratch. A ray whose retrace misses writes nothing.
+	bool shade_probe_hits(const ExecuteParams &p_params, RID p_scratch, uint32_t p_max_rays);
 	RID get_record_buffer() const { return record_buffer; }
 	RID get_counter_buffer() const { return counter_buffer; }
 	uint32_t get_combined_max_rays() const { return combined_max_rays; }
@@ -409,6 +453,8 @@ public:
 	const Counters &get_counters() const { return counters; }
 	uint32_t get_last_wrc_vis_rays() const;
 	void fill_counters(Dictionary &r_counters, bool p_gi_active = true) const;
+	// MarkParams.counts1.z in nextgi_reflect.glsl.
+	static uint32_t mark_flags(const ExecuteParams &p_params, MarkPixels p_pixels, bool p_has_translucent);
 	static String build_mark_shader_source();
 	static String build_mark_detail_shader_source();
 

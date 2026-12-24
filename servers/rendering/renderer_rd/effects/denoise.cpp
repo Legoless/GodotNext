@@ -382,7 +382,7 @@ bool NextGIDenoise::_ensure_megalights_shaders() {
 }
 
 NextGIDenoise::MegaLightsDenoiseOutput NextGIDenoise::megalights_denoise(const MegaLightsDenoiseParams &p_params) {
-	// GodotNext: pu_dlss_rr (#206). Honour vendor-neutral DenoiserBypass contract for MegaLights.
+	// GodotNext: pu_dlss_rr (#206). Honor vendor-neutral DenoiserBypass contract for MegaLights.
 	const bool effective_rr_bypass = p_params.rr_bypass || DenoiserBypass::is_bypassed(p_params.render_buffers);
 	MegaLightsDenoiseOutput out;
 	out.diffuse = p_params.noisy_diffuse;
@@ -929,6 +929,8 @@ void NextGIDenoise::process_diffuse(const DiffuseParams &p_params) {
 	ERR_FAIL_COND_MSG(!p_params.depth.is_valid(), "NextGIDenoise: depth is invalid.");
 	ERR_FAIL_COND_MSG(!p_params.normal_roughness.is_valid(), "NextGIDenoise: normal-roughness guide is invalid.");
 	ERR_FAIL_COND_MSG(!p_params.probe_normal.is_valid(), "NextGIDenoise: probe normal texture is invalid.");
+	ERR_FAIL_COND_MSG(!p_params.history_length.is_valid(), "NextGIDenoise: history length is invalid.");
+	ERR_FAIL_COND_MSG(!p_params.probe_noise.is_valid(), "NextGIDenoise: probe noise is invalid.");
 	ERR_FAIL_COND_MSG(p_params.probe_radiance == p_params.probe_radiance_out, "NextGIDenoise: the spatial pass cannot read and write the same probe texture.");
 
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
@@ -958,8 +960,10 @@ void NextGIDenoise::process_diffuse(const DiffuseParams &p_params) {
 	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ default_sampler, p_params.depth }));
 	RD::Uniform u_normal_roughness(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ default_sampler, p_params.normal_roughness }));
 	RD::Uniform u_probe_normal(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, Vector<RID>({ nearest_sampler, p_params.probe_normal }));
+	RD::Uniform u_history_length(RD::UNIFORM_TYPE_IMAGE, 5, Vector<RID>({ p_params.history_length }));
+	RD::Uniform u_probe_noise(RD::UNIFORM_TYPE_IMAGE, 6, Vector<RID>({ p_params.probe_noise }));
 
-	RID uniform_set = uniform_set_cache->get_cache(denoise_shader, 0, u_probe_radiance, u_probe_radiance_out, u_depth, u_normal_roughness, u_probe_normal);
+	RID uniform_set = uniform_set_cache->get_cache(denoise_shader, 0, u_probe_radiance, u_probe_radiance_out, u_depth, u_normal_roughness, u_probe_normal, u_history_length, u_probe_noise);
 	ERR_FAIL_COND_MSG(uniform_set.is_null(), "NextGIDenoise: could not build the spatial uniform set.");
 
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
@@ -981,9 +985,12 @@ void NextGIDenoise::process_temporal(const TemporalParams &p_params) {
 	ERR_FAIL_COND_MSG(!p_params.history_length_prev.is_valid(), "NextGIDenoise: previous history length is invalid.");
 	ERR_FAIL_COND_MSG(!p_params.prev_probe_normal.is_valid(), "NextGIDenoise: previous probe normal is invalid.");
 	ERR_FAIL_COND_MSG(!p_params.cur_probe_normal.is_valid(), "NextGIDenoise: current probe normal is invalid.");
+	ERR_FAIL_COND_MSG(!p_params.probe_noise.is_valid(), "NextGIDenoise: probe noise is invalid.");
+	ERR_FAIL_COND_MSG(!p_params.probe_noise_prev.is_valid(), "NextGIDenoise: previous probe noise is invalid.");
 	ERR_FAIL_COND_MSG(!p_params.reset_mask.is_valid(), "NextGIDenoise: reset mask is invalid.");
 	ERR_FAIL_COND_MSG(p_params.probe_radiance == p_params.probe_radiance_out, "NextGIDenoise: the temporal pass cannot read and write the same probe texture.");
 	ERR_FAIL_COND_MSG(p_params.history_length == p_params.history_length_prev, "NextGIDenoise: the temporal pass cannot alias history_length input and output.");
+	ERR_FAIL_COND_MSG(p_params.probe_noise == p_params.probe_noise_prev, "NextGIDenoise: the temporal pass cannot alias probe_noise input and output.");
 	ERR_FAIL_COND_MSG(p_params.prev_probe_normal == p_params.cur_probe_normal, "NextGIDenoise: the temporal pass cannot alias current and previous probe normals.");
 
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
@@ -1018,6 +1025,7 @@ void NextGIDenoise::process_temporal(const TemporalParams &p_params) {
 	push_constant.probe_stride = p_params.probe_stride;
 	push_constant.probe_extent = p_params.probe_extent;
 	push_constant.debug_views = p_params.debug_views ? 1u : 0u;
+	push_constant.write_state = p_params.write_state ? 1u : 0u;
 	ERR_FAIL_COND_MSG(p_params.debug_views && (!p_params.debug_variance.is_valid() || !p_params.debug_history.is_valid() || !p_params.debug_rejected.is_valid()), "NextGIDenoise: the debug views need three valid images.");
 
 	// Inactive debug views still need a valid image binding; the output texture is one.
@@ -1044,8 +1052,10 @@ void NextGIDenoise::process_temporal(const TemporalParams &p_params) {
 	RD::Uniform u_history_length_prev(RD::UNIFORM_TYPE_IMAGE, 12, Vector<RID>({ p_params.history_length_prev }));
 	RD::Uniform u_prev_probe_normal(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 13, Vector<RID>({ nearest_sampler, p_params.prev_probe_normal }));
 	RD::Uniform u_cur_probe_normal(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 14, Vector<RID>({ nearest_sampler, p_params.cur_probe_normal }));
+	RD::Uniform u_probe_noise(RD::UNIFORM_TYPE_IMAGE, 15, Vector<RID>({ p_params.probe_noise }));
+	RD::Uniform u_probe_noise_prev(RD::UNIFORM_TYPE_IMAGE, 16, Vector<RID>({ p_params.probe_noise_prev }));
 
-	RID uniform_set = uniform_set_cache->get_cache(denoise_shader, 0, u_probe_radiance, u_probe_radiance_out, u_probe_history, u_depth, u_normal_roughness, u_velocity, u_reset_mask, u_history_length, u_temporal_params, u_debug_variance, u_debug_history, u_debug_rejected, u_history_length_prev, u_prev_probe_normal, u_cur_probe_normal);
+	RID uniform_set = uniform_set_cache->get_cache(denoise_shader, 0, u_probe_radiance, u_probe_radiance_out, u_probe_history, u_depth, u_normal_roughness, u_velocity, u_reset_mask, u_history_length, u_temporal_params, u_debug_variance, u_debug_history, u_debug_rejected, u_history_length_prev, u_prev_probe_normal, u_cur_probe_normal, u_probe_noise, u_probe_noise_prev);
 	ERR_FAIL_COND_MSG(uniform_set.is_null(), "NextGIDenoise: could not build the temporal uniform set.");
 
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();

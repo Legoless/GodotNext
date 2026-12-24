@@ -1015,6 +1015,149 @@ TEST_CASE("[NextGeo][Residency][Shadow] Residency epoch, instance lookup, and su
 	CHECK_EQ(storage.get_residency_changed_records().size(), 0u);
 }
 
+TEST_CASE("[NextGeo][Residency][Shadow] Changed records carry the error of the coarsest detail that became drawable or was evicted (#212)") {
+	using namespace TestNextGeoResidency;
+	auto set_group_error = [](Vector<uint8_t> &r_dag, uint32_t p_group, float p_error) {
+		memcpy(r_dag.ptrw() + 8u + p_group * 60u + 32u, &p_error, sizeof(float));
+	};
+
+	// Mesh A: root 0 -> page 1 -> page 2, whose groups replace errors of 32 and 16. Mesh B: root 0 -> page 1 (4).
+	LocalVector<uint32_t> groups_a;
+	groups_a.push_back(0u);
+	groups_a.push_back(1u);
+	groups_a.push_back(2u);
+	Vector<Vector<uint8_t>> pages_a;
+	pages_a.resize(3);
+	pages_a.write[0] = make_synthetic_raw_page(1);
+	pages_a.write[1] = make_synthetic_raw_page(2);
+	pages_a.write[2] = make_synthetic_raw_page(-1, 0.0f);
+	RenderingServerTypes::VirtualGeometryDesc desc_a;
+	desc_a.dag_header = make_synthetic_dag_header(groups_a);
+	set_group_error(desc_a.dag_header, 1u, 32.0f);
+	set_group_error(desc_a.dag_header, 2u, 16.0f);
+	desc_a.root_pages.push_back(pages_a[0]);
+	desc_a.eligible_surface_mask = 1u;
+	desc_a.vertex_layout = 1u;
+	desc_a.page_size = 256u;
+	desc_a.page_count = 3u;
+
+	LocalVector<uint32_t> groups_b;
+	groups_b.push_back(0u);
+	groups_b.push_back(1u);
+	Vector<Vector<uint8_t>> pages_b;
+	pages_b.resize(2);
+	pages_b.write[0] = make_synthetic_raw_page(1);
+	pages_b.write[1] = make_synthetic_raw_page(-1, 0.0f);
+	RenderingServerTypes::VirtualGeometryDesc desc_b = desc_a;
+	desc_b.dag_header = make_synthetic_dag_header(groups_b);
+	set_group_error(desc_b.dag_header, 1u, 4.0f);
+	desc_b.root_pages.clear();
+	desc_b.root_pages.push_back(pages_b[0]);
+	desc_b.page_count = 2u;
+
+	MockVirtualMeshStorage storage;
+	storage.set_page_arena_bytes_override(4u * 256u); // 2 pinned roots and 2 evictable pages.
+	storage.set_page_upload_bytes_per_frame_override(4096u);
+	const RID mesh_a = make_test_rid(8301);
+	const RID mesh_b = make_test_rid(8302);
+	storage.mesh_set_in_memory_pages(mesh_a, pages_a);
+	storage.mesh_set_virtual_geometry(mesh_a, desc_a);
+	storage.mesh_set_in_memory_pages(mesh_b, pages_b);
+	storage.mesh_set_virtual_geometry(mesh_b, desc_b);
+	const uint32_t slot_a = storage.instance_record_allocate(make_test_rid(8303), mesh_a);
+	const uint32_t slot_b = storage.instance_record_allocate(make_test_rid(8304), mesh_b);
+	REQUIRE_NE(slot_a, UINT32_MAX);
+	REQUIRE_NE(slot_b, UINT32_MAX);
+
+	// Both pages of mesh A in one frame: the coarser of the two (page 1's group) decides.
+	RendererVirtualMeshStorage::PageRequest request_a = { 0u, 2u, true, 5.0f, 8.0f };
+	storage.submit_page_requests(&request_a, 1u, true);
+	storage.begin_frame();
+	storage.flush();
+	storage.wait_for_streaming_tasks();
+	storage.begin_frame();
+	storage.flush();
+	REQUIRE(storage.mesh_is_page_resident(mesh_a, 1u));
+	REQUIRE(storage.mesh_is_page_resident(mesh_a, 2u));
+	REQUIRE_EQ(storage.get_residency_changed_records().size(), 1u);
+	REQUIRE_EQ(storage.get_residency_changed_errors().size(), 1u);
+	CHECK_EQ(storage.get_residency_changed_records()[0], slot_a);
+	CHECK_EQ(storage.get_residency_changed_errors()[0], 32.0f);
+
+	// Mesh B's page replaces mesh A's page 2: B draws something new, and A no longer draws the group it lost.
+	RendererVirtualMeshStorage::PageRequest request_b = { 1u, 1u, true, 2.0f, 20.0f };
+	storage.submit_page_requests(&request_b, 1u, true);
+	storage.begin_frame();
+	storage.flush();
+	CHECK_EQ(storage.get_residency_changed_errors().size(), 0u);
+	storage.wait_for_streaming_tasks();
+	storage.begin_frame();
+	storage.flush();
+	CHECK_FALSE(storage.mesh_is_page_resident(mesh_a, 2u));
+	REQUIRE(storage.mesh_is_page_resident(mesh_b, 1u));
+	REQUIRE_EQ(storage.get_residency_changed_records().size(), 2u);
+	REQUIRE_EQ(storage.get_residency_changed_errors().size(), 2u);
+	for (uint32_t i = 0; i < 2u; i++) {
+		const uint32_t slot = storage.get_residency_changed_records()[i];
+		CHECK_EQ(storage.get_residency_changed_errors()[i], slot == slot_a ? 16.0f : 4.0f);
+	}
+
+	// New geometry for a live mesh leaves no cached shadow of it valid.
+	storage.mesh_set_virtual_geometry(mesh_b, desc_b);
+	storage.begin_frame();
+	storage.flush();
+	REQUIRE_EQ(storage.get_residency_changed_records().size(), 1u);
+	CHECK_EQ(storage.get_residency_changed_records()[0], slot_b);
+	CHECK_EQ(storage.get_residency_changed_errors()[0], RendererVirtualMeshStorage::REFINED_ERROR_UNBOUNDED);
+
+	// Voxel groups carry an error the group table does not: with voxels in the mesh there is no bound.
+	{
+		MockVirtualMeshStorage voxel_storage;
+		voxel_storage.set_page_arena_bytes_override(4u * 256u);
+		voxel_storage.set_page_upload_bytes_per_frame_override(4096u);
+		RenderingServerTypes::VirtualGeometryDesc desc_voxel = desc_b;
+		desc_voxel.voxel_brick_count = 1u;
+		const RID mesh_voxel = make_test_rid(8305);
+		voxel_storage.mesh_set_in_memory_pages(mesh_voxel, pages_b);
+		voxel_storage.mesh_set_virtual_geometry(mesh_voxel, desc_voxel);
+		REQUIRE_NE(voxel_storage.instance_record_allocate(make_test_rid(8306), mesh_voxel), UINT32_MAX);
+		RendererVirtualMeshStorage::PageRequest request = { 0u, 1u, true, 2.0f, 20.0f };
+		voxel_storage.submit_page_requests(&request, 1u, true);
+		voxel_storage.begin_frame();
+		voxel_storage.flush();
+		voxel_storage.wait_for_streaming_tasks();
+		voxel_storage.begin_frame();
+		voxel_storage.flush();
+		REQUIRE(voxel_storage.mesh_is_page_resident(mesh_voxel, 1u));
+		REQUIRE_EQ(voxel_storage.get_residency_changed_errors().size(), 1u);
+		CHECK_EQ(voxel_storage.get_residency_changed_errors()[0], RendererVirtualMeshStorage::REFINED_ERROR_UNBOUNDED);
+	}
+
+	// The comparison itself, over 40 groups: only bits that differ count.
+	LocalVector<uint32_t> pages_of_groups;
+	for (uint32_t g = 0; g < 40u; g++) {
+		pages_of_groups.push_back(g);
+	}
+	Vector<uint8_t> dag = make_synthetic_dag_header(pages_of_groups);
+	for (uint32_t g = 1; g < 40u; g++) {
+		set_group_error(dag, g, float(g));
+	}
+	auto bits = [](uint32_t p_low, uint32_t p_high) {
+		LocalVector<uint32_t> words;
+		words.push_back(p_low);
+		words.push_back(p_high);
+		return words;
+	};
+	CHECK_EQ(RendererVirtualMeshStorage::changed_group_error(dag, bits(0x7u, 0x1u), bits(0x7u, 0x1u)), 0.0f);
+	CHECK_EQ(RendererVirtualMeshStorage::changed_group_error(dag, bits(0x7u, 0x1u), bits(0x3u, 0x1u)), 2.0f);
+	CHECK_EQ(RendererVirtualMeshStorage::changed_group_error(dag, bits(0x1u, 0x2u), bits(0x80000001u, 0x2u)), 31.0f);
+	CHECK_EQ(RendererVirtualMeshStorage::changed_group_error(dag, bits(0x1u, 0x0u), bits(0x7u, 0x82u)), 39.0f);
+	CHECK_EQ(RendererVirtualMeshStorage::changed_group_error(dag, LocalVector<uint32_t>(), bits(0x4u, 0x0u)), 2.0f);
+	// A root group's error is unbounded, and so is a group the table does not hold.
+	CHECK_EQ(RendererVirtualMeshStorage::changed_group_error(dag, bits(0x0u, 0x0u), bits(0x1u, 0x0u)), RendererVirtualMeshStorage::REFINED_ERROR_UNBOUNDED);
+	CHECK_EQ(RendererVirtualMeshStorage::changed_group_error(Vector<uint8_t>(), bits(0x0u, 0x0u), bits(0x2u, 0x0u)), RendererVirtualMeshStorage::REFINED_ERROR_UNBOUNDED);
+}
+
 TEST_CASE("[NextGeo][Residency] High-throughput page streaming uploads full frame budget without 8-item choke") {
 	using namespace TestNextGeoResidency;
 

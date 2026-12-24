@@ -460,7 +460,7 @@ public:
 	// GodotNext: vsm_caching (#212, plan §21.3 contract S5).
 	struct InstanceGeometryData;
 	mutable uint64_t vsm_invalidation_epoch_counter = 0;
-	void _vsm_emit_invalidation(Scenario *p_scenario, const AABB &p_aabb, uint32_t p_layer_mask, uint32_t p_dirty_flags) const;
+	void _vsm_emit_invalidation(Scenario *p_scenario, const AABB &p_aabb, uint32_t p_layer_mask, uint32_t p_dirty_flags, float p_texel_limit = RendererSceneRender::RenderVSMInvalidation::NO_TEXEL_LIMIT) const;
 	uint32_t _vsm_classify_instance(const Instance *p_instance, const InstanceGeometryData *p_geom, uint64_t p_frame) const;
 	void _vsm_sync_instance(Instance *p_instance, Scenario *p_scenario, bool p_removing, bool p_force_static_dirty = false, const Transform3D *p_transform = nullptr, const AABB *p_world_aabb = nullptr) const;
 	void _vsm_emit_cached_bounds(Scenario *p_scenario, const InstanceGeometryData *p_geom) const;

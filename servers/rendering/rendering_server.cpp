@@ -4684,6 +4684,8 @@ void RenderingServer::init() {
 	GLOBAL_DEF("rendering/global_illumination/nextgi/debug/hit_material_check", false);
 	// GodotNext: nextgi_shadow_policy (#145). GM-4's caster-mask matrix.
 	GLOBAL_DEF("rendering/global_illumination/nextgi/debug/shadow_ray_check", false);
+	// GodotNext: scales the screen-probe gather's short-range occlusion, to compare frames with and without it.
+	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/nextgi/debug/short_range_ao", PROPERTY_HINT_RANGE, "0,1,0.01"), 1.0);
 	// GodotNext: nextgi_reference_capture (#263). Changing it restarts the accumulation.
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/nextgi/debug/reference_epoch", PROPERTY_HINT_RANGE, "0,65535,1,or_greater"), 0);
 	// GodotNext: path_tracer (#167). Reads each view's path tracer history back for its checks.

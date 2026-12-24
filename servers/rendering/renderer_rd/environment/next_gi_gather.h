@@ -63,43 +63,43 @@ _FORCE_INLINE_ Size2i nextgi_probe_mean_size(uint32_t p_width, uint32_t p_height
 	return Size2i(int32_t(MAX(nextgi_gather_probe_count_axis(p_width), 1u)), int32_t(MAX(nextgi_gather_probe_count_axis(p_height), 1u)));
 }
 
-// GodotNext: nextgi_probe_mean (#313 Part B). Per-probe RGBA16F mean irradiance (rgb) + distance (a),
-// matching nextgi_denoise_diffuse.glsl's rgba16f image layout so probe-resolution spatial and temporal
-// denoising run directly on probe_mean_image (1/64 the work at Epic).
-// GodotNext: screen-probe directional L1-SH irradiance modulation (matches nextgi_probe_dir_scale()
-// in nextgi_gather_body_inc.glsl). Given a probe's normalized solid-angle luminance dipole vector
-// (|dipole| <= 1, e.g. 0.5 * probe_normal for an isotropic upper hemisphere, ~1.0 * dir for a canopy gap),
-// returns the energy-conserving Ramamoorthi-Hanrahan irradiance ratio for a normal-mapped pixel normal
-// relative to the probe's tile normal. Equals 1.0 identically on flat surfaces (p_pixel_normal == p_probe_normal).
-_FORCE_INLINE_ float nextgi_screen_probe_directional_scale(const Vector3 &p_dipole, float p_probe_dist, const Vector3 &p_pixel_normal, const Vector3 &p_probe_normal) {
+// GodotNext: nextgi_probe_l1. The irradiance on a surface that faces p_normal, relative to its mean over all directions, from the light's dipole:
+// the integral of radiance * direction over the integral of radiance (length 0 to 1).
+_FORCE_INLINE_ float nextgi_l1_irradiance(const Vector3 &p_dipole, const Vector3 &p_normal) {
+	const float r = MIN(float(p_dipole.length()), 1.0f);
+	const float q = CLAMP(0.5f + 0.5f * float(p_dipole.dot(p_normal)) / MAX(r, 1.0e-4f), 0.0f, 1.0f);
+	return (1.0f - r) / (1.0f + r) + 4.0f * r * Math::pow(q, 1.0f + 2.0f * r);
+}
+
+// CPU model of nextgi_probe_dir_scale(), which turns a probe's light into the light on a surface with another normal.
+_FORCE_INLINE_ float nextgi_screen_probe_directional_scale(const Vector3 &p_dipole, float p_probe_dist, const Vector3 &p_normal, const Vector3 &p_probe_normal) {
 	if (!(p_probe_dist > 0.0f)) {
 		return 1.0f;
 	}
-	const float g_pix = MAX(1.0f + 0.85f * p_dipole.dot(p_pixel_normal), 0.25f);
-	const float g_ref = MAX(1.0f + 0.85f * p_dipole.dot(p_probe_normal), 0.35f);
-	return CLAMP(g_pix / g_ref, 0.25f, 1.85f);
+	const float e = MAX(nextgi_l1_irradiance(p_dipole, p_normal), 0.05f);
+	const float e_probe = MAX(nextgi_l1_irradiance(p_dipole, p_probe_normal), 0.05f);
+	return CLAMP(e / e_probe, 0.05f, 4.0f);
 }
 
-// CPU model of nextgi_gtao_slice_integral() / normalized slice visibility in nextgi_gather_body_inc.glsl.
-_FORCE_INLINE_ float nextgi_short_range_gtao_slice_visibility(float p_h1, float p_h2, float p_n_angle) {
-	auto half_int = [](float p_h, float p_n) -> float {
-		return 0.25f * (-Math::cos(2.0f * p_h - p_n) + Math::cos(p_n) + 2.0f * p_h * Math::sin(p_n));
-	};
-	auto slice_int = [&](float p_a, float p_b) -> float {
-		const float pos_a = MAX(p_a, 0.0f);
-		const float pos_b = MAX(p_b, 0.0f);
-		const float neg_a = MAX(-p_b, 0.0f);
-		const float neg_b = MAX(-p_a, 0.0f);
-		const float vp = pos_b > pos_a ? (half_int(pos_b, p_n_angle) - half_int(pos_a, p_n_angle)) : 0.0f;
-		const float vn = neg_b > neg_a ? (half_int(neg_b, -p_n_angle) - half_int(neg_a, -p_n_angle)) : 0.0f;
-		return MAX(vp + vn, 0.0f);
-	};
-	const float half_pi = float(Math::PI) * 0.5f;
-	const float full = slice_int(p_n_angle - half_pi, p_n_angle + half_pi);
-	const float act = slice_int(p_h1, p_h2);
-	return CLAMP(act / MAX(full, 1.0e-4f), 0.0f, 1.0f);
+// GodotNext: nextgi_near_visibility. CPU model of nextgi_near_occlusion() in scene_forward_clustered.glsl, for one color channel: the share of its ambient
+// light a surface keeps, with the light that bounces between the surfaces of a crevice.
+_FORCE_INLINE_ float nextgi_near_occlusion(float p_visibility, float p_albedo) {
+	const float rho = MIN(p_albedo, 0.5f);
+	const float a = 2.0404f * rho - 0.3324f;
+	const float b = -4.7951f * rho + 0.6417f;
+	const float c = 2.7552f * rho + 0.6903f;
+	return MAX(p_visibility, ((p_visibility * a + b) * p_visibility + c) * p_visibility);
 }
 
+// GodotNext: nextgi_near_visibility. The frame of the near visibility's noise. The camera jitters when TAA or a temporal
+// upscaler averages the frames, and the noise then never repeats a short cycle. Otherwise the pattern holds still.
+_FORCE_INLINE_ uint32_t nextgi_near_noise_frame(const Vector2 &p_taa_jitter, uint32_t p_frame) {
+	return p_taa_jitter != Vector2() ? p_frame : 0u;
+}
+
+// GodotNext: nextgi_probe_mean (#313 Part B). Per-probe RGBA16F mean irradiance (rgb) + distance (a),
+// matching nextgi_denoise_diffuse.glsl's rgba16f image layout so probe-resolution spatial and temporal
+// denoising run directly on probe_mean_image (1/64 the work at Epic).
 _FORCE_INLINE_ RenderingDevice::DataFormat nextgi_probe_mean_format() {
 	return RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT;
 }
@@ -171,6 +171,40 @@ struct NextGISpecularDenoiseRing {
 		history_slot ^= 1u;
 	}
 };
+
+// GodotNext: nextgi_probe_gate. The passes NextGIGather::_denoise_probes() runs, in order, on the textures of its two
+// signals: the probe means and the directional dipoles. The temporal pass reads the unfiltered probes. The spatial pass
+// runs once, on the accumulated means, and writes the old history texture, which nothing reads any more. After the
+// steps the caller swaps scratch and history of both signals, so the history only ever holds unfiltered light.
+struct NextGIProbeSignal {
+	RID image; // Written by MODE_PROBE_MEAN, read by integration and rough reflections.
+	RID scratch;
+	RID history;
+};
+
+struct NextGIProbeDenoiseStep {
+	enum Type {
+		TYPE_COPY,
+		TYPE_TEMPORAL,
+		TYPE_SPATIAL,
+	};
+	Type type = TYPE_COPY;
+	RID source;
+	RID output;
+	RID history; // Read by TYPE_TEMPORAL only.
+};
+
+// Without a history the raw probes take the place of the accumulated ones and seed it.
+_FORCE_INLINE_ Vector<NextGIProbeDenoiseStep> nextgi_probe_denoise_steps(const NextGIProbeSignal &p_means, const NextGIProbeSignal &p_dipoles, bool p_history_valid) {
+	const NextGIProbeDenoiseStep::Type accumulate = p_history_valid ? NextGIProbeDenoiseStep::TYPE_TEMPORAL : NextGIProbeDenoiseStep::TYPE_COPY;
+	return {
+		{ accumulate, p_means.image, p_means.scratch, p_means.history },
+		{ accumulate, p_dipoles.image, p_dipoles.scratch, p_dipoles.history },
+		{ NextGIProbeDenoiseStep::TYPE_SPATIAL, p_means.scratch, p_means.history, RID() },
+		{ NextGIProbeDenoiseStep::TYPE_COPY, p_means.history, p_means.image, RID() },
+		{ NextGIProbeDenoiseStep::TYPE_COPY, p_dipoles.scratch, p_dipoles.image, RID() },
+	};
+}
 
 // 8x8 workgroups, one thread per trace pixel.
 _FORCE_INLINE_ uint32_t nextgi_reflect_dispatch_groups(uint32_t p_trace_pixels) {
@@ -251,11 +285,15 @@ class NextGIGather {
 
 	RID probe_image;
 	RID probe_mean_image; // GodotNext: nextgi_probe_mean (#313). Per-probe RGBA16F mean irradiance + distance.
-	RID probe_dir_image; // GodotNext: per-probe RGBA16F world-space L1-SH directional dipole (xyz) + probe distance (a).
+	RID probe_dir_image; // GodotNext: nextgi_probe_l1. Per-probe RGBA16F world-space dipole of the light (xyz) + probe distance (a).
 	RID probe_scratch;
-	RID probe_history;
+	RID probe_history; // Accumulated probe means, never spatially filtered.
+	RID probe_dir_scratch;
+	RID probe_dir_history;
 	RID history_length;
 	RID history_length_prev;
+	RID probe_noise; // GodotNext: nextgi_probe_gate. Per-probe RG16F relative variance of one frame, see TemporalParams.
+	RID probe_noise_prev;
 	RID probe_normal_cur;
 	RID probe_normal_prev;
 	bool probe_normal_valid = false;
@@ -269,14 +307,14 @@ class NextGIGather {
 	RID prev_ambient;
 	RID ambient_dist_cur;
 	RID ambient_dist_prev;
-	uint32_t ambient_w = 0;
-	uint32_t ambient_h = 0;
+	Size2i ambient_size; // RB_TEX_AMBIENT's size: smaller than the screen with half-resolution GI.
 	bool ambient_history_valid = false;
 	RID last_depth;
 	RID last_normal_roughness;
 	RID last_velocity;
 	Projection last_inv_projection;
 	Projection last_prev_view_proj;
+	Projection last_prev_view_proj_same_jitter; // For the probes, which sit on fixed pixels.
 	Vector3 last_camera_pos;
 	Vector3 last_prev_camera_pos;
 	bool history_valid = false;
@@ -347,6 +385,7 @@ class NextGIGather {
 	RID dummy_color;
 	RID dummy_3d;
 	RID dummy_storage;
+	RID dummy_visibility;
 	RID dummy_buffer;
 	RID dummy_rw_buffer;
 	RID sampler;
@@ -414,7 +453,7 @@ class NextGIGather {
 	// 4 hit-radiance reference, 5 reflect, 6 far field).
 	RID _pipeline(int p_variant) const;
 	void _bind_trace_set(int64_t p_list, bool p_reads_arena = true) const;
-	bool _ensure_targets(uint32_t p_screen_w, uint32_t p_screen_h);
+	bool _ensure_targets(uint32_t p_screen_w, uint32_t p_screen_h, const Size2i &p_ambient_size);
 	bool _bind(RenderDataRD *p_render_data, uint32_t p_feedback_count, uint32_t p_feedback_stride, bool p_rough_from_probes = false);
 	void _denoise_probes();
 	void _denoise_specular();
@@ -467,6 +506,7 @@ public:
 		Projection inv_view_proj;
 		Projection view_proj;
 		Projection prev_view_proj;
+		Projection prev_view_proj_same_jitter;
 		Projection inv_projection;
 		Basis view_to_world;
 	};

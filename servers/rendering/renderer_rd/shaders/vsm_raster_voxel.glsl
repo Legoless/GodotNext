@@ -129,6 +129,11 @@ void main() {
 
 			float depth = 0.0;
 			vec4 clip = vsm_page_clip_position(md, mip, slot, world_pos, depth);
+			// The far side of the voxel along the light: its center can lie in front of the surface it stands for, which
+			// would then shadow itself.
+			vec3 depth_row = is_directional ? md.row2.xyz : md.row3.xyz;
+			vec3 local_depth_row = depth_row.x * record.transform[0].xyz + depth_row.y * record.transform[1].xyz + depth_row.z * record.transform[2].xyz;
+			float half_extent = 0.5 * voxel_size * (abs(local_depth_row.x) + abs(local_depth_row.y) + abs(local_depth_row.z));
 			bool valid = false;
 			vec2 px_center = vec2(0.0);
 			float texel_size = md.texel_scale * float(1u << mip);
@@ -170,7 +175,7 @@ void main() {
 				p1 = min(p1, page_max);
 
 				if (p0.x <= p1.x && p0.y <= p1.y) {
-					uint packed_depth = vsm_depth_pack(depth);
+					uint packed_depth = vsm_depth_pack(depth + half_extent);
 					if (packed_depth != 0u) {
 						for (int py = p0.y; py <= p1.y; py++) {
 							for (int px = p0.x; px <= p1.x; px++) {

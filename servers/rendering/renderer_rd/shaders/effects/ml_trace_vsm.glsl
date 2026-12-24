@@ -142,7 +142,15 @@ bool sc_use_vsm_coarse() {
 
 #include "../vsm_page_table_inc.glsl"
 #include "../vsm_raster_inc.glsl"
+
+// Uses the page table and raster helpers above.
 #include "../vsm_coarse_inc.glsl"
+
+// Only the shading normal is known here, normal map included, so the offset also has to cover its tilt.
+#undef VSM_SMRT_DIRECTIONAL_NORMAL_BIAS_TEXELS
+#define VSM_SMRT_DIRECTIONAL_NORMAL_BIAS_TEXELS VSM_SMRT_NORMAL_BIAS_TEXELS
+
+// The directional offset above applies in here.
 #include "../vsm_smrt_inc.glsl"
 
 uvec2 ml_vsm_downsample_offset(uint p_phase) {
@@ -215,7 +223,8 @@ void main() {
 
 	uint ltype = (samp.x >> ML_SAMPLE_TYPE_SHIFT) & ML_SAMPLE_TYPE_MASK;
 	uint lidx = samp.x & ML_SAMPLE_INDEX_MASK;
-	vec2 noise = vsm_blue_noise_sample(fpx, float(params.sample_config.z + k * 13u));
+	// A running frame number, small enough for a float.
+	vec2 noise = vsm_blue_noise_sample(fpx, float((params.sample_config.z + k * 13u) & 1023u));
 
 	float vis = 1.0;
 	float hit_t = ML_HIT_DIST_MISS;

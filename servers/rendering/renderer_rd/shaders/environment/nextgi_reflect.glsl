@@ -43,7 +43,9 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
+#include "nextgi_blue_noise_inc.glsl"
 #include "nextgi_hit_lighting_common_inc.glsl"
+#include "nextgi_probe_inc.glsl"
 #include "nextgi_reflect_inc.glsl"
 #include "nextgi_sky_inc.glsl"
 #include "nextgi_view_inc.glsl"
@@ -116,7 +118,7 @@ layout(set = 0, binding = 13, std430) restrict readonly buffer MarkParams {
 	vec4 fog_light_color; // rgb color, a energy
 	vec4 view_to_world[3];
 	uvec4 counts0; // x frame, y record_count, z material_count, w max_rays
-	uvec4 counts1; // x reflect_enabled, y reflect_debug, z flags (b0 blue_noise, b1 front_layer, b2 has_translucent, b3 probe_mean_valid), w hiz_max_mip
+	uvec4 counts1; // x reflect_enabled, y reflect_debug, z flags (b0 blue_noise, b1 front_layer, b2 has_translucent, b3 probe_mean_valid, b4 traced pixels only, b5 rough pixels only), w hiz_max_mip
 }
 mark_params;
 
@@ -158,15 +160,15 @@ layout(rgba16f, set = 0, binding = 19) restrict uniform image2D specular_debug_i
 layout(rgba16f, set = 0, binding = 20) uniform restrict readonly image2D probe_mean_image;
 // Precomputed 16x16 depth-gated tile-average probe normals (view space, encoded) from MODE_PROBE_NORMAL.
 layout(set = 0, binding = 21) uniform sampler2D probe_normal_tex;
+// GodotNext: nextgi_probe_l1. Denoised per-probe dipole of the light (xyz) and probe distance (a).
+layout(rgba16f, set = 0, binding = 22) uniform restrict readonly image2D probe_dir_image;
 
 #define NEXTGI_SCREEN_HIZ_TEX hiz_tex
 #define NEXTGI_SCREEN_LAST_FRAME_TEX last_frame_tex
 #include "nextgi_screen_trace_inc.glsl"
 
 vec2 mark_blue_noise(ivec2 p_pixel, uint p_frame) {
-	vec2 offset = fract(vec2(p_frame) * vec2(0.7548776662, 0.5698402910)) * 64.0;
-	ivec2 coord = (p_pixel + ivec2(offset)) & ivec2(63);
-	return texelFetch(blue_noise_tex, coord, 0).rg;
+	return nextgi_blue_noise_value(texelFetch(blue_noise_tex, nextgi_blue_noise_texel(p_pixel, p_frame), 0).rg);
 }
 
 vec3 mark_miss_radiance(vec3 p_direction) {
@@ -200,7 +202,8 @@ vec3 mark_probe_tile_normal(ivec2 p_probe_id, ivec2 p_anchor, mat3 p_view_to_wor
 
 // GodotNext: nextgi_rough_from_probes (#312). Shade rough reflection pixels from the denoised
 // screen-probe means using 2x2 depth/normal interpolation and a 3x3 ring fallback.
-bool mark_sample_rough_probes(vec2 p_full, ivec2 p_full_size, vec3 p_world, vec3 p_normal, mat3 p_view_to_world, out vec3 r_irradiance) {
+// GodotNext: nextgi_probe_l1. The probes' light is turned to the reflected direction, as in nextgi_sample_rough_probes().
+bool mark_sample_rough_probes(vec2 p_full, ivec2 p_full_size, vec3 p_world, vec3 p_normal, vec3 p_refl_dir, mat3 p_view_to_world, out vec3 r_irradiance) {
 	ivec2 probe_dims = imageSize(probe_mean_image);
 	float view_dist = max(length(p_world - mark_params.camera_pos_radius.xyz), 0.05);
 	vec2 probe_f = (p_full - 8.0) / 16.0;
@@ -231,11 +234,12 @@ bool mark_sample_rough_probes(vec2 p_full, ivec2 p_full_size, vec3 p_world, vec3
 			float plane_dist = min(abs(dot(p_world_anchor - p_world, p_normal)), abs(dot(p_world_anchor - p_world, p_normal_anchor)));
 			float depth_weight = 1.0 / (1.0 + (plane_dist / (0.05 * view_dist)) + abs(view_dist - probe.a) * 0.5);
 			float normal_weight = pow(max(dot(p_normal, p_normal_anchor), 0.0), 2.0);
+			vec3 irradiance = probe.rgb * nextgi_probe_dir_scale(imageLoad(probe_dir_image, id), p_refl_dir, p_normal_anchor);
 			float w = bilinear * depth_weight * normal_weight;
-			accum += probe.rgb * w;
+			accum += irradiance * w;
 			weight += w;
 			float fw = bilinear * depth_weight;
-			fallback_accum += probe.rgb * fw;
+			fallback_accum += irradiance * fw;
 			fallback_weight += fw;
 		}
 	}
@@ -259,9 +263,11 @@ bool mark_sample_rough_probes(vec2 p_full, ivec2 p_full_size, vec3 p_world, vec3
 					continue;
 				}
 				vec3 p_world_anchor = nextgi_view_reconstruct(mark_params.inv_view_proj, (vec2(p_anchor) + 0.5) / mark_params.screen_size_origin.xy, p_depth);
+				vec3 p_normal_anchor = mark_probe_tile_normal(id, p_anchor, p_view_to_world);
 				float plane_dist = abs(dot(p_world_anchor - p_world, p_normal));
 				float depth_weight = 1.0 / (1.0 + (plane_dist / (0.05 * view_dist)) + abs(view_dist - probe.a) * 0.5);
-				fallback_accum += probe.rgb * depth_weight;
+				vec3 irradiance = probe.rgb * nextgi_probe_dir_scale(imageLoad(probe_dir_image, id), p_refl_dir, p_normal_anchor);
+				fallback_accum += irradiance * depth_weight;
 				fallback_weight += depth_weight;
 			}
 		}
@@ -294,10 +300,23 @@ void main() {
 	vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
 	ivec2 full = ivec2(clamp(uv * vec2(full_size), vec2(0.0), vec2(full_size) - 1.0));
 	float depth = texelFetch(depth_tex, full, 0).r;
+	// With hit lighting for diffuse GI, the rays are marked before the screen probes have their light. The traced pixels
+	// and the background are written then, and a second dispatch shades the rough pixels from the finished probes.
+	bool traced_only = (mark_params.counts1.z & 16u) != 0u;
+	bool rough_only = (mark_params.counts1.z & 32u) != 0u;
 	if (depth <= 0.0 || mark_params.counts1.x == 0u) {
-		imageStore(reflection_image, pixel, vec4(0.0));
-		imageStore(specular_hit_image, pixel, vec4(65504.0));
-		mark_write_debug(pixel, 65504.0);
+		if (!rough_only) {
+			imageStore(reflection_image, pixel, vec4(0.0));
+			imageStore(specular_hit_image, pixel, vec4(65504.0));
+			mark_write_debug(pixel, 65504.0);
+		}
+		return;
+	}
+
+	vec4 guide = texelFetch(normal_roughness_tex, full, 0);
+	float roughness = nextgi_reflect_decode_roughness(guide.a);
+	float max_trace_roughness = mark_params.screen_size_origin.w;
+	if (roughness > max_trace_roughness ? traced_only : rough_only) {
 		return;
 	}
 
@@ -306,20 +325,18 @@ void main() {
 		hl_counters.data.sink = traced_prev;
 	}
 
-	vec4 guide = texelFetch(normal_roughness_tex, full, 0);
-	float roughness = nextgi_reflect_decode_roughness(guide.a);
 	mat3 view_to_world = mat3(mark_params.view_to_world[0].xyz, mark_params.view_to_world[1].xyz, mark_params.view_to_world[2].xyz);
 	vec3 normal = nextgi_view_world_normal(view_to_world, guide.xyz);
 	vec3 world = nextgi_view_reconstruct(mark_params.inv_view_proj, (vec2(full) + 0.5) / mark_params.screen_size_origin.xy, depth);
 	vec3 view_dir = normalize(mark_params.camera_pos_radius.xyz - world);
 	vec3 origin = world + normal * mark_params.screen_size_origin.z;
 
-	float max_trace_roughness = mark_params.screen_size_origin.w;
 	if (roughness > max_trace_roughness) {
 		vec3 radiance;
 		bool shaded_from_probes = false;
 		if ((mark_params.counts1.z & 8u) != 0u) {
-			shaded_from_probes = mark_sample_rough_probes(vec2(full), full_size, world, normal, view_to_world, radiance);
+			vec3 refl_dir = normalize(mix(reflect(-view_dir, normal), normal, roughness * roughness));
+			shaded_from_probes = mark_sample_rough_probes(vec2(full), full_size, world, normal, refl_dir, view_to_world, radiance);
 		}
 		if (!shaded_from_probes) {
 			vec3 dir = reflect(-view_dir, normal);

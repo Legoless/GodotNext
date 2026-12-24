@@ -1565,8 +1565,21 @@ layout(location = 4) out vec4 rr_specular_albedo_buffer;
 #define SPECULAR_SCHLICK_GGX
 #endif
 
+#include "../environment/nextgi_reflect_inc.glsl"
 #include "../scene_forward_gi_inc.glsl"
 #include "../scene_forward_lights_inc.glsl"
+
+// GodotNext: nextgi_near_visibility. The share of its ambient light a surface keeps in a crevice. The light that bounces
+// between the crevice's walls lifts bright materials more than dark ones: the multi-bounce fit of Jimenez et al.,
+// "Practical Real-Time Strategies for Accurate Indirect Occlusion" (2016), never below the visibility itself.
+// Surfaces count as at most .5 bright, so white crevices keep their shape.
+vec3 nextgi_near_occlusion(float p_visibility, vec3 p_albedo) {
+	vec3 rho = min(p_albedo, vec3(0.5));
+	vec3 a = 2.0404 * rho - 0.3324;
+	vec3 b = -4.7951 * rho + 0.6417;
+	vec3 c = 2.7552 * rho + 0.6903;
+	return max(vec3(p_visibility), ((p_visibility * a + b) * p_visibility + c) * p_visibility);
+}
 
 #endif //!defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
 
@@ -3064,6 +3077,8 @@ void fragment_shader(in SceneData scene_data) {
 
 	vec4 nextgi_buffer_ambient = vec4(0.0);
 	vec4 nextgi_buffer_reflection = vec4(0.0);
+	vec3 nextgi_near_ambient_occlusion = vec3(1.0);
+	vec3 nextgi_near_ambient_loss = vec3(0.0); // What the near visibility takes from ambient_light.
 	if (!sc_use_forward_gi() && (bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_GI_BUFFERS) || (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_NEXTGI) && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)))) { //use GI buffers
 
 		vec2 coord;
@@ -3105,6 +3120,28 @@ void fragment_shader(in SceneData scene_data) {
 		vec4 buffer_reflection = textureLod(sampler2D(reflection_buffer, SAMPLER_LINEAR_CLAMP), coord, 0.0);
 #endif // USE_MULTIVIEW
 
+		// GodotNext: nextgi_near_visibility. Read like the ambient it belongs to. SSAO stays a separate term.
+		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_NEXTGI_NEAR_VISIBILITY)) {
+#ifdef USE_MULTIVIEW
+			float near_visibility = textureLod(sampler2DArray(nextgi_near_visibility_buffer, SAMPLER_LINEAR_CLAMP), vec3(coord, ViewIndex), 0.0).r;
+			float prepass_roughness = textureLod(sampler2DArray(normal_roughness_buffer, SAMPLER_NEAREST_CLAMP), vec3(coord, ViewIndex), 0.0).a;
+#else // USE_MULTIVIEW
+			float near_visibility = textureLod(sampler2D(nextgi_near_visibility_buffer, SAMPLER_LINEAR_CLAMP), coord, 0.0).r;
+			float prepass_roughness = textureLod(sampler2D(normal_roughness_buffer, SAMPLER_NEAREST_CLAMP), coord, 0.0).a;
+#endif // USE_MULTIVIEW
+			nextgi_near_ambient_occlusion = nextgi_near_occlusion(near_visibility, albedo);
+			if (!bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
+				nextgi_near_ambient_loss = buffer_ambient.rgb * (1.0 - nextgi_near_ambient_occlusion) * buffer_ambient.a;
+			}
+			buffer_ambient.rgb *= nextgi_near_ambient_occlusion;
+			// Reflections too rough to trace hold the screen probes' light, like the ambient, and keep the same share of it.
+			// Traced ones stay as they are: their rays hit the crevice's walls. The reflection pass decides by the roughness
+			// of the prepass. The one here can be higher, from the roughness limiter or a decal.
+			if (nextgi_reflect_decode_roughness(prepass_roughness) > implementation_data.nextgi_max_trace_roughness) {
+				buffer_reflection.rgb *= nextgi_near_ambient_occlusion;
+			}
+		}
+
 		nextgi_buffer_ambient = buffer_ambient;
 		nextgi_buffer_reflection = buffer_reflection;
 		if (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_NEXTGI_ROUGH_REFLECTION)) {
@@ -3121,6 +3158,7 @@ void fragment_shader(in SceneData scene_data) {
 #else // USE_MULTIVIEW
 			indirect_specular_light = textureLod(sampler2D(ambient_buffer, SAMPLER_LINEAR_CLAMP), coord, rough_reflection_lod).rgb;
 #endif // USE_MULTIVIEW
+			indirect_specular_light *= nextgi_near_ambient_occlusion;
 		} else if (!bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_NEXTGI)) {
 #ifndef USE_LIGHTMAP
 			// GodotNext: legacy_gi_buffers (#248). A view without NextGI mixes the SDFGI and VoxelGI
@@ -3290,6 +3328,10 @@ void fragment_shader(in SceneData scene_data) {
 
 	//finalize ambient light here
 	{
+		// GodotNext: nextgi_near_visibility. The specular occlusion below takes a dark ambient as a sign of occlusion.
+		// Rough reflections already have the near visibility and traced ones do not need it, so it reads the ambient
+		// without it.
+		vec3 open_ambient_light = ambient_light + nextgi_near_ambient_loss;
 #ifdef MULTI_BOUNCE_OCCLUSION_ENABLED
 		// Apply multi-bounce ambient-occlusion approximation to ambient light:
 		// https://blog.selfshadow.com/publications/s2016-shading-course/activision/s2016_pbs_activision_occlusion.pdf#page=78
@@ -3300,9 +3342,11 @@ void fragment_shader(in SceneData scene_data) {
 			vec3 x = vec3(ao);
 			vec3 bounce_occlusion = max(x, ((x * a + b) * x + c) * x);
 			ambient_light *= bounce_occlusion;
+			open_ambient_light *= bounce_occlusion;
 		}
 #else // MULTI_BOUNCE_OCCLUSION_ENABLED
 		ambient_light *= ao;
+		open_ambient_light *= ao;
 #endif // MULTI_BOUNCE_OCCLUSION_ENABLED
 #ifndef SPECULAR_OCCLUSION_DISABLED
 #ifdef BENT_NORMAL_MAP_USED
@@ -3337,7 +3381,7 @@ void fragment_shader(in SceneData scene_data) {
 		float specular_occlusion = area / (M_TAU * (1.0 - cos_a_s));
 		indirect_specular_light *= specular_occlusion;
 #else // BENT_NORMAL_MAP_USED
-		float specular_occlusion = (ambient_light.r * 0.3 + ambient_light.g * 0.59 + ambient_light.b * 0.11) * 2.0; // Luminance of ambient light.
+		float specular_occlusion = (open_ambient_light.r * 0.3 + open_ambient_light.g * 0.59 + open_ambient_light.b * 0.11) * 2.0; // Luminance of ambient light.
 		specular_occlusion = min(specular_occlusion * 4.0, 1.0); // This multiplication preserves speculars on bright areas.
 
 		float reflective_f = (1.0 - roughness) * metallic;
@@ -3609,7 +3653,14 @@ void fragment_shader(in SceneData scene_data) {
 							} else {
 								float vsm_size = clamp(directional_lights.data[i].size, 0.0, 1.0);
 								uint vsm_unused_rays;
-								shadow = vsm_shadow_directional_ex(directional_lights.data[i].vsm_map_base, dir_vsm_flags, vsm_world_position(vertex), vsm_world_normal(geo_normal), sqrt(vsm_size / (2.0 - vsm_size)), depth_z, vsm_pixel_noise(), bool(VSM_CULL_BACKFACES), true, vsm_unused_rays);
+								vec3 vsm_normal = geo_normal;
+#if !VSM_CULL_BACKFACES
+								// A leaf lit from behind: the offset and the receiver's plane belong to its side that faces the light.
+								if (dot(geo_normal, light_dir) < 0.0) {
+									vsm_normal = -geo_normal;
+								}
+#endif
+								shadow = vsm_shadow_directional_ex(directional_lights.data[i].vsm_map_base, dir_vsm_flags, vsm_world_position(vertex), vsm_world_normal(vsm_normal), sqrt(vsm_size / (2.0 - vsm_size)), depth_z, vsm_pixel_noise(), bool(VSM_CULL_BACKFACES), true, vsm_unused_rays);
 							}
 						} else if (sc_use_directional_soft_shadows() && directional_lights.data[i].softshadow_angle > 0) {
 #else

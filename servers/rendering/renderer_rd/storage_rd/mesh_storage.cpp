@@ -34,6 +34,7 @@
 #include "core/config/project_settings.h"
 #include "core/io/resource_format_ngm.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_rt_scene.h"
+#include "servers/rendering/renderer_rd/forward_clustered/nextgeo_vsm.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 // GodotNext: nextgi_hit_groups (#130)
@@ -3453,6 +3454,7 @@ void MeshStorage::_multimesh_allocate_data(RID p_multimesh, int p_instances, RSE
 	//print_line("allocate, elements: " + itos(p_instances) + " 2D: " + itos(p_transform_format == RSE::MULTIMESH_TRANSFORM_2D) + " colors " + itos(multimesh->uses_colors) + " data " + itos(multimesh->uses_custom_data) + " stride " + itos(multimesh->stride_cache) + " total size " + itos(multimesh->stride_cache * multimesh->instances));
 	multimesh->data_cache = Vector<float>();
 	multimesh->aabb = AABB();
+	multimesh->max_element_scale = MULTIMESH_SCALE_UNKNOWN;
 	multimesh->aabb_dirty = false;
 	multimesh->visible_instances = MIN(multimesh->visible_instances, multimesh->instances);
 	multimesh->motion_vectors_current_offset = 0;
@@ -3666,6 +3668,12 @@ bool MeshStorage::multimesh_is_rt_dynamic(RID p_multimesh) const {
 	return nextgi_rt_multimesh_is_dynamic(state);
 }
 
+// GodotNext: vsm_caching (#212).
+float MeshStorage::multimesh_get_max_element_scale(RID p_multimesh) const {
+	const MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+	return multimesh != nullptr && !multimesh->aabb_dirty ? multimesh->max_element_scale : MULTIMESH_SCALE_UNKNOWN;
+}
+
 // GodotNext: vsm_caching (#212, plan §21.3 contract S5).
 bool MeshStorage::multimesh_is_vsm_dynamic(RID p_multimesh) const {
 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
@@ -3757,6 +3765,7 @@ void MeshStorage::_multimesh_re_create_aabb(MultiMesh *multimesh, const float *p
 		return;
 	}
 	AABB aabb;
+	float max_element_scale = 0.0f;
 	AABB mesh_aabb = mesh_get_aabb(multimesh->mesh);
 	for (int i = 0; i < p_instances; i++) {
 		const float *data = p_data + multimesh->stride_cache * i;
@@ -3775,6 +3784,7 @@ void MeshStorage::_multimesh_re_create_aabb(MultiMesh *multimesh, const float *p
 			t.basis.rows[2][1] = data[9];
 			t.basis.rows[2][2] = data[10];
 			t.origin.z = data[11];
+			max_element_scale = MAX(max_element_scale, nextgeo_vsm_instance_scale(reinterpret_cast<const float (*)[4]>(data)));
 
 		} else {
 			t.basis.rows[0][0] = data[0];
@@ -3784,6 +3794,7 @@ void MeshStorage::_multimesh_re_create_aabb(MultiMesh *multimesh, const float *p
 			t.basis.rows[1][0] = data[4];
 			t.basis.rows[1][1] = data[5];
 			t.origin.y = data[7];
+			max_element_scale = MULTIMESH_SCALE_UNKNOWN;
 		}
 
 		if (i == 0) {
@@ -3794,6 +3805,7 @@ void MeshStorage::_multimesh_re_create_aabb(MultiMesh *multimesh, const float *p
 	}
 
 	multimesh->aabb = aabb;
+	multimesh->max_element_scale = max_element_scale;
 }
 
 void MeshStorage::_multimesh_create_indirect_command_buffer(MultiMesh *multimesh) {
@@ -4171,6 +4183,7 @@ void MeshStorage::_multimesh_set_custom_aabb(RID p_multimesh, const AABB &p_aabb
 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
 	ERR_FAIL_NULL(multimesh);
 	multimesh->custom_aabb = p_aabb;
+	multimesh->max_element_scale = MULTIMESH_SCALE_UNKNOWN; // Not updated while a custom AABB is set.
 	multimesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
 }
 

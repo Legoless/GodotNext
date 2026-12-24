@@ -456,6 +456,8 @@ private:
 		SCREEN_SPACE_EFFECTS_FLAGS_NEXTGI_ROUGH_REFLECTION = (1 << 6),
 		// GodotNext: ps_lumen_lite (#183). Lite leaves smooth specular to the forward pass and SSR.
 		SCREEN_SPACE_EFFECTS_FLAGS_NEXTGI_LITE = (1 << 7),
+		// GodotNext: nextgi_near_visibility. NextGI's ambient takes the near visibility of nextgi_near_visibility_buffer.
+		SCREEN_SPACE_EFFECTS_FLAGS_NEXTGI_NEAR_VISIBILITY = (1 << 8),
 	};
 
 	struct SceneState {
@@ -469,7 +471,7 @@ private:
 			uint32_t ss_effects_flags;
 			float ssao_light_affect;
 			float ssao_ao_affect;
-			uint32_t pad1;
+			float nextgi_max_trace_roughness; // GodotNext: nextgi_near_visibility. Rougher surfaces reflect the screen probes' light.
 
 			float sdf_to_bounds[16];
 

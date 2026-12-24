@@ -3441,6 +3441,36 @@ private:
 	}
 };
 
+// Writes the allocated pages of a directional light's level 0 from a height field p_height(x, z).
+template <typename Height>
+void fill_heights(ProjectionScene &r_scene, const Height &p_height) {
+	const VSM::MapData &map = r_scene.maps[0];
+	const float scale = std::ldexp(1.0f, VSM::CLIPMAP_TEXEL0_EXPONENT);
+	const Vector3 axis_x = Vector3(map.rows[0][0], map.rows[0][1], map.rows[0][2]) * scale;
+	const Vector3 axis_y = Vector3(map.rows[1][0], map.rows[1][1], map.rows[1][2]) * scale;
+	r_scene.pool_height = (r_scene.pages.size() + ProjectionScene::GRID - 1) / ProjectionScene::GRID * VSM::PAGE_SIZE;
+	r_scene.pool.resize(uint64_t(r_scene.pool_width) * r_scene.pool_height * 2);
+	memset(r_scene.pool.ptr(), 0, r_scene.pool.size() * sizeof(uint32_t));
+	for (uint32_t page = 0; page < r_scene.pages.size(); page++) {
+		const ProjectionScene::Page &rec = r_scene.pages[page];
+		const Vector2i mip_origin = VSM::clipmap_mip_origin(Vector2i(map.origin[0], map.origin[1]), rec.mip);
+		const int32_t side = int32_t(VSM::PAGES_PER_SIDE >> rec.mip);
+		const int32_t ax = mip_origin.x + int32_t(Math::posmod(int32_t(rec.x) - mip_origin.x, side));
+		const int32_t ay = mip_origin.y + int32_t(Math::posmod(int32_t(rec.y) - mip_origin.y, side));
+		const double span = std::ldexp(1.0, int32_t(rec.mip) + VSM::CLIPMAP_TEXEL0_EXPONENT);
+		for (uint32_t ty = 0; ty < VSM::PAGE_SIZE; ty++) {
+			for (uint32_t tx = 0; tx < VSM::PAGE_SIZE; tx++) {
+				const double cx = (double(ax * int32_t(VSM::PAGE_SIZE) + int32_t(tx)) + 0.5) * span;
+				const double cy = (double(ay * int32_t(VSM::PAGE_SIZE) + int32_t(ty)) + 0.5) * span;
+				const Vector3 column = axis_x * float(cx) + axis_y * float(cy);
+				const uint32_t px = (page % ProjectionScene::GRID) * VSM::PAGE_SIZE + tx;
+				const uint32_t py = (page / ProjectionScene::GRID) * VSM::PAGE_SIZE + ty;
+				r_scene.pool[uint64_t(py) * r_scene.pool_width + px] = VSM::depth_pack(VSM::row_dot(map.rows[2], Vector3(column.x, p_height(float(column.x), float(column.z)), column.z)));
+			}
+		}
+	}
+}
+
 // A sun straight down: the light's -Z is world -Y.
 Basis down_sun() {
 	return Basis::looking_at(Vector3(0, -1, 0), Vector3(0, 0, -1));
@@ -3725,6 +3755,324 @@ TEST_CASE("[VSM] Directional SMRT keeps the shadow continuous across overlapping
 		const Vector3 up(0, 1, 0);
 		CHECK(VSM::shadow_directional(in, 0, flags, Vector3(0, scene.lower_slab_height, 0), up, tan_half) == 0.0f);
 		CHECK(VSM::shadow_directional(in, 0, flags, Vector3(1, scene.lower_slab_height, 0), up, tan_half) == 1.0f);
+	}
+}
+
+TEST_CASE("[VSM] Directional SMRT finds the blockers between its steps") {
+	using namespace TestVirtualShadowMapProjection;
+
+	// The steps of a ray are far apart. These scenes have exact answers: the sun is a disk, the ground is flat, and the
+	// blockers stand at a height given in texels of 3.906 mm.
+	constexpr float TEXEL = 1.0f / 256.0f;
+	const uint32_t count = 4;
+	const uint32_t flags = VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count);
+	const VSM::PoolQuality presets[] = { VSM::POOL_QUALITY_LOW, VSM::POOL_QUALITY_MEDIUM, VSM::POOL_QUALITY_HIGH, VSM::POOL_QUALITY_EPIC };
+	const auto lit_at = [&](VSM::ProjectionInput p_in, VSM::PoolQuality p_preset, float p_x, float p_z, float p_tan_half_angle) {
+		p_in.footprint = TEXEL;
+		p_in.rays = VSM::smrt_preset_rays(p_preset);
+		p_in.steps = VSM::smrt_preset_steps(p_preset);
+		float lit = 0.0f;
+		for (uint32_t i = 0; i < 256; i++) {
+			p_in.noise = Vector2((float(i % 16) + 0.5f) / 16.0f, (float(i / 16) + 0.5f) / 16.0f);
+			lit += VSM::shadow_directional(p_in, 0, flags, Vector3(p_x, 0.0f, p_z), Vector3(0, 1, 0), p_tan_half_angle) / 256.0f;
+		}
+		return lit;
+	};
+
+	// 1) A disc just wide enough to hide the sun leaves no light, although most steps pass beside it or far behind it.
+	for (float half_angle : { 0.35f, 1.0f }) {
+		const float tan_half = Math::tan(Math::deg_to_rad(half_angle));
+		const float height = 300.0f * TEXEL;
+		const float radius = height * tan_half * 1.05f + 2.0f * TEXEL;
+		ProjectionScene disc;
+		disc.set_maps(sun_levels(count));
+		disc.allocate(0, 2);
+		fill_heights(disc, [&](float p_x, float p_z) { return p_x * p_x + p_z * p_z < radius * radius ? height : 0.0f; });
+		for (VSM::PoolQuality preset : presets) {
+			const float lit = lit_at(disc.input(), preset, 0.3f * TEXEL, 0.3f * TEXEL, tan_half);
+			CHECK_MESSAGE(lit < 0.02f, "preset ", int(preset), ", half angle ", half_angle, ": lit ", lit);
+		}
+	}
+
+	// 2) A bar casts as much shadow as it is wide, spread over its penumbra: neither light through the bar nor shadow
+	//    beside it is left over.
+	for (float half_angle : { 0.265f, 1.0f }) {
+		const float tan_half = Math::tan(Math::deg_to_rad(half_angle));
+		const float height = 300.0f * TEXEL;
+		const float width = 4.0f * TEXEL;
+		ProjectionScene bar;
+		bar.set_maps(sun_levels(count));
+		bar.allocate(0, 2);
+		fill_heights(bar, [&](float p_x, float) { return p_x >= 0.0f && p_x < width ? height : 0.0f; });
+		for (VSM::PoolQuality preset : presets) {
+			const float from = -1.3f * height * tan_half - 2.0f * TEXEL;
+			const float span = width - 2.0f * from;
+			float shadow = 0.0f;
+			for (uint32_t i = 0; i < 100; i++) {
+				shadow += (1.0f - lit_at(bar.input(), preset, from + span * (float(i) + 0.5f) / 100.0f, 0.05f, tan_half)) * span / 100.0f;
+			}
+			CHECK_MESSAGE(std::fabs(shadow / width - 1.0f) < 0.05f, "preset ", int(preset), ", half angle ", half_angle, ": shadow ", shadow / width, " times the width");
+		}
+	}
+
+	// 3) Below the straight edge of a far roof, the lit part of the sun is the part of its disk beside the edge, also for a
+	//    roof further away than the level is wide (1024 of these texels). Outside the penumbra all of it is lit.
+	for (float height_texels : { 700.0f, 1500.0f, 2500.0f }) {
+		const float tan_half = Math::tan(Math::deg_to_rad(0.265f));
+		const float height = height_texels * TEXEL;
+		const float penumbra = height * tan_half;
+		ProjectionScene roof;
+		roof.set_maps(sun_levels(count));
+		roof.allocate(0, 2);
+		fill_heights(roof, [&](float p_x, float) { return p_x < 0.0f ? height : 0.0f; });
+		for (VSM::PoolQuality preset : presets) {
+			float error = 0.0f;
+			for (int32_t i = -10; i <= 10; i++) {
+				const float d = CLAMP(0.12f * float(i), -1.0f, 1.0f);
+				const float visible = 1.0f - (std::acos(d) - d * std::sqrt(1.0f - d * d)) / float(Math::PI);
+				error += std::fabs(lit_at(roof.input(), preset, 0.12f * float(i) * penumbra, 0.05f, tan_half) - visible) / 21.0f;
+			}
+			CHECK_MESSAGE(error < 0.03f, "preset ", int(preset), ", height ", height_texels, " texels: error ", error);
+			const float outside = lit_at(roof.input(), preset, 1.2f * penumbra + 2.0f * TEXEL, 0.05f, tan_half);
+			CHECK_MESSAGE(outside > 0.99f, "preset ", int(preset), ", height ", height_texels, " texels: lit ", outside);
+		}
+	}
+
+	// 4) Below a low roof, a step may land under a leaf far above it. The ray has passed the roof by then.
+	{
+		const float tan_half = Math::tan(Math::deg_to_rad(0.265f));
+		ProjectionScene leaves;
+		leaves.set_maps(sun_levels(count));
+		leaves.allocate(0, 2);
+		const auto leaf_at = [](float p_x, float p_z) { return (int32_t(Math::floor(p_x / TEXEL)) + int32_t(Math::floor(p_z / TEXEL))) % 2 != 0; };
+		fill_heights(leaves, [&](float p_x, float p_z) { return leaf_at(p_x, p_z) ? 700.0f * TEXEL : 6.0f * TEXEL; });
+		for (VSM::PoolQuality preset : presets) {
+			// In the middle of a texel that shows the roof: with the sub-texel jitter every ray starts below it.
+			const float lit = lit_at(leaves.input(), preset, 0.5f * TEXEL, 0.5f * TEXEL, tan_half);
+			CHECK_MESSAGE(lit < 0.01f, "preset ", int(preset), ": lit ", lit);
+		}
+	}
+
+	// 5) A ray behind a roof does not reach the light because the next page is missing.
+	{
+		const float tan_half = Math::tan(Math::deg_to_rad(0.35f));
+		ProjectionScene roof;
+		roof.set_maps(sun_levels(count));
+		roof.allocate(0, 2);
+		fill_heights(roof, [](float, float) { return 900.0f * TEXEL; });
+		for (uint32_t mip = 2; mip < VSM::MIP_COUNT; mip++) {
+			const uint32_t side = VSM::PAGES_PER_SIDE >> mip;
+			for (uint32_t y = 0; y < side; y++) {
+				for (uint32_t x = 0; x < MAX(side / 2, 1u); x++) {
+					roof.table[VSM::entry_index(0, mip, x, y)] = 0;
+				}
+			}
+		}
+		for (VSM::PoolQuality preset : presets) {
+			const float lit = lit_at(roof.input(), preset, -1.5f * TEXEL, 0.05f, tan_half);
+			CHECK_MESSAGE(lit < 0.01f, "preset ", int(preset), ": lit ", lit);
+		}
+	}
+
+	// 6) Open ground stays lit next to low and high blockers that do not reach the sun.
+	for (float height_texels : { 1.5f, 6.0f, 60.0f, 300.0f }) {
+		const float tan_half = Math::tan(Math::deg_to_rad(0.265f));
+		ProjectionScene step;
+		step.set_maps(sun_levels(count));
+		step.allocate(0, 2);
+		fill_heights(step, [&](float p_x, float) { return p_x < 0.0f ? height_texels * TEXEL : 0.0f; });
+		for (VSM::PoolQuality preset : presets) {
+			const float lit = lit_at(step.input(), preset, height_texels * TEXEL * tan_half + 1.6f * TEXEL, 0.05f, tan_half);
+			CHECK_MESSAGE(lit == doctest::Approx(1.0f), "preset ", int(preset), ", height ", height_texels, " texels: lit ", lit);
+		}
+	}
+
+	// 7) Z-oriented roof edge matches X-oriented accuracy (verifies Y-axis texel span and decorrelated sub-texel jitter).
+	{
+		const float tan_half = Math::tan(Math::deg_to_rad(0.265f));
+		const float height = 700.0f * TEXEL;
+		const float penumbra = height * tan_half;
+		ProjectionScene roof_z;
+		roof_z.set_maps(sun_levels(count));
+		roof_z.allocate(0, 2);
+		fill_heights(roof_z, [&](float, float p_z) { return p_z < 0.0f ? height : 0.0f; });
+		for (VSM::PoolQuality preset : presets) {
+			float error = 0.0f;
+			for (int32_t i = -10; i <= 10; i++) {
+				const float d = CLAMP(0.12f * float(i), -1.0f, 1.0f);
+				const float visible = 1.0f - (std::acos(d) - d * std::sqrt(1.0f - d * d)) / float(Math::PI);
+				error += std::fabs(lit_at(roof_z.input(), preset, 0.05f, 0.12f * float(i) * penumbra, tan_half) - visible) / 21.0f;
+			}
+			CHECK_MESSAGE(error < 0.035f, "Z-roof preset ", int(preset), ": error ", error);
+		}
+	}
+
+	// 8) A roof above 4 sampled-mip level extents (16384 texels) still shadows on the last step's go-on extension,
+	//    and open ground beside a missing page stays lit.
+	{
+		const float tan_half = Math::tan(Math::deg_to_rad(0.08f));
+		const float height = 18000.0f * TEXEL;
+		ProjectionScene high_roof;
+		high_roof.set_maps(sun_levels(count));
+		high_roof.allocate(0, 2);
+		fill_heights(high_roof, [&](float p_x, float) { return p_x < 0.0f ? height : 0.0f; });
+		for (VSM::PoolQuality preset : presets) {
+			const float under = lit_at(high_roof.input(), preset, -1.5f * height * tan_half, 0.05f, tan_half);
+			CHECK_MESSAGE(under < 0.02f, "high roof preset ", int(preset), ": lit ", under);
+		}
+
+		ProjectionScene open_missing;
+		open_missing.set_maps(sun_levels(count));
+		open_missing.allocate(0, 2);
+		fill_heights(open_missing, [](float, float) { return 0.0f; });
+		for (uint32_t mip = 2; mip < VSM::MIP_COUNT; mip++) {
+			const uint32_t side = VSM::PAGES_PER_SIDE >> mip;
+			for (uint32_t y = 0; y < side; y++) {
+				for (uint32_t x = 0; x < MAX(side / 2, 1u); x++) {
+					open_missing.table[VSM::entry_index(0, mip, x, y)] = 0;
+				}
+			}
+		}
+		for (VSM::PoolQuality preset : presets) {
+			const float lit = lit_at(open_missing.input(), preset, -1.5f * TEXEL, 0.05f, Math::tan(Math::deg_to_rad(0.35f)));
+			CHECK_MESSAGE(lit == doctest::Approx(1.0f), "open missing page preset ", int(preset), ": lit ", lit);
+		}
+	}
+
+	// 9) Clipmap boundary seam (L0 mip 3 vs L1 mip 2, identical 7.8125 mm texels) stays continuous under a 30 m roof.
+	{
+		const float tan_half = Math::tan(Math::deg_to_rad(0.265f));
+		const float texel = 1.0f / 128.0f;
+		const float height = 30.0f;
+		ProjectionScene seam;
+		seam.set_maps(sun_levels(count));
+		seam.allocate(0, 3);
+		seam.allocate(1, 2);
+		seam.pool_height = (seam.pages.size() + ProjectionScene::GRID - 1) / ProjectionScene::GRID * VSM::PAGE_SIZE;
+		seam.pool.resize(uint64_t(seam.pool_width) * seam.pool_height * 2);
+		memset(seam.pool.ptr(), 0, seam.pool.size() * sizeof(uint32_t));
+		for (uint32_t page = 0; page < seam.pages.size(); page++) {
+			const ProjectionScene::Page &rec = seam.pages[page];
+			const VSM::MapData &map = seam.maps[rec.map];
+			const Vector2i mip_origin = VSM::clipmap_mip_origin(Vector2i(map.origin[0], map.origin[1]), rec.mip);
+			const int32_t side = int32_t(VSM::PAGES_PER_SIDE >> rec.mip);
+			const int32_t ax = mip_origin.x + int32_t(Math::posmod(int32_t(rec.x) - mip_origin.x, side));
+			const int32_t ay = mip_origin.y + int32_t(Math::posmod(int32_t(rec.y) - mip_origin.y, side));
+			const double span = std::ldexp(1.0, int32_t(rec.mip + map.index) + VSM::CLIPMAP_TEXEL0_EXPONENT);
+			const float scale = std::ldexp(1.0f, VSM::CLIPMAP_TEXEL0_EXPONENT + int32_t(map.index));
+			const Vector3 axis_x = Vector3(map.rows[0][0], map.rows[0][1], map.rows[0][2]) * scale;
+			const Vector3 axis_y = Vector3(map.rows[1][0], map.rows[1][1], map.rows[1][2]) * scale;
+			for (uint32_t ty = 0; ty < VSM::PAGE_SIZE; ty++) {
+				for (uint32_t tx = 0; tx < VSM::PAGE_SIZE; tx++) {
+					const double cx = (double(ax * int32_t(VSM::PAGE_SIZE) + int32_t(tx)) + 0.5) * span;
+					const double cy = (double(ay * int32_t(VSM::PAGE_SIZE) + int32_t(ty)) + 0.5) * span;
+					const Vector3 column = axis_x * float(cx) + axis_y * float(cy);
+					const uint32_t px = (page % ProjectionScene::GRID) * VSM::PAGE_SIZE + tx;
+					const uint32_t py = (page / ProjectionScene::GRID) * VSM::PAGE_SIZE + ty;
+					const float h = column.z < 0.0f ? height : 0.0f;
+					seam.pool[uint64_t(py) * seam.pool_width + px] = VSM::depth_pack(VSM::row_dot(map.rows[2], Vector3(column.x, h, column.z)));
+				}
+			}
+		}
+		VSM::ProjectionInput in = seam.input();
+		in.footprint = texel;
+		in.rays = VSM::smrt_preset_rays(VSM::POOL_QUALITY_HIGH);
+		in.steps = VSM::smrt_preset_steps(VSM::POOL_QUALITY_HIGH);
+		float lit_l0 = 0.0f;
+		float lit_l1 = 0.0f;
+		const float z_pen = 0.35f * height * tan_half;
+		for (uint32_t i = 0; i < 256; i++) {
+			in.noise = Vector2((float(i % 16) + 0.5f) / 16.0f, (float(i / 16) + 0.5f) / 16.0f);
+			lit_l0 += VSM::shadow_directional(in, 0, flags, Vector3(2.0f - 0.1f * texel, 0.0f, z_pen), Vector3(0, 1, 0), tan_half) / 256.0f;
+			lit_l1 += VSM::shadow_directional(in, 0, flags, Vector3(2.0f + 0.1f * texel, 0.0f, z_pen), Vector3(0, 1, 0), tan_half) / 256.0f;
+		}
+		CHECK_MESSAGE(std::fabs(lit_l0 - lit_l1) < 0.03f, "L0m3 ", lit_l0, " vs L1m2 ", lit_l1);
+	}
+
+	// 10) Solid roof across a mip-2 -> mip-6 coarse fallback seam (16x coarser) does not leak light when prev_behind crosses into coarser bias.
+	{
+		const float tan_half = Math::tan(Math::deg_to_rad(5.0f));
+		const float height = 40.0f * TEXEL;
+		ProjectionScene coarse_roof;
+		coarse_roof.set_maps(sun_levels(count));
+		coarse_roof.allocate(0, 2);
+		fill_heights(coarse_roof, [&](float, float) { return height; });
+		// Clear x >= 0 (slots 0 .. side/2 - 1) on mips 2..5 so x < 0 stays fine (mip 2) and x >= 0 falls back to mip 6 (16x coarser).
+		for (uint32_t mip = 2; mip < 6; mip++) {
+			const uint32_t side = VSM::PAGES_PER_SIDE >> mip;
+			for (uint32_t y = 0; y < side; y++) {
+				for (uint32_t x = 0; x < side / 2; x++) {
+					coarse_roof.table[VSM::entry_index(0, mip, x, y)] = 0;
+				}
+			}
+		}
+		VSM::ProjectionInput in = coarse_roof.input();
+		in.footprint = TEXEL;
+		in.rays = VSM::smrt_preset_rays(VSM::POOL_QUALITY_EPIC);
+		in.steps = VSM::smrt_preset_steps(VSM::POOL_QUALITY_EPIC);
+		float lit = 0.0f;
+		for (uint32_t i = 0; i < 256; i++) {
+			in.noise = Vector2((float(i % 16) + 0.5f) / 16.0f, (float(i / 16) + 0.5f) / 16.0f);
+			lit += VSM::shadow_directional(in, 0, flags, Vector3(-2.0f * TEXEL, 0.0f, 0.05f), Vector3(0, 1, 0), tan_half) / 256.0f;
+		}
+		CHECK_MESSAGE(lit == doctest::Approx(0.0f), "coarse seam roof leak: ", lit);
+	}
+
+	// 11) Far from world origin (>= 8.192 km on level 0 mip 0), fract-based to_center stays in [-0.5, 0.5] and an 80 deg ramp stays lit.
+	{
+		const float tan_half = Math::tan(Math::deg_to_rad(0.265f));
+		const float slope_k = Math::tan(Math::deg_to_rad(80.0f));
+		const Vector3 normal = Vector3(-slope_k, 1.0f, 0.0f).normalized();
+		const Vector3 center(10000.0f, 0.0f, 0.0f);
+		const Basis sun = down_sun();
+		LocalVector<VSM::MapData> maps;
+		for (uint32_t level = 0; level < count; level++) {
+			maps.push_back(VSM::map_data_clipmap(sun, level, VSM::clipmap_level_origin(Vector2(center.x, 0.0f), level), 1000.0f));
+		}
+		ProjectionScene far_ramp;
+		far_ramp.set_maps(maps);
+		// Allocate the 5 x 5 mip-0 pages around center and fill in double precision so pool centers match exact half-texels at 10 km.
+		const int32_t side0 = int32_t(VSM::PAGES_PER_SIDE);
+		const int32_t cx_page = int32_t(Math::floor(center.x / (float(VSM::PAGE_SIZE) / 1024.0f)));
+		for (int32_t dy = -2; dy <= 2; dy++) {
+			for (int32_t dx = -2; dx <= 2; dx++) {
+				const uint32_t px = uint32_t(Math::posmod(cx_page + dx, side0));
+				const uint32_t py = uint32_t(Math::posmod(dy, side0));
+				const uint32_t idx = far_ramp.pages.size();
+				far_ramp.pages.push_back({ 0, 0, px, py });
+				far_ramp.table[VSM::entry_index(0, 0, px, py)] = VSM::entry_pack(idx % ProjectionScene::GRID, idx / ProjectionScene::GRID, VSM::ENTRY_ALLOCATED);
+			}
+		}
+		far_ramp.pool_height = (far_ramp.pages.size() + ProjectionScene::GRID - 1) / ProjectionScene::GRID * VSM::PAGE_SIZE;
+		far_ramp.pool.resize(uint64_t(far_ramp.pool_width) * far_ramp.pool_height * 2);
+		memset(far_ramp.pool.ptr(), 0, far_ramp.pool.size() * sizeof(uint32_t));
+		const Vector2i mip0_org = VSM::clipmap_mip_origin(Vector2i(maps[0].origin[0], maps[0].origin[1]), 0);
+		const double span0 = std::ldexp(1.0, VSM::CLIPMAP_TEXEL0_EXPONENT);
+		for (uint32_t page = 0; page < far_ramp.pages.size(); page++) {
+			const ProjectionScene::Page &rec = far_ramp.pages[page];
+			const int32_t ax = mip0_org.x + int32_t(Math::posmod(int32_t(rec.x) - mip0_org.x, side0));
+			for (uint32_t ty = 0; ty < VSM::PAGE_SIZE; ty++) {
+				for (uint32_t tx = 0; tx < VSM::PAGE_SIZE; tx++) {
+					const double cx = (double(ax * int32_t(VSM::PAGE_SIZE) + int32_t(tx)) + 0.5) * span0;
+					const float h = float(double(slope_k) * (cx - double(center.x)));
+					const uint32_t px = (page % ProjectionScene::GRID) * VSM::PAGE_SIZE + tx;
+					const uint32_t py = (page / ProjectionScene::GRID) * VSM::PAGE_SIZE + ty;
+					far_ramp.pool[uint64_t(py) * far_ramp.pool_width + px] = VSM::depth_pack(VSM::row_dot(maps[0].rows[2], Vector3(center.x, h, 0.0f)));
+				}
+			}
+		}
+		VSM::ProjectionInput in = far_ramp.input();
+		in.footprint = 1.0f / 1024.0f;
+		in.rays = VSM::smrt_preset_rays(VSM::POOL_QUALITY_EPIC);
+		in.steps = VSM::smrt_preset_steps(VSM::POOL_QUALITY_EPIC);
+		float lit = 0.0f;
+		for (uint32_t i = 0; i < 256; i++) {
+			in.noise = Vector2((float(i % 16) + 0.5f) / 16.0f, (float(i / 16) + 0.5f) / 16.0f);
+			const float rx = center.x + (-0.01f + float(i % 31) * 0.00073f);
+			const float ry = slope_k * (rx - center.x);
+			lit += VSM::shadow_directional(in, 0, flags, Vector3(rx, ry, 0.05f), normal, tan_half) / 256.0f;
+		}
+		CHECK_MESSAGE(lit > 0.99f, "10 km 80 deg ramp lit: ", lit);
 	}
 }
 
@@ -4199,63 +4547,247 @@ TEST_CASE("[VSM] SMRT low contact caster preservation, sub-texel anti-aliasing, 
 	}
 
 	// 3) Receiver-plane depth projection: sloped directional receivers from flat up to steep grazing
-	//    angles (0..85 deg) must stay acne-free (> 0.95 lit) for both 2x2 PCF (rays = 0) and Epic SMRT.
+	//    angles (0..88.5 deg) must stay acne-free (> 0.95 lit) for both 2x2 PCF (rays = 0) and Epic SMRT, uphill along
+	//    an axis of the map and across its texels, where a texel's center is furthest from the receiver.
 	{
 		const uint32_t count = 4;
-		const float angles_deg[] = { 0.0f, 30.0f, 45.0f, 60.0f, 70.0f, 75.0f, 80.0f, 85.0f };
+		const float angles_deg[] = { 0.0f, 30.0f, 45.0f, 60.0f, 70.0f, 75.0f, 80.0f, 85.0f, 87.0f, 88.0f, 88.5f };
 		const float tan_half = VSM::directional_tan_half_angle(1.0f - Math::cos(Math::deg_to_rad(1.2f)));
 		const uint32_t flags = VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count);
-		for (float deg : angles_deg) {
+		for (const Vector2 &uphill : { Vector2(1, 0), Vector2(1, 1).normalized(), Vector2(-1, 1).normalized() }) {
+			for (float deg : angles_deg) {
+				const Vector2 slope = uphill * Math::tan(Math::deg_to_rad(deg));
+				const Vector3 normal = Vector3(-slope.x, 1.0f, -slope.y).normalized();
+				ProjectionScene ramp;
+				ramp.set_maps(sun_levels(count));
+				ramp.allocate(0, 2);
+				fill_heights(ramp, [&](float p_x, float p_z) { return float(slope.x) * p_x + float(slope.y) * p_z; });
+				VSM::ProjectionInput in = ramp.input();
+				in.footprint = std::ldexp(1.0f, -8);
+				// Sample across multiple sub-texel offsets on the slope.
+				uint32_t dark_tap = 0;
+				uint32_t dark_rays = 0;
+				for (uint32_t i = 0; i < 64; i++) {
+					const float x = -0.3f + float(i % 8) * 0.0813f;
+					const float z = 0.05f + float(i / 8) * 0.0117f;
+					const Vector3 pt(x, float(slope.x) * x + float(slope.y) * z, z);
+					in.steps = VSM::smrt_preset_steps(VSM::POOL_QUALITY_EPIC);
+					in.noise = Vector2(float(i % 8) / 8.0f, float((i * 3) % 8) / 8.0f);
+					// With the whole bias, and with the part left after the screen trace found the receiver clear.
+					for (float bias_scale : { 1.0f, 0.45f }) {
+						in.bias_scale = bias_scale;
+						in.rays = 0;
+						dark_tap += VSM::shadow_directional(in, 0, flags, pt, normal, 0.0f) > 0.95f ? 0 : 1;
+						in.rays = VSM::smrt_preset_rays(VSM::POOL_QUALITY_EPIC);
+						dark_rays += VSM::shadow_directional(in, 0, flags, pt, normal, tan_half) > 0.95f ? 0 : 1;
+					}
+					in.bias_scale = 1.0f;
+				}
+				CHECK_MESSAGE(dark_tap == 0u, "slope ", deg, " degrees");
+				CHECK_MESSAGE(dark_rays == 0u, "slope ", deg, " degrees");
+			}
+		}
+	}
+
+	// 3a) A light 20 degrees wide, partly below the horizon of a sloped receiver, is lit by the part above it, with no
+	//     step in brightness from one slope to the next.
+	{
+		const uint32_t count = 4;
+		const float tan_half = Math::tan(Math::deg_to_rad(10.0f));
+		const uint32_t flags = VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count);
+		for (float deg : { 78.0f, 82.0f, 84.0f, 85.0f, 86.0f, 88.0f }) {
 			const float slope_k = Math::tan(Math::deg_to_rad(deg));
 			const Vector3 normal = Vector3(-slope_k, 1.0f, 0.0f).normalized();
 			ProjectionScene ramp;
 			ramp.set_maps(sun_levels(count));
 			ramp.allocate(0, 2);
-			const uint32_t rows = (ramp.pages.size() + ProjectionScene::GRID - 1) / ProjectionScene::GRID;
-			ramp.pool_height = rows * VSM::PAGE_SIZE;
-			ramp.pool.resize(uint64_t(ramp.pool_width) * ramp.pool_height * 2);
-			memset(ramp.pool.ptr(), 0, ramp.pool.size() * sizeof(uint32_t));
-			const VSM::MapData &map = ramp.maps[0];
-			const float scale = std::ldexp(1.0f, VSM::CLIPMAP_TEXEL0_EXPONENT);
-			const Vector3 axis_x = Vector3(map.rows[0][0], map.rows[0][1], map.rows[0][2]) * scale;
-			const Vector3 axis_y = Vector3(map.rows[1][0], map.rows[1][1], map.rows[1][2]) * scale;
-			for (uint32_t page = 0; page < ramp.pages.size(); page++) {
-				const ProjectionScene::Page &rec = ramp.pages[page];
-				const Vector2i mip_origin = VSM::clipmap_mip_origin(Vector2i(map.origin[0], map.origin[1]), rec.mip);
-				const int32_t side = int32_t(VSM::PAGES_PER_SIDE >> rec.mip);
-				auto unwrap = [side](int32_t p_slot, int32_t p_origin) {
-					int32_t d = (p_slot - p_origin) % side;
-					return p_origin + (d < 0 ? d + side : d);
-				};
-				const int32_t ax = unwrap(int32_t(rec.x), mip_origin.x);
-				const int32_t ay = unwrap(int32_t(rec.y), mip_origin.y);
-				const double span = std::ldexp(1.0, int32_t(rec.mip) + VSM::CLIPMAP_TEXEL0_EXPONENT);
-				for (uint32_t ty = 0; ty < VSM::PAGE_SIZE; ty++) {
-					for (uint32_t tx = 0; tx < VSM::PAGE_SIZE; tx++) {
-						const double cx = (double(ax * int32_t(VSM::PAGE_SIZE) + int32_t(tx)) + 0.5) * span;
-						const double cy = (double(ay * int32_t(VSM::PAGE_SIZE) + int32_t(ty)) + 0.5) * span;
-						const Vector3 col = axis_x * float(cx) + axis_y * float(cy);
-						const float y = slope_k * float(col.x);
-						const uint32_t px = (page % ProjectionScene::GRID) * VSM::PAGE_SIZE + tx;
-						const uint32_t py = (page / ProjectionScene::GRID) * VSM::PAGE_SIZE + ty;
-						ramp.pool[uint64_t(py) * ramp.pool_width + px] = VSM::depth_pack(VSM::row_dot(map.rows[2], Vector3(col.x, y, col.z)));
-					}
-				}
-			}
+			fill_heights(ramp, [&](float p_x, float p_z) { return slope_k * p_x; });
 			VSM::ProjectionInput in = ramp.input();
 			in.footprint = std::ldexp(1.0f, -8);
-			// Sample across multiple sub-texel offsets on the slope.
-			for (uint32_t i = 0; i < 8; i++) {
-				const float x = -0.3f + float(i) * 0.0813f;
-				const Vector3 pt(x, slope_k * x, 0.05f);
-				in.rays = 0;
-				CHECK(VSM::shadow_directional(in, 0, flags, pt, normal, 0.0f) > 0.95f);
-				in.rays = VSM::smrt_preset_rays(VSM::POOL_QUALITY_EPIC);
-				in.steps = VSM::smrt_preset_steps(VSM::POOL_QUALITY_EPIC);
-				in.noise = Vector2(float(i) / 8.0f, float((i * 3) % 8) / 8.0f);
-				CHECK(VSM::shadow_directional(in, 0, flags, pt, normal, tan_half) > 0.95f);
+			in.rays = VSM::smrt_preset_rays(VSM::POOL_QUALITY_EPIC);
+			in.steps = VSM::smrt_preset_steps(VSM::POOL_QUALITY_EPIC);
+			float lit = 0.0f;
+			for (uint32_t i = 0; i < 256; i++) {
+				const float x = -0.3f + float(i % 16) * 0.0413f;
+				in.noise = Vector2((float(i % 16) + 0.5f) / 16.0f, (float(i / 16) + 0.5f) / 16.0f);
+				lit += VSM::shadow_directional(in, 0, flags, Vector3(x, slope_k * x, 0.05f), normal, tan_half);
+			}
+			// The share of a disk on one side of a line at this distance from its center, in radii.
+			const float d = MIN(1.0f / (slope_k * tan_half), 1.0f);
+			const float visible = 1.0f - (std::acos(d) - d * std::sqrt(1.0f - d * d)) / float(Math::PI);
+			CHECK_MESSAGE(std::fabs(lit / 256.0f - visible) < 0.03f, "slope ", deg, " degrees: lit ", lit / 256.0f, ", visible ", visible);
+		}
+	}
+
+	// 3a) The part of a light below the horizon of a receiver is in the receiver's own shadow, and in no other. A
+	//     receiver that casts none keeps all of its light, whatever the direction of the ray. A blocker in front of the
+	//     light leaves nothing of it.
+	{
+		const uint32_t count = 4;
+		const float tan_half = Math::tan(Math::deg_to_rad(2.0f));
+		const uint32_t flags = VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count);
+		for (const bool blocked : { false, true }) {
+			ProjectionScene scene;
+			scene.set_maps(sun_levels(count));
+			scene.allocate(0, 2);
+			fill_heights(scene, [&](float, float) { return blocked ? 1.1f : -50.0f; });
+			VSM::ProjectionInput in = scene.input();
+			in.footprint = std::ldexp(1.0f, -8);
+			for (const VSM::PoolQuality quality : { VSM::POOL_QUALITY_LOW, VSM::POOL_QUALITY_MEDIUM, VSM::POOL_QUALITY_HIGH, VSM::POOL_QUALITY_EPIC }) {
+				in.rays = VSM::smrt_preset_rays(quality);
+				in.steps = VSM::smrt_preset_steps(quality);
+				for (float deg : { 45.0f, 80.0f, 86.0f, 87.0f, 88.0f, 89.0f, 89.6f, 89.9f }) {
+					const float slope_k = Math::tan(Math::deg_to_rad(deg));
+					const Vector3 normal = Vector3(-slope_k, 1.0f, 0.0f).normalized();
+					float error = 0.0f;
+					for (uint32_t i = 0; i < 1024; i++) {
+						in.noise = Vector2((float(i % 32) + 0.5f) / 32.0f, (float(i / 32) + 0.5f) / 32.0f);
+						const Vector3 point(-0.3f + float(i % 7) * 0.0413f, 0.0f, 0.05f);
+						error += std::fabs(VSM::shadow_directional(in, 0, flags, point, normal, tan_half) - (blocked ? 0.0f : 1.0f)) / 1024.0f;
+					}
+					CHECK_MESSAGE(error == 0.0f, "preset ", int(quality), ", blocked ", blocked, ", slope ", deg, " degrees: ", error);
+				}
 			}
 		}
+	}
+
+	// 3a) On an 82 degree slope, a roof whose edge lies in front of the sun leaves the uncovered part of its disk, and no
+	//     more: the receiver's own surface behind that edge is not a blocker.
+	{
+		const uint32_t count = 4;
+		const float slope_k = Math::tan(Math::deg_to_rad(82.0f));
+		const float tan_half = Math::tan(Math::deg_to_rad(5.0f));
+		const Vector3 normal = Vector3(-slope_k, 1.0f, 0.0f).normalized();
+		ProjectionScene roof;
+		roof.set_maps(sun_levels(count));
+		roof.allocate(0, 2);
+		fill_heights(roof, [&](float p_x, float) { return p_x <= 0.042f ? MAX(slope_k * p_x, 0.8f) : slope_k * p_x; });
+		VSM::ProjectionInput in = roof.input();
+		in.footprint = std::ldexp(1.0f, -8);
+		in.rays = VSM::smrt_preset_rays(VSM::POOL_QUALITY_EPIC);
+		in.steps = VSM::smrt_preset_steps(VSM::POOL_QUALITY_EPIC);
+		float lit = 0.0f;
+		for (uint32_t i = 0; i < 256; i++) {
+			in.noise = Vector2((float(i % 16) + 0.5f) / 16.0f, (float(i / 16) + 0.5f) / 16.0f);
+			lit += VSM::shadow_directional(in, 0, VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count), Vector3(0.0f, 0.0f, 0.05f), normal, tan_half) / 256.0f;
+		}
+		const float d = 0.042f / (0.8f * tan_half);
+		const float visible = (std::acos(d) - d * std::sqrt(1.0f - d * d)) / float(Math::PI);
+		CHECK_MESSAGE(std::fabs(lit - visible) < 0.05f, "lit ", lit, ", visible ", visible);
+	}
+
+	// 3a) The receiver's plane is taken at the center of the texel a step reads, in that texel's own size: open ground
+	//     stays lit where the rays cross into coarser pages, and a low roof just uphill still hides the sun.
+	{
+		const uint32_t count = 4;
+		const uint32_t flags = VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count);
+		const auto lit_share = [&](const VSM::ProjectionInput &p_in, float p_slope, float p_half_angle, float p_from, float p_step) {
+			VSM::ProjectionInput in = p_in;
+			in.footprint = std::ldexp(1.0f, -8);
+			in.rays = VSM::smrt_preset_rays(VSM::POOL_QUALITY_EPIC);
+			in.steps = VSM::smrt_preset_steps(VSM::POOL_QUALITY_EPIC);
+			float lit = 0.0f;
+			for (uint32_t i = 0; i < 256; i++) {
+				in.noise = Vector2((float(i % 16) + 0.5f) / 16.0f, (float(i / 16) + 0.5f) / 16.0f);
+				const float x = p_from - float(i % 17) * p_step;
+				lit += VSM::shadow_directional(in, 0, flags, Vector3(x, p_slope * x, 0.05f), Vector3(-p_slope, 1.0f, 0.0f).normalized(), Math::tan(Math::deg_to_rad(p_half_angle))) / 256.0f;
+			}
+			return lit;
+		};
+		const float ramp_k = Math::tan(Math::deg_to_rad(87.0f));
+		ProjectionScene ramp;
+		ramp.set_maps(sun_levels(count));
+		ramp.allocate(0, 2);
+		fill_heights(ramp, [&](float p_x, float) { return ramp_k * p_x; });
+		for (uint32_t mip = 2; mip < 5; mip++) {
+			for (uint32_t y = 0; y < VSM::PAGES_PER_SIDE >> mip; y++) {
+				for (uint32_t x = 0; x < (VSM::PAGES_PER_SIDE >> mip) / 2; x++) {
+					ramp.table[VSM::entry_index(0, mip, x, y)] = 0;
+				}
+			}
+		}
+		CHECK(lit_share(ramp.input(), ramp_k, 2.0f, -0.0005f, 0.0005f) > 0.99f);
+
+		const float roof_k = Math::tan(Math::deg_to_rad(85.0f));
+		ProjectionScene roof;
+		roof.set_maps(sun_levels(count));
+		roof.allocate(0, 2);
+		fill_heights(roof, [&](float p_x, float) { return p_x <= 0.0063f ? MAX(roof_k * p_x, 0.06f) : roof_k * p_x; });
+		CHECK(lit_share(roof.input(), roof_k, 5.0f, 0.0f, 0.0f) < 0.03f);
+	}
+
+	// 3a) A leaf lit from behind (a material with backlight) is not in its own shadow: the forward pass turns its normal
+	//     to the light. With the normal of its shaded side, the offset would move the lookup behind the leaf.
+	{
+		const uint32_t count = 4;
+		const float tan_half = VSM::directional_tan_half_angle(1.0f - Math::cos(Math::deg_to_rad(0.53f)));
+		for (float deg : { 10.0f, 30.0f, 45.0f, 60.0f, 80.0f }) {
+			const float slope_k = Math::tan(Math::deg_to_rad(90.0f - deg));
+			const Vector3 lit_side = Vector3(-slope_k, 1.0f, 0.0f).normalized();
+			ProjectionScene leaf;
+			leaf.set_maps(sun_levels(count));
+			leaf.allocate(0, 2);
+			fill_heights(leaf, [&](float p_x, float) { return slope_k * p_x; });
+			VSM::ProjectionInput in = leaf.input();
+			in.footprint = std::ldexp(1.0f, -8);
+			in.rays = VSM::smrt_preset_rays(VSM::POOL_QUALITY_EPIC);
+			in.steps = VSM::smrt_preset_steps(VSM::POOL_QUALITY_EPIC);
+			in.skip_backface = false;
+			float lit = 0.0f;
+			float shaded_side = 0.0f;
+			for (uint32_t i = 0; i < 256; i++) {
+				in.noise = Vector2((float(i % 16) + 0.5f) / 16.0f, (float(i / 16) + 0.5f) / 16.0f);
+				const float x = -0.02f + float(i % 23) * 0.00091f;
+				const Vector3 point(x, slope_k * x, 0.05f);
+				lit += VSM::shadow_directional(in, 0, VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count), point, lit_side, tan_half) / 256.0f;
+				shaded_side += VSM::shadow_directional(in, 0, VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count), point, -lit_side, tan_half) / 256.0f;
+			}
+			CHECK_MESSAGE(lit == doctest::Approx(1.0f), "leaf at ", deg, " degrees to the light: ", lit);
+			if (deg < 40.0f) {
+				CHECK_MESSAGE(shaded_side < 0.7f, "leaf at ", deg, " degrees to the light: ", shaded_side);
+			}
+		}
+		const String shaders = "servers/rendering/renderer_rd/shaders/";
+		const String forward = FileAccess::get_file_as_string(shaders + "forward_clustered/scene_forward_clustered.glsl");
+		CHECK(forward.contains("if (dot(geo_normal, light_dir) < 0.0) {"));
+		CHECK(forward.contains("vsm_shadow_directional_ex(directional_lights.data[i].vsm_map_base, dir_vsm_flags, vsm_world_position(vertex), vsm_world_normal(vsm_normal), "));
+		// MegaLights passes the shading normal, so it keeps the offset that also covers a normal map's tilt.
+		const String megalights = FileAccess::get_file_as_string(shaders + "effects/ml_trace_vsm.glsl");
+		const int offset = megalights.find("#define VSM_SMRT_DIRECTIONAL_NORMAL_BIAS_TEXELS VSM_SMRT_NORMAL_BIAS_TEXELS");
+		CHECK_GE(offset, 0);
+		CHECK_LT(offset, megalights.find("#include \"../vsm_smrt_inc.glsl\""));
+	}
+
+	// 3b) On a 70 deg slope, the shadow of a ridge ends where the ridge does. A receiver offset along the normal moves the
+	//     edge into the shadow by the offset times the squared sine: light at the contact. Less than half a texel of it
+	//     stays, and points outside the shadow stay lit. No test here fails with a smaller offset; the lower bound comes
+	//     from rendered scenes (docs/godotnext/source-log/vsm.md).
+	{
+		const uint32_t count = 4;
+		const float slope_k = Math::tan(Math::deg_to_rad(70.0f));
+		const Vector3 normal = Vector3(-slope_k, 1.0f, 0.0f).normalized();
+		ProjectionScene ridge;
+		ridge.set_maps(sun_levels(count));
+		ridge.allocate(0, 2); // 3.906 mm texels.
+		constexpr float TEXEL = 1.0f / 256.0f;
+		constexpr float EDGE = -20.0f * TEXEL;
+		fill_heights(ridge, [&](float p_x, float p_z) { return slope_k * p_x + (p_x >= EDGE && p_x <= -EDGE ? 0.06f : 0.0f); });
+		VSM::ProjectionInput in = ridge.input();
+		in.footprint = TEXEL;
+		in.rays = VSM::smrt_preset_rays(VSM::POOL_QUALITY_EPIC);
+		in.steps = VSM::smrt_preset_steps(VSM::POOL_QUALITY_EPIC);
+		const float tan_half = VSM::directional_tan_half_angle(1.0f - Math::cos(Math::deg_to_rad(0.53f)));
+		auto lit_at = [&](float p_x) {
+			float sum = 0.0f;
+			for (uint32_t i = 0; i < 16; i++) {
+				in.noise = Vector2((float(i % 4) + 0.5f) / 4.0f, (float(i / 4) + 0.5f) / 4.0f);
+				sum += VSM::shadow_directional(in, 0, VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count), Vector3(p_x, slope_k * p_x, 0.05f), normal, tan_half);
+			}
+			return sum / 16.0f;
+		};
+		CHECK(lit_at(EDGE - 1.0f * TEXEL) > 0.9f);
+		CHECK(lit_at(EDGE + 0.7f * TEXEL) < 0.1f);
+		CHECK(lit_at(EDGE + 4.0f * TEXEL) < 0.05f);
 	}
 
 	// 3b) Side-lit terminator anti-aliasing: an angled receiver at 65 deg (n_dot_l ~= 0.42 < 0.50) receiving
@@ -4268,40 +4800,10 @@ TEST_CASE("[VSM] SMRT low contact caster preservation, sub-texel anti-aliasing, 
 		ProjectionScene ramp_caster;
 		ramp_caster.set_maps(sun_levels(count));
 		ramp_caster.allocate(0, 2); // 3.906 mm texels.
-		const uint32_t rows = (ramp_caster.pages.size() + ProjectionScene::GRID - 1) / ProjectionScene::GRID;
-		ramp_caster.pool_height = rows * VSM::PAGE_SIZE;
-		ramp_caster.pool.resize(uint64_t(ramp_caster.pool_width) * ramp_caster.pool_height * 2);
-		memset(ramp_caster.pool.ptr(), 0, ramp_caster.pool.size() * sizeof(uint32_t));
-		const VSM::MapData &map = ramp_caster.maps[0];
-		const float scale = std::ldexp(1.0f, VSM::CLIPMAP_TEXEL0_EXPONENT);
-		const Vector3 axis_x = Vector3(map.rows[0][0], map.rows[0][1], map.rows[0][2]) * scale;
-		const Vector3 axis_y = Vector3(map.rows[1][0], map.rows[1][1], map.rows[1][2]) * scale;
-		for (uint32_t page = 0; page < ramp_caster.pages.size(); page++) {
-			const ProjectionScene::Page &rec = ramp_caster.pages[page];
-			const Vector2i mip_origin = VSM::clipmap_mip_origin(Vector2i(map.origin[0], map.origin[1]), rec.mip);
-			const int32_t side = int32_t(VSM::PAGES_PER_SIDE >> rec.mip);
-			auto unwrap = [side](int32_t p_slot, int32_t p_origin) {
-				int32_t d = (p_slot - p_origin) % side;
-				return p_origin + (d < 0 ? d + side : d);
-			};
-			const int32_t ax = unwrap(int32_t(rec.x), mip_origin.x);
-			const int32_t ay = unwrap(int32_t(rec.y), mip_origin.y);
-			const double span = std::ldexp(1.0, int32_t(rec.mip) + VSM::CLIPMAP_TEXEL0_EXPONENT);
-			for (uint32_t ty = 0; ty < VSM::PAGE_SIZE; ty++) {
-				for (uint32_t tx = 0; tx < VSM::PAGE_SIZE; tx++) {
-					const double cx = (double(ax * int32_t(VSM::PAGE_SIZE) + int32_t(tx)) + 0.5) * span;
-					const double cy = (double(ay * int32_t(VSM::PAGE_SIZE) + int32_t(ty)) + 0.5) * span;
-					const Vector3 col = axis_x * float(cx) + axis_y * float(cy);
-					float y = slope_k * float(col.z);
-					if (std::fabs(float(col.x)) <= 0.08f && std::fabs(float(col.z)) <= 0.08f) {
-						y = MAX(y, slope_k * float(col.z) + 0.06f); // Close ridge 6 cm above the sloped face.
-					}
-					const uint32_t px = (page % ProjectionScene::GRID) * VSM::PAGE_SIZE + tx;
-					const uint32_t py = (page / ProjectionScene::GRID) * VSM::PAGE_SIZE + ty;
-					ramp_caster.pool[uint64_t(py) * ramp_caster.pool_width + px] = VSM::depth_pack(VSM::row_dot(map.rows[2], Vector3(col.x, y, col.z)));
-				}
-			}
-		}
+		fill_heights(ramp_caster, [&](float p_x, float p_z) {
+			const bool ridge = std::fabs(p_x) <= 0.08f && std::fabs(p_z) <= 0.08f; // 6 cm above the sloped face.
+			return slope_k * p_z + (ridge ? 0.06f : 0.0f);
+		});
 		VSM::ProjectionInput in = ramp_caster.input();
 		in.footprint = std::ldexp(1.0f, -8);
 		in.rays = VSM::smrt_preset_rays(VSM::POOL_QUALITY_EPIC);
@@ -5540,6 +6042,79 @@ TEST_CASE("[VSM][NextGeo] GPU overflow retry rounds absorb bursts and prioritize
 	}
 }
 
+TEST_CASE("[VSM][NextGeo] The texel limit of streamed detail covers every directional page the shadow cull draws it into (#212)") {
+	using namespace RendererRD;
+	using VMS = RendererVirtualMeshStorage;
+	auto to_record = [](const Transform3D &p_transform, uint32_t p_flags, float p_lod_bias) {
+		VMS::Record record;
+		for (int row = 0; row < 3; row++) {
+			for (int column = 0; column < 3; column++) {
+				record.transform[row][column] = float(p_transform.basis.rows[row][column]);
+			}
+			record.transform[row][3] = float(p_transform.origin[row]);
+		}
+		record.flags = p_flags;
+		record.world_aabb_max[3] = p_lod_bias;
+		return record;
+	};
+	RandomPCG rng(212);
+	auto random_basis = [&](bool p_even, bool p_shear) {
+		Basis basis = Basis::from_euler(Vector3(rng.random(-3.0f, 3.0f), rng.random(-3.0f, 3.0f), rng.random(-3.0f, 3.0f)));
+		const float scale = rng.random(0.05f, 12.0f);
+		basis = basis * Basis::from_scale(p_even ? Vector3(scale, scale, scale) : Vector3(scale, scale * rng.random(0.1f, 3.0f), -scale * rng.random(0.1f, 3.0f)));
+		if (p_shear) {
+			basis = basis * Basis(1, rng.random(-1.0f, 1.0f), 0, 0, 1, rng.random(-1.0f, 1.0f), 0, 0, 1);
+		}
+		return basis;
+	};
+	const float sphere[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+	uint32_t drawn = 0;
+	uint32_t missed = 0;
+	uint32_t loose = 0;
+	for (uint32_t i = 0; i < 4000u; i++) {
+		const bool even = (i & 1u) != 0u;
+		const Transform3D parent(random_basis(even, (i & 6u) == 2u), Vector3(1, 2, 3));
+		const Transform3D element(random_basis((i & 8u) != 0u, (i & 48u) == 16u), Vector3(-4, 5, 6));
+		const float error = Math::pow(2.0f, rng.random(-12.0f, 2.0f));
+		const float lod_bias = rng.random(0.25f, 4.0f);
+		const float element_scale = nextgeo_vsm_instance_scale(to_record(element, 0u, 1.0f).transform);
+		const VMS::Record drawn_record = to_record(parent * element, 0u, lod_bias);
+		const float multimesh_limit = nextgeo_vsm_refined_texel_limit(to_record(parent, VMS::RECORD_MULTIMESH_PARENT, lod_bias), error, element_scale);
+		const float instance_limit = nextgeo_vsm_refined_texel_limit(drawn_record, error, 1.0f);
+		const float exact = error * nextgeo_vsm_instance_scale(drawn_record.transform) * lod_bias;
+		loose += instance_limit > exact * 1.01f ? 1u : 0u;
+		if (even && (i & 6u) != 2u) {
+			loose += multimesh_limit > exact * 1.01f ? 1u : 0u; // A parent that scales evenly adds no slack.
+		}
+		for (uint32_t level = 0; level < 12u; level++) {
+			const VSM::MapData map = VSM::map_data_clipmap(Basis(), level, Vector2i(), 200.0f);
+			for (uint32_t mip = 0; mip < VSM::MIP_COUNT; mip++) {
+				// The cull's own test at its smallest limit.
+				if (nextgeo_vsm_page_projected_error(drawn_record.transform, sphere, error * lod_bias, map, mip, 1.0f, NEXTGEO_VSM_DEFAULT_MAX_TEXEL_ERROR) <= NEXTGEO_VSM_DEFAULT_MAX_TEXEL_ERROR) {
+					continue;
+				}
+				const float texel = map.texel_scale * float(1u << mip);
+				drawn++;
+				missed += texel < multimesh_limit ? 0u : 1u;
+				missed += texel < instance_limit ? 0u : 1u;
+			}
+		}
+	}
+	CHECK(drawn > 10000u);
+	CHECK(missed == 0u);
+	CHECK(loose == 0u);
+
+	const VMS::Record plain = to_record(Transform3D(), 0u, 1.0f);
+	CHECK(nextgeo_vsm_refined_texel_limit(plain, 0.0f, 1.0f) == 0.0f);
+	CHECK(nextgeo_vsm_refined_texel_limit(plain, VMS::REFINED_ERROR_UNBOUNDED, 1.0f) == VMS::REFINED_ERROR_UNBOUNDED);
+	CHECK(nextgeo_vsm_refined_texel_limit(to_record(Transform3D(), 0u, 0.0f), 1.0f, 1.0f) == 0.0f); // Never refines.
+	CHECK(nextgeo_vsm_refined_texel_limit(to_record(Transform3D(), VMS::RECORD_MULTIMESH_PARENT, 1.0f), 1.0f, RendererMeshStorage::MULTIMESH_SCALE_UNKNOWN) == VMS::REFINED_ERROR_UNBOUNDED);
+	for (uint32_t flag : { uint32_t(VMS::RECORD_HAS_SKELETON), uint32_t(VMS::RECORD_RT_SKINNED), uint32_t(VMS::RECORD_SKINNED_PALETTE), uint32_t(VMS::RECORD_HAS_SPLINE), uint32_t(VMS::RECORD_HAS_ASSEMBLY) }) {
+		CHECK(nextgeo_vsm_refined_texel_limit(to_record(Transform3D(), flag, 1.0f), 1.0f, 1.0f) == VMS::REFINED_ERROR_UNBOUNDED);
+		CHECK(nextgeo_vsm_refined_texel_limit(to_record(Transform3D(), flag, 1.0f), 0.0f, 1.0f) == 0.0f);
+	}
+}
+
 TEST_CASE("[VSM][NextGeo] Quantized hysteresis coupling of VSM max_texel_error to main view LOD error") {
 	using namespace RendererRD;
 
@@ -6064,7 +6639,8 @@ void emit_requests(LocalVector<uint32_t> &r_table, const LocalVector<VSM::PageRe
 			const uint32_t p = VSM::entry_page_y(entry) * p_width + VSM::entry_page_x(entry);
 			deferred = p < p_pages.size() && p_pages[p].bucket == VSM::DEFER_SKIPPED;
 		}
-		r_table[index] = VSM::entry_after_emit(entry) | (deferred ? VSM::ENTRY_DIRTY_STATIC : 0u);
+		// A deferred error refresh has already lost its dirty flag.
+		r_table[index] = VSM::entry_after_emit(entry) | (deferred ? entry & VSM::ENTRY_DIRTY_STATIC : 0u);
 	}
 }
 
@@ -6231,6 +6807,25 @@ TEST_CASE("[VSM] Box invalidation: clipmap window and mip edges, negative origin
 		CHECK(counts.static_pages == 0u);
 		counts = VSM::invalidate_box_model(table.ptr(), 1, maps, layer_two, nullptr, 0, 0, make_box(AABB(Vector3(0.1f, 2.1f, -1.0f), Vector3(0.1f, 0.1f, 2.0f)), VSM::ENTRY_DIRTY_STATIC, 3u));
 		CHECK(counts.static_pages == VSM::MIP_COUNT - 1);
+	}
+	// Detail that streamed in marks only pages with texels below its limit. Level 2 has 1/256 m texels at mip 0.
+	{
+		const float limits[4] = { 1.0f / 256.0f, 1.0f / 200.0f, 1.0f / 64.0f, 0.0f };
+		const uint32_t expected[4] = { 0u, 1u, 2u, 0u };
+		for (uint32_t i = 0; i < 4u; i++) {
+			LocalVector<uint32_t> table = allocated_table(2);
+			VSM::InvalidationBox box = make_box(AABB(Vector3(0.1f, 2.1f, -1.0f), Vector3(0.1f, 0.1f, 2.0f)), VSM::ENTRY_DIRTY_STATIC);
+			box.texel_limit = limits[i];
+			CHECK(VSM::invalidate_box_model(table.ptr(), 2, maps, all_layers, nullptr, 0, 0, box).static_pages == expected[i]);
+		}
+		// A local light's texel grows with the distance, so its faces ignore the limit.
+		LocalVector<uint32_t> table = allocated_table(1);
+		VSM::InvalidationBox box = make_box(AABB(Vector3(0.05f, 0.05f, -10.0f), Vector3(0.01f, 0.01f, 0.01f)), VSM::ENTRY_DIRTY_STATIC);
+		const uint32_t spot_pages = VSM::invalidate_box_model(table.ptr(), 1, &maps[1], all_layers, nullptr, 0, 0, box).static_pages;
+		CHECK(spot_pages >= VSM::MIP_COUNT);
+		table = allocated_table(1);
+		box.texel_limit = 1.0e-6f;
+		CHECK(VSM::invalidate_box_model(table.ptr(), 1, &maps[1], all_layers, nullptr, 0, 0, box).static_pages == spot_pages);
 	}
 	// Unallocated entries are not marked; empty flags and inverted boxes mark nothing.
 	{
@@ -6611,6 +7206,97 @@ TEST_CASE("[VSM] Unrequested pages: dirty static ones are evicted, ones with onl
 	CHECK(table[9] == 0u);
 }
 
+TEST_CASE("[VSM] Pages drawn with a larger geometry error are drawn again when the error comes back down (#212)") {
+	using namespace TestVSMCaching;
+	CHECK(VSM::page_error_level(1.0f) == 0u);
+	CHECK(VSM::page_error_level(2.0f) == 1u);
+	CHECK(VSM::page_error_level(4.0f) == 2u);
+	CHECK((VSM::PAGE_ERROR_MASK & (VSM::PAGE_DEFER_MASK | VSM::PAGE_FLAG_HAS_DYNAMIC_PREV | VSM::PAGE_FLAG_HAS_DYNAMIC_CURR)) == 0u);
+
+	LocalVector<uint32_t> table;
+	table.resize(VSM::ENTRIES_PER_MAP);
+	memset(table.ptr(), 0, table.size() * sizeof(uint32_t));
+	LocalVector<VSM::PageRecord> pages;
+	pages.resize(8);
+	auto record_of = [&](uint32_t p_entry) -> VSM::PageRecord & {
+		return pages[VSM::entry_page_y(table[p_entry]) * 4 + VSM::entry_page_x(table[p_entry])];
+	};
+	auto level_of = [&](uint32_t p_entry) {
+		return (record_of(p_entry).pad & VSM::PAGE_ERROR_MASK) >> VSM::PAGE_ERROR_SHIFT;
+	};
+	uint32_t frame = 0;
+	auto view = [&](uint32_t p_first, uint32_t p_count, uint32_t p_level, uint32_t p_budget = 0u) {
+		LocalVector<uint32_t> requests;
+		for (uint32_t i = 0; i < p_count; i++) {
+			requests.push_back(p_first + i);
+			table[p_first + i] |= VSM::ENTRY_REQUESTED;
+		}
+		const VSM::AllocationCounts counts = VSM::allocate_model(table.ptr(), table.size(), pages.ptr(), pages.size(), 4, requests.ptr(), requests.size(), ++frame, 30, 0, p_budget, nullptr, p_level);
+		emit_requests(table, pages, 4, requests);
+		return counts;
+	};
+
+	// Entries 0 to 3 are drawn at 1 texel, then 4 to 7 while the error is 4 texels: the older pages stay valid.
+	CHECK(view(0, 4, 0).new_pages == 4u);
+	VSM::AllocationCounts counts = view(0, 8, 2);
+	CHECK(counts.new_pages == 4u);
+	CHECK(counts.dirty_static == 4u);
+	CHECK(level_of(3) == 0u);
+	CHECK(level_of(4) == 2u);
+	CHECK(view(0, 8, 2).dirty == 0u);
+
+	// Back at 1 texel, the requested pages of those are drawn again, once, spread over PAGE_REFRESH_FRAMES frames.
+	// Unrequested ones keep their depth.
+	record_of(7).pad |= VSM::PAGE_FLAG_HAS_DYNAMIC_CURR;
+	uint32_t refreshed = 0;
+	for (uint32_t i = 0; i < VSM::PAGE_REFRESH_FRAMES; i++) {
+		counts = view(0, 6, 0);
+		CHECK(counts.dirty_static <= 1u);
+		CHECK(counts.dirty_dynamic == 0u);
+		CHECK(counts.evicted == 0u);
+		CHECK(counts.cached == 2u);
+		refreshed += counts.dirty_static;
+	}
+	CHECK(refreshed == 2u);
+	CHECK(level_of(4) == 0u);
+	CHECK(level_of(5) == 0u);
+	CHECK(level_of(7) == 2u);
+	CHECK((record_of(7).pad & VSM::PAGE_FLAG_HAS_DYNAMIC_PREV) != 0u);
+	// The next step down refreshes the rest, to that step's error.
+	refreshed = 0;
+	for (uint32_t i = 0; i < VSM::PAGE_REFRESH_FRAMES; i++) {
+		refreshed += view(4, 4, 1).dirty_static;
+	}
+	CHECK(refreshed == 2u);
+	CHECK(level_of(6) == 1u);
+	CHECK(level_of(7) == 1u);
+	CHECK(level_of(4) == 0u);
+
+	// A deferral budget spent on new pages holds the refresh back. The page's depth is still valid: it keeps its error
+	// and its count, but not the dirty flag, so it stays cached while no view requests it.
+	const uint32_t page_6 = VSM::entry_page_y(table[6]) * 4 + VSM::entry_page_x(table[6]);
+	pages.resize(12); // Room for a new page.
+	while (!VSM::page_refresh_due(page_6, frame + 1)) {
+		view(6, 1, 1);
+	}
+	counts = view(6, 3, 0, 1); // Entries 6, 7 and the new 8.
+	CHECK(counts.new_pages == 1u);
+	CHECK(counts.dirty_static == 1u);
+	CHECK(counts.deferred_static == 1u);
+	CHECK(level_of(6) == 1u);
+	CHECK((table[6] & VSM::ENTRY_DIRTY_STATIC) == 0u);
+	CHECK((record_of(6).pad & VSM::PAGE_FLAG_ERROR_REFRESH) == 0u);
+	CHECK(((record_of(6).pad & VSM::PAGE_DEFER_MASK) >> VSM::PAGE_DEFER_SHIFT) == 1u);
+	counts = view(0, 1, 0, 1);
+	CHECK(counts.evicted == 0u);
+	CHECK((table[6] & VSM::ENTRY_ALLOCATED) != 0u);
+	for (uint32_t i = 0; i < VSM::PAGE_REFRESH_FRAMES; i++) {
+		view(6, 3, 0, 1);
+	}
+	CHECK(level_of(6) == 0u);
+	CHECK(((record_of(6).pad & VSM::PAGE_DEFER_MASK) >> VSM::PAGE_DEFER_SHIFT) == 0u);
+}
+
 TEST_CASE("[VSM] Light property changes are noted per light, and the deferred budget setting clamps (#212)") {
 	using namespace TestVSMCaching;
 	TestVSMStorage storage;
@@ -6729,6 +7415,7 @@ struct TestInvalidation {
 	AABB world_aabb;
 	uint32_t layer_mask = 0;
 	uint32_t dirty_flags = 0;
+	float texel_limit = 3.4e38f;
 };
 
 TestInvalidation make_invalidation(float p_x, uint32_t p_layer_mask, uint32_t p_dirty_flags) {
@@ -6741,7 +7428,7 @@ TestInvalidation make_invalidation(float p_x, uint32_t p_layer_mask, uint32_t p_
 
 } // namespace TestVSMCaching
 
-TEST_CASE("[VSM] A scenario's invalidation list is capped by merging into its last box, and boxes no view applied stay published (#212)") {
+TEST_CASE("[VSM] A scenario's invalidation list is capped by merging into its last boxes, and boxes no view applied stay published (#212)") {
 	using namespace TestVSMCaching;
 	const uint32_t cap = VSM::MAX_PENDING_INVALIDATIONS;
 	LocalVector<TestInvalidation> list;
@@ -6750,17 +7437,34 @@ TEST_CASE("[VSM] A scenario's invalidation list is capped by merging into its la
 	}
 	REQUIRE(list.size() == cap);
 	const AABB last_before = list[cap - 1].world_aabb;
-	VSM::append_invalidation(list, make_invalidation(-50.0f, 4u, VSM::ENTRY_DIRTY_DYNAMIC));
+	VSM::append_invalidation(list, make_invalidation(-50.0f, 4u, VSM::ENTRY_DIRTY_STATIC));
 	VSM::append_invalidation(list, make_invalidation(40000.0f, 2u, VSM::ENTRY_DIRTY_STATIC));
 	CHECK(list.size() == cap);
-	const TestInvalidation &last = list[cap - 1];
-	CHECK(last.world_aabb.encloses(last_before));
-	CHECK(last.world_aabb.encloses(make_invalidation(-50.0f, 0, 0).world_aabb));
-	CHECK(last.world_aabb.encloses(make_invalidation(40000.0f, 0, 0).world_aabb));
-	CHECK(last.layer_mask == 7u);
-	CHECK(last.dirty_flags == uint32_t(VSM::ENTRY_DIRTY_STATIC | VSM::ENTRY_DIRTY_DYNAMIC));
+	CHECK(list[cap - 1].world_aabb.encloses(last_before));
+	CHECK(list[cap - 1].world_aabb.encloses(make_invalidation(-50.0f, 0, 0).world_aabb));
+	CHECK(list[cap - 1].world_aabb.encloses(make_invalidation(40000.0f, 0, 0).world_aabb));
+	CHECK(list[cap - 1].layer_mask == 7u);
+	CHECK(list[cap - 1].dirty_flags == uint32_t(VSM::ENTRY_DIRTY_STATIC));
 	CHECK(list[0].world_aabb == make_invalidation(0.0f, 0, 0).world_aabb); // The other boxes are untouched.
 	CHECK(list[cap - 2].layer_mask == 1u);
+	// Dynamic boxes and boxes with a texel limit get a box each: merged with either, the static pages of the limited
+	// ones would all be redrawn.
+	const AABB static_bounds = list[cap - 1].world_aabb;
+	TestInvalidation limited = make_invalidation(7.0f, 1u, VSM::ENTRY_DIRTY_STATIC);
+	for (float limit : { 0.5f, 0.25f, 2.0f }) {
+		limited.texel_limit = limit;
+		VSM::append_invalidation(list, limited);
+		VSM::append_invalidation(list, make_invalidation(9.0f + limit, 1u, VSM::ENTRY_DIRTY_DYNAMIC));
+	}
+	REQUIRE(list.size() == cap + 2);
+	CHECK(list[cap - 1].world_aabb == static_bounds);
+	CHECK(list[cap].dirty_flags == uint32_t(VSM::ENTRY_DIRTY_STATIC));
+	CHECK(list[cap].texel_limit == 2.0f); // It reaches every page one of its boxes does.
+	CHECK(list[cap].world_aabb == limited.world_aabb);
+	CHECK(list[cap + 1].dirty_flags == uint32_t(VSM::ENTRY_DIRTY_DYNAMIC));
+	CHECK(list[cap + 1].texel_limit > 3.0e38f);
+	CHECK(list[cap + 1].world_aabb.encloses(make_invalidation(9.25f, 0, 0).world_aabb));
+	CHECK(list[cap + 1].world_aabb.encloses(make_invalidation(11.0f, 0, 0).world_aabb));
 
 	// Publishing: the boxes written since the last publish replace the published ones once a view applied them, and
 	// are added to them while no view has (a frame without a page-marking view of the scenario drops none).
@@ -8495,15 +9199,29 @@ TEST_CASE("[VSM] Adaptive SMRT rays and N.L facing skip (#319)") {
 TEST_CASE("[VSM] Screen-space smart shadow bias catches contact occluders without flat-wall self-shadowing or far halos") {
 	using VSM = RendererVirtualShadowMapStorage;
 	// Close rock/root contact occluder (8 cm in front of a 10 m ray) is caught immediately.
-	CHECK(VSM::screen_space_receiver_sample_occluded(10.0f, 9.92f, 0.01f, 0.8f, 0.7f));
+	CHECK(VSM::screen_space_receiver_sample_occluded(10.0f, 9.92f, 0.01f, 10.0f, 0.8f, 0.7f));
 	// Sub-millimeter depth jitter on the receiver's own plane does not self-shadow.
-	CHECK_FALSE(VSM::screen_space_receiver_sample_occluded(10.0f, 9.995f, 0.01f, 0.8f, 0.7f));
+	CHECK_FALSE(VSM::screen_space_receiver_sample_occluded(10.0f, 9.995f, 0.01f, 10.0f, 0.8f, 0.7f));
 	// Steep grazing wall (n_dot_v = 0.15, footprint = 0.02 m -> pixel_z_tol ~ 0.13 m) rejects a 5 cm depth step.
-	CHECK_FALSE(VSM::screen_space_receiver_sample_occluded(10.0f, 9.95f, 0.02f, 0.15f, 0.7f));
+	CHECK_FALSE(VSM::screen_space_receiver_sample_occluded(10.0f, 9.95f, 0.02f, 10.0f, 0.15f, 0.7f));
 	// Foreground occluder 2 m in front of a 10 m background rock exceeds surface thickness (0.25 m) -> no false halo.
-	CHECK_FALSE(VSM::screen_space_receiver_sample_occluded(10.0f, 8.0f, 0.01f, 0.8f, 0.7f));
+	CHECK_FALSE(VSM::screen_space_receiver_sample_occluded(10.0f, 8.0f, 0.01f, 10.0f, 0.8f, 0.7f));
+	// A surface 25 cm in front is within a wide view's thickness there. Through a lens that sees a tenth of that height it
+	// is a separate object: no false shadow around it.
+	CHECK(VSM::screen_space_receiver_sample_occluded(10.0f, 9.75f, 0.001f, 10.0f, 0.8f, 0.7f));
+	CHECK_FALSE(VSM::screen_space_receiver_sample_occluded(10.0f, 9.75f, 0.001f, 1.0f, 0.8f, 0.7f));
+	const float footprint_75 = 2.0f * Math::tan(Math::deg_to_rad(37.5f)) / 1080.0f;
+	CHECK(VSM::screen_space_receiver_reach(20.0f * footprint_75, 1080, 20.0f) == doctest::Approx(20.0f));
+	CHECK(VSM::screen_space_receiver_reach(2.0f * footprint_75, 1080, 20.0f) == doctest::Approx(2.0f));
+	// A view 107.5 degrees high keeps the depth: 25 cm in front of a wall 5 m away is a separate object, as before.
+	const float footprint_wide = 2.0f * Math::tan(Math::deg_to_rad(53.75f)) / 1080.0f;
+	const float wide_reach = VSM::screen_space_receiver_reach(5.0f * footprint_wide, 1080, 5.0f);
+	CHECK(wide_reach == doctest::Approx(5.0f));
+	CHECK_FALSE(VSM::screen_space_receiver_sample_occluded(5.0f, 4.75f, 0.001f, wide_reach, 0.8f, 0.7f));
+	// An orthographic view has no such limit.
+	CHECK(VSM::screen_space_receiver_reach(20.0f * footprint_75, 1080, INFINITY) == doctest::Approx(20.0f));
 	// Surface behind the ray never occludes.
-	CHECK_FALSE(VSM::screen_space_receiver_sample_occluded(10.0f, 10.2f, 0.01f, 0.8f, 0.7f));
+	CHECK_FALSE(VSM::screen_space_receiver_sample_occluded(10.0f, 10.2f, 0.01f, 10.0f, 0.8f, 0.7f));
 
 	// Smart bias advance tightens SMRT bias to 0.45 and caps receiver advance by footprint when clear_dist > 0.
 	float bias_scale = 0.0f;

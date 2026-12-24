@@ -42,6 +42,7 @@
 // GodotNext: light_grid (#139) / megalights_visibility (#146).
 #include "servers/rendering/renderer_rd/effects/mega_lights.h"
 #include "servers/rendering/renderer_rd/forward_clustered/megalights_inputs.h"
+#include "servers/rendering/renderer_rd/forward_clustered/nextgeo_vsm.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
@@ -2366,7 +2367,9 @@ void RendererSceneCull::_process_nextgeo_residency_shadow_dirty() {
 	last_nextgeo_residency_epoch = epoch;
 
 	const LocalVector<uint32_t> &changed = RSG::virtual_mesh_storage->get_residency_changed_records();
-	for (const uint32_t &slot : changed) {
+	const LocalVector<float> &errors = RSG::virtual_mesh_storage->get_residency_changed_errors();
+	for (uint32_t i = 0; i < changed.size(); i++) {
+		const uint32_t slot = changed[i];
 		const RID inst_rid = RSG::virtual_mesh_storage->instance_record_get_instance(slot);
 		if (inst_rid.is_null()) {
 			continue;
@@ -2395,15 +2398,24 @@ void RendererSceneCull::_process_nextgeo_residency_shadow_dirty() {
 			InstanceLightData *light = static_cast<InstanceLightData *>(light_inst->base_data);
 			light->make_shadow_dirty();
 		}
-		// GodotNext: vsm_caching (#212). Invalidate static VSM pages when NextGeo residency changes.
-		_vsm_sync_instance(inst, inst->scenario, false, true);
+		// GodotNext: vsm_caching (#212). The shadow cull draws detail that streamed in or was evicted only into
+		// directional pages with smaller texels than its limit: the others keep their depth. A full page pool swaps
+		// pages on every frame, mostly at errors near one screen pixel; without the limit each swap would redraw the
+		// shadow of every instance of the mesh. A dynamic caster is drawn every frame anyway.
+		if (geom->vsm_in_static_cache) {
+			const float element_scale = inst->base_type == RSE::INSTANCE_MULTIMESH ? RSG::mesh_storage->multimesh_get_max_element_scale(inst->base) : 1.0f;
+			const float texel_limit = RendererRD::nextgeo_vsm_refined_texel_limit(RSG::virtual_mesh_storage->get_record(slot), errors[i], element_scale);
+			if (texel_limit > 0.0f) {
+				_vsm_emit_invalidation(inst->scenario, geom->vsm_last_aabb, geom->vsm_last_layer_mask, RendererVirtualShadowMapStorage::ENTRY_DIRTY_STATIC, texel_limit);
+			}
+		}
 	}
 }
 
 // GodotNext: vsm_caching (#212, plan §21.3 contract S5). Lights keep upstream's make_shadow_dirty() calls: a
 // light a view samples through its virtual shadow maps has no atlas pass (#222), so its dirty flag is not read,
 // and a light that keeps or returns to its atlas pass (volumetric fog, a view that does not sample VSM) redraws it.
-void RendererSceneCull::_vsm_emit_invalidation(Scenario *p_scenario, const AABB &p_aabb, uint32_t p_layer_mask, uint32_t p_dirty_flags) const {
+void RendererSceneCull::_vsm_emit_invalidation(Scenario *p_scenario, const AABB &p_aabb, uint32_t p_layer_mask, uint32_t p_dirty_flags, float p_texel_limit) const {
 	if (p_scenario == nullptr || p_dirty_flags == 0u || !p_aabb.has_surface() || scene_render == nullptr || !scene_render->is_vsm_active()) {
 		return;
 	}
@@ -2413,6 +2425,7 @@ void RendererSceneCull::_vsm_emit_invalidation(Scenario *p_scenario, const AABB 
 	ev.world_aabb = p_aabb;
 	ev.layer_mask = p_layer_mask;
 	ev.dirty_flags = p_dirty_flags;
+	ev.texel_limit = p_texel_limit;
 	RendererVirtualShadowMapStorage::append_invalidation(p_scenario->vsm_invalidations_writing, ev);
 }
 

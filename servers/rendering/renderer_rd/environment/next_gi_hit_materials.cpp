@@ -2185,6 +2185,12 @@ static void _nextgi_hit_append_world_cache_dummies(RID p_dummy_buffer, RID p_bla
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 67, p_black_texture));
 }
 
+// Binding 68: the World Radiance Cache's probe offsets, or a black stand-in.
+static void _nextgi_hit_append_wrc_offset_uniform(LocalVector<RD::Uniform> &r_uniforms, RID p_offsets = RID()) {
+	const RID black_3d = TextureStorage::get_singleton()->texture_rd_get_default(TextureStorage::DEFAULT_RD_TEXTURE_3D_BLACK);
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 68, p_offsets.is_valid() ? p_offsets : black_3d));
+}
+
 void NextGIHitMaterials::run_check(NextGIRTScene *p_rt_scene, NextGISRC *p_src, float p_time) {
 	Internal &in = *internal;
 	if (!has_current_records() || p_rt_scene == nullptr || p_src == nullptr || !p_rt_scene->is_tlas_traceable()) {
@@ -2264,6 +2270,7 @@ void NextGIHitMaterials::run_check(NextGIRTScene *p_rt_scene, NextGISRC *p_src, 
 	_nextgi_hit_append_hit_lighting_dummies(in.dummy_buffer, check_black, in.dummy_rgba16f_image, in.dummy_r16f_image, uniforms);
 	_nextgi_hit_append_pt_extra_dummies(in.dummy_buffer, check_black, check_white_array, uniforms);
 	_nextgi_hit_append_world_cache_dummies(in.dummy_buffer, check_black, uniforms);
+	_nextgi_hit_append_wrc_offset_uniform(uniforms);
 	const RID scene_set = rd->uniform_set_create(uniforms, in.base_shader_rid, 0);
 
 	struct PushConstant {
@@ -2391,6 +2398,7 @@ bool NextGIHitMaterials::trace_path_tracer(NextGIRTScene *p_rt_scene, const Next
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 59, p_trace.projector_atlas.is_valid() ? p_trace.projector_atlas : black));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 60, p_trace.sky_octmap.is_valid() ? p_trace.sky_octmap : black));
 	_nextgi_hit_append_world_cache_dummies(in.dummy_buffer, black, uniforms);
+	_nextgi_hit_append_wrc_offset_uniform(uniforms);
 	const RID chunk_set = MeshStorage::get_singleton()->mesh_nextgi_rt_get_chunk_set(in.base_shader_rid, 3);
 	ERR_FAIL_COND_V(chunk_set.is_null(), false);
 	const RID scene_set = rd->uniform_set_create(uniforms, in.base_shader_rid, 0);
@@ -2462,6 +2470,7 @@ bool NextGIHitMaterials::trace_shadow_retrace(NextGIRTScene *p_rt_scene, RID p_r
 	_nextgi_hit_append_hit_lighting_dummies(in.dummy_buffer, check_black, in.dummy_rgba16f_image, in.dummy_r16f_image, uniforms);
 	_nextgi_hit_append_pt_extra_dummies(in.dummy_buffer, check_black, check_white_array, uniforms);
 	_nextgi_hit_append_world_cache_dummies(in.dummy_buffer, check_black, uniforms);
+	_nextgi_hit_append_wrc_offset_uniform(uniforms);
 	const RID chunk_set = MeshStorage::get_singleton()->mesh_nextgi_rt_get_chunk_set(in.base_shader_rid, 3);
 	ERR_FAIL_COND_V(chunk_set.is_null(), false);
 	const RID scene_set = rd->uniform_set_create(uniforms, in.base_shader_rid, 0);
@@ -2590,6 +2599,7 @@ bool NextGIHitMaterials::trace_hit_lighting(NextGIRTScene *p_rt_scene, const Nex
 	_nextgi_hit_append_pt_extra_dummies(in.dummy_buffer, black, white_array, uniforms);
 	// GodotNext: nextgi_world_cache (#294). Bind real World Cache buffers when active for indirect fallback.
 	_nextgi_hit_append_world_cache_dummies(in.dummy_buffer, black, uniforms, p_trace.wc_keys, p_trace.wc_radiance);
+	_nextgi_hit_append_wrc_offset_uniform(uniforms, p_trace.wrc_offsets);
 
 	const RID chunk_set = MeshStorage::get_singleton()->mesh_nextgi_rt_get_chunk_set(in.base_shader_rid, 3);
 	ERR_FAIL_COND_V(chunk_set.is_null(), false);
@@ -2705,6 +2715,7 @@ bool NextGIHitMaterials::trace_world_cache(NextGIRTScene *p_rt_scene, const Next
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 65, p_trace.counters));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 66, p_trace.depth));
 	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 67, p_trace.normal_roughness));
+	_nextgi_hit_append_wrc_offset_uniform(uniforms);
 
 	const RID chunk_set = MeshStorage::get_singleton()->mesh_nextgi_rt_get_chunk_set(in.base_shader_rid, 3);
 	ERR_FAIL_COND_V(chunk_set.is_null(), false);

@@ -345,6 +345,10 @@ hit_wc_counters;
 layout(set = 0, binding = 66) uniform texture2D hit_wc_depth;
 layout(set = 0, binding = 67) uniform texture2D hit_wc_normal_roughness;
 
+// The World Radiance Cache's probe offsets (w: 1 when the probe is usable), for hit lighting. Other raygen stages bind
+// a stand-in.
+layout(set = 0, binding = 68) uniform texture3D hit_light_wrc_offset;
+
 layout(set = 1, binding = 0) uniform texture2D hit_textures[];
 
 // Indexes the texture table with a run-time index. glslang sizes an unsized array that no code indexes
@@ -477,6 +481,12 @@ vec3 nextgi_hit_unpack_r11g11b10(uint p) {
 	float g = unpackHalf2x16(((p >> 11u) & 0x7FFu) << 4u).x;
 	float b = unpackHalf2x16(((p >> 22u) & 0x3FFu) << 5u).x;
 	return vec3(r, g, b);
+}
+
+// The emission of a payload's hit. A backlit material without emission stores its backlight in the same
+// word (NEXTGI_HIT_PAYLOAD_BACKLIGHT), which is not light the surface emits.
+vec3 nextgi_hit_payload_emission(uvec4 p_shading) {
+	return ((p_shading.z >> 24u) & NEXTGI_HIT_PAYLOAD_BACKLIGHT) != 0u ? vec3(0.0) : nextgi_hit_unpack_r11g11b10(p_shading.w);
 }
 
 // Whether a hit has records to read: its instance was fed from the CPU, its geometry is one of the record's

@@ -48,6 +48,7 @@
 // up to 4 inline ray-query area shadows (#145 trace_shadow), adds SRC/WRC indirect light, and traces
 // multi-bounce mirror reflections (roughness < 0.1) up to max_reflection_bounces.
 
+#include "nextgi_blue_noise_inc.glsl"
 #include "nextgi_hit_layout_inc.glsl"
 #include "nextgi_sky_inc.glsl"
 
@@ -73,9 +74,7 @@ layout(location = 0) rayPayloadEXT NextGIHitPayload payload;
 #include "nextgi_shadow_ray_inc.glsl"
 
 vec2 hl_blue_noise(ivec2 p_pixel, uint p_frame) {
-	vec2 offset = fract(vec2(p_frame) * vec2(0.7548776662, 0.5698402910)) * 64.0;
-	ivec2 coord = (p_pixel + ivec2(offset)) & ivec2(63);
-	return texelFetch(hit_light_blue_noise, coord, 0).rg;
+	return nextgi_blue_noise_value(texelFetch(hit_light_blue_noise, nextgi_blue_noise_texel(p_pixel, p_frame), 0).rg);
 }
 
 float hl_light_rand(ivec2 p_pixel, uint p_frame, uint p_bounce, uint p_index) {
@@ -98,7 +97,46 @@ vec2 hl_wrc_oct_uv(vec3 p_dir) {
 	return oct * 0.5 + 0.5;
 }
 
-vec3 hl_wrc_sample(vec3 p_world, vec3 p_dir, out bool r_hit_cache) {
+// The taps whose weighted sum is a probe's E / PI on a surface facing p_normal: the mean of the 8x8 texels of its
+// radiance tile, each weighted by its cosine and its solid angle. One bilinear tap reads 2x2 texels, from the point
+// between them that their weights give. Returns the number of taps: xy is the position in the tile's texels and z the
+// weight. No weight is negative and they sum to 1, so the result stays within the range of the texels.
+uint hl_wrc_irradiance_taps(vec3 p_normal, out vec3 r_taps[16]) {
+	uint count = 0u;
+	float weight_sum = 0.0;
+	for (uint b = 0u; b < 16u; b++) {
+		vec2 corner = vec2(float(b & 3u), float(b >> 2u)) * 2.0;
+		vec2 split = vec2(0.0);
+		float weight = 0.0;
+		for (uint t = 0u; t < 4u; t++) {
+			vec2 offset = vec2(float(t & 1u), float(t >> 1u));
+			// The direction of nextgi_wrc_oct_dir(), before it is normalized. A texel's solid angle falls with the cube
+			// of this length, and the cosine divides by it once more.
+			vec2 uv = (corner + offset + 0.5) * 0.25 - 1.0;
+			vec3 p = vec3(uv, 1.0 - abs(uv.x) - abs(uv.y));
+			if (p.z < 0.0) {
+				p.xy = (vec2(1.0) - abs(uv.yx)) * sign(uv);
+			}
+			float length_sq = dot(p, p);
+			float w = max(dot(p_normal, p), 0.0) / (length_sq * length_sq);
+			split += offset * w;
+			weight += w;
+		}
+		if (weight > 0.0) {
+			r_taps[count] = vec3(corner + 0.5 + split / weight, weight);
+			weight_sum += weight;
+			count++;
+		}
+	}
+	for (uint i = 0u; i < count; i++) {
+		r_taps[i].z /= weight_sum;
+	}
+	return count;
+}
+
+// nextgi_wrc_sample() for hit lighting, with the same probe offsets, validity and visibility. p_irradiance selects
+// the cosine-weighted mean of the radiance around p_dir (E / PI) instead of the radiance along it.
+vec3 hl_wrc_lookup(vec3 p_world, vec3 p_dir, bool p_irradiance, out bool r_hit_cache) {
 	r_hit_cache = false;
 	if (hit_light_params.wrc_camera.w < 0.5) {
 		return vec3(0.0);
@@ -123,6 +161,8 @@ vec3 hl_wrc_sample(vec3 p_world, vec3 p_dir, out bool r_hit_cache) {
 	vec3 base = floor(local);
 	vec3 frac = local - base;
 	vec2 oct = hl_wrc_oct_uv(p_dir);
+	vec3 taps[16];
+	uint tap_count = 0u;
 	vec3 accum = vec3(0.0);
 	float weight_sum = 0.0;
 	bool any_probe_in_bounds = false;
@@ -138,11 +178,15 @@ vec3 hl_wrc_sample(vec3 p_world, vec3 p_dir, out bool r_hit_cache) {
 	bool primary_tested = false;
 	bool primary_clear = false;
 	if (all(greaterThanEqual(best_cell, ivec3(0))) && all(lessThan(best_cell, ivec3(16)))) {
-		vec3 best_pos = level_origin + (vec3(best_cell) - vec3(7.5)) * spacing;
+		ivec3 best_slot = (origin_cell + best_cell) & ivec3(15);
+		vec4 best_off = texelFetch(hit_light_wrc_offset, ivec3(best_slot.xy, best_slot.z + int(level) * 16), 0);
+		vec3 best_pos = level_origin + (vec3(best_cell) - vec3(7.5)) * spacing + best_off.xyz;
 		vec3 best_to_p = p_world - best_pos;
 		float best_dist = length(best_to_p);
 		primary_tested = true;
-		if (best_dist <= 0.02) {
+		if (best_off.w < 0.5 || best_off.w > 1.5) {
+			primary_clear = false; // Not traced yet, or inside geometry.
+		} else if (best_dist <= 0.02) {
 			primary_clear = true;
 		} else {
 #ifdef NEXTGI_DETAIL_COUNTERS
@@ -164,7 +208,11 @@ vec3 hl_wrc_sample(vec3 p_world, vec3 p_dir, out bool r_hit_cache) {
 		ivec3 slot = (origin_cell + cell) & ivec3(15);
 		uint probe = uint(slot.x) + uint(slot.y) * 16u + uint(slot.z) * 256u + level * 4096u;
 		uvec2 tile = uvec2(probe % 128u, probe / 128u);
-		vec3 probe_pos = level_origin + (vec3(cell) - vec3(7.5)) * spacing;
+		vec4 probe_off = texelFetch(hit_light_wrc_offset, ivec3(slot.xy, slot.z + int(level) * 16), 0);
+		if (probe_off.w < 0.5 || probe_off.w > 1.5) {
+			continue;
+		}
+		vec3 probe_pos = level_origin + (vec3(cell) - vec3(7.5)) * spacing + probe_off.xyz;
 		vec3 to_p = p_world - probe_pos;
 		float dist_to_p = length(to_p);
 		float chebyshev = 1.0;
@@ -200,8 +248,18 @@ vec3 hl_wrc_sample(vec3 p_world, vec3 p_dir, out bool r_hit_cache) {
 		if (chebyshev <= 0.0) {
 			continue;
 		}
-		vec2 uv = (vec2(tile) * 10.0 + vec2(1.0) + oct * 8.0) / vec2(1280.0);
-		vec3 rad = textureLod(sampler2D(hit_light_wrc_radiance, SAMPLER_LINEAR_CLAMP), uv, 0.0).rgb;
+		vec2 tile_origin = vec2(tile) * 10.0 + vec2(1.0);
+		vec3 rad = vec3(0.0);
+		if (p_irradiance) {
+			if (tap_count == 0u) {
+				tap_count = hl_wrc_irradiance_taps(p_dir, taps); // The same for every probe.
+			}
+			for (uint t = 0u; t < tap_count; t++) {
+				rad += textureLod(sampler2D(hit_light_wrc_radiance, SAMPLER_LINEAR_CLAMP), (tile_origin + taps[t].xy) / vec2(1280.0), 0.0).rgb * taps[t].z;
+			}
+		} else {
+			rad = textureLod(sampler2D(hit_light_wrc_radiance, SAMPLER_LINEAR_CLAMP), (tile_origin + oct * 8.0) / vec2(1280.0), 0.0).rgb;
+		}
 		vec3 trilinear = mix(vec3(1.0) - frac, frac, vec3(offset));
 		float weight = trilinear.x * trilinear.y * trilinear.z * chebyshev;
 		accum += rad * weight;
@@ -226,16 +284,43 @@ vec3 hl_wrc_sample(vec3 p_world, vec3 p_dir, out bool r_hit_cache) {
 	return accum / weight_sum;
 }
 
-vec3 hl_miss_radiance(vec3 p_end_pos, vec3 p_dir) {
-	bool wrc_ok = false;
-	vec3 wrc = hl_wrc_sample(p_end_pos, p_dir, wrc_ok);
-	if (wrc_ok) {
-		return wrc;
-	}
+// The cache's radiance along p_dir.
+vec3 hl_wrc_sample(vec3 p_world, vec3 p_dir, out bool r_hit_cache) {
+	return hl_wrc_lookup(p_world, p_dir, false, r_hit_cache);
+}
+
+// The cache's E / PI on a surface facing p_normal: multiply by the albedo for the reflected radiance.
+vec3 hl_wrc_irradiance(vec3 p_world, vec3 p_normal, out bool r_hit_cache) {
+	return hl_wrc_lookup(p_world, p_normal, true, r_hit_cache);
+}
+
+// What a ray that met no geometry sees.
+vec3 hl_open_sky(vec3 p_dir) {
 	if (hit_light_params.ambient_color_sky.a > 0.0) {
 		return textureLod(sampler2D(hit_light_sky, SAMPLER_LINEAR_CLAMP), NEXTGI_SKY_UV(sampler2D(hit_light_sky, SAMPLER_LINEAR_CLAMP), p_dir), 0.0).rgb * hit_light_params.ambient_color_sky.a;
 	}
 	return hit_light_params.ambient_color_sky.rgb;
+}
+
+vec3 hl_miss_radiance(vec3 p_end_pos, vec3 p_dir) {
+	bool wrc_ok = false;
+	vec3 wrc = hl_wrc_sample(p_end_pos, p_dir, wrc_ok);
+	return wrc_ok ? wrc : hl_open_sky(p_dir);
+}
+
+// The sky's radiance along p_dir, or black when geometry is in the way. Past the WRC no cache knows
+// whether a hit sees the sky, and adding it untested lights far hits through rock and canopy.
+vec3 hl_visible_sky(vec3 p_origin, vec3 p_dir) {
+	if (!(hit_light_params.ambient_color_sky.a > 0.0)) {
+		return hit_light_params.ambient_color_sky.rgb;
+	}
+	rayQueryEXT sky_rq;
+	rayQueryInitializeEXT(sky_rq, hit_tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, NEXTGI_HL_MASK_GI, p_origin, 0.0, p_dir, hit_light_params.camera_pos_radius.w);
+	rayQueryProceedEXT(sky_rq);
+	if (rayQueryGetIntersectionTypeEXT(sky_rq, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+		return vec3(0.0);
+	}
+	return textureLod(sampler2D(hit_light_sky, SAMPLER_LINEAR_CLAMP), NEXTGI_SKY_UV(sampler2D(hit_light_sky, SAMPLER_LINEAR_CLAMP), p_dir), 0.0).rgb * hit_light_params.ambient_color_sky.a;
 }
 
 #include "nextgi_hit_src_indirect_inc.glsl"
@@ -297,6 +382,139 @@ void hl_trace_secondary(vec3 p_origin, vec3 p_dir, float p_tmax, uint p_cull_mas
 	traceRayEXT(hit_tlas, gl_RayFlagsOpaqueEXT, p_cull_mask, 0u, 1u, 0u, p_origin, 0.0, p_dir, p_tmax, 0);
 }
 
+// The diffuse light that the surface blocking a sky ray reflects: its lights, with one shadow ray for all of them,
+// and its indirect light from the surface cache or, inside the World Radiance Cache, from there. It starts no further
+// bounce: a surface that neither cache knows gets no indirect light. Emission, specular and transmission are left out.
+vec3 hl_blocker_radiance(vec3 p_pos, vec3 p_normal, vec3 p_diffuse_color, float p_ao, uvec3 p_hit_ids, float p_hit_eps, ivec2 p_pixel, uint p_seed) {
+	vec3 open_light = vec3(0.0);
+	vec3 picked_light = vec3(0.0);
+	float weight_sum = 0.0;
+	uint picked = 0xFFFFFFFFu;
+	vec3 picked_to_light = vec3(0.0, 1.0, 0.0);
+	float picked_dist = 0.0;
+	float offset_dist = max(p_hit_eps, 0.01);
+	vec3 origin = p_pos + p_normal * offset_dist;
+	// As for a cache texel, a surface past the grid takes the nearest cell, which lists every directional light.
+	vec3 cell_pos = nextgi_light_grid_clamp(p_pos, hit_light_params.grid_min_inv_cell.xyz, hit_light_params.grid_min_inv_cell.w);
+	uint cell = nextgi_light_grid_world_to_cell(cell_pos, hit_light_params.grid_min_inv_cell.xyz, hit_light_params.grid_min_inv_cell.w);
+	uint light_count_total = hit_light_params.counts0.y;
+	if (cell != 0xFFFFFFFFu && light_count_total > 0u) {
+		uint cell_base = cell * NEXTGI_LIGHT_GRID_CELL_WORDS;
+		uint cell_count = min(hit_light_grid.data[cell_base], NEXTGI_LIGHT_GRID_CELL_CAP);
+		for (uint i = 0u; i < cell_count; i++) {
+			uint packed = hit_light_grid.data[cell_base + 1u + (i >> 1u)];
+			uint light_idx = ((i & 1u) == 0u) ? (packed & 0xFFFFu) : (packed >> 16u);
+			if (light_idx >= light_count_total) {
+				continue;
+			}
+			NextGIHitLightGPU light = hit_light_lights.data[light_idx];
+			uint ltype = uint(light.direction_type.w + 0.5);
+			vec3 to_light = -light.direction_type.xyz;
+			float dist = hit_light_params.camera_pos_radius.w;
+			float atten = light.indirect_energy;
+			if (ltype != 0u) {
+				vec3 delta = light.position_inv_range.xyz - p_pos;
+				dist = length(delta);
+				if (!(dist > 1e-4)) {
+					continue;
+				}
+				to_light = delta / dist;
+				float eval_dist = max(dist, max(light.spot_atten_radius.w, 0.15));
+				float facing = dot(-to_light, light.direction_type.xyz);
+				if (ltype == 2u) {
+					atten *= nextgi_hl_spot_attenuation(eval_dist, light.position_inv_range.w, light.spot_atten_radius.x, facing, light.spot_atten_radius.y, light.spot_atten_radius.z);
+				} else {
+					atten *= nextgi_hl_omni_attenuation(eval_dist, light.position_inv_range.w, light.spot_atten_radius.x);
+					if (ltype == 3u) {
+						atten *= max(facing, 0.0);
+					}
+				}
+			}
+			float n_dot_l = dot(p_normal, to_light);
+			if (!(n_dot_l > 0.0) || !(atten > 0.0)) {
+				continue;
+			}
+			vec3 reflected = p_diffuse_color * light.color_energy.rgb * (light.color_energy.a * atten * n_dot_l * (1.0 / NEXTGI_HL_PI));
+			if ((light.shadow_flags.x & NEXTGI_HL_LIGHT_FLAG_SHADOW) == 0u) {
+				open_light += reflected;
+				continue;
+			}
+			// Pick one light by the luminance the surface reflects from it, and divide its light by the chance of the
+			// pick. The mean is then right in every channel, and no sample is brighter than the fully lit surface.
+			float w = max(dot(reflected, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
+			weight_sum += w;
+			if (picked == 0xFFFFFFFFu || hl_light_rand(p_pixel, hit_light_params.counts0.w, p_seed + 8u, i) * weight_sum < w) {
+				picked = light_idx;
+				picked_light = reflected / w;
+				picked_to_light = to_light;
+				picked_dist = dist;
+			}
+		}
+		if (picked != 0xFFFFFFFFu) {
+			NextGIHitLightGPU light = hit_light_lights.data[picked];
+			vec2 bn = hl_blue_noise(p_pixel, hit_light_params.counts0.w + 211u + p_seed * 53u);
+			vec3 shadow_dir;
+			float shadow_tmax;
+			nextgi_hl_area_shadow_ray(picked_to_light, max(picked_dist - offset_dist, 0.0), light.spot_atten_radius.w, light.direction_type.w < 0.5, bn, shadow_dir, shadow_tmax);
+			picked_light *= weight_sum * trace_shadow(origin, shadow_dir, shadow_tmax, light.shadow_flags.y, light.shadow_flags.z);
+			uint prev = atomicAdd(hit_light_counters.data.shadow_rays, 1u);
+			if (prev == 0xFFFFFFFFu) {
+				hit_light_counters.data.sink = prev;
+			}
+			if ((hit_params.flags & NEXTGI_HIT_PARAMS_GI_LIGHTING) != 0u) {
+				uint gi_sprev = atomicAdd(hit_light_counters.data.gi_shadow_rays, 1u);
+				if (gi_sprev == 0xFFFFFFFFu) {
+					hit_light_counters.data.sink = gi_sprev;
+				}
+			}
+		}
+	}
+	vec3 indirect = vec3(0.0); // E / PI.
+	vec3 src_irr;
+	if (hl_src_indirect_lookup(p_hit_ids, p_pos, p_normal, src_irr) && max(src_irr.r, max(src_irr.g, src_irr.b)) > 0.0) {
+		indirect = src_irr * (1.0 / NEXTGI_HL_PI);
+	} else {
+		bool wrc_ok = false;
+		vec3 wrc_irr = hl_wrc_irradiance(origin, p_normal, wrc_ok);
+		if (wrc_ok) {
+			indirect = wrc_irr;
+		} else if (!(hit_light_params.ambient_color_sky.a > 0.0)) {
+			indirect = hit_light_params.ambient_color_sky.rgb;
+		}
+	}
+	return open_light + picked_light + p_diffuse_color * indirect * p_ao;
+}
+
+// One cosine-weighted ray: its mean is E / PI at the hit, and the probe filter averages it. A clear ray returns the
+// sky, a blocked one the light that the blocker reflects.
+vec3 hl_sky_bounce(vec3 p_origin, vec3 p_normal, ivec2 p_pixel, uint p_seed) {
+	vec2 u = hl_blue_noise(p_pixel, hit_light_params.counts0.w + 101u + p_seed * 53u);
+	float radius = sqrt(u.x);
+	float phi = u.y * 2.0 * NEXTGI_HL_PI;
+	vec3 tangent = normalize(cross(abs(p_normal.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0), p_normal));
+	vec3 bitangent = cross(p_normal, tangent);
+	vec3 dir = normalize(tangent * (radius * cos(phi)) + bitangent * (radius * sin(phi)) + p_normal * sqrt(max(1.0 - u.x, 0.0)));
+	// The cone of a World Radiance Cache probe ray: the blocker's textures are read at a coarse mip.
+	hl_trace_secondary(p_origin, dir, hit_light_params.camera_pos_radius.w, NEXTGI_HL_MASK_GI, vec2(0.01, 0.44));
+	if (((payload.shading.z >> 24u) & NEXTGI_HIT_PAYLOAD_HIT) == 0u) {
+		return hl_open_sky(dir);
+	}
+	vec3 normal = nextgi_hit_oct_decode(unpackSnorm2x16(payload.shading.y));
+	if (dot(normal, -dir) < 0.0) {
+		normal = -normal;
+	}
+	vec3 pos = p_origin + dir * uintBitsToFloat(payload.hit.x);
+	// A world cache entry is the light that the surface there sends out, with its emission: use it instead of the lights.
+	vec3 wc_rad;
+	if (hl_world_cache_lookup(pos, normal, wc_rad)) {
+		return max(wc_rad - nextgi_hit_payload_emission(payload.shading), vec3(0.0));
+	}
+	float metallic = float((payload.shading.z >> 8u) & 0xFFu) / 255.0;
+	float ao = float((payload.shading.z >> 16u) & 0xFFu) / 255.0;
+	float hit_eps = payload.hit.w < hit_params.record_count ? hit_records.data[payload.hit.w].origin_offset : 0.005;
+	return hl_blocker_radiance(pos, normal, unpackUnorm4x8(payload.shading.x).rgb * (1.0 - metallic), ao, payload.hit.yzw, hit_eps, p_pixel, p_seed);
+}
+
 // Shades a hit payload (direct lighting from 64^3 world light grid + up to p_max_shadowed_lights area
 // shadows + SRC/WRC indirect + emission). Shared by reflections (4 shadowed lights) and diffuse GI (1 shadowed light).
 vec3 hl_shade_surface(
@@ -315,12 +533,16 @@ vec3 hl_shade_surface(
 		uint p_bounce,
 		bool p_add_specular_fallback,
 		uint p_max_shadowed_lights,
-		bool p_diffuse_gi) {
+		bool p_diffuse_gi,
+		bool p_wrc_texel) {
 	vec3 direct = vec3(0.0);
 	float eval_roughness = p_diffuse_gi ? max(p_roughness, 0.25) : p_roughness;
 	bool use_backlight = max(p_backlight.r, max(p_backlight.g, p_backlight.b)) > 1e-4;
 	vec3 diffuse_color = p_albedo * (1.0 - p_metallic);
-	uint cell = nextgi_light_grid_world_to_cell(p_hit_pos, hit_light_params.grid_min_inv_cell.xyz, hit_light_params.grid_min_inv_cell.w);
+	// A World Radiance Cache probe ray can hit past the grid. The nearest cell lists every directional light, so the
+	// cache does not store that hit without the sun; lamps that do not reach the cell stay left out.
+	vec3 cell_pos = p_wrc_texel ? nextgi_light_grid_clamp(p_hit_pos, hit_light_params.grid_min_inv_cell.xyz, hit_light_params.grid_min_inv_cell.w) : p_hit_pos;
+	uint cell = nextgi_light_grid_world_to_cell(cell_pos, hit_light_params.grid_min_inv_cell.xyz, hit_light_params.grid_min_inv_cell.w);
 	uint light_count_total = hit_light_params.counts0.y;
 	if (cell != 0xFFFFFFFFu && light_count_total > 0u) {
 		uint cell_base = cell * NEXTGI_LIGHT_GRID_CELL_WORDS;
@@ -372,6 +594,10 @@ vec3 hl_shade_surface(
 					atten = nextgi_hl_spot_attenuation(eval_dist, light.position_inv_range.w, light.spot_atten_radius.x, dot(-to_light, light.direction_type.xyz), light.spot_atten_radius.y, light.spot_atten_radius.z);
 				} else {
 					atten = nextgi_hl_omni_attenuation(eval_dist, light.position_inv_range.w, light.spot_atten_radius.x);
+					if (p_wrc_texel && ltype == 3u) {
+						// An area light shines from its front only, by the cosine, as in the SRC relight this hit stands in for.
+						atten *= max(dot(-to_light, light.direction_type.xyz), 0.0);
+					}
 				}
 			}
 			// Weight the bounced contribution before the shadow budget and RIS selection.
@@ -462,35 +688,46 @@ vec3 hl_shade_surface(
 		}
 	}
 
-	// Indirect light at the hit from SRC indirect texture (D6) or WRC / World Cache / ambient fallback.
+	// Indirect light at the hit from SRC indirect texture (D6) or WRC / World Cache / sky visibility fallback.
+	// The WRC's visibility rays and the sky ray leave from just above the surface: from the hit itself about
+	// half of them meet the hit's own triangle, which reads as a blocked, black probe.
+	vec3 front_origin = p_hit_pos + p_normal * max(p_hit_eps, 0.01);
 	vec3 indirect = vec3(0.0);
 	vec3 src_irr;
 	if (hl_src_indirect_lookup(p_hit_ids, p_hit_pos, p_normal, src_irr) && max(src_irr.r, max(src_irr.g, src_irr.b)) > 0.0) {
 		indirect = (diffuse_color * (1.0 / NEXTGI_HL_PI)) * src_irr * p_ao;
 	} else {
 		bool wrc_ok = false;
-		vec3 wrc_rad = hl_wrc_sample(p_hit_pos, p_normal, wrc_ok);
+		vec3 wrc_irr = hl_wrc_irradiance(front_origin, p_normal, wrc_ok);
 		if (wrc_ok) {
-			indirect = diffuse_color * wrc_rad * p_ao;
+			indirect = diffuse_color * wrc_irr * p_ao;
 		} else {
 			vec3 wc_rad;
 			if (hl_world_cache_lookup(p_hit_pos, p_normal, wc_rad)) {
 				indirect = diffuse_color * wc_rad * p_ao;
 			} else {
-				indirect = diffuse_color * hit_light_params.ambient_color_sky.rgb * p_ao;
+				indirect = diffuse_color * hl_sky_bounce(front_origin, p_normal, p_pixel, p_bounce) * p_ao;
 			}
 		}
 	}
 	if (use_backlight) {
 		vec3 back_origin = p_hit_pos - p_normal * max(p_hit_eps, 0.01);
-		vec3 back_rad = hl_miss_radiance(back_origin, -p_normal);
-		indirect += sqrt(max(diffuse_color, vec3(0.0))) * p_backlight * back_rad * mix(1.0, p_ao, 0.7);
+		bool back_ok = false;
+		vec3 back_irr = hl_wrc_irradiance(back_origin, -p_normal, back_ok);
+		if (!back_ok) {
+			back_irr = hl_sky_bounce(back_origin, -p_normal, p_pixel, p_bounce + 4u); // Past the front side's seeds: at most 4 bounces.
+		}
+		indirect += sqrt(max(diffuse_color, vec3(0.0))) * p_backlight * back_irr * mix(1.0, p_ao, 0.7);
 	}
 
 	// On a mirror's final bounce (or single-bounce mirror hit), add rough/WRC specular fallback so metals stay lit.
 	if (p_add_specular_fallback) {
 		vec3 refl = reflect(-p_view_dir, p_normal);
-		vec3 env_spec = hl_miss_radiance(p_hit_pos, refl);
+		bool spec_ok = false;
+		vec3 env_spec = hl_wrc_sample(front_origin, refl, spec_ok);
+		if (!spec_ok) {
+			env_spec = hl_visible_sky(front_origin, refl);
+		}
 		vec3 f0 = mix(vec3(0.04), p_albedo, p_metallic);
 		float n_dot_v = max(dot(p_normal, p_view_dir), 1e-4);
 		vec3 fresnel = f0 + (1.0 - f0) * pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 5.0);
@@ -542,10 +779,16 @@ void main() {
 	// GodotNext: nextgi_hit_lighting_gi (#128). Diffuse GI hits share the raygen and world light grid
 	// with 1 shadowed light per hit, replacing SRC radiance in probe_image (bound at slot 52) before filtering.
 	if (is_gi_pass) {
-		hl_trace_primary(cur_origin, ray_dir, world_tmax, NEXTGI_HL_MASK_GI, gl_RayFlagsOpaqueEXT, material_key, cone);
+		// A World Radiance Cache probe ray is not limited to the RT radius: retrace just past the hit it marked.
+		bool wrc_texel = (rec.id_pixel.x & NEXTGI_HL_RECORD_FLAG_WRC) != 0u;
+		float primary_tmax = wrc_texel ? mark_t * 1.01 + 0.1 : world_tmax;
+		hl_trace_primary(cur_origin, ray_dir, primary_tmax, NEXTGI_HL_MASK_GI, gl_RayFlagsOpaqueEXT, material_key, cone);
 		uint pflags = payload.shading.z >> 24u;
 		vec3 gi_radiance;
 		if ((pflags & NEXTGI_HIT_PAYLOAD_HIT) == 0u) {
+			if (wrc_texel) {
+				return; // The scratch texel's alpha stays 0, so the cache keeps its provisional value.
+			}
 			gi_radiance = hl_miss_radiance(cur_origin + ray_dir * mark_t, ray_dir);
 		} else {
 			float hit_t = uintBitsToFloat(payload.hit.x);
@@ -567,6 +810,18 @@ void main() {
 			vec3 emission = has_backlight ? vec3(0.0) : packed_w;
 			vec3 hit_backlight = has_backlight ? packed_w : vec3(0.0);
 
+			if (wrc_texel) {
+				// The result is stored in the cache this hit reads. Treat it as rough diffuse and keep one bounce's
+				// gain at or below 0.95 (nextgi_hl_wrc_gain_scale()). sqrt(albedo) * backlight scales by exactly
+				// gain_scale, because the backlight takes its square root.
+				roughness = 1.0;
+				metallic = 0.0;
+				vec3 gain = albedo + sqrt(albedo) * hit_backlight;
+				float gain_scale = min(1.0, 0.95 / max(max(gain.r, max(gain.g, gain.b)), 1e-4));
+				albedo *= gain_scale;
+				hit_backlight *= sqrt(gain_scale);
+			}
+
 			gi_radiance = hl_shade_surface(
 					hit_pos,
 					-ray_dir,
@@ -583,15 +838,18 @@ void main() {
 					0u,
 					roughness < 0.25 && metallic > 0.5,
 					NEXTGI_HL_GI_MAX_SHADOWED_LIGHTS,
-					true);
+					true,
+					wrc_texel);
 		}
 		if (any(isnan(gi_radiance)) || any(isinf(gi_radiance))) {
 			gi_radiance = vec3(0.0);
 		}
+		// Cache texels keep this cap too, below the 64 of SRC radiance: one light sample per hit is noisier than a card.
 		gi_radiance = clamp(gi_radiance, vec3(0.0), vec3(16.0));
 		// Store full confidence (1.0) in .a so MODE_CLAMP (run after GI hit lighting) applies the
 		// 3-sigma firefly clamp over all probe rays before replacing .a with probe_dist.
-		imageStore(hit_light_reflection_out, pixel, vec4(gi_radiance, 1.0));
+		// A cache texel stores its blend weight there (packed_geom.w), above 0 for a lit hit.
+		imageStore(hit_light_reflection_out, pixel, vec4(gi_radiance, wrc_texel ? resume_dist : 1.0));
 		uint gi_prev = atomicAdd(hit_light_counters.data.gi_shaded_hits, 1u);
 		if (gi_prev == 0xFFFFFFFFu) {
 			hit_light_counters.data.sink = gi_prev;
@@ -659,7 +917,7 @@ void main() {
 					(hit_records.data[hit_custom].rt_flags & NEXTGI_HL_RT_FLAG_TRANSLUCENT) != 0u;
 
 			if (hit_is_translucent && translucent_skips < NEXTGI_HL_MAX_TRANSLUCENT_SKIPS) {
-				vec3 layer_rad = hl_shade_surface(hit_pos, -ray_dir, albedo, normal, roughness, metallic, ao, emission, hit_backlight, payload.hit.yzw, hit_eps, pixel, bounce, false, NEXTGI_HL_MAX_SHADOWED_LIGHTS, false);
+				vec3 layer_rad = hl_shade_surface(hit_pos, -ray_dir, albedo, normal, roughness, metallic, ao, emission, hit_backlight, payload.hit.yzw, hit_eps, pixel, bounce, false, NEXTGI_HL_MAX_SHADOWED_LIGHTS, false, false);
 				accum_radiance += throughput * layer_rad * clamp(opacity, 0.0, 1.0);
 				throughput *= nextgi_hl_translucent_transmittance(albedo, opacity);
 				translucent_skips++;
@@ -697,7 +955,7 @@ void main() {
 			}
 
 			bool will_bounce = (bounce + 1u < max_bounces) && (roughness < NEXTGI_HL_MIRROR_ROUGHNESS);
-			vec3 surf_rad = hl_shade_surface(hit_pos, -ray_dir, albedo, normal, roughness, metallic, ao, emission, hit_backlight, payload.hit.yzw, hit_eps, pixel, bounce, !will_bounce && roughness < 0.25, NEXTGI_HL_MAX_SHADOWED_LIGHTS, false);
+			vec3 surf_rad = hl_shade_surface(hit_pos, -ray_dir, albedo, normal, roughness, metallic, ao, emission, hit_backlight, payload.hit.yzw, hit_eps, pixel, bounce, !will_bounce && roughness < 0.25, NEXTGI_HL_MAX_SHADOWED_LIGHTS, false, false);
 			accum_radiance += throughput * surf_rad;
 
 			if (will_bounce) {

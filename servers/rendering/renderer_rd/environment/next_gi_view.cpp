@@ -51,6 +51,10 @@ Projection NextGIView::prev_view_projection(const RenderSceneDataRD &p_scene_dat
 	return NextGIViewMath::view_projection(p_scene_data.prev_cam_projection, p_scene_data.prev_cam_transform, p_scene_data.flip_y, p_scene_data.prev_taa_jitter);
 }
 
+Projection NextGIView::prev_view_projection_same_jitter(const RenderSceneDataRD &p_scene_data) {
+	return NextGIViewMath::view_projection(p_scene_data.prev_cam_projection, p_scene_data.prev_cam_transform, p_scene_data.flip_y, p_scene_data.taa_jitter);
+}
+
 Projection NextGIView::inv_projection(const RenderSceneDataRD &p_scene_data) {
 	return depth_projection(p_scene_data).inverse();
 }

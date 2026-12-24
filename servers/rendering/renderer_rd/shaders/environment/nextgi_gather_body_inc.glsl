@@ -349,6 +349,8 @@ bool nextgi_src_lookup(NextGIHit hit, out vec3 radiance, out bool uncovered) {
 
 const float PI = 3.14159265;
 
+#include "nextgi_probe_inc.glsl"
+
 float nextgi_radical_inverse(uint bits) {
 	bits = (bits << 16u) | (bits >> 16u);
 	bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
@@ -495,6 +497,26 @@ vec3 nextgi_shade_hit(NextGIHit hit, vec3 ray_dir, inout uint uncovered_count, o
 	return vec3(0.0);
 }
 #else
+#if !defined(MODE_HIT_RADIANCE_REFERENCE) && !defined(MODE_WORLD_CACHE)
+// The light of a hit past the WRC without an SRC page: no cache has its radiance or its material. One
+// cosine-weighted ray tests the sky, and a mid-grey surface reflects it. Sunlight there is left out.
+vec3 nextgi_uncached_hit_sky(NextGIInstanceRecord rec, vec3 world, vec3 object_normal, vec3 ray_dir, uint primitive) {
+	const float MID_GREY = 0.18;
+	vec3 normal = normalize(nextgi_record_normal_to_world(rec, object_normal));
+	if (dot(normal, ray_dir) > 0.0) {
+		normal = -normal;
+	}
+	uint seed = (primitive * 1664525u) ^ (gl_GlobalInvocationID.x * 2246822519u) ^ (gl_GlobalInvocationID.y * 3266489917u) ^ (params.frame * 747796405u);
+	float r2 = nextgi_radical_inverse(seed);
+	float phi = nextgi_radical_inverse(seed * 2654435769u + 1u) * 2.0 * PI;
+	vec3 dir = nextgi_orient(normal, vec3(sqrt(r2) * cos(phi), sqrt(r2) * sin(phi), sqrt(max(1.0 - r2, 0.0))));
+	if (nextgi_trace_occluded(world + normal * max(rec.origin_offset, 0.01), 0.0, dir, params.rt_radius)) {
+		return vec3(0.0);
+	}
+	return nextgi_miss_radiance(dir) * MID_GREY;
+}
+#endif
+
 vec3 nextgi_shade_hit(NextGIHit hit, vec3 ray_dir, inout uint uncovered_count, out float confidence) {
 	confidence = 0.0;
 #ifdef MODE_HIT_RADIANCE_REFERENCE
@@ -561,11 +583,12 @@ vec3 nextgi_shade_hit(NextGIHit hit, vec3 ray_dir, inout uint uncovered_count, o
 					dot(vec3(rec.object_to_world[8], rec.object_to_world[9], rec.object_to_world[10]), missed_pos) + rec.object_to_world[11]);
 			vec3 cached = nextgi_wrc_sample(world, -ray_dir);
 			NEXTGI_FLUSH_WRC_VIS_RAYS();
+			confidence = 1.0;
 			if (nextgi_wrc_hit_cache) {
-				confidence = 1.0;
 				uncovered_count++;
 				return cached;
 			}
+			return nextgi_uncached_hit_sky(rec, world, missed_normal, ray_dir, hit.primitive);
 		}
 		// A ray that hit solid geometry is occluded from the exterior sky: keep confidence 1.0 so
 		// scene_forward_clustered never blends unoccluded AMBIENT_SOURCE_SKY onto dark interiors.
@@ -884,8 +907,8 @@ void nextgi_gather_main() {
 #endif
 	// Stratum-bounded jitter keeps each ray texel (ix, iy) inside its own solid-angle stratum across
 	// neighboring probes and consecutive frames so probe-space spatial/temporal filtering mixes coherent
-	// directions while covering the full [0, 1) elevation range including zenith and grazing angles.
-	vec2 stratum_jitter = fract(float(params.frame) * vec2(0.75487766, 0.56984029));
+	// directions. The strata cover all elevations, zenith and grazing angles included, at every ray count.
+	vec2 stratum_jitter = fract(nextgi_noise_frame(params.frame) * vec2(0.75487766, 0.56984029));
 	if (params.sampling_mode == 0u) {
 		stratum_jitter = nextgi_blue_noise_sample(ivec2(probe), params.frame);
 	}
@@ -895,20 +918,16 @@ void nextgi_gather_main() {
 	uint add_wrc = 0u;
 	uint add_misses = 0u;
 	uint add_miss_lum = 0u;
-	uint ix = local.x;
-	uint iy = local.y;
-	// Exact stratified polar cosine-weighted hemisphere (Malley's method):
-	// E[r^2] = 0.5 exactly for every ray_stride, so mean(L_i) estimates E / PI directly.
-	float r2 = (float(iy) + stratum_jitter.y) / float(rstride);
-	float disk_r = sqrt(r2);
-	float disk_phi = ((float(ix) + stratum_jitter.x) / float(rstride)) * (2.0 * PI);
-	vec3 local_dir = vec3(disk_r * cos(disk_phi), disk_r * sin(disk_phi), sqrt(max(1.0 - r2, 0.0)));
-	vec3 dir = nextgi_orient(normal, local_dir);
+	vec3 dir = nextgi_orient(normal, nextgi_probe_ray_direction(local, stratum_jitter, nextgi_probe_strata(rstride, params.ray_count)));
 	NextGIHit hit;
 	vec3 radiance;
 	float ray_confidence = 0.0;
 	bool queued_hl = false;
-	float handoff = nextgi_wrc_handoff(origin);
+#ifdef MODE_HIT_LIGHTING_GI
+	float handoff = nextgi_wrc_handoff(origin, dir, 1.5);
+#else
+	float handoff = nextgi_wrc_handoff(origin, dir, 1.0);
+#endif
 #ifdef MODE_HIT_RADIANCE_REFERENCE
 	// Reference hit-radiance diagnostic isolates gather+denoise from both SRC and WRC handoff.
 	float tmax = params.rt_radius;
@@ -931,8 +950,11 @@ void nextgi_gather_main() {
 	float trace_tmax = tmax;
 	// GodotNext: ps_swrt_trace (#186 step 4). Both tiers resume after the screen march
 	// with the pull-back. A hit keeps the screen color and does not continue.
+	// A ray without a WRC handoff marches its whole length in the same few screen samples, tens of meters
+	// apart in the distance. It keeps their hits, but clear samples say nothing about the gaps between
+	// them, so its world trace starts at the surface.
 	float resume = 0.0;
-	if (!screen_hit) {
+	if (!screen_hit && handoff > 0.0) {
 		resume = nextgi_screen_resume_tier(origin, dir, traveled, tmax, trace_origin, trace_tmax);
 	}
 	if (screen_hit) {
@@ -1033,159 +1055,12 @@ void nextgi_gather_main() {
 	imageStore(probe_image, ivec2(gid), vec4(radiance, queued_hl ? -1.0 : ray_confidence));
 }
 
-// GodotNext: screen-probe directional L1-SH irradiance modulation. Evaluates the energy-conserving
-// positive-definite L1-SH irradiance ratio (1 + 0.85 * dot(dipole, n)) for a normal-mapped pixel
-// normal relative to the probe's tile normal using the probe's solid-angle luminance dipole.
-// Equals 1.0 identically when normal == p_normal.
-float nextgi_probe_dir_scale(vec4 p_dir, vec3 p_pixel_normal, vec3 p_probe_normal) {
-	if (!(p_dir.a > 0.0)) {
-		return 1.0;
-	}
-	float g_pix = max(1.0 + 0.85 * dot(p_dir.xyz, p_pixel_normal), 0.25);
-	float g_ref = max(1.0 + 0.85 * dot(p_dir.xyz, p_probe_normal), 0.35);
-	return clamp(g_pix / g_ref, 0.25, 1.85);
-}
-
-// Analytical cosine-weighted GTAO half-arc integral over [0, h] for h >= 0:
-// integral_0^h cos(theta - n) * sin(theta) dtheta.
-float nextgi_gtao_half_integral(float p_h, float p_n) {
-	return 0.25 * (-cos(2.0 * p_h - p_n) + cos(p_n) + 2.0 * p_h * sin(p_n));
-}
-
-// Exact signed-interval integral of cos(theta - n) * |sin(theta)| over [p_h1, p_h2] (p_h1 <= p_h2).
-float nextgi_gtao_slice_integral(float p_h1, float p_h2, float p_n) {
-	float pos_a = max(p_h1, 0.0);
-	float pos_b = max(p_h2, 0.0);
-	float neg_a = max(-p_h2, 0.0);
-	float neg_b = max(-p_h1, 0.0);
-	float vis_pos = pos_b > pos_a ? (nextgi_gtao_half_integral(pos_b, p_n) - nextgi_gtao_half_integral(pos_a, p_n)) : 0.0;
-	float vis_neg = neg_b > neg_a ? (nextgi_gtao_half_integral(neg_b, -p_n) - nextgi_gtao_half_integral(neg_a, -p_n)) : 0.0;
-	return max(vis_pos + vis_neg, 0.0);
-}
-
-// Integrated per-pixel Short-Range Screen-Space Horizon AO & Bent Normal for NextGI MODE_INTEGRATE.
-// Covers the < 16px sub-probe contact band (crevices, overhangs, roots, branches, rock cracks)
-// that 16x16 screen probes cannot resolve. Returns visibility in [0, 1] (identically 1.0 on open
-// flat planes at any view angle) and an unoccluded bent normal in world space.
-float nextgi_short_range_ao(vec2 p_full, ivec2 p_ipixel, ivec2 p_screen_i, float p_depth, vec3 p_world, vec3 p_normal, float p_view_dist, out vec3 r_bent_normal) {
-	r_bent_normal = p_normal;
-	if (p_screen_i.x < 32 || p_screen_i.y < 32) {
-		return 1.0;
-	}
-	vec3 to_cam = params.camera_pos.xyz - p_world;
-	float to_cam_len = length(to_cam);
-	if (!(to_cam_len > 1.0e-4)) {
-		return 1.0;
-	}
-	vec3 V = to_cam / to_cam_len;
-	float r_world = clamp(p_view_dist * 0.042, 0.16, 1.35);
-	vec2 px_step_pos = vec2(min(p_full.x + 1.0, float(p_screen_i.x - 1)), p_full.y);
-	float px_world = max(length(nextgi_unproject(px_step_pos, p_depth) - p_world), 1.0e-4);
-	float r_px = clamp(r_world / px_world, 3.0, 42.0);
-	vec2 bn = nextgi_blue_noise_sample(p_ipixel, params.frame);
-	float base_phi = bn.x * PI;
-	float step_jitter = bn.y;
-
-	float vis_sum = 0.0;
-	float weight_sum = 0.0;
-	vec3 bent_accum = vec3(0.0);
-	const uint SLICES = 3u;
-	const uint STEPS = 4u;
-	for (uint s = 0u; s < SLICES; s++) {
-		float phi = base_phi + float(s) * (PI / float(SLICES));
-		vec2 dir_px = vec2(cos(phi), sin(phi));
-		vec3 t_raw = nextgi_unproject(p_full + dir_px, p_depth) - p_world;
-		vec3 t_ortho = t_raw - V * dot(t_raw, V);
-		float t_len = length(t_ortho);
-		if (!(t_len > 1.0e-6)) {
-			continue;
-		}
-		vec3 T = t_ortho / t_len;
-		vec3 plane_n = cross(V, T);
-		vec3 proj_n = p_normal - plane_n * dot(p_normal, plane_n);
-		float proj_n_len = length(proj_n);
-		if (!(proj_n_len > 1.0e-4)) {
-			continue;
-		}
-		vec3 proj_n_unit = proj_n / proj_n_len;
-		float cos_n = clamp(dot(proj_n_unit, V), -1.0, 1.0);
-		float n_angle = (dot(proj_n_unit, T) >= 0.0 ? 1.0 : -1.0) * acos(cos_n);
-		n_angle = clamp(n_angle, -0.49 * PI, 0.49 * PI);
-
-		float h_pos_max = n_angle + 0.5 * PI;
-		float h_neg_max = 0.5 * PI - n_angle;
-		float init_cos_pos = cos(h_pos_max);
-		float init_cos_neg = cos(h_neg_max);
-		float max_cos_pos = init_cos_pos;
-		float max_cos_neg = init_cos_neg;
-
-		for (uint step_i = 0u; step_i < STEPS; step_i++) {
-			float frac = (float(step_i) + 0.25 + 0.75 * step_jitter) / float(STEPS);
-			float radius = max(1.5, frac * frac * r_px);
-
-			// Positive slice direction (+T).
-			ivec2 sp_pos = clamp(ivec2(round(p_full + dir_px * radius)), ivec2(0), p_screen_i - ivec2(1));
-			float sd_pos = texelFetch(depth_tex, sp_pos, 0).r;
-			if (sd_pos > 0.0) {
-				vec3 delta = nextgi_unproject(vec2(sp_pos), sd_pos) - p_world;
-				float d2 = dot(delta, delta);
-				if (d2 > 1.0e-6 && d2 < r_world * r_world) {
-					float d = sqrt(d2);
-					if (dot(delta, T) > 0.0) {
-						float falloff = 1.0 - (d2 / (r_world * r_world));
-						float c = mix(init_cos_pos, dot(delta / d, V) - 0.035, falloff);
-						max_cos_pos = max(max_cos_pos, c);
-					}
-				}
-			}
-
-			// Negative slice direction (-T).
-			ivec2 sp_neg = clamp(ivec2(round(p_full - dir_px * radius)), ivec2(0), p_screen_i - ivec2(1));
-			float sd_neg = texelFetch(depth_tex, sp_neg, 0).r;
-			if (sd_neg > 0.0) {
-				vec3 delta = nextgi_unproject(vec2(sp_neg), sd_neg) - p_world;
-				float d2 = dot(delta, delta);
-				if (d2 > 1.0e-6 && d2 < r_world * r_world) {
-					float d = sqrt(d2);
-					if (dot(delta, T) < 0.0) {
-						float falloff = 1.0 - (d2 / (r_world * r_world));
-						float c = mix(init_cos_neg, dot(delta / d, V) - 0.035, falloff);
-						max_cos_neg = max(max_cos_neg, c);
-					}
-				}
-			}
-		}
-
-		float h2 = clamp(min(acos(clamp(max_cos_pos, -1.0, 1.0)), h_pos_max), n_angle - 0.5 * PI, n_angle + 0.5 * PI);
-		float h1 = clamp(-min(acos(clamp(max_cos_neg, -1.0, 1.0)), h_neg_max), n_angle - 0.5 * PI, h2);
-		float vis_full = nextgi_gtao_slice_integral(n_angle - 0.5 * PI, n_angle + 0.5 * PI, n_angle);
-		float vis_act = nextgi_gtao_slice_integral(h1, h2, n_angle);
-		float vis_slice = clamp(vis_act / max(vis_full, 1.0e-4), 0.0, 1.0);
-		vis_sum += vis_slice * proj_n_len;
-		weight_sum += proj_n_len;
-
-		float bent_ang = 0.5 * (h1 + h2);
-		vec3 bent_slice = V * cos(bent_ang) + T * sin(bent_ang);
-		bent_accum += bent_slice * (proj_n_len * max(vis_slice, 0.05));
-	}
-
-	if (!(weight_sum > 1.0e-4)) {
-		return 1.0;
-	}
-	float srao = clamp(vis_sum / weight_sum, 0.0, 1.0);
-	float bent_len = length(bent_accum);
-	if (bent_len > 1.0e-4) {
-		vec3 bent_dir = bent_accum / bent_len;
-		if (dot(bent_dir, p_normal) > 0.0) {
-			r_bent_normal = normalize(mix(p_normal, bent_dir, 0.72));
-		}
-	}
-	return srao;
-}
+#include "nextgi_near_visibility_inc.glsl"
 
 // GodotNext: nextgi_probe_mean (#313). Reduce each probe's denoised texels to its mean once per
 // probe in 32-bit float in texel order so integration matches the inline sum bit-for-bit, and
-// compute its world-space L1-SH directional dipole for per-pixel normal-mapped GI integration.
+// compute the world-space dipole of its light (nextgi_probe_dir_scale()): integral of luminance * direction over
+// integral of luminance, both over the solid angle of the hemisphere.
 void nextgi_probe_mean_main() {
 	ivec2 id = ivec2(gl_GlobalInvocationID.xy);
 	if (id.x >= int(params.probes_x) || id.y >= int(params.probes_y)) {
@@ -1207,12 +1082,13 @@ void nextgi_probe_mean_main() {
 		vec3 world = nextgi_unproject(vec2(ipixel), depth);
 		probe_normal = nextgi_probe_tile_normal(id, ipixel, depth, world);
 	}
-	vec2 stratum_jitter = fract(float(params.frame) * vec2(0.75487766, 0.56984029));
+	vec2 stratum_jitter = fract(nextgi_noise_frame(params.frame) * vec2(0.75487766, 0.56984029));
 	if (params.sampling_mode == 0u) {
 		stratum_jitter = nextgi_blue_noise_sample(id, params.frame);
 	}
 	const uint rstride = max(params.ray_stride, 1u);
 	const uint rcount = max(params.ray_count, 1u);
+	const uvec2 strata = nextgi_probe_strata(rstride, rcount);
 	const vec3 luma_weights = vec3(0.2126, 0.7152, 0.0722);
 	vec3 irradiance = vec3(0.0);
 	float m0 = 0.0;
@@ -1227,22 +1103,16 @@ void nextgi_probe_mean_main() {
 		texel_rad = max(texel_rad, vec3(0.0));
 		irradiance += texel_rad;
 		if (has_normal && i < rcount) {
-			float r2 = (float(iy) + stratum_jitter.y) / float(rstride);
-			float disk_r = sqrt(r2);
-			float disk_phi = ((float(ix) + stratum_jitter.x) / float(rstride)) * (2.0 * PI);
-			float cos_t = sqrt(max(1.0 - r2, 0.0));
-			vec3 local_dir = vec3(disk_r * cos(disk_phi), disk_r * sin(disk_phi), cos_t);
-			vec3 dir = nextgi_orient(probe_normal, local_dir);
-			float lum = dot(texel_rad, luma_weights);
-			float sw = 1.0 / max(cos_t, 0.25);
-			m0 += sw * lum;
-			m1 += (sw * lum) * dir;
+			vec4 stratum = nextgi_probe_ray_stratum(uvec2(ix, iy), stratum_jitter, strata);
+			float lum = stratum.w * dot(texel_rad, luma_weights);
+			m0 += lum;
+			m1 += lum * nextgi_orient(probe_normal, stratum.xyz);
 		}
 	}
 	irradiance /= float(rstride * rstride);
 	imageStore(probe_mean_image, id, vec4(irradiance, probe_dist));
 	vec3 dipole = has_normal ? (0.5 * probe_normal) : vec3(0.0);
-	if (has_normal && m0 > 1e-5) {
+	if (has_normal && m0 > 1e-7) {
 		dipole = m1 / m0;
 		float dlen = length(dipole);
 		if (dlen > 1.0) {
@@ -1264,14 +1134,17 @@ void nextgi_integrate_main() {
 	float depth = texelFetch(depth_tex, ipixel, 0).r;
 	if (depth <= 0.0) {
 		imageStore(ambient_image, pixel, vec4(0.0));
+		imageStore(near_visibility_image, pixel, vec4(1.0));
 		return;
 	}
 	vec3 world = nextgi_unproject(full, depth);
 	vec3 normal = nextgi_surface_normal(ipixel, depth, world);
 	float view_dist = max(length(world - params.camera_pos.xyz), 0.05);
 	ivec2 screen_i = ivec2(screen);
-	vec3 bent_normal = normal;
-	float short_range_ao = nextgi_short_range_ao(full, ipixel, screen_i, depth, world, normal, view_dist, bent_normal);
+	// GodotNext: nextgi_near_visibility. In its own image: the opaque pass applies it, where the albedo is known. It is
+	// measured at a pixel's center, so flat ground stays open when the ambient image is smaller than the screen.
+	float near_visibility = params.short_range_ao > 0.0 ? mix(1.0, nextgi_near_visibility(ipixel, screen_i, depth), params.short_range_ao) : 1.0;
+	imageStore(near_visibility_image, pixel, vec4(near_visibility));
 	vec2 probe_f = (full - 8.0) / 16.0;
 	ivec2 base = ivec2(floor(probe_f));
 	vec2 fract_p = probe_f - vec2(base);
@@ -1303,7 +1176,7 @@ void nextgi_integrate_main() {
 			float depth_weight = 1.0 / (1.0 + (plane_dist / (0.05 * view_dist)) + abs(view_dist - probe.a) * 0.5);
 			float normal_weight = pow(max(dot(normal, p_normal), 0.0), 2.0);
 			vec4 p_dir = imageLoad(probe_dir_image, id);
-			vec3 irradiance = probe.rgb * nextgi_probe_dir_scale(p_dir, bent_normal, p_normal);
+			vec3 irradiance = probe.rgb * nextgi_probe_dir_scale(p_dir, normal, p_normal);
 			float probe_confidence = confidence_data.data[uint(id.y) * params.probes_x + uint(id.x)];
 			float w = bilinear * depth_weight * normal_weight;
 			accum += irradiance * w;
@@ -1341,7 +1214,7 @@ void nextgi_integrate_main() {
 				float plane_dist = abs(dot(p_world - world, normal));
 				float depth_weight = 1.0 / (1.0 + (plane_dist / (0.05 * view_dist)) + abs(view_dist - probe.a) * 0.5);
 				vec4 p_dir = imageLoad(probe_dir_image, id);
-				vec3 irradiance = probe.rgb * nextgi_probe_dir_scale(p_dir, bent_normal, p_normal);
+				vec3 irradiance = probe.rgb * nextgi_probe_dir_scale(p_dir, normal, p_normal);
 				float probe_confidence = confidence_data.data[uint(id.y) * params.probes_x + uint(id.x)];
 				fallback_accum += irradiance * depth_weight;
 				fallback_conf += probe_confidence * depth_weight;
@@ -1368,8 +1241,6 @@ void nextgi_integrate_main() {
 		out_irr = accum / weight;
 		out_confidence = conf_accum / weight;
 	}
-	// Apply integrated per-pixel short-range screen-space horizon occlusion for sub-probe crevices.
-	out_irr *= mix(1.0, short_range_ao, 0.78);
 	// Cosine-weighted ray mean is already E / PI, matching scene_forward_clustered.glsl (ambient_light *= albedo.rgb)
 	// and nextgi_irradiance_field.glsl (Lumen Lite).
 	imageStore(ambient_image, pixel, vec4(out_irr, out_confidence));
@@ -1428,12 +1299,12 @@ void nextgi_feedback_main() {
 	for (uint i = 0u; i < 16u; i++) {
 		vec2 uv = vec2((float(i) + 0.5) / 16.0, nextgi_radical_inverse(i + params.frame));
 		float radius = sqrt(uv.x);
-		float phi = uv.y * 2.0 * PI + float(params.frame) * 0.1;
+		float phi = uv.y * 2.0 * PI + nextgi_noise_frame(params.frame) * 0.1;
 		vec3 local_dir = vec3(radius * cos(phi), radius * sin(phi), sqrt(max(1.0 - uv.x, 0.0)));
 		vec3 dir = nextgi_orient(normal, local_dir);
 		NextGIHit hit;
 		vec3 radiance = nextgi_miss_radiance(dir);
-		float handoff = nextgi_wrc_handoff(origin);
+		float handoff = nextgi_wrc_handoff(origin, dir, 1.0);
 		float tmax = handoff > 0.0 ? handoff : params.rt_radius;
 		if ((rec.rt_flags & 8u) != 0u) {
 			radiance = nextgi_miss_radiance(dir);
@@ -1656,6 +1527,7 @@ void nextgi_reflect_main() {
 	// GodotNext: nextgi_reflect_divisor (#274). A traced ray without a hit (it ends at the WRC
 	// handoff or at rt_radius) writes the miss distance; its radiance and fog stay as they were.
 	bool missed = false;
+	bool open_sky = false;
 	if (roughness <= params.max_trace_roughness) {
 		vec3 direction = nextgi_reflect_sample_ggx(normal, view_dir, roughness, seed);
 		if (dot(direction, normal) <= 0.0) {
@@ -1664,11 +1536,11 @@ void nextgi_reflect_main() {
 #ifdef NEXTGI_TRACE_SDF
 		// GodotNext: ps_swrt_trace (#186 step 4), #329. Cap software-tier reflections at the WRC
 		// handoff when the WRC is valid (matching the hardware tier); misses fall through to WRC.
-		float handoff = nextgi_wrc_handoff(origin);
+		float handoff = nextgi_wrc_handoff(origin, direction, 1.0);
 		float world_tmax = handoff > 0.0 ? min(handoff, params.rt_radius) : params.rt_radius;
 		float screen_tmax = min(world_tmax, swrt_screen_range(origin));
 #else
-		float handoff = nextgi_wrc_handoff(origin);
+		float handoff = nextgi_wrc_handoff(origin, direction, 1.0);
 		float world_tmax = handoff > 0.0 ? handoff : params.rt_radius;
 		float screen_tmax = world_tmax;
 #endif
@@ -1683,7 +1555,7 @@ void nextgi_reflect_main() {
 		vec3 trace_origin = origin;
 		float trace_tmax = world_tmax;
 		float resume = 0.0;
-		if (!screen_hit) {
+		if (!screen_hit && handoff > 0.0) { // As in the gather: no resume past a sparse march.
 			resume = nextgi_screen_resume_tier(origin, direction, traveled, world_tmax, trace_origin, trace_tmax);
 		}
 		NextGIHit hit;
@@ -1743,6 +1615,7 @@ void nextgi_reflect_main() {
 				NEXTGI_FLUSH_WRC_VIS_RAYS();
 				if (!nextgi_wrc_hit_cache) {
 					radiance = nextgi_miss_radiance(direction);
+					open_sky = true;
 				}
 				confidence = 1.0;
 #endif
@@ -1754,7 +1627,9 @@ void nextgi_reflect_main() {
 			radiance = nextgi_reflection_fog(radiance, origin + direction * hit_distance, hit_distance);
 		}
 #else
-		radiance = nextgi_reflection_fog(radiance, origin + direction * hit_distance, hit_distance);
+		if (!open_sky) { // The sky is not at the end of the ray.
+			radiance = nextgi_reflection_fog(radiance, origin + direction * hit_distance, hit_distance);
+		}
 #endif
 		if (missed) {
 			hit_distance = 65504.0;

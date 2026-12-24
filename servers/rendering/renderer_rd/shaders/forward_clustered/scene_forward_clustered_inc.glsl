@@ -356,6 +356,8 @@ layout(set = 0, binding = 2) uniform sampler shadow_sampler;
 #define SCREEN_SPACE_EFFECTS_FLAGS_NEXTGI_ROUGH_REFLECTION (1 << 6)
 // GodotNext: ps_lumen_lite (#183)
 #define SCREEN_SPACE_EFFECTS_FLAGS_NEXTGI_LITE (1 << 7)
+// GodotNext: nextgi_near_visibility
+#define SCREEN_SPACE_EFFECTS_FLAGS_NEXTGI_NEAR_VISIBILITY (1 << 8)
 
 layout(set = 0, binding = 3, std430) restrict readonly buffer OmniLights {
 	LightData data[];
@@ -489,7 +491,7 @@ struct ImplementationData {
 	uint ss_effects_flags;
 	float ssao_light_affect;
 	float ssao_ao_affect;
-	uint pad1;
+	float nextgi_max_trace_roughness; // GodotNext: nextgi_near_visibility. Rougher surfaces reflect the screen probes' light.
 
 	mat4 sdf_to_bounds;
 
@@ -667,6 +669,7 @@ layout(set = 1, binding = 26) uniform texture2DArray normal_roughness_buffer;
 layout(set = 1, binding = 27) uniform texture2DArray ao_buffer;
 layout(set = 1, binding = 28) uniform texture2DArray ambient_buffer;
 layout(set = 1, binding = 29) uniform texture2DArray reflection_buffer;
+layout(set = 1, binding = 81) uniform texture2DArray nextgi_near_visibility_buffer; // GodotNext: nextgi_near_visibility. Same size as ambient_buffer.
 #define multiviewSampler sampler2DArray
 #else // USE_MULTIVIEW
 layout(set = 1, binding = 24) uniform texture2D depth_buffer;
@@ -675,6 +678,7 @@ layout(set = 1, binding = 26) uniform texture2D normal_roughness_buffer;
 layout(set = 1, binding = 27) uniform texture2D ao_buffer;
 layout(set = 1, binding = 28) uniform texture2D ambient_buffer;
 layout(set = 1, binding = 29) uniform texture2D reflection_buffer;
+layout(set = 1, binding = 81) uniform texture2D nextgi_near_visibility_buffer; // GodotNext: nextgi_near_visibility. Same size as ambient_buffer.
 #define multiviewSampler sampler2D
 #endif
 layout(set = 1, binding = 30) uniform texture2DArray sdfgi_lightprobe_texture;

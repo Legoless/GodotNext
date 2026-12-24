@@ -6,7 +6,7 @@
 
 #VERSION_DEFINES
 
-#if defined(NEXTGI_USE_ARENA_TABLE) && !defined(MODE_SH) && !defined(MODE_TRANSLUCENCY_VOLUME) && !defined(MODE_TRANSLUCENCY_MARK) && !defined(MODE_TRANSLUCENCY_PROJECT)
+#if defined(NEXTGI_USE_ARENA_TABLE) && !defined(MODE_SH) && !defined(MODE_TRANSLUCENCY_VOLUME) && !defined(MODE_TRANSLUCENCY_MARK) && !defined(MODE_TRANSLUCENCY_PROJECT) && !defined(MODE_HIT_RESOLVE)
 #extension GL_EXT_nonuniform_qualifier : require
 #define NEXTGI_ARENA_TABLE
 #endif
@@ -59,6 +59,58 @@ bool nextgi_wrc_wc_lookup(vec3 p_world, vec3 p_normal, vec3 p_camera_pos, out ve
 	}
 	return false;
 }
+#endif
+
+// Probe hits without SRC radiance go to the hit-lighting pass: the trace queues one record per texel, and
+// MODE_HIT_RESOLVE blends the lit result into the cache. Bindings as in nextgi_gather.glsl's MODE_HIT_LIGHTING_GI.
+#ifdef MODE_HIT_LIGHTING_GI
+#include "nextgi_hit_lighting_common_inc.glsl"
+
+struct NextGIHitSurfaceGI {
+	uint attribute_chunk;
+	uint attribute_offset;
+	uint material_id;
+	uint flags;
+};
+
+struct NextGIHitMaterialGI {
+	uint params_slot;
+	uint texture_base;
+	uint texture_count;
+	uint shader_slot;
+};
+
+layout(set = 0, binding = 39, std430) restrict readonly buffer WRCHitSurfaces {
+	NextGIHitSurfaceGI data[];
+}
+wrc_hit_surfaces;
+
+layout(set = 0, binding = 40, std430) restrict readonly buffer WRCHitMaterials {
+	NextGIHitMaterialGI data[];
+}
+wrc_hit_materials;
+
+layout(set = 0, binding = 41, std430) restrict buffer WRCHitRecordsOut {
+	NextGIHitLightRecord data[];
+}
+wrc_hit_records_out;
+
+layout(set = 0, binding = 42, std430) restrict buffer WRCHitLightCounters {
+	NextGIHitLightCounters data;
+}
+wrc_hl_counters;
+
+layout(push_constant, std430) uniform WRCHitPush {
+	uint record_count; // Instances with hit records; not params.dispatch.w, which counts every instance record.
+	uint material_count;
+	uint max_probes; // Worklist slots that may queue hits.
+	uint pad;
+}
+hit_push;
+#endif
+
+#ifdef MODE_HIT_RESOLVE
+layout(rgba16f, set = 0, binding = 43) uniform image2D hit_scratch_image;
 #endif
 
 // GodotNext: ps_swrt_trace (#186). The kernels live in nextgi_wrc_update_inc.glsl;

@@ -740,6 +740,15 @@ public:
 	// size, cleared to the miss value; the view's NextGIGather calls it when it sizes the trace (the
 	// front layer's gather writes its own target, #276).
 	static void ensure_specular_hit_buffer(RenderSceneBuffersRD *p_render_buffers, const Size2i &p_trace_size);
+	// GodotNext: nextgi_near_visibility. (Re)creates RB_TEX_NEAR_VISIBILITY at RB_TEX_AMBIENT's size, cleared to 1
+	// (open). The view's NextGIGather calls it and writes the texture when it integrates.
+	static void ensure_near_visibility_buffer(RenderSceneBuffersRD *p_render_buffers);
+	static constexpr RenderingDeviceCommons::DataFormat get_near_visibility_format() { return RenderingDeviceCommons::DATA_FORMAT_R8_UNORM; }
+	// Whether the opaque pass multiplies NextGI's ambient by the near visibility: only when the gather's integration
+	// wrote both. Lumen Lite and the reflections-only mode have no integration.
+	static bool view_uses_near_visibility(bool p_nextgi_view, bool p_lumen_lite, bool p_reflections_only, bool p_has_texture) {
+		return p_nextgi_view && !p_lumen_lite && !p_reflections_only && p_has_texture;
+	}
 	// #60 / #206: the specular first-hit distance (R16F, 65504 on a miss), for the RR guides.
 	// GodotNext: nextgi_reflect_divisor (#274). It has the trace size,
 	// nextgi_reflect_trace_size(internal size, reflection_divisor), not the view's. Under Lite it is
@@ -805,6 +814,9 @@ public:
 	NextGIHitLightingGIVerdict evaluate_hit_lighting_gi_for_environment(RID p_environment) const;
 	bool is_hit_lighting_active_for_view(RID p_environment) const;
 	bool is_hit_lighting_gi_active_for_view(RID p_environment) const;
+	// The WRC shades probe hits without SRC radiance through the hit-lighting pass on this view. It does not say
+	// whether the pass can trace this frame (NextGIHitMaterials::can_trace_hit_lighting()).
+	bool wants_wrc_hit_lighting(RID p_environment) const;
 	bool is_hit_lighting_translucent_enabled() const { return hit_lighting_translucent_active; }
 	NextGIHitLighting *ensure_hit_lighting();
 	NextGIHitLighting *get_hit_lighting() const { return hit_lighting; }

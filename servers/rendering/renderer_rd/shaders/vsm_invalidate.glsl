@@ -12,7 +12,9 @@
 // MODE_BOXES: one workgroup per moved or dynamic caster's swept world AABB (previous U current).
 //   Projects the box into every active map whose shadow caster mask matches the box's layer mask
 //   and sets the box's dirty flags (VSM_ENTRY_DIRTY_STATIC and/or VSM_ENTRY_DIRTY_DYNAMIC) on
-//   overlapping allocated pages across all mips.
+//   overlapping allocated pages across all mips. A box can also come from NextGeo detail that
+//   streamed in: it then leaves out the directional pages whose texels are too large to show the
+//   detail (texel_limit).
 // CPU models: RendererVirtualShadowMapStorage::invalidate_box_model() and invalidate_map_model().
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -51,6 +53,10 @@ struct VSMInvalidationBox {
 	uint layer_mask;
 	vec3 max_pos;
 	uint dirty_flags;
+	float texel_limit; // Directional pages whose texels are this size or larger are not affected.
+	uint pad0;
+	uint pad1;
+	uint pad2;
 };
 
 layout(set = 0, binding = 5, std430) restrict readonly buffer VSMInvalidationBoxes {
@@ -162,6 +168,9 @@ void main() {
 			}
 			ivec2 origin = md.origin;
 			for (uint mip = 0u; mip < VSM_MIP_COUNT; mip++) {
+				if (!(md.texel_scale * float(1u << mip) < box.texel_limit)) {
+					break; // Coarser mips have larger texels.
+				}
 				ivec2 window_start = ((origin >> int(mip)) << int(mip)) * int(VSM_PAGE_SIZE);
 				ivec2 lo = max(level_min, origin * int(VSM_PAGE_SIZE));
 				ivec2 hi = min(level_max, window_start + ivec2(int(VSM_VIRTUAL_SIZE) - 1));

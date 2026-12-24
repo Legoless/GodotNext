@@ -68,6 +68,17 @@ enum {
 static constexpr uint32_t NEXTGI_WRC_LEVEL_BUDGET[NEXTGI_WRC_LEVELS] = { 256u, 128u, 64u, 64u };
 static constexpr uint32_t NEXTGI_WRC_LEVEL_CYCLE[NEXTGI_WRC_LEVELS] = { 16u, 32u, 64u, 64u };
 
+// Worklist slots whose failed SRC lookups may be hit-lit in one update. Fits a one-cell shift of every
+// level (4 * 721 + 512).
+static constexpr uint32_t NEXTGI_WRC_HIT_PROBES = 4096u;
+static constexpr uint32_t NEXTGI_WRC_HIT_SCRATCH_SIZE = 512u; // 64 x 64 tiles of 8 x 8.
+static_assert(NEXTGI_WRC_HIT_PROBES * 64u == NEXTGI_WRC_HIT_SCRATCH_SIZE * NEXTGI_WRC_HIT_SCRATCH_SIZE, "One scratch texel per queued ray.");
+
+// Scratch texel of one ray (p_local, 8 x 8) of a worklist slot. nextgi_wrc_update_inc.glsl mirrors it.
+_FORCE_INLINE_ Vector2i nextgi_wrc_hit_scratch_texel(uint32_t p_slot, const Vector2i &p_local) {
+	return Vector2i(int(p_slot % 64u), int(p_slot / 64u)) * 8 + p_local;
+}
+
 static_assert(NEXTGI_WRC_PROBE_COUNT == 16384, "The WRC is 4 * 16^3 probes.");
 static_assert(uint64_t(NEXTGI_WRC_PROBE_BYTES) * NEXTGI_WRC_PROBE_COUNT == 14ull * 1024ull * 1024ull, "The WRC layout is 14 MiB.");
 
@@ -89,6 +100,12 @@ _FORCE_INLINE_ float nextgi_wrc_handoff_distance(float p_distance) {
 
 // Each level origin snaps to its spacing.
 Vector3 nextgi_wrc_snap_origin(const Vector3 &p_camera, float p_spacing);
+
+// Whether the cache centered on p_camera holds probes around p_point: the coarsest level's 16^3 grid.
+bool nextgi_wrc_covers(const Vector3 &p_camera, const Vector3 &p_point);
+// Diffuse handoff of one ray that traces p_scale times that distance. Negative when the ray would end
+// outside the cache, where a short ray has nothing to hand off to and would count as open sky.
+float nextgi_wrc_ray_handoff(const Vector3 &p_camera, const Vector3 &p_origin, const Vector3 &p_direction, float p_scale);
 
 // GodotNext: nextgi_wrc_shift (#254). Probes are addressed by cell from each level's snapped
 // origin, so a level whose origin moved holds history traced at other positions. Its probes take
@@ -211,6 +228,12 @@ class NextGIWRC {
 	RID sampler;
 	RID dummy_tex;
 	RID dummy_buffer;
+	// Lit probe hits, one texel per ray (nextgi_wrc_hit_scratch_texel()). Alpha 0 means nothing to resolve.
+	RID hit_scratch;
+	// Whether the cache already holds hit-lit radiance, and whether hits were lit while hit groups were
+	// compiling, so some may hold the fallback's shading: a change of either settles the probes again.
+	bool hit_light_history = false;
+	bool hit_fallback_lit = false;
 	bool packed_radiance = true;
 	uint32_t cursor = 0;
 	uint32_t level_cursors[4] = {};
@@ -227,6 +250,8 @@ class NextGIWRC {
 	uint32_t last_rays = 0;
 	uint32_t last_hits = 0;
 	uint32_t last_sky = 0;
+	uint32_t last_uncached_hits = 0;
+	uint32_t last_hit_lit = 0;
 	uint32_t last_energy_bits = 0;
 	uint32_t fog_samples = 0;
 	uint32_t fog_ambient_bits = 0;
@@ -250,6 +275,7 @@ class NextGIWRC {
 
 	bool _ensure_textures();
 	bool _ensure_translucency_cache();
+	bool _ensure_hit_scratch();
 	bool _ensure_shader();
 	bool _ensure_swrt_shader();
 	// GodotNext: nextgi_async_counters (#186). One asynchronous read of the previous frame's
@@ -289,7 +315,7 @@ public:
 	// GodotNext: nextgi_world_cache (#294). Initializes the software sibling with HWRT-only World Cache variants disabled.
 	static void initialize_swrt_shader(ShaderRD &r_shader);
 
-	void update(const RenderDataRD *p_render_data);
+	void update(RenderDataRD *p_render_data);
 	void fill_info(Dictionary &r_info) const;
 
 	RID get_radiance() const { return radiance; }

@@ -30,12 +30,15 @@
 
 #include "next_gi_wrc.h"
 
+#include "core/config/project_settings.h"
 #include "core/math/math_funcs.h"
 #include "core/object/callable_mp.h"
 #include "core/os/mutex.h"
 #include "core/os/os.h"
 #include "core/templates/hash_map.h"
 #include "servers/rendering/renderer_rd/environment/next_gi.h"
+#include "servers/rendering/renderer_rd/environment/next_gi_hit_lighting.h"
+#include "servers/rendering/renderer_rd/environment/next_gi_hit_materials.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_relight.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_src.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_swrt_trace.h"
@@ -56,7 +59,7 @@
 using namespace RendererRD;
 
 // GodotNext: ps_swrt_trace (#186), nextgi_world_cache (#294). The update pipelines shared by the hardware
-// update and its software sibling (variants 6 & 7 are HWRT-only World Cache variants).
+// update and its software sibling (variants 6 to 9, World Cache and probe hit lighting, are HWRT-only).
 struct NextGIWRCPipelines {
 	RID version;
 	RID trace;
@@ -67,6 +70,8 @@ struct NextGIWRCPipelines {
 	RID translucency_project;
 	RID trace_wc;
 	RID translucency_trace_wc;
+	RID trace_hit;
+	RID hit_resolve;
 };
 
 struct NextGIWRC::ShaderState : NextGIWRCPipelines {
@@ -89,12 +94,15 @@ static Vector<String> _nextgi_wrc_variant_defines() {
 	// GodotNext: nextgi_world_cache (#294). HWRT-only variants sampling World Cache instead of SRC.
 	defines.push_back("\n#define MODE_WORLD_CACHE\n");
 	defines.push_back("\n#define MODE_TRANSLUCENCY_TRACE\n#define MODE_WORLD_CACHE\n");
+	// HWRT-only: the trace that queues hits without SRC radiance for the hit-lighting pass, and their resolve.
+	defines.push_back("\n#define MODE_HIT_LIGHTING_GI\n");
+	defines.push_back("\n#define MODE_HIT_RESOLVE\n");
 	return defines;
 }
 
 static bool _nextgi_wrc_create_pipelines(ShaderRD &p_shader, NextGIWRCPipelines &r_pipelines) {
 	RenderingDevice *rd = RenderingDevice::get_singleton();
-	RID *pipelines[8] = {
+	RID *pipelines[10] = {
 		&r_pipelines.trace,
 		&r_pipelines.project,
 		&r_pipelines.translucency,
@@ -103,14 +111,18 @@ static bool _nextgi_wrc_create_pipelines(ShaderRD &p_shader, NextGIWRCPipelines 
 		&r_pipelines.translucency_project,
 		&r_pipelines.trace_wc,
 		&r_pipelines.translucency_trace_wc,
+		&r_pipelines.trace_hit,
+		&r_pipelines.hit_resolve,
 	};
 	bool valid = true;
-	for (int i = 0; i < 8; i++) {
+	for (int i = 0; i < 10; i++) {
 		if (!p_shader.is_variant_enabled(i)) {
 			continue;
 		}
 		*pipelines[i] = rd->compute_pipeline_create(p_shader.version_get_shader(r_pipelines.version, i));
-		valid = valid && pipelines[i]->is_valid();
+		// A device that cannot create the probe hit lighting pipelines (8 & 9) updates the cache as with hit lighting
+		// off. This does not cover a variant that fails to compile: ShaderRD then drops the whole version.
+		valid = valid && (i >= 8 || pipelines[i]->is_valid());
 	}
 	return valid;
 }
@@ -150,8 +162,8 @@ struct NextGIWRCCountersGPU {
 	uint32_t energy_bits = 0;
 	uint32_t fog_samples = 0;
 	uint32_t fog_ambient_bits = 0;
-	uint32_t pad_a = 0;
-	uint32_t pad_b = 0;
+	uint32_t uncached_hits = 0;
+	uint32_t hit_lit = 0;
 	uint32_t translucent_probes = 0;
 	uint32_t translucent_rays = 0;
 	uint32_t translucent_hits = 0;
@@ -378,6 +390,17 @@ Vector3 nextgi_wrc_snap_origin(const Vector3 &p_camera, float p_spacing) {
 			Math::floor(p_camera.z / spacing) * spacing);
 }
 
+bool nextgi_wrc_covers(const Vector3 &p_camera, const Vector3 &p_point) {
+	const float spacing = nextgi_wrc_spacing(NEXTGI_WRC_LEVELS - 1);
+	const Vector3 local = (p_point - nextgi_wrc_snap_origin(p_camera, spacing)) / spacing + Vector3(7.5, 7.5, 7.5);
+	return local.x >= 0.0 && local.y >= 0.0 && local.z >= 0.0 && local.x <= 15.0 && local.y <= 15.0 && local.z <= 15.0;
+}
+
+float nextgi_wrc_ray_handoff(const Vector3 &p_camera, const Vector3 &p_origin, const Vector3 &p_direction, float p_scale) {
+	const float handoff = nextgi_wrc_handoff_distance(p_origin.distance_to(p_camera));
+	return nextgi_wrc_covers(p_camera, p_origin + p_direction * (handoff * p_scale)) ? handoff : -1.0f;
+}
+
 Vector3 nextgi_wrc_relocate(const Vector3 &p_probe, const Vector3 &p_mean_escape, float p_backface_fraction, float p_spacing) {
 	if (p_backface_fraction <= 0.25f) {
 		return p_probe;
@@ -469,7 +492,7 @@ void NextGIWRC::free_resources() {
 		rd->free_rid(readback_buffer);
 		readback_buffer = RID();
 	}
-	RID resources[32] = { radiance, mip4, mip2, visibility, sh_r, sh_g, sh_b, offsets, translucency_r, translucency_g, translucency_b, translucency_history_r, translucency_history_g, translucency_history_b, translucency_radiance, translucency_mip4, translucency_mip2, translucency_visibility, translucency_sh_r, translucency_sh_g, translucency_sh_b, translucency_offsets, translucency_mark_framebuffer, translucency_mark_texture, translucency_marks, translucency_indices, params_buffer, probe_worklist, counter_buffer, sampler, dummy_tex, dummy_buffer };
+	RID resources[33] = { radiance, mip4, mip2, visibility, sh_r, sh_g, sh_b, offsets, translucency_r, translucency_g, translucency_b, translucency_history_r, translucency_history_g, translucency_history_b, translucency_radiance, translucency_mip4, translucency_mip2, translucency_visibility, translucency_sh_r, translucency_sh_g, translucency_sh_b, translucency_offsets, translucency_mark_framebuffer, translucency_mark_texture, translucency_marks, translucency_indices, params_buffer, probe_worklist, counter_buffer, sampler, dummy_tex, dummy_buffer, hit_scratch };
 	for (RID resource : resources) {
 		if (resource.is_valid()) {
 			rd->free_rid(resource);
@@ -509,6 +532,10 @@ void NextGIWRC::free_resources() {
 	sampler = RID();
 	dummy_tex = RID();
 	dummy_buffer = RID();
+	hit_scratch = RID();
+	hit_light_history = false;
+	hit_fallback_lit = false;
+	last_hit_lit = 0;
 	volume_history_valid = false;
 	has_previous_camera = false;
 	// GodotNext: nextgi_wrc_per_view (#253). The textures come back cleared: the next update is a first one.
@@ -757,6 +784,26 @@ bool NextGIWRC::_ensure_translucency_cache() {
 	return translucency_marks.is_valid() && translucency_indices.is_valid();
 }
 
+// Created on the first update that lights probe hits, so views without hit lighting do not pay for it.
+bool NextGIWRC::_ensure_hit_scratch() {
+	if (hit_scratch.is_valid()) {
+		return true;
+	}
+	RenderingDevice *rd = RenderingDevice::get_singleton();
+	ERR_FAIL_NULL_V(rd, false);
+	RD::TextureFormat tf;
+	tf.texture_type = RD::TEXTURE_TYPE_2D;
+	tf.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+	tf.width = NEXTGI_WRC_HIT_SCRATCH_SIZE;
+	tf.height = NEXTGI_WRC_HIT_SCRATCH_SIZE;
+	tf.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+	hit_scratch = rd->texture_create(tf, RD::TextureView());
+	ERR_FAIL_COND_V(hit_scratch.is_null(), false);
+	rd->set_resource_name(hit_scratch, "NextGI WRC Hit Scratch");
+	rd->texture_clear(hit_scratch, Color(0, 0, 0, 0), 0, 1, 0, 1);
+	return true;
+}
+
 // GodotNext: nextgi_view_math
 NextGIWRC::ViewParams NextGIWRC::view_params(const RenderSceneDataRD &p_scene_data) {
 	ViewParams view;
@@ -770,11 +817,14 @@ Vector<String> NextGIWRC::get_shader_variant_defines() {
 	return _nextgi_wrc_variant_defines();
 }
 
-// GodotNext: nextgi_world_cache (#294). The software sibling has no World Cache (variants 6 & 7).
+// GodotNext: nextgi_world_cache (#294). The software sibling has no World Cache (variants 6 & 7) and no
+// material hit groups to light probe hits with (variants 8 & 9).
 void NextGIWRC::initialize_swrt_shader(ShaderRD &r_shader) {
 	r_shader.initialize(_nextgi_wrc_variant_defines());
 	r_shader.set_variant_enabled(6, false);
 	r_shader.set_variant_enabled(7, false);
+	r_shader.set_variant_enabled(8, false);
+	r_shader.set_variant_enabled(9, false);
 }
 
 String NextGIWRC::build_update_shader_source(int p_variant) {
@@ -919,6 +969,8 @@ void NextGIWRC::_counters_received(const Vector<uint8_t> &p_data, uint64_t p_tok
 	self->last_rays = got.rays;
 	self->last_hits = got.hits;
 	self->last_sky = got.sky_misses;
+	self->last_uncached_hits = got.uncached_hits;
+	self->last_hit_lit = got.hit_lit;
 	self->last_energy_bits = got.energy_bits;
 	self->fog_samples = got.fog_samples;
 	self->fog_ambient_bits = got.fog_ambient_bits;
@@ -931,7 +983,7 @@ void NextGIWRC::_counters_received(const Vector<uint8_t> &p_data, uint64_t p_tok
 	self->last_sdf_near = got.sdf_near;
 }
 
-void NextGIWRC::update(const RenderDataRD *p_render_data) {
+void NextGIWRC::update(RenderDataRD *p_render_data) {
 	if (p_render_data == nullptr || p_render_data->scene_data == nullptr) {
 		return;
 	}
@@ -1241,10 +1293,65 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 		}
 	};
 	const bool detail_stamps = RENDER_TIMESTAMP_DETAIL_ENABLED();
+
+	// Probe rays that hit an instance without SRC radiance go through the hit-lighting pass on views that use it
+	// for GI, instead of staying black in the cache.
+	NextGIHitMaterials *hit_materials = next_gi->get_hit_materials();
+	const bool hits_wanted = !swrt && !use_wc && hit_materials != nullptr && next_gi->wants_wrc_hit_lighting(p_render_data->environment);
+	const uint32_t hit_probes = MIN(trace_probes, NEXTGI_WRC_HIT_PROBES);
+	NextGIHitLighting *hit_lighting = nullptr;
+	NextGIHitLighting::ExecuteParams hit_params;
+	RID hit_trace_set;
+	RID hit_resolve_set;
+	if (hits_wanted && hit_probes > 0u && uniform_set.is_valid() && hit_materials->can_trace_hit_lighting() && active.trace_hit.is_valid() && active.hit_resolve.is_valid() && _ensure_hit_scratch()) {
+		hit_lighting = next_gi->ensure_hit_lighting();
+		hit_params.render_data = p_render_data;
+		hit_params.rt_scene = next_gi->get_rt_scene();
+		hit_params.hit_materials = hit_materials;
+		hit_params.src = src;
+		hit_params.relight = relight;
+		hit_params.wrc = this;
+		hit_params.camera_pos = camera;
+		hit_params.rt_radius = MAX(float(GLOBAL_GET("rendering/global_illumination/nextgi/rt_scene_radius")), 1.0f);
+		hit_params.frame = frame;
+		hit_params.time = float(p_render_data->scene_data->time);
+		// The sky the probe misses read.
+		hit_params.sky_tex = sky_radiance;
+		hit_params.sky_enabled = params.sky[3] > 0.0f;
+		hit_params.sky_energy = params.sky[3];
+		hit_params.ambient_color = Color(params.sky[0], params.sky[1], params.sky[2]);
+		if (hit_lighting != nullptr && hit_lighting->begin_probe_hits(hit_params, NEXTGI_WRC_HIT_PROBES * 64u)) {
+			// After begin_probe_hits(), which may recreate the record buffer.
+			LocalVector<RD::Uniform> hit_uniforms(trace_uniforms);
+			hit_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 39, valid_buffer(hit_materials->get_hit_surface_buffer())));
+			hit_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 40, valid_buffer(hit_materials->get_material_table_buffer())));
+			hit_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 41, hit_lighting->get_record_buffer()));
+			hit_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 42, hit_lighting->get_counter_buffer()));
+			hit_trace_set = usc->get_cache_vec(active_shader.version_get_shader(active.version, 8), 0, hit_uniforms);
+			LocalVector<RD::Uniform> resolve_uniforms(trace_uniforms);
+			resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 43, hit_scratch));
+			hit_resolve_set = usc->get_cache_vec(active_shader.version_get_shader(active.version, 9), 0, resolve_uniforms);
+		}
+	}
+	const bool light_hits = hit_trace_set.is_valid() && hit_resolve_set.is_valid();
+	bool hits_lit = false;
+
 	if (uniform_set.is_valid()) {
 		RENDER_TIMESTAMP_DETAIL("NextGI: WRC update: Trace");
 		RD::ComputeListID list = rd->compute_list_begin();
-		if (use_wc && trace_wc_uniform_set.is_valid()) {
+		if (light_hits) {
+			struct HitPush {
+				uint32_t record_count;
+				uint32_t material_count;
+				uint32_t max_probes;
+				uint32_t pad;
+			};
+			const HitPush push = { hit_materials->get_record_count(), hit_materials->get_material_count(), hit_probes, 0u };
+			static_assert(sizeof(HitPush) == 16, "WRCHitPush is 16 bytes (nextgi_wrc_update.glsl).");
+			rd->compute_list_bind_compute_pipeline(list, active.trace_hit);
+			rd->compute_list_bind_uniform_set(list, hit_trace_set, 0);
+			rd->compute_list_set_push_constant(list, &push, sizeof(push));
+		} else if (use_wc && trace_wc_uniform_set.is_valid()) {
 			rd->compute_list_bind_compute_pipeline(list, active.trace_wc);
 			rd->compute_list_bind_uniform_set(list, trace_wc_uniform_set, 0);
 		} else {
@@ -1265,6 +1372,22 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 		bind_trace_set(list, false);
 		rd->compute_list_dispatch(list, trace_probes, 1, 1);
 		rd->compute_list_end();
+		// The first projection stands on its own, so the hits shade against a consistent cache, and a frame whose
+		// hit pass fails keeps the provisional values.
+		if (light_hits && hit_lighting->shade_probe_hits(hit_params, hit_scratch, hit_probes * 64u)) {
+			RENDER_TIMESTAMP_DETAIL("NextGI: WRC update: Hit resolve");
+			list = rd->compute_list_begin();
+			rd->compute_list_bind_compute_pipeline(list, active.hit_resolve);
+			rd->compute_list_bind_uniform_set(list, hit_resolve_set, 0);
+			rd->compute_list_dispatch(list, hit_probes, 1, 1);
+			rd->compute_list_add_barrier(list);
+			rd->compute_list_bind_compute_pipeline(list, active.project);
+			rd->compute_list_bind_uniform_set(list, uniform_set, 0);
+			bind_trace_set(list, false);
+			rd->compute_list_dispatch(list, trace_probes, 1, 1);
+			rd->compute_list_end();
+			hits_lit = true;
+		}
 	}
 	if (uses_translucency_probes() && translucency_mark_texture.is_valid() && translucency_mark_uniform_set.is_valid() && translucency_uniform_set.is_valid()) {
 		RENDER_TIMESTAMP_DETAIL("NextGI: WRC update: Translucency mark");
@@ -1325,6 +1448,20 @@ void NextGIWRC::update(const RenderDataRD *p_render_data) {
 	cursor = (cursor + trace_probes) % NEXTGI_WRC_PROBE_COUNT;
 	// GodotNext: nextgi_wrc_shift (#254)
 	nextgi_wrc_age_fresh(fresh_frames);
+	// Settle again when hit lighting turns on or off, when hit groups finish compiling after hits were lit without
+	// them (with the fallback), and after an update with more probes than the hit budget, as the first one is. A frame
+	// that wants hits lit but cannot trace them changes nothing: texels with history keep it.
+	const bool groups_pending = hits_wanted && hit_materials->get_counters().groups_pending > 0u;
+	if ((hits_lit && !hit_light_history) || (!hits_wanted && hit_light_history) || (hit_fallback_lit && !groups_pending) || (hits_lit && trace_probes > NEXTGI_WRC_HIT_PROBES)) {
+		mark_settle_levels(0xFu);
+		settle_sweeps_remaining = 2u;
+	}
+	if (hits_lit) {
+		hit_light_history = true;
+	} else if (!hits_wanted) {
+		hit_light_history = false;
+	}
+	hit_fallback_lit = groups_pending && (hit_fallback_lit || hits_lit);
 	frame++;
 }
 
@@ -1506,6 +1643,9 @@ void NextGIWRC::fill_views_info(Dictionary &r_info) {
 		}
 		views++;
 		bytes += nextgi_wrc_bytes() + uint64_t(wrc->translucency_size.x) * uint64_t(wrc->translucency_size.y) * 32 * 6 * 8;
+		if (wrc->hit_scratch.is_valid()) {
+			bytes += uint64_t(NEXTGI_WRC_HIT_SCRATCH_SIZE) * NEXTGI_WRC_HIT_SCRATCH_SIZE * 8;
+		}
 	}
 	r_info["wrc_views"] = int64_t(views);
 	r_info["wrc_views_bytes"] = int64_t(bytes);
@@ -1536,6 +1676,9 @@ void NextGIWRC::fill_info(Dictionary &r_info) const {
 	r_info["wrc_rays"] = int64_t(last_rays);
 	r_info["wrc_hits"] = int64_t(last_hits);
 	r_info["wrc_sky_misses"] = int64_t(last_sky);
+	r_info["wrc_uncached_hits"] = int64_t(last_uncached_hits);
+	r_info["wrc_hit_lit"] = int64_t(last_hit_lit);
+	r_info["wrc_hit_lighting"] = hit_light_history;
 	r_info["wrc_energy_bits"] = int64_t(last_energy_bits);
 	r_info["wrc_fog_samples"] = int64_t(fog_samples);
 	r_info["wrc_fog_ambient_bits"] = int64_t(fog_ambient_bits);

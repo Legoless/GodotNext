@@ -28,19 +28,22 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#include "tests/test_macros.h"
-
 #include "core/config/project_settings.h"
+#include "core/io/file_access.h"
 #include "scene/resources/environment.h"
 #include "servers/rendering/renderer_rd/environment/next_gi.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_gather.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_hit_lighting.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_hit_materials.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_shadow_policy.h"
+#include "servers/rendering/renderer_rd/environment/next_gi_wrc.h"
 #include "servers/rendering/rendering_server.h"
+#include "tests/test_macros.h"
+
+#include "modules/modules_enabled.gen.h"
 
 #ifdef MODULE_GLSLANG_ENABLED
-#include "modules/glslang/register_types.h"
+#include "modules/glslang/shader_compile.h"
 #endif
 
 TEST_FORCE_LINK(test_nextgi_hit_lighting)
@@ -175,6 +178,198 @@ TEST_CASE("[NextGI][HitLighting] Hit record packing and unpacking round-trip") {
 	CHECK(nextgi_hit_light_key_is_gi(nextgi_hit_light_gi_material_key(UINT32_MAX, 0u)));
 }
 
+TEST_CASE("[NextGI][HitLighting][WRC] A probe hit's record keeps its flag, scratch texel and blend weight") {
+	// The flag shares id_pixel.x with the 24-bit instance index and the other flags.
+	const uint32_t others = NEXTGI_HL_RECORD_FLAG_FRONT_FACE | NEXTGI_HL_RECORD_FLAG_TRANSLUCENT | NEXTGI_HL_RECORD_FLAG_MIRROR | NEXTGI_HL_RECORD_FLAG_DIFFUSE_GI;
+	CHECK_EQ(uint32_t(NEXTGI_HL_RECORD_FLAG_WRC) & 0x00FFFFFFu, 0u);
+	CHECK_EQ(uint32_t(NEXTGI_HL_RECORD_FLAG_WRC) & others, 0u);
+
+	// 0.1 is the weight of a texel that keeps its history, 1.0 that of one without.
+	for (const float blend : { 0.1f, 1.0f }) {
+		NextGIHitLightRecordUnpacked in;
+		in.origin = Vector3(-4.0f, 2.5f, 90.0f);
+		in.hit_t = 350.0f;
+		in.instance_index = 0xFFFFFFu;
+		in.flags = NEXTGI_HL_RECORD_FLAG_DIFFUSE_GI | NEXTGI_HL_RECORD_FLAG_WRC;
+		in.material_key = nextgi_hit_light_gi_material_key(3u, 9u);
+		in.pixel = nextgi_wrc_hit_scratch_texel(NEXTGI_WRC_HIT_PROBES - 1u, Vector2i(7, 7));
+		in.ray_dir = Vector3(0.0f, -1.0f, 0.0f);
+		in.resume_distance = blend;
+		const NextGIHitLightRecordUnpacked out = nextgi_hit_light_unpack_record(nextgi_hit_light_pack_record(in));
+		CHECK_EQ(out.instance_index, in.instance_index);
+		CHECK_EQ(out.flags, in.flags);
+		CHECK_EQ(out.pixel, Vector2i(511, 511));
+		CHECK_EQ(out.resume_distance, blend);
+	}
+
+	const String common = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/environment/nextgi_hit_lighting_common_inc.glsl");
+	CHECK(common.contains("NEXTGI_HL_RECORD_FLAG_WRC = 1u << 28u;"));
+}
+
+TEST_CASE("[NextGI][HitLighting][WRC] Every queued probe ray has its own scratch texel") {
+	LocalVector<bool> used;
+	used.resize_initialized(NEXTGI_WRC_HIT_SCRATCH_SIZE * NEXTGI_WRC_HIT_SCRATCH_SIZE);
+	uint32_t unique = 0;
+	bool inside = true;
+	for (uint32_t slot = 0; slot < NEXTGI_WRC_HIT_PROBES; slot++) {
+		for (int ray = 0; ray < 64; ray++) {
+			const Vector2i texel = nextgi_wrc_hit_scratch_texel(slot, Vector2i(ray % 8, ray / 8));
+			if (texel.x < 0 || texel.y < 0 || texel.x >= int(NEXTGI_WRC_HIT_SCRATCH_SIZE) || texel.y >= int(NEXTGI_WRC_HIT_SCRATCH_SIZE)) {
+				inside = false;
+				continue;
+			}
+			bool &seen = used[uint32_t(texel.y) * NEXTGI_WRC_HIT_SCRATCH_SIZE + uint32_t(texel.x)];
+			unique += seen ? 0u : 1u;
+			seen = true;
+		}
+	}
+	CHECK(inside);
+	CHECK_EQ(unique, NEXTGI_WRC_HIT_PROBES * 64u);
+}
+
+TEST_CASE("[NextGI][HitLighting][WRC] The hit budget covers a one-cell shift of every level") {
+	uint32_t cursors[4] = {};
+	LocalVector<uint32_t> worklist;
+	// Crossing zero moves all four levels by one cell on every axis: 16^3 - 15^3 = 721 new probes each.
+	nextgi_wrc_build_worklist(Vector3(-1, -1, -1), Vector3(0, 0, 0), true, 0u, cursors, worklist);
+	CHECK_GE(worklist.size(), 4u * 721u);
+	CHECK_LE(worklist.size(), NEXTGI_WRC_HIT_PROBES);
+	// The first update traces every probe: past the budget, so update() settles the cache again.
+	nextgi_wrc_build_worklist(Vector3(), Vector3(), false, 0u, cursors, worklist);
+	CHECK_GT(worklist.size(), NEXTGI_WRC_HIT_PROBES);
+}
+
+TEST_CASE("[NextGI][HitLighting][WRC] A lit probe hit's bounce gain stays below 1, so the cache converges") {
+	float worst = 0.0f;
+	bool untouched = true;
+	for (int a = 0; a <= 20; a++) {
+		for (int b = 0; b <= 20; b++) {
+			const float albedo = float(a) / 20.0f;
+			const float backlight = float(b) / 20.0f;
+			// The strongest channel decides, whichever it is.
+			const Color albedo_color(0.0f, albedo, 0.5f * albedo);
+			const Color backlight_color(0.0f, backlight, 0.0f);
+			const float scale = nextgi_hl_wrc_gain_scale(albedo_color, backlight_color);
+			// The raygen scales the albedo by it and the backlight by its square root.
+			const float scaled_albedo = albedo * scale;
+			worst = MAX(worst, scaled_albedo + Math::sqrt(scaled_albedo) * backlight * Math::sqrt(scale));
+			if (albedo + Math::sqrt(albedo) * backlight < 0.95f) {
+				untouched = untouched && scale == 1.0f;
+			}
+		}
+	}
+	CHECK_LE(worst, 0.95f + 1e-5f);
+	CHECK_GT(worst, 0.94f);
+	CHECK(untouched);
+
+	// Probes that light only each other, at the largest gain and the steady blend: L tends to d / (1 - gain) from
+	// below and from above, and never passes the larger of its start and that limit.
+	const float direct = 0.25f;
+	const float limit = direct / (1.0f - worst);
+	for (const float start : { 0.0f, 16.0f }) {
+		float radiance = start;
+		float highest = start;
+		for (int i = 0; i < 4000; i++) {
+			radiance = Math::lerp(radiance, direct + worst * radiance, 0.1f);
+			highest = MAX(highest, radiance);
+		}
+		CHECK(Math::is_equal_approx(radiance, limit, 0.01f));
+		CHECK_LE(highest, MAX(start, limit) + 1e-3f);
+	}
+}
+
+TEST_CASE("[NextGI][HitLighting][WRC] Resolving a lit hit equals a successful lookup (#266)") {
+	// The trace's provisional store, the weight it hands on, and the resolve, as the shaders write them.
+	const String trace = NextGIWRC::build_update_shader_source(8);
+	const int64_t provisional_store = trace.find("looked_up = history ? previous : vec3(0.0);\n#ifdef MODE_HIT_LIGHTING_GI\n\t\t\twrc_pending = true;");
+	const int64_t weight = trace.find("float blend = history && previous_offset.w > 0.5 ? 0.1 : 1.0;\n#ifdef MODE_HIT_LIGHTING_GI\n\twrc_pending_blend = blend;\n#endif\n\tvec3 blended = mix(previous, sample_radiance, blend);", provisional_store);
+	CHECK(provisional_store >= 0);
+	CHECK(weight > provisional_store);
+	// The relocation retrace replaces the texel: 0 with weight 1.
+	CHECK(trace.contains("looked_up2 = vec3(0.0);\n#ifdef MODE_HIT_LIGHTING_GI\n\t\t\t\twrc_pending = true;"));
+	CHECK(trace.contains("wrc_pending_blend = 1.0;\n#endif"));
+	CHECK(trace.contains("floatBitsToUint(wrc_pending_blend));"));
+	CHECK(NextGIWRC::build_update_shader_source(9).contains("vec3 resolved = mix(provisional, lit.rgb, min(lit.a, 1.0));"));
+
+	// With those, the texel ends up with what a successful lookup stores.
+	const float previous = 0.8f;
+	const float lit = 3.0f;
+	struct Case {
+		bool history;
+		float blend;
+	};
+	for (const Case &c : { Case{ true, 0.1f }, Case{ true, 1.0f }, Case{ false, 1.0f } }) {
+		const float provisional = Math::lerp(previous, c.history ? previous : 0.0f, c.blend);
+		const float resolved = Math::lerp(provisional, lit, c.blend);
+		CHECK(Math::is_equal_approx(resolved, Math::lerp(previous, lit, c.blend)));
+	}
+}
+
+#ifdef MODULE_GLSLANG_ENABLED
+static void _wrc_hit_compile(RenderingDeviceCommons::ShaderStage p_stage, const String &p_source, RenderingDeviceCommons::ShaderSpirvVersion p_spirv_version, const char *p_name) {
+	String error;
+	const Vector<uint8_t> spirv = compile_glslang_shader(p_stage, p_source, RenderingDeviceCommons::SHADER_LANGUAGE_VULKAN_VERSION_1_1, p_spirv_version, &error);
+	if (spirv.is_empty()) {
+		FAIL_CHECK((String("glslang failed to compile ") + p_name + ":\n" + error).utf8().get_data());
+	}
+	CHECK_GE(spirv.size(), 20);
+}
+#endif
+
+TEST_CASE("[NextGI][HitLighting][WRC] The probe trace queues one record per texel, after the relocation retrace") {
+	const String trace = NextGIWRC::build_update_shader_source(8);
+	REQUIRE_FALSE(trace.is_empty());
+	CHECK(trace.contains("#define MODE_HIT_LIGHTING_GI"));
+	const int64_t retrace = trace.find("if (wrc_retrace) {");
+	REQUIRE(retrace >= 0);
+	// The retrace replaces the first ray, so it drops that ray's hit before it traces.
+	const int64_t dropped = trace.find("wrc_pending = false;", retrace);
+	const int64_t second_trace = trace.find("nextgi_trace(wrc_relocated_pos", retrace);
+	CHECK(dropped > retrace);
+	CHECK(second_trace > dropped);
+	CHECK_EQ(trace.count("nextgi_wrc_queue_hit(local, direction);"), 1);
+	CHECK(trace.find("nextgi_wrc_queue_hit(local, direction);") > second_trace);
+	CHECK(trace.contains("if (!wrc_pending || work_slot >= hit_push.max_probes) {"));
+	CHECK(trace.contains("NEXTGI_HL_RECORD_FLAG_DIFFUSE_GI | NEXTGI_HL_RECORD_FLAG_WRC"));
+
+	const String resolve = NextGIWRC::build_update_shader_source(9);
+	REQUIRE_FALSE(resolve.is_empty());
+	CHECK(resolve.contains("#define MODE_HIT_RESOLVE"));
+	// Both variants and next_gi_wrc.h address the scratch the same way.
+	for (const String &source : { trace, resolve }) {
+		CHECK(source.contains("return ivec2(work_slot % 64u, work_slot / 64u) * 8 + local;"));
+	}
+#ifdef MODULE_GLSLANG_ENABLED
+	_wrc_hit_compile(RenderingDeviceCommons::SHADER_STAGE_COMPUTE, trace, RenderingDeviceCommons::SHADER_SPIRV_VERSION_1_3, "the WRC update's MODE_HIT_LIGHTING_GI");
+	_wrc_hit_compile(RenderingDeviceCommons::SHADER_STAGE_COMPUTE, resolve, RenderingDeviceCommons::SHADER_SPIRV_VERSION_1_3, "the WRC update's MODE_HIT_RESOLVE");
+#endif
+}
+
+TEST_CASE("[NextGI][HitLighting][WRC] The raygen lights a probe hit as bounded diffuse and stores its blend weight") {
+	const String source = NextGIHitMaterials::build_hit_lighting_shader_source();
+	REQUIRE_FALSE(source.is_empty());
+	const int64_t gi_pass = source.find("if (is_gi_pass) {");
+	REQUIRE(gi_pass >= 0);
+	const int64_t tmax = source.find("float primary_tmax = wrc_texel ? mark_t * 1.01 + 0.1 : world_tmax;", gi_pass);
+	// A retrace that misses leaves the scratch texel clear, so the cache keeps its provisional value.
+	const int64_t miss = source.find("if (wrc_texel) {\n\t\t\t\treturn;", tmax);
+	const int64_t scale = source.find("float gain_scale = min(1.0, 0.95 / max(max(gain.r, max(gain.g, gain.b)), 1e-4));", gi_pass);
+	const int64_t shade = source.find("hl_shade_surface(", gi_pass);
+	const int64_t store = source.find("imageStore(hit_light_reflection_out, pixel, vec4(gi_radiance, wrc_texel ? resume_dist : 1.0));", gi_pass);
+	CHECK(tmax > gi_pass);
+	CHECK(miss > tmax);
+	CHECK(scale > miss);
+	CHECK(shade > scale);
+	CHECK(store > shade);
+	// Nothing stores to the output before the miss returns.
+	const int64_t first_store = source.find("imageStore(hit_light_reflection_out", gi_pass);
+	CHECK(first_store > miss);
+#ifdef MODULE_GLSLANG_ENABLED
+	// The targets the Vulkan container uses for ray tracing stages.
+	_wrc_hit_compile(RenderingDeviceCommons::SHADER_STAGE_RAYGEN, source, RenderingDeviceCommons::SHADER_SPIRV_VERSION_1_4, "the hit-lighting ray generation shader");
+#endif
+}
+
 TEST_CASE("[NextGI][HitLighting] 16-bit counting sort orders active hits by material key") {
 	const uint16_t keys[] = { 0xFFFFu, 42u, 0u, 300u, 42u, 1024u, 0xFFFFu, 7u, 300u, 0u, 65534u, 7u };
 	const uint32_t count = sizeof(keys) / sizeof(keys[0]);
@@ -281,6 +476,48 @@ TEST_CASE("[NextGI][HitLighting] 64^3 world light grid mapping and <= 32 lights/
 	for (uint32_t i = 0; i < NEXTGI_LIGHT_GRID_CELL_CAP; i++) {
 		CHECK_EQ(kept2[i], kept[i]);
 	}
+}
+
+TEST_CASE("[NextGI][HitLighting][WRC] A probe hit past the light grid takes the nearest cell, and area lights from their front") {
+	const Vector3 cam(10.0f, 5.0f, -20.0f);
+	const float radius = 200.0f;
+	const Vector3 grid_min = cam - Vector3(radius, radius, radius);
+	const float inv_cell = float(NEXTGI_LIGHT_GRID_DIM) / (2.0f * radius);
+
+	// Inside the grid a point keeps its cell, also at the corners.
+	for (const Vector3 &offset : { Vector3(0.0f, 0.0f, 0.0f), Vector3(-199.9f, 199.9f, -0.1f), Vector3(199.9f, -199.9f, 120.0f) }) {
+		const uint32_t cell = nextgi_light_grid_world_to_cell(cam + offset, grid_min, inv_cell);
+		CHECK_NE(cell, UINT32_MAX);
+		CHECK_EQ(nextgi_light_grid_world_to_cell(nextgi_light_grid_clamp(cam + offset, grid_min, inv_cell), grid_min, inv_cell), cell);
+	}
+	// Terrain 230 m away has no cell of its own.
+	const Vector3 far_hit = cam + Vector3(230.0f, 0.1f, -5000.0f);
+	CHECK_EQ(nextgi_light_grid_world_to_cell(far_hit, grid_min, inv_cell), UINT32_MAX);
+	CHECK_EQ(nextgi_light_grid_world_to_cell(nextgi_light_grid_clamp(far_hit, grid_min, inv_cell), grid_min, inv_cell), 63u + 32u * 64u);
+	// The sun is in that border cell, as in every other.
+	NextGIHitLightGPU sun;
+	sun.color_energy[0] = 1.0f;
+	sun.color_energy[3] = 1.0f;
+	sun.direction_type[1] = -1.0f;
+	uint16_t kept[NEXTGI_LIGHT_GRID_CELL_CAP] = {};
+	uint32_t overflow = 0;
+	const float cell_size = 1.0f / inv_cell;
+	const Vector3 border = grid_min + Vector3(63.0f, 32.0f, 0.0f) * cell_size;
+	CHECK_EQ(nextgi_light_grid_fill_cell_cpu(&sun, 1u, border, border + Vector3(cell_size, cell_size, cell_size), kept, overflow), 1u);
+
+	// The raygen does the same for a cache texel, and only for one: the gather's and reflections' hits are unchanged.
+	const String source = NextGIHitMaterials::build_hit_lighting_shader_source();
+	CHECK(source.contains("return clamp(p_world, p_grid_min + vec3(0.5 * cell_size), p_grid_min + vec3((float(NEXTGI_LIGHT_GRID_DIM) - 0.5) * cell_size));"));
+	const int64_t shade = source.find("vec3 hl_shade_surface(");
+	REQUIRE(shade >= 0);
+	const String shade_body = source.substr(shade, source.find("\n}\n", shade) - shade);
+	CHECK(shade_body.contains("vec3 cell_pos = p_wrc_texel ? nextgi_light_grid_clamp(p_hit_pos, hit_light_params.grid_min_inv_cell.xyz, hit_light_params.grid_min_inv_cell.w) : p_hit_pos;"));
+	CHECK(shade_body.contains("uint cell = nextgi_light_grid_world_to_cell(cell_pos, "));
+	// A panel lights nothing behind it.
+	CHECK(shade_body.contains("if (p_wrc_texel && ltype == 3u) {"));
+	CHECK(shade_body.contains("atten *= max(dot(-to_light, light.direction_type.xyz), 0.0);"));
+	CHECK(source.contains("NEXTGI_HL_GI_MAX_SHADOWED_LIGHTS,\n\t\t\t\t\ttrue,\n\t\t\t\t\twrc_texel);"));
+	CHECK_EQ(source.count("NEXTGI_HL_MAX_SHADOWED_LIGHTS, false, false);"), 2);
 }
 
 TEST_CASE("[NextGI][HitLighting] Multi-bounce mirror decision and translucent skip state math") {
@@ -600,6 +837,52 @@ TEST_CASE("[NextGI][HitLighting] Reflection mark shader uses HWRT wall visibilit
 #endif
 }
 
+TEST_CASE("[NextGI][HitLighting][GI] Rough reflections read the probes after the diffuse hits are shaded") {
+	NextGIHitLighting::ExecuteParams params;
+	params.blue_noise_mode = false;
+	params.probe_mean_image = RID::from_uint64(1);
+	const auto flags = [&](NextGIHitLighting::MarkPixels p_pixels) {
+		return NextGIHitLighting::mark_flags(params, p_pixels, false);
+	};
+	// Without probes with this frame's light, rough pixels keep the world cache.
+	params.probe_mean_valid = false;
+	CHECK_EQ(flags(NextGIHitLighting::MARK_PIXELS_TRACED), 16u);
+	CHECK_EQ(flags(NextGIHitLighting::MARK_PIXELS_ROUGH), 32u);
+	CHECK_EQ(flags(NextGIHitLighting::MARK_PIXELS_ALL), 0u);
+	params.probe_mean_valid = true;
+	CHECK_EQ(flags(NextGIHitLighting::MARK_PIXELS_ROUGH), 32u | 8u);
+	CHECK_EQ(flags(NextGIHitLighting::MARK_PIXELS_ALL), 8u);
+	params.front_layer = true;
+	CHECK_EQ(flags(NextGIHitLighting::MARK_PIXELS_ALL) & 8u, 0u);
+
+	// The two dispatches of the combined path cover every pixel once: the first one what gets a ray and the background,
+	// the second one the rough pixels.
+	const String source = RendererRD::NextGIHitLighting::build_mark_shader_source();
+	REQUIRE_FALSE(source.is_empty());
+	CHECK(source.contains("bool traced_only = (mark_params.counts1.z & 16u) != 0u;"));
+	CHECK(source.contains("bool rough_only = (mark_params.counts1.z & 32u) != 0u;"));
+	const int64_t main_pos = source.rfind("void main()");
+	const int64_t background = source.find("if (!rough_only) {\n\t\t\timageStore(reflection_image, pixel, vec4(0.0));", main_pos);
+	const int64_t filter = source.find("if (roughness > max_trace_roughness ? traced_only : rough_only) {\n\t\treturn;", main_pos);
+	const int64_t probes = source.find("shaded_from_probes = mark_sample_rough_probes(", main_pos);
+	CHECK_GE(background, 0);
+	CHECK_GT(filter, background);
+	CHECK_GT(probes, filter);
+
+	const String cpp = FileAccess::get_file_as_string("servers/rendering/renderer_rd/environment/next_gi_hit_lighting.cpp");
+	REQUIRE_FALSE(cpp.is_empty());
+	const int64_t gi = cpp.find("bool NextGIHitLighting::mark_sort_and_shade_gi(");
+	const int64_t reflections = cpp.find("bool NextGIHitLighting::shade_reflections_combined(");
+	const int64_t end = cpp.find("\n}\n", reflections);
+	REQUIRE_GE(gi, 0);
+	REQUIRE_GT(reflections, gi);
+	const String gi_body = cpp.substr(gi, reflections - gi);
+	const String reflections_body = cpp.substr(reflections, end - reflections);
+	CHECK(gi_body.contains("MARK_PIXELS_TRACED"));
+	CHECK_FALSE(gi_body.contains("MARK_PIXELS_ROUGH"));
+	CHECK(reflections_body.contains("MARK_PIXELS_ROUGH"));
+}
+
 TEST_CASE("[NextGI][HitLighting][GI] Gather MODE_CLAMP trims outliers and compiles") {
 	const String source = RendererRD::NextGIGather::build_shader_source(10);
 	REQUIRE_FALSE(source.is_empty());
@@ -686,6 +969,353 @@ TEST_CASE("[NextGI][HitLighting] Two-sided foliage backlight BRDF and payload fl
 	const String hit_source = RendererRD::NextGIHitMaterials::build_hit_lighting_shader_source();
 	REQUIRE_FALSE(hit_source.is_empty());
 	CHECK(hit_source.contains("NEXTGI_HIT_PAYLOAD_BACKLIGHT"));
+
+	// The payload stores that backlight in the emission word. The World Cache and the path tracer have no
+	// backlight term, so they must read the word through the helper that returns no emission for it:
+	// otherwise every backlit leaf emits light.
+	CHECK(hit_source.contains("return ((p_shading.z >> 24u) & NEXTGI_HIT_PAYLOAD_BACKLIGHT) != 0u ? vec3(0.0) : nextgi_hit_unpack_r11g11b10(p_shading.w);"));
+	for (const char *file : { "nextgi_world_cache_trace.glsl", "path_tracer_inc.glsl" }) {
+		const String source = FileAccess::get_file_as_string(String("servers/rendering/renderer_rd/shaders/environment/") + file);
+		REQUIRE_FALSE(source.is_empty());
+		CHECK(source.contains("nextgi_hit_payload_emission(payload.shading)"));
+		CHECK_FALSE(source.contains("nextgi_hit_unpack_r11g11b10(payload.shading.w)"));
+	}
+}
+
+TEST_CASE("[NextGI][HitLighting] Hits past the world radiance cache take visibility-tested sky light") {
+	// The environment's flat ambient color is black for a sky-lit scene, so those hits had no indirect
+	// light at all; adding the sky without a visibility ray would light them through rock and canopy.
+	const String hit_source = RendererRD::NextGIHitMaterials::build_hit_lighting_shader_source();
+	REQUIRE_FALSE(hit_source.is_empty());
+
+	const int64_t start = hit_source.find("vec3 hl_visible_sky(");
+	REQUIRE(start >= 0);
+	const String body = hit_source.substr(start, hit_source.find("\n}\n", start) - start);
+	const int64_t ray = body.find("NEXTGI_HL_MASK_GI, p_origin, 0.0, p_dir, hit_light_params.camera_pos_radius.w);\n\trayQueryProceedEXT(sky_rq);");
+	const int64_t blocked = body.find("!= gl_RayQueryCommittedIntersectionNoneEXT) {\n\t\treturn vec3(0.0);");
+	const int64_t sky = body.find("textureLod(sampler2D(hit_light_sky");
+	REQUIRE(ray >= 0);
+	CHECK(blocked > ray);
+	CHECK(sky > blocked);
+	CHECK(body.contains(".rgb * hit_light_params.ambient_color_sky.a;"));
+
+	// The front side, a backlit leaf's far side and the mirror fallback each read the WRC first: the diffuse terms its
+	// irradiance, the mirror its radiance along the reflected ray.
+	const int64_t shade = hit_source.find("vec3 hl_shade_surface(");
+	REQUIRE(shade >= 0);
+	const String shade_body = hit_source.substr(shade, hit_source.find("\n}\n", shade) - shade);
+	CHECK(shade_body.contains("vec3 wrc_irr = hl_wrc_irradiance(front_origin, p_normal, wrc_ok);"));
+	CHECK(shade_body.contains("indirect = diffuse_color * wrc_irr * p_ao;"));
+	CHECK(shade_body.contains("vec3 back_irr = hl_wrc_irradiance(back_origin, -p_normal, back_ok);"));
+	CHECK(shade_body.contains("vec3 env_spec = hl_wrc_sample(front_origin, refl, spec_ok);"));
+	CHECK_EQ(shade_body.count("hl_wrc_sample("), 1);
+	CHECK(shade_body.contains("indirect = diffuse_color * hl_sky_bounce(front_origin, p_normal, p_pixel, p_bounce) * p_ao;"));
+	CHECK(shade_body.contains("back_irr = hl_sky_bounce(back_origin, -p_normal, p_pixel, p_bounce + 4u);"));
+	CHECK(shade_body.contains("env_spec = hl_visible_sky(front_origin, refl);"));
+	// Neither the untested sky nor a probe lookup from the hit itself, whose own triangle blocks it.
+	CHECK_FALSE(shade_body.contains("hl_miss_radiance("));
+	CHECK_FALSE(shade_body.contains("hl_wrc_sample(p_hit_pos"));
+	CHECK_FALSE(shade_body.contains("hl_wrc_irradiance(p_hit_pos"));
+	CHECK_FALSE(shade_body.contains("ambient_color_sky"));
+}
+
+// A direction on the octahedral map of a WRC probe's tile, p_x and p_y in texels from 0 to 8, before it is normalized:
+// nextgi_wrc_oct_dir() in nextgi_wrc_update_inc.glsl uses it at the texel centers.
+static Vector3 _wrc_oct_point(float p_x, float p_y) {
+	const float u = p_x / 4.0f - 1.0f;
+	const float v = p_y / 4.0f - 1.0f;
+	Vector3 point(u, v, 1.0f - Math::abs(u) - Math::abs(v));
+	if (point.z < 0.0f) {
+		point = Vector3((1.0f - Math::abs(v)) * SIGN(u), (1.0f - Math::abs(u)) * SIGN(v), point.z);
+	}
+	return point;
+}
+
+struct WRCProbeTile {
+	float radiance[64] = {};
+
+	template <typename F>
+	explicit WRCProbeTile(F p_radiance) {
+		for (int i = 0; i < 64; i++) {
+			radiance[i] = p_radiance(_wrc_oct_point(float(i % 8) + 0.5f, float(i / 8) + 0.5f).normalized());
+		}
+	}
+
+	// What hl_wrc_lookup() reads: the weighted sum of the bilinear taps.
+	float tapped(const Vector3 &p_normal) const {
+		Vector3 taps[16];
+		const uint32_t count = nextgi_hit_light_wrc_irradiance_taps(p_normal, taps);
+		float sum = 0.0f;
+		for (uint32_t i = 0; i < count; i++) {
+			const int x = CLAMP(int(taps[i].x - 0.5f), 0, 6);
+			const int y = CLAMP(int(taps[i].y - 0.5f), 0, 6);
+			const float fx = float(taps[i].x) - 0.5f - float(x);
+			const float fy = float(taps[i].y) - 0.5f - float(y);
+			const float *texel = radiance + y * 8 + x;
+			sum += Math::lerp(Math::lerp(texel[0], texel[1], fx), Math::lerp(texel[8], texel[9], fx), fy) * float(taps[i].z);
+		}
+		return sum;
+	}
+
+	// The integral over the same texels, with 8x8 points in each.
+	float exact(const Vector3 &p_normal) const {
+		double sum = 0.0;
+		double weight_sum = 0.0;
+		for (int y = 0; y < 64; y++) {
+			for (int x = 0; x < 64; x++) {
+				const Vector3 point = _wrc_oct_point((float(x) + 0.5f) / 8.0f, (float(y) + 0.5f) / 8.0f);
+				const double w = MAX(double(p_normal.dot(point)), 0.0) / Math::pow(double(point.length()), 4.0);
+				sum += w * radiance[(y / 8) * 8 + x / 8];
+				weight_sum += w;
+			}
+		}
+		return float(sum / weight_sum);
+	}
+};
+
+// Directions spread evenly over the sphere.
+static Vector3 _sphere_direction(int p_index, int p_count) {
+	const float z = 1.0f - (2.0f * float(p_index) + 1.0f) / float(p_count);
+	const float phi = float(p_index) * 2.3999632f;
+	const float radius = Math::sqrt(MAX(1.0f - z * z, 0.0f));
+	return Vector3(radius * Math::cos(phi), radius * Math::sin(phi), z);
+}
+
+TEST_CASE("[NextGI][HitLighting] A hit reflects the cosine-weighted mean of the cache's radiance, not the radiance along its normal") {
+	const Color albedo(0.8f, 0.5f, 0.2f);
+
+	// Constant radiance: E = PI * L, so the diffuse surface reflects albedo * L whichever way it faces.
+	const float constant = 1.75f;
+	const WRCProbeTile constant_probe([&](const Vector3 &) { return constant; });
+	for (const Vector3 &normal : { Vector3(0, 1, 0), Vector3(0, -1, 0), Vector3(1, 0, 0), Vector3(0.3f, -0.5f, 0.8f).normalized() }) {
+		for (int c = 0; c < 3; c++) {
+			CHECK(albedo[c] * constant_probe.tapped(normal) == doctest::Approx(albedo[c] * constant));
+		}
+	}
+
+	// Radiance 1 from the +X half and 0 from the other: a surface tilted by an angle from +X gets
+	// (1 + cos(angle)) / 2. Up to 90 degrees its normal still points at a bright texel, so the radiance along it is 1.
+	const WRCProbeTile half_probe([](const Vector3 &p_dir) { return p_dir.x > 0.0f ? 1.0f : 0.0f; });
+	for (float deg : { 0.0f, 30.0f, 60.0f, 80.0f, 90.0f, 120.0f, 150.0f, 180.0f }) {
+		const float angle = Math::deg_to_rad(deg);
+		const Vector3 normal(Math::cos(angle), Math::sin(angle), 0.0f);
+		const float share = 0.5f * (1.0f + Math::cos(angle));
+		CHECK_MESSAGE(Math::abs(half_probe.tapped(normal) - share) < 0.03f, deg);
+	}
+
+	// The shader evaluates the same taps, for probes that nextgi_wrc_sample() would also accept, at their moved position.
+	const String source = NextGIHitMaterials::build_hit_lighting_shader_source();
+	const int64_t taps_start = source.find("uint hl_wrc_irradiance_taps(vec3 p_normal, out vec3 r_taps[16]) {");
+	REQUIRE(taps_start >= 0);
+	const String taps_body = source.substr(taps_start, source.find("\n}\n", taps_start) - taps_start);
+	CHECK(taps_body.contains("vec2 uv = (corner + offset + 0.5) * 0.25 - 1.0;"));
+	CHECK(taps_body.contains("p.xy = (vec2(1.0) - abs(uv.yx)) * sign(uv);"));
+	CHECK(taps_body.contains("float w = max(dot(p_normal, p), 0.0) / (length_sq * length_sq);"));
+	CHECK(taps_body.contains("r_taps[count] = vec3(corner + 0.5 + split / weight, weight);"));
+	CHECK(taps_body.contains("r_taps[i].z /= weight_sum;"));
+	const int64_t start = source.find("vec3 hl_wrc_lookup(");
+	REQUIRE(start >= 0);
+	const String body = source.substr(start, source.find("\n}\n", start) - start);
+	CHECK(body.contains("tap_count = hl_wrc_irradiance_taps(p_dir, taps);"));
+	CHECK(body.contains("vec2 tile_origin = vec2(tile) * 10.0 + vec2(1.0);"));
+	CHECK(body.contains("rad += textureLod(sampler2D(hit_light_wrc_radiance, SAMPLER_LINEAR_CLAMP), (tile_origin + taps[t].xy) / vec2(1280.0), 0.0).rgb * taps[t].z;"));
+	CHECK(body.contains("rad = textureLod(sampler2D(hit_light_wrc_radiance, SAMPLER_LINEAR_CLAMP), (tile_origin + oct * 8.0) / vec2(1280.0), 0.0).rgb;"));
+	CHECK(body.contains("return accum / weight_sum;"));
+	CHECK(body.contains("(vec3(best_cell) - vec3(7.5)) * spacing + best_off.xyz;"));
+	CHECK(body.contains("if (best_off.w < 0.5 || best_off.w > 1.5) {\n\t\t\tprimary_clear = false;"));
+	CHECK(body.contains("if (probe_off.w < 0.5 || probe_off.w > 1.5) {\n\t\t\tcontinue;"));
+	CHECK(body.contains("(vec3(cell) - vec3(7.5)) * spacing + probe_off.xyz;"));
+	CHECK(source.contains("return hl_wrc_lookup(p_world, p_dir, false, r_hit_cache);"));
+	CHECK(source.contains("return hl_wrc_lookup(p_world, p_normal, true, r_hit_cache);"));
+	// Not the cache's harmonics: the translucency probe projection writes to the same textures, and an L1 evaluation goes
+	// below zero on surfaces that face away from a small bright source.
+	CHECK_FALSE(source.contains("hit_light_wrc_sh"));
+	const String reference = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/environment/nextgi_wrc_sample_inc.glsl");
+	CHECK(reference.contains("if (best_off.w < 0.5 || best_off.w > 1.5) {"));
+	CHECK(reference.contains("if (probe_off.w < 0.5 || probe_off.w > 1.5) {"));
+}
+
+TEST_CASE("[NextGI][HitLighting] The cache's irradiance stays right around a small bright source, whichever way the surface faces") {
+	const int directions = 512;
+
+	// No weight is negative and they sum to 1: a hit never gets more than the brightest texel, which is what keeps one
+	// bounce's gain at or below 0.95 (nextgi_hl_wrc_gain_scale()), nor less than the darkest.
+	bool weights_valid = true;
+	bool taps_inside = true;
+	uint32_t most_taps = 0;
+	for (int i = 0; i < directions; i++) {
+		Vector3 taps[16];
+		const uint32_t count = nextgi_hit_light_wrc_irradiance_taps(_sphere_direction(i, directions), taps);
+		most_taps = MAX(most_taps, count);
+		float weight_sum = 0.0f;
+		for (uint32_t t = 0; t < count; t++) {
+			weights_valid = weights_valid && taps[t].z > 0.0f;
+			weight_sum += taps[t].z;
+			// Between the centers of the four texels of its block, so it reads neither the border nor another block.
+			for (int axis = 0; axis < 2; axis++) {
+				const float in_block = Math::fposmod(float(taps[t][axis]), 2.0f);
+				taps_inside = taps_inside && taps[t][axis] < 8.0f && in_block >= 0.499f && in_block <= 1.501f;
+			}
+		}
+		weights_valid = weights_valid && Math::is_equal_approx(weight_sum, 1.0f, 1e-4f);
+	}
+	CHECK(weights_valid);
+	CHECK(taps_inside);
+	CHECK(most_taps <= 12);
+
+	// Rooms lit through one opening: a bright patch, and walls that reflect a part of it. A surface that faces away from
+	// the opening sees only the walls, and a sum with negative weights takes the patch away from them.
+	for (const Vector3 &source : { Vector3(0, 1, 0), Vector3(1, 0, 0), Vector3(1.0f, 0.3f, 0.4f).normalized() }) {
+		for (float wall : { 0.1f, 0.3f, 0.7f }) {
+			const WRCProbeTile room([&](const Vector3 &p_dir) { return p_dir.dot(source) > Math::cos(Math::deg_to_rad(25.0f)) ? 10.0f : wall; });
+			CHECK(room.tapped(-source) == doctest::Approx(wall));
+			CHECK(room.exact(-source) == doctest::Approx(wall));
+			const float facing = room.exact(source);
+			CHECK(facing > 2.0f * wall);
+			CHECK(room.tapped(source) == doctest::Approx(facing).epsilon(0.1));
+			float worst = 0.0f;
+			for (int i = 0; i < directions; i++) {
+				const Vector3 normal = _sphere_direction(i, directions);
+				worst = MAX(worst, Math::abs(room.tapped(normal) - room.exact(normal)));
+			}
+			CHECK(worst < 0.1f * facing);
+		}
+	}
+
+	// A source gives the same light from every direction. The octahedral map's texels differ in size by a factor of 2.7,
+	// and a plain average over them makes one from straight up about twice as bright as one from a diagonal.
+	float total_weight = 0.0f;
+	float solid_angle[64];
+	float gain[64] = {};
+	for (int i = 0; i < 64; i++) {
+		solid_angle[i] = 0.0f;
+		for (int s = 0; s < 64; s++) {
+			const Vector3 point = _wrc_oct_point(float(i % 8) + (float(s % 8) + 0.5f) / 8.0f, float(i / 8) + (float(s / 8) + 0.5f) / 8.0f);
+			solid_angle[i] += 1.0f / Math::pow(float(point.length()), 3.0f);
+		}
+		total_weight += solid_angle[i];
+	}
+	for (int i = 0; i < 64; i++) {
+		WRCProbeTile one([](const Vector3 &) { return 0.0f; });
+		one.radiance[i] = 1.0f;
+		for (int d = 0; d < directions; d++) {
+			gain[i] += one.tapped(_sphere_direction(d, directions)) / float(directions);
+		}
+		gain[i] /= solid_angle[i] / total_weight;
+	}
+	for (int i = 0; i < 64; i++) {
+		CHECK_MESSAGE(gain[i] == doctest::Approx(1.0f).epsilon(0.25), i);
+	}
+}
+
+TEST_CASE("[NextGI][HitLighting] A blocked sky ray returns at most the light its blocker reflects") {
+	const Vector3 luminance(0.2126f, 0.7152f, 0.0722f);
+	const Vector3 indirect(0.4f, 0.6f, 0.9f);
+	// The sun is in shadow, a red and a blue lamp are not, and one lamp casts no shadow.
+	NextGIHitBlockerLight lights[4];
+	lights[0].irradiance = Vector3(3.0f, 2.9f, 2.6f);
+	lights[0].visibility = 0.0f;
+	lights[1].irradiance = Vector3(2.0f, 0.1f, 0.1f);
+	lights[2].irradiance = Vector3(0.1f, 0.2f, 4.0f);
+	lights[3].irradiance = Vector3(0.3f, 0.3f, 0.3f);
+	lights[3].casts_shadow = false;
+
+	// Differently colored lights with different visibility, on gray, red and green surfaces.
+	for (const Vector3 &diffuse : { Vector3(0.5f, 0.5f, 0.5f), Vector3(0.7f, 0.1f, 0.1f), Vector3(0.1f, 0.7f, 0.1f) }) {
+		Vector3 exact = indirect * 0.5f;
+		Vector3 unshadowed = indirect * 0.5f;
+		for (const NextGIHitBlockerLight &light : lights) {
+			exact += light.irradiance * (light.visibility / float(Math::PI));
+			unshadowed += light.irradiance / float(Math::PI);
+		}
+		exact *= diffuse;
+		unshadowed *= diffuse;
+
+		const int steps = 256;
+		double mean[3] = {};
+		float brightest = 0.0f;
+		float darkest = 1.0f;
+		for (int i = 0; i < steps * steps; i++) {
+			// The first light is always kept at first, so its number does not matter.
+			const float random[4] = { 0.5f, (float(i % steps) + 0.5f) / float(steps), (float(i / steps) + 0.5f) / float(steps), 0.5f };
+			const Vector3 radiance = nextgi_hit_light_blocker_radiance(diffuse, lights, random, 4, indirect, 0.5f);
+			for (int c = 0; c < 3; c++) {
+				mean[c] += double(radiance[c]) / double(steps * steps);
+				darkest = MIN(darkest, float(radiance[c]));
+			}
+			brightest = MAX(brightest, float(radiance.dot(luminance)));
+		}
+		// The mean is right in every channel, so a lamp keeps its own color, and no sample is brighter than the surface
+		// with every light visible.
+		for (int c = 0; c < 3; c++) {
+			CHECK(mean[c] == doctest::Approx(exact[c]).epsilon(0.02));
+		}
+		CHECK(brightest <= float(unshadowed.dot(luminance)) * 1.0001f);
+		CHECK(darkest >= 0.0f);
+	}
+
+	// Nothing lights the blocker: black. A white one under uniform light of radiance 1 reflects 1, the energy it gets.
+	const float random[1] = { 0.0f };
+	CHECK(nextgi_hit_light_blocker_radiance(Vector3(0.5f, 0.5f, 0.5f), nullptr, random, 0, Vector3(), 1.0f).is_zero_approx());
+	CHECK(nextgi_hit_light_blocker_radiance(Vector3(1, 1, 1), nullptr, random, 0, Vector3(1, 1, 1), 1.0f).is_equal_approx(Vector3(1, 1, 1)));
+
+	const String source = NextGIHitMaterials::build_hit_lighting_shader_source();
+	const int64_t bounce = source.find("vec3 hl_sky_bounce(");
+	const int64_t blocker = source.find("vec3 hl_blocker_radiance(");
+	REQUIRE(bounce >= 0);
+	REQUIRE(blocker >= 0);
+	const String bounce_body = source.substr(bounce, source.find("\n}\n", bounce) - bounce);
+	const String blocker_body = source.substr(blocker, source.find("\n}\n", blocker) - blocker);
+	// One ray to find the blocker, and one shadow ray outside the loop over its lights.
+	CHECK_EQ(bounce_body.count("hl_trace_secondary("), 1);
+	CHECK_EQ(blocker_body.count("trace_shadow("), 1);
+	CHECK(blocker_body.find("trace_shadow(") > blocker_body.find("if (picked != 0xFFFFFFFFu) {"));
+	CHECK(blocker_body.find("if (picked != 0xFFFFFFFFu) {") > blocker_body.find("weight_sum += w;"));
+	CHECK(blocker_body.contains("float w = max(dot(reflected, vec3(0.2126, 0.7152, 0.0722)), 1e-6);"));
+	CHECK(blocker_body.contains("picked_light = reflected / w;"));
+	CHECK(blocker_body.contains("picked_light *= weight_sum * trace_shadow("));
+	// The diffuse GI pass counts that ray as its own, as hl_shade_surface() does.
+	CHECK(blocker_body.contains("if ((hit_params.flags & NEXTGI_HIT_PARAMS_GI_LIGHTING) != 0u) {\n\t\t\t\tuint gi_sprev = atomicAdd(hit_light_counters.data.gi_shadow_rays, 1u);"));
+	// It cannot start another bounce or a second full evaluation of a hit.
+	for (const char *call : { "hl_sky_bounce(", "hl_shade_surface(", "hl_wrc_sample(", "hl_trace_", "hl_visible_sky(", "hl_open_sky(", "traceRayEXT(" }) {
+		CHECK_MESSAGE(!blocker_body.contains(call), call);
+	}
+	CHECK_FALSE(bounce_body.contains("hl_shade_surface("));
+	// A blocker without a surface cache page takes its indirect light from the World Radiance Cache where that covers it.
+	const int64_t src_lookup = blocker_body.find("if (hl_src_indirect_lookup(p_hit_ids, p_pos, p_normal, src_irr)");
+	REQUIRE(src_lookup >= 0);
+	CHECK_EQ(blocker_body.count("hl_wrc_irradiance("), 1);
+	CHECK(blocker_body.find("vec3 wrc_irr = hl_wrc_irradiance(origin, p_normal, wrc_ok);") > src_lookup);
+	CHECK(blocker_body.contains("return open_light + picked_light + p_diffuse_color * indirect * p_ao;"));
+	// A world cache entry is outgoing light already: it replaces the estimate instead of adding to it.
+	const int64_t wc_lookup = bounce_body.find("if (hl_world_cache_lookup(pos, normal, wc_rad)) {\n\t\treturn max(wc_rad - nextgi_hit_payload_emission(payload.shading), vec3(0.0));");
+	REQUIRE(wc_lookup >= 0);
+	CHECK(bounce_body.find("return hl_blocker_radiance(pos, normal,") > wc_lookup);
+	// Emission is not reflected light, and a metal has no diffuse reflection.
+	CHECK_FALSE(bounce_body.contains("payload.shading.w"));
+	CHECK(bounce_body.contains("unpackUnorm4x8(payload.shading.x).rgb * (1.0 - metallic)"));
+}
+
+TEST_CASE("[NextGI][HitLighting] Rays past the world radiance cache trace their whole length") {
+	const String dir = "servers/rendering/renderer_rd/shaders/environment/";
+	const String wrc = FileAccess::get_file_as_string(dir + "nextgi_wrc_sample_inc.glsl");
+	REQUIRE_FALSE(wrc.is_empty());
+	// The CPU model nextgi_wrc_covers() uses the coarsest spacing, 16 probes and the half-cell offset.
+	REQUIRE(Math::is_equal_approx(RendererRD::nextgi_wrc_spacing(RendererRD::NEXTGI_WRC_LEVELS - 1), 8.0f));
+	CHECK(wrc.contains("vec3 local = (p - floor(nextgi_wrc.origin_spacing.xyz / 8.0) * 8.0) / 8.0 + vec3(7.5);"));
+	CHECK(wrc.contains("all(greaterThanEqual(local, vec3(0.0))) && all(lessThanEqual(local, vec3(15.0)))"));
+
+	const String gather = FileAccess::get_file_as_string(dir + "nextgi_gather_body_inc.glsl");
+	REQUIRE_FALSE(gather.is_empty());
+	// Hit lighting traces 1.5 times the handoff, so its rays test the point they really end at.
+	CHECK(gather.contains("#ifdef MODE_HIT_LIGHTING_GI\n\tfloat handoff = nextgi_wrc_handoff(origin, dir, 1.5);\n#else\n\tfloat handoff = nextgi_wrc_handoff(origin, dir, 1.0);\n#endif"));
+	CHECK(gather.contains("min(1.5 * handoff, params.rt_radius)"));
+	CHECK_FALSE(gather.contains("nextgi_wrc_handoff(origin);"));
+	// Their screen march is too sparse to skip anything, in the gather and in reflections.
+	CHECK_EQ(gather.count("if (!screen_hit && handoff > 0.0) {"), 2);
+	CHECK_FALSE(gather.contains("if (!screen_hit) {"));
+	// A far hit no cache knows sees the sky only through a visibility ray.
+	CHECK(gather.contains("return nextgi_uncached_hit_sky(rec, world, missed_normal, ray_dir, hit.primitive);"));
 }
 
 } // namespace TestNextGIHitLighting

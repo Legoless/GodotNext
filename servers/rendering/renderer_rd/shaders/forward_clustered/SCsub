@@ -8,6 +8,7 @@ if "RD_GLSL" in env["BUILDERS"]:
     gl_include_files = (
         [str(f) for f in Glob("*_inc.glsl")]
         + [str(f) for f in Glob("../*_inc.glsl")]
+        + [str(f) for f in Glob("../environment/*_inc.glsl")]
         + [str(f) for f in Glob("../nextgeo/*_inc.glsl")]
     )
 

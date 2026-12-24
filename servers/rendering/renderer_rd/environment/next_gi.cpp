@@ -789,6 +789,10 @@ bool NextGI::is_hit_lighting_gi_active_for_view(RID p_environment) const {
 	return verdict.active && hit_materials != nullptr && hit_materials->can_trace_hit_lighting();
 }
 
+bool NextGI::wants_wrc_hit_lighting(RID p_environment) const {
+	return !is_lumen_lite() && !is_reflections_only() && !is_world_cache_active() && evaluate_hit_lighting_gi_for_environment(p_environment).active;
+}
+
 NextGIHitLighting *NextGI::ensure_hit_lighting() {
 	if (hit_lighting == nullptr) {
 		hit_lighting = memnew(NextGIHitLighting);
@@ -2042,6 +2046,23 @@ void NextGI::ensure_specular_hit_buffer(RenderSceneBuffersRD *p_render_buffers, 
 	ERR_FAIL_COND(texture.is_null());
 	// A texel the trace has not written yet reads as a miss.
 	RenderingDevice::get_singleton()->texture_clear(texture, Color(65504.0, 0, 0, 0), 0, 1, 0, p_render_buffers->get_view_count());
+}
+
+// GodotNext: nextgi_near_visibility.
+void NextGI::ensure_near_visibility_buffer(RenderSceneBuffersRD *p_render_buffers) {
+	ERR_FAIL_NULL(p_render_buffers);
+	ERR_FAIL_COND(!p_render_buffers->has_texture(RB_SCOPE_GI, RB_TEX_AMBIENT));
+	const Size2i size = p_render_buffers->get_texture_slice_size(RB_SCOPE_GI, RB_TEX_AMBIENT, 0);
+	if (p_render_buffers->has_texture(RB_SCOPE_GI, RB_TEX_NEAR_VISIBILITY)) {
+		if (p_render_buffers->get_texture_slice_size(RB_SCOPE_GI, RB_TEX_NEAR_VISIBILITY, 0) == size) {
+			return;
+		}
+		p_render_buffers->free_texture(RB_SCOPE_GI, RB_TEX_NEAR_VISIBILITY);
+	}
+	const RID texture = p_render_buffers->create_texture(RB_SCOPE_GI, RB_TEX_NEAR_VISIBILITY, get_near_visibility_format(), get_gi_buffer_usage_bits(), RenderingDevice::TEXTURE_SAMPLES_1, size);
+	ERR_FAIL_COND(texture.is_null());
+	// A texel the integration has not written yet reads as open.
+	RenderingDevice::get_singleton()->texture_clear(texture, Color(1, 1, 1, 1), 0, 1, 0, p_render_buffers->get_view_count());
 }
 
 void NextGI::_clear_gi_buffers(RenderSceneBuffersRD *p_render_buffers) const {

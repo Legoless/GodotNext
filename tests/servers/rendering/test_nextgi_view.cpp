@@ -140,6 +140,35 @@ Vector2 _helper_history_uv(const RenderSceneDataRD &p_scene_data, const ForwardS
 
 } // namespace
 
+TEST_CASE("[NextGI][View] A history on fixed pixels does not move with the camera jitter") {
+	const Vector2 viewport(1920.0f, 1080.0f);
+	RenderSceneDataRD *scene_data = _moving_camera(viewport);
+	const Transform3D moved_from = scene_data->prev_cam_transform;
+	for (int phase = 1; phase <= 16; phase++) {
+		CAPTURE(phase);
+		scene_data->taa_jitter = _taa_jitter(phase % 16 + 1, viewport);
+		scene_data->prev_taa_jitter = _taa_jitter(phase, viewport);
+		const Vector2 jitter_change = (scene_data->prev_taa_jitter - scene_data->taa_jitter) * viewport * 0.5f;
+		for (const bool moving : { false, true }) {
+			scene_data->prev_cam_transform = moving ? moved_from : scene_data->cam_transform;
+			for (const Vector3 &point : _view_points(*scene_data)) {
+				const Vector3 current = NextGIViewMath::project(NextGIView::view_projection(*scene_data), point);
+				const Vector3 same_jitter = NextGIViewMath::project(NextGIView::prev_view_projection_same_jitter(*scene_data), point);
+				const Vector3 prev = NextGIViewMath::project(NextGIView::prev_view_projection(*scene_data), point);
+				// The two previous views differ by the change of the jitter, and by nothing else.
+				const Vector2 difference = Vector2(prev.x - same_jitter.x, prev.y - same_jitter.y) * viewport;
+				CHECK(difference.distance_to(jitter_change) < 0.02f);
+				if (!moving) {
+					// Without motion a probe finds its own history exactly.
+					const Vector2 offset = Vector2(same_jitter.x - current.x, same_jitter.y - current.y) * viewport;
+					CHECK(offset.length() < 0.002f);
+				}
+			}
+		}
+	}
+	memdelete(scene_data);
+}
+
 TEST_CASE("[NextGI][View] Reflection fog uses linear light and the camera depth range") {
 	RasterizerSceneDummy renderer;
 	const RID environment = renderer.environment_allocate();

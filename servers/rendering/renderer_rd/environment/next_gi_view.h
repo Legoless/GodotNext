@@ -147,6 +147,9 @@ struct NextGIView {
 	static Projection view_projection(const RenderSceneDataRD &p_scene_data);
 	static Projection inv_view_projection(const RenderSceneDataRD &p_scene_data);
 	static Projection prev_view_projection(const RenderSceneDataRD &p_scene_data);
+	// The previous view with this frame's jitter, for a history on a fixed grid of screen pixels: without
+	// motion a pixel's own point lands on that pixel, whatever the two jitters are.
+	static Projection prev_view_projection_same_jitter(const RenderSceneDataRD &p_scene_data);
 	// Depth texture to view space (no camera transform).
 	static Projection inv_projection(const RenderSceneDataRD &p_scene_data);
 };

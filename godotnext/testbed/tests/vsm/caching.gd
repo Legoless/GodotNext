@@ -43,6 +43,11 @@ extends Node3D
 ##   while they are dynamic, after they settle, and when they move back (image).
 ## - range_swap: a slab hidden by its visibility range and a slab shown by it swap (the camera does not move):
 ##   the shadows swap too, and swap back (image).
+## - streaming: the pages of a bumpy NextGeo sheet arrive over a few seconds (debug_io_delay_ms). Their
+##   invalidation boxes carry a texel limit between the smallest and the largest texel the sun maps, the GPU
+##   equals the CPU models with it, and it keeps pages the box alone would invalidate. Once no more pages
+##   arrive, drawing all shadow pages anew does not change the image: no page kept outdated depth. Pages
+##   drawn while the cut used a larger geometry error are drawn again when it comes back down (image).
 ##
 ## Run with GODOT_DEV_VSM=1 (with --expect-active=false and GODOT_DEV_VSM unset it only checks that nothing
 ## is active). Prints one "GODOTNEXT_RESULT <json>" line and exits 0 on pass, 1 on failure.
@@ -72,6 +77,8 @@ const DYNAMIC_VERTEX := 1 << 5
 const DYNAMIC_VERTEX_TIME := 1 << 8
 const DYNAMIC_DEPTH := 1 << 9
 const DYNAMIC_MODE_ALWAYS := 1 << 10
+const STREAM_START_MSEC := 60000
+const STREAM_QUIET_MSEC := 8000 # Longer than the streaming case's I/O delay for all pages of the sheet.
 const BUDGET_SETTING := "rendering/lights_and_shadows/virtual_shadows/deferred_invalidation_budget"
 
 const FOLIAGE_SHADER := """
@@ -122,6 +129,9 @@ func _ready() -> void:
 			for quality in ["low", "medium", "high", "epic"]:
 				for setting in ["resolution_lod_bias_directional", "resolution_lod_bias_directional_moving"]:
 					ProjectSettings.set_setting("rendering/lights_and_shadows/virtual_shadows/%s.%s" % [setting, quality], int(lod_bias))
+	if _case == "streaming":
+		ProjectSettings.set_setting("rendering/nextgeo/max_pixel_error", 0.0)
+		ProjectSettings.set_setting("rendering/nextgeo/streaming/debug_io_delay_ms", Vector2(30.0, 90.0)) # Per page, one after the other.
 	if _case == "always":
 		ProjectSettings.set_setting("rendering/nextgeo/debug_stats", true)
 		ProjectSettings.set_setting("rendering/nextgeo/debug_stats_interval", 1)
@@ -310,6 +320,8 @@ func _run() -> void:
 			await _case_multimesh()
 		"range_swap":
 			await _case_range_swap()
+		"streaming":
+			await _case_streaming()
 		_:
 			_failures.append("unknown --case=%s" % _case)
 	_finish()
@@ -930,6 +942,172 @@ func _case_range_swap() -> void:
 	await _frames(SETTLE_FRAMES)
 	_expect_shadows("back", {"near": [near_point, true], "far": [far_point, false]}, steps)
 	_result["steps"] = steps
+
+
+# A 6 m sheet with bumps from decimeters down to millimeters, so its groups' errors span the sun's texel sizes.
+func _make_bumpy_mesh() -> ArrayMesh:
+	const CELLS := 128
+	const SIZE := 6.0
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 212
+	var tool := SurfaceTool.new()
+	tool.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for z in CELLS + 1:
+		for x in CELLS + 1:
+			var p := Vector3(float(x) / CELLS - 0.5, 0.0, float(z) / CELLS - 0.5) * SIZE
+			p.y = 0.25 * sin(1.7 * p.x) * cos(1.3 * p.z) + 0.06 * sin(7.0 * p.x + 2.0 * p.z) + rng.randf_range(-0.01, 0.01)
+			tool.add_vertex(p)
+	for z in CELLS:
+		for x in CELLS:
+			var i := z * (CELLS + 1) + x
+			for corner in [i, i + 1, i + CELLS + 1, i + 1, i + CELLS + 2, i + CELLS + 1]:
+				tool.add_index(corner)
+	tool.generate_normals()
+	var importer := ImporterMesh.from_mesh(tool.commit())
+	var path := "user://vsm_caching_streaming.ngm"
+	_temp_files.append(path)
+	if importer.build_virtual_geometry(path) != OK:
+		return null
+	var mesh := importer.get_mesh()
+	return mesh if mesh != null and mesh.get_virtual_geometry() != null else null
+
+
+# How many pixels differ by more than 2/255 in a channel, and the largest difference.
+func _image_difference(p_a: Image, p_b: Image) -> Dictionary:
+	var pixels := 0
+	var largest := 0.0
+	for y in p_a.get_height():
+		for x in p_a.get_width():
+			var a := p_a.get_pixel(x, y)
+			var b := p_b.get_pixel(x, y)
+			var difference := maxf(absf(a.r - b.r), maxf(absf(a.g - b.g), absf(a.b - b.b)))
+			largest = maxf(largest, difference)
+			pixels += 1 if difference > 2.0 / 255.0 else 0
+	return {"pixels": pixels, "largest": largest}
+
+
+# The records of one mesh change together: the limits of the boxes at the two MultiMeshes, over that of the sheet's box.
+func _streaming_ratios(p_boxes: Array, r_ratios: Dictionary) -> void:
+	var limits := {}
+	for box: Dictionary in p_boxes:
+		if float(box.get("texel_limit", 0.0)) > 1.0e30:
+			continue # The nodes' own first boxes.
+		var x: float = 0.5 * (box["min"].x + box["max"].x)
+		limits[2.0 if x > 20.0 else (3.0 if x < -20.0 else 1.0)] = float(box.get("texel_limit", 0.0))
+	for expected: float in [2.0, 3.0]:
+		if limits.has(1.0) and limits.has(expected):
+			r_ratios.get_or_add(expected, []).append(limits[expected] / limits[1.0])
+
+
+func _case_streaming() -> void:
+	var mesh := _make_bumpy_mesh()
+	if mesh == null:
+		_failures.append("the NextGeo mesh could not be built")
+		return
+	var sheet := MeshInstance3D.new()
+	sheet.name = "BumpySheet"
+	sheet.mesh = mesh
+	sheet.material_override = _material(Color(0.8, 0.8, 0.8))
+	sheet.position = Vector3(0.0, 1.5, 0.0)
+	add_child(sheet)
+	# Two more records of the mesh: MultiMeshes below and beside it, whose largest elements are 2 and 3 times as big, so
+	# their texel limits are too. One gets its size by instance, the other from the buffer.
+	var by_instance := MultiMeshInstance3D.new()
+	var by_buffer := MultiMeshInstance3D.new()
+	for node: MultiMeshInstance3D in [by_instance, by_buffer]:
+		node.multimesh = MultiMesh.new()
+		node.multimesh.transform_format = MultiMesh.TRANSFORM_3D
+		node.multimesh.mesh = mesh
+		node.multimesh.instance_count = 2
+		node.material_override = sheet.material_override
+		node.position = Vector3(40.0 if node == by_instance else -40.0, 1.5, 0.0)
+		add_child(node)
+	by_instance.multimesh.set_instance_transform(0, Transform3D(Basis.from_scale(Vector3.ONE * 2.0), Vector3.ZERO))
+	by_instance.multimesh.set_instance_transform(1, Transform3D(Basis.from_scale(Vector3.ONE * 0.5), Vector3(0.0, 0.0, 8.0)))
+	by_buffer.multimesh.buffer = PackedFloat32Array([3, 0, 0, 0, 0, 3, 0, 0, 0, 0, 3, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 12])
+	_camera.look_at_from_position(Vector3(0.0, 7.0, 5.0), sheet.position)
+
+	# The sun's levels 0 to 6 at mips 0 to 6: texels of 4 m / 4096 to 256 m / 4096 * 64.
+	var smallest_texel := 4.0 / 4096.0
+	var largest_texel := 4.0
+	var checks := 0
+	var limits := []
+	var ratios := {}
+	var invalidated := 0
+	var unlimited := 0
+	var uploads := 0
+	# Until the pages have stopped arriving; the first may take a while.
+	var deadline := Time.get_ticks_msec() + STREAM_START_MSEC
+	while Time.get_ticks_msec() < deadline:
+		var check := await _page_check("streaming")
+		checks += 1
+		var invalidation: Dictionary = check.get("invalidation", {})
+		for box: Dictionary in invalidation.get("box_list", []):
+			var limit := float(box.get("texel_limit", 0.0))
+			if limit > smallest_texel and limit < largest_texel:
+				limits.append(limit)
+		_streaming_ratios(invalidation.get("box_list", []), ratios)
+		invalidated += int(invalidation.get("box_static_pages_model", 0))
+		unlimited += int(invalidation.get("box_static_pages_unlimited", 0))
+		var total := int(RenderingServer.virtual_geometry_get_routing_counters().get("page_uploads", 0))
+		if total != uploads:
+			uploads = total
+			deadline = Time.get_ticks_msec() + STREAM_QUIET_MSEC
+	await _frames(WARMUP_FRAMES)
+	var settled := get_viewport().get_texture().get_image()
+	await _frames(1)
+	var noise := _image_difference(settled, get_viewport().get_texture().get_image())
+	for light in _shadowed_lights:
+		light.shadow_enabled = false
+	await _frames(1)
+	var unshadowed := _image_difference(settled, get_viewport().get_texture().get_image())
+	for light in _shadowed_lights:
+		light.shadow_enabled = true
+	await _frames(WARMUP_FRAMES)
+	var redrawn := _image_difference(settled, get_viewport().get_texture().get_image())
+
+	# Every shadow page drawn anew with a geometry error of 4 texels, then the error comes back down.
+	ProjectSettings.set_setting("rendering/nextgeo/max_pixel_error", 5.0)
+	for light in _shadowed_lights:
+		light.shadow_enabled = false
+	await _frames(1)
+	for light in _shadowed_lights:
+		light.shadow_enabled = true
+	await _frames(WARMUP_FRAMES)
+	await _page_check("larger error")
+	var before := _pages()
+	ProjectSettings.set_setting("rendering/nextgeo/max_pixel_error", 0.0)
+	await _page_check("smaller error")
+	await _frames(WARMUP_FRAMES)
+	await _page_check("smaller error, settled")
+	var refreshed := int(_pages().get("total_dirty_static", 0)) - int(before.get("total_dirty_static", 0))
+	var recovered := _image_difference(settled, get_viewport().get_texture().get_image())
+	_result["page_uploads"] = uploads
+	_result["checks"] = checks
+	_result["texel_limits"] = limits
+	_result["multimesh_limit_ratios"] = ratios
+	_result["box_static_pages"] = invalidated
+	_result["box_static_pages_unlimited"] = unlimited
+	_result["pages_refreshed_for_error"] = refreshed
+	_result["image"] = {"noise": noise, "without_shadows": unshadowed, "redrawn": redrawn, "recovered": recovered}
+	if uploads <= 0:
+		_failures.append("no page of the sheet streamed in")
+	if limits.is_empty():
+		_failures.append("no checked frame had an invalidation box with a texel limit between %f and %f" % [smallest_texel, largest_texel])
+	for expected: float in [2.0, 3.0]:
+		var found: Array = ratios.get(expected, [])
+		if found.is_empty() or found.any(func(ratio: float) -> bool: return absf(ratio - expected) > 0.02):
+			_failures.append("the MultiMesh with elements %d times as big got texel limits %s times the sheet's" % [int(expected), found])
+	if invalidated <= 0 or invalidated >= unlimited:
+		_failures.append("the boxes invalidated %d static pages, expected some and fewer than the %d without texel limits" % [invalidated, unlimited])
+	if int(unshadowed["pixels"]) < 500:
+		_failures.append("turning the shadows off changed only %d pixels" % int(unshadowed["pixels"]))
+	if int(redrawn["pixels"]) > int(noise["pixels"]):
+		_failures.append("drawing every shadow page anew changed %d pixels (%d change between two frames)" % [int(redrawn["pixels"]), int(noise["pixels"])])
+	if refreshed <= 0:
+		_failures.append("no page drawn with the larger geometry error was drawn again")
+	if int(recovered["pixels"]) > int(noise["pixels"]):
+		_failures.append("after a larger geometry error %d pixels differ (%d change between two frames)" % [int(recovered["pixels"]), int(noise["pixels"])])
 
 
 func _finish() -> void:

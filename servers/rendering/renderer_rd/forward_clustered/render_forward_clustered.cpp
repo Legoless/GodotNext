@@ -1201,6 +1201,7 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 
 	scene_state.ubo.gi_upscale_for_msaa = false;
 	scene_state.ubo.volumetric_fog_enabled = false;
+	scene_state.ubo.nextgi_max_trace_roughness = 1.0f;
 
 	if (rd.is_valid()) {
 		if (rd->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED) {
@@ -1246,6 +1247,11 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 			// GodotNext: ps_lumen_lite (#183). Lite traces no reflections: below its SSR roughness
 			// the forward specular (probes, sky, SSR) stays instead of the ambient fallback.
 			ss_flags |= (nextgi_view && RendererRD::NextGI::is_lumen_lite()) ? SCREEN_SPACE_EFFECTS_FLAGS_NEXTGI_LITE : 0;
+			// GodotNext: nextgi_near_visibility. It has its own texture and flag, so SSAO works next to it.
+			if (RendererRD::NextGI::view_uses_near_visibility(nextgi_view, RendererRD::NextGI::is_lumen_lite(), RendererRD::NextGI::is_reflections_only(), rd.is_valid() && rd->has_texture(RB_SCOPE_GI, RB_TEX_NEAR_VISIBILITY))) {
+				ss_flags |= SCREEN_SPACE_EFFECTS_FLAGS_NEXTGI_NEAR_VISIBILITY;
+				scene_state.ubo.nextgi_max_trace_roughness = RendererRD::NextGI::nextgi_effective_max_roughness(RendererRD::NextGI::get_quality_params(next_gi.get_quality_setting()).max_trace_roughness, environment_get_nextgi_max_roughness_to_trace(p_render_data->environment));
+			}
 			ss_flags |= environment_get_ssr_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSR : 0;
 			// GodotNext: light_source_parity (#140). Only enable SSCS when at least one visible light has active contact shadows.
 			ss_flags |= !p_render_data->contact_shadow_lights.is_empty() ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSCS : 0;
@@ -4354,6 +4360,7 @@ void RenderForwardClustered::_vsm_mark_pages(RenderDataRD *p_render_data) {
 				dst.max_pos[1] = float(hi.y);
 				dst.max_pos[2] = float(hi.z);
 				dst.dirty_flags = src.dirty_flags;
+				dst.texel_limit = src.texel_limit;
 				if ((src.dirty_flags & RendererVirtualShadowMapStorage::ENTRY_DIRTY_DYNAMIC) != 0u) {
 					input.has_dynamic_casters = true;
 				}
@@ -4373,8 +4380,13 @@ void RenderForwardClustered::_vsm_mark_pages(RenderDataRD *p_render_data) {
 		}
 	}
 
-	if (nextgeo_virtual_active && nextgeo_cut.is_vsm_available()) {
-		input.nanite_static_defer_budget = nextgeo_cut.get_vsm_static_invalidation_budget();
+	if (nextgeo_cut.is_vsm_available()) {
+		// Also the shadow cull's. A view without NextGeo (MSAA) shares pages with one that has it, so it takes the same
+		// error: at 1 it would draw those pages again from the mesh LODs.
+		input.max_texel_error = nextgeo_cut.get_vsm_coupled_max_texel_error();
+		if (nextgeo_virtual_active) {
+			input.nanite_static_defer_budget = nextgeo_cut.get_vsm_static_invalidation_budget();
+		}
 	}
 
 	vsm->mark_and_allocate(input);
@@ -11724,6 +11736,11 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 78, bind_vsm_mask ? vsm_bind_dir_mask : vsm_mask_default_dir));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 79, bind_vsm_mask ? vsm_bind_local_atlas : vsm_mask_default_local));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 80, bind_vsm_mask ? vsm_bind_tile_lookup : vsm_projection_default_buffer));
+	}
+	{
+		// GodotNext: nextgi_near_visibility. White, fully open, without NextGI.
+		const bool bind_near_visibility = rb_data.is_valid() && rb->has_texture(RB_SCOPE_GI, RB_TEX_NEAR_VISIBILITY);
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 81, bind_near_visibility ? rb->get_texture(RB_SCOPE_GI, RB_TEX_NEAR_VISIBILITY) : texture_storage->texture_rd_get_default(is_multiview ? RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE : RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_WHITE)));
 	}
 
 	// GodotNext: nextgeo_shading_bins (#158)

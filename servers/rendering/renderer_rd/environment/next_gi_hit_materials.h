@@ -173,6 +173,7 @@ struct NextGIHitLightTrace {
 	RID wc_radiance; // GodotNext: nextgi_world_cache (#294)
 	RID wrc_radiance;
 	RID wrc_visibility;
+	RID wrc_offsets;
 	RID sky;
 	RID blue_noise;
 	RID reflection_out;

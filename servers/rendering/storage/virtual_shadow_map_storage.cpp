@@ -391,6 +391,10 @@ String RendererVirtualShadowMapStorage::get_glsl_defines() {
 	defines += "#define VSM_PAGE_FLAG_HAS_DYNAMIC_CURR " + itos(PAGE_FLAG_HAS_DYNAMIC_CURR) + "u\n";
 	defines += "#define VSM_PAGE_DEFER_SHIFT " + itos(PAGE_DEFER_SHIFT) + "u\n";
 	defines += "#define VSM_PAGE_DEFER_MASK " + itos(PAGE_DEFER_MASK) + "u\n";
+	defines += "#define VSM_PAGE_ERROR_SHIFT " + itos(PAGE_ERROR_SHIFT) + "u\n";
+	defines += "#define VSM_PAGE_ERROR_MASK " + itos(PAGE_ERROR_MASK) + "u\n";
+	defines += "#define VSM_PAGE_FLAG_ERROR_REFRESH " + itos(PAGE_FLAG_ERROR_REFRESH) + "u\n";
+	defines += "#define VSM_PAGE_REFRESH_FRAMES " + itos(PAGE_REFRESH_FRAMES) + "u\n";
 	defines += "#define VSM_STATE_DEFER_BUCKETS " + itos(STATE_DEFER_BUCKETS) + "u\n";
 	defines += "#define VSM_STATE_DEFER_ALLOW " + itos(STATE_DEFER_ALLOW) + "u\n";
 	defines += "#define VSM_STATE_DEFER_USED " + itos(STATE_DEFER_USED) + "u\n";
@@ -423,7 +427,10 @@ String RendererVirtualShadowMapStorage::get_glsl_defines() {
 	defines += "#define VSM_SMRT_MAX_TEXELS " + vformat("%.6f", SMRT_MAX_TEXELS) + "\n";
 	defines += "#define VSM_SMRT_FIRST_STEP_TEXELS " + vformat("%.6f", SMRT_FIRST_STEP_TEXELS) + "\n";
 	defines += "#define VSM_SMRT_NORMAL_BIAS_TEXELS " + vformat("%.6f", SMRT_NORMAL_BIAS_TEXELS) + "\n";
+	defines += "#define VSM_SMRT_DIRECTIONAL_NORMAL_BIAS_TEXELS " + vformat("%.6f", SMRT_DIRECTIONAL_NORMAL_BIAS_TEXELS) + "\n";
 	defines += "#define VSM_SMRT_DEPTH_BIAS_TEXELS " + vformat("%.6f", SMRT_DEPTH_BIAS_TEXELS) + "\n";
+	defines += "#define VSM_SMRT_DIRECTIONAL_MAX_SLOPE " + vformat("%.6f", SMRT_DIRECTIONAL_MAX_SLOPE) + "\n";
+	defines += "#define VSM_SCREEN_TRACE_VIEW_HEIGHT " + vformat("%.6f", SCREEN_TRACE_VIEW_HEIGHT) + "\n";
 	defines += "#define VSM_SMRT_LOCAL_MAX_REACH " + vformat("%.6f", SMRT_LOCAL_MAX_REACH) + "\n";
 	defines += "#define VSM_SMRT_LOCAL_MAX_TAN_ANGLE " + vformat("%.6f", SMRT_LOCAL_MAX_TAN_ANGLE) + "\n";
 	defines += "#define VSM_PREFILTERED_DISTANT_LEVELS " + itos(PREFILTERED_DISTANT_LEVELS) + "u\n";
@@ -777,7 +784,7 @@ static_assert(RendererVirtualShadowMapStorage::cache_frames(RendererVirtualShado
 static_assert(RendererVirtualShadowMapStorage::MAX_CACHE_FRAMES < RendererVirtualShadowMapStorage::BUCKET_COUNT, "Bucket 0 and one bucket per cached age.");
 static_assert(RendererVirtualShadowMapStorage::STATE_DIRTY_MAPS_LOCAL < RendererVirtualShadowMapStorage::STATE_VIEW_END, "Per-view counters fit their region.");
 static_assert(RendererVirtualShadowMapStorage::STATE_TOTAL_INVALIDATED_DYNAMIC < RendererVirtualShadowMapStorage::STATE_BUCKETS, "Totals fit their region.");
-static_assert(sizeof(RendererVirtualShadowMapStorage::InvalidationBox) == 32, "InvalidationBox matches VSMInvalidationBox in vsm_invalidate.glsl.");
+static_assert(sizeof(RendererVirtualShadowMapStorage::InvalidationBox) == 48, "InvalidationBox matches VSMInvalidationBox in vsm_invalidate.glsl.");
 // A level's window lies within pages [16, 48] of the next level's; the next level's window at the
 // resident mip holds pages [0, 64 - (origin mod 2^mip)), so 2^mip - 1 must stay below 16.
 static_assert(RendererVirtualShadowMapStorage::CLIPMAP_RESIDENT_MIP < RendererVirtualShadowMapStorage::MIP_COUNT && (1u << RendererVirtualShadowMapStorage::CLIPMAP_RESIDENT_MIP) <= RendererVirtualShadowMapStorage::PAGES_PER_SIDE / 4, "The next level's resident mips always hold the whole finer level.");
@@ -1478,7 +1485,7 @@ RendererVirtualShadowMapStorage::PageUpdate RendererVirtualShadowMapStorage::pag
 	return PAGE_UPDATE_CACHED;
 }
 
-RendererVirtualShadowMapStorage::AllocationCounts RendererVirtualShadowMapStorage::allocate_model(uint32_t *r_table, uint64_t p_table_entries, PageRecord *r_pages, uint32_t p_pool_pages, uint32_t p_grid_width, const uint32_t *p_requests, uint32_t p_request_count, uint32_t p_frame, uint32_t p_cache_frames, uint32_t p_resident_count, uint32_t p_deferred_budget, const uint32_t *p_page_coverage) {
+RendererVirtualShadowMapStorage::AllocationCounts RendererVirtualShadowMapStorage::allocate_model(uint32_t *r_table, uint64_t p_table_entries, PageRecord *r_pages, uint32_t p_pool_pages, uint32_t p_grid_width, const uint32_t *p_requests, uint32_t p_request_count, uint32_t p_frame, uint32_t p_cache_frames, uint32_t p_resident_count, uint32_t p_deferred_budget, const uint32_t *p_page_coverage, uint32_t p_error_level) {
 	AllocationCounts counts;
 	ERR_FAIL_COND_V(p_grid_width == 0 || p_cache_frames == 0 || p_cache_frames > MAX_CACHE_FRAMES, counts);
 	// Update: orphaned pages, pages dropped after cache_frames frames or scrolled, the rest by bucket.
@@ -1492,11 +1499,15 @@ RendererVirtualShadowMapStorage::AllocationCounts RendererVirtualShadowMapStorag
 				break;
 			case PAGE_UPDATE_KEPT:
 				page.last_used = p_frame;
+				if (((page.pad & PAGE_ERROR_MASK) >> PAGE_ERROR_SHIFT) > p_error_level && (r_table[page.owner - 1] & ENTRY_DIRTY_STATIC) == 0u && page_refresh_due(p, p_frame)) {
+					r_table[page.owner - 1] |= ENTRY_DIRTY_STATIC;
+					page.pad |= PAGE_FLAG_ERROR_REFRESH;
+				}
 				break;
 			case PAGE_UPDATE_CACHED:
 				counts.cached++;
 				if ((page.pad & PAGE_FLAG_HAS_DYNAMIC_CURR) != 0u) {
-					page.pad = PAGE_FLAG_HAS_DYNAMIC_PREV;
+					page.pad = (page.pad & PAGE_ERROR_MASK) | PAGE_FLAG_HAS_DYNAMIC_PREV;
 				}
 				break;
 			case PAGE_UPDATE_EVICTED:
@@ -1538,6 +1549,7 @@ RendererVirtualShadowMapStorage::AllocationCounts RendererVirtualShadowMapStorag
 		uint32_t wait = 0;
 	};
 	LocalVector<DeferCandidate> defer_candidates;
+	const uint32_t error_bits = p_error_level << PAGE_ERROR_SHIFT;
 	uint32_t defer_bucket_counts[DEFER_BUCKET_COUNT] = {};
 	uint32_t cursor = 0;
 	for (uint32_t phase = 0; phase < 3; phase++) {
@@ -1572,6 +1584,7 @@ RendererVirtualShadowMapStorage::AllocationCounts RendererVirtualShadowMapStorag
 							defer_candidates.push_back({ index, p, b, wait });
 							continue;
 						}
+						r_pages[p].pad = (r_pages[p].pad & ~(PAGE_ERROR_MASK | PAGE_FLAG_ERROR_REFRESH)) | error_bits;
 					}
 				}
 				if (entry & ENTRY_DIRTY_MASK) {
@@ -1601,7 +1614,7 @@ RendererVirtualShadowMapStorage::AllocationCounts RendererVirtualShadowMapStorag
 			r_pages[p].owner = index + 1;
 			r_pages[p].last_used = p_frame;
 			r_pages[p].bucket = BUCKET_NONE;
-			r_pages[p].pad = 0;
+			r_pages[p].pad = error_bits;
 			counts.new_pages++;
 			counts.dirty++;
 			counts.dirty_static++;
@@ -1630,14 +1643,19 @@ RendererVirtualShadowMapStorage::AllocationCounts RendererVirtualShadowMapStorag
 			const uint32_t entry = r_table[cand.index];
 			if (rank < allow[cand.bucket]) {
 				r_pages[cand.page].bucket = BUCKET_NONE;
+				r_pages[cand.page].pad = (r_pages[cand.page].pad & ~(PAGE_ERROR_MASK | PAGE_FLAG_ERROR_REFRESH)) | error_bits;
 				counts.dirty++;
 				counts.dirty_static++;
 				if (entry & ENTRY_DIRTY_DYNAMIC) {
 					counts.dirty_dynamic++;
 				}
 			} else {
-				r_pages[cand.page].bucket = DEFER_SKIPPED;
 				r_pages[cand.page].pad |= MIN(cand.wait + 1u, DEFER_BUCKET_COUNT - 1u) << PAGE_DEFER_SHIFT;
+				r_pages[cand.page].bucket = DEFER_SKIPPED;
+				if ((r_pages[cand.page].pad & PAGE_FLAG_ERROR_REFRESH) != 0u) {
+					r_pages[cand.page].pad &= ~PAGE_FLAG_ERROR_REFRESH;
+					r_table[cand.index] &= ~uint32_t(ENTRY_DIRTY_STATIC);
+				}
 				if (entry & ENTRY_DIRTY_DYNAMIC) {
 					counts.dirty++;
 					counts.dirty_dynamic++;
@@ -1766,6 +1784,9 @@ RendererVirtualShadowMapStorage::InvalidationCounts RendererVirtualShadowMapStor
 			}
 			const Vector2i origin(md.origin[0], md.origin[1]);
 			for (uint32_t mip = 0; mip < MIP_COUNT; mip++) {
+				if (!(md.texel_scale * float(1u << mip) < p_box.texel_limit)) {
+					break; // Coarser mips have larger texels.
+				}
 				int64_t lo[2];
 				int64_t hi[2];
 				bool empty = false;
@@ -3483,14 +3504,14 @@ float RendererVirtualShadowMapStorage::local_horizon_offset(float p_radius, floa
 	return MAX(1.0f - 1.0f / std::sqrt(1.0f + t * t), 0.0f);
 }
 
-bool RendererVirtualShadowMapStorage::screen_space_receiver_sample_occluded(float p_ray_lin_z, float p_buf_lin_z, float p_footprint, float p_n_dot_v, float p_n_dot_l) {
+bool RendererVirtualShadowMapStorage::screen_space_receiver_sample_occluded(float p_ray_lin_z, float p_buf_lin_z, float p_footprint, float p_reach, float p_n_dot_v, float p_n_dot_l) {
 	if (!(p_ray_lin_z > 0.0f) || !(p_buf_lin_z > 0.0f)) {
 		return false;
 	}
 	const float dz = p_ray_lin_z - p_buf_lin_z;
 	const float pixel_z_tol = CLAMP(p_footprint / MAX(p_n_dot_v, 0.15f), 0.002f, 0.10f * p_ray_lin_z);
-	const float min_dz = MAX(0.0008f * p_ray_lin_z, 0.002f) + 0.60f * pixel_z_tol + (1.0f - CLAMP(p_n_dot_l, 0.0f, 1.0f)) * 0.55f * p_footprint;
-	const float max_dz = CLAMP(0.030f * p_ray_lin_z, 0.04f, 1.0f);
+	const float min_dz = MAX(0.0008f * p_reach, 0.002f) + 0.60f * pixel_z_tol + (1.0f - CLAMP(p_n_dot_l, 0.0f, 1.0f)) * 0.55f * p_footprint;
+	const float max_dz = CLAMP(0.030f * p_reach, 0.04f, 1.0f);
 	return dz > min_dz && dz < max_dz;
 }
 
@@ -3612,6 +3633,17 @@ static bool _smrt_clipmap_depth(const RendererVirtualShadowMapStorage::Projectio
 	return true;
 }
 
+// The heights at which a ray enters (0 or less) and leaves the texel it is in, from its current height, in texels.
+// p_to_center: from the ray to the texel's center.
+static void _smrt_texel_span(const Vector2 &p_slope, const Vector2 &p_to_center, float &r_enter, float &r_leave) {
+	const float inv_x = 1.0f / MAX(std::fabs(float(p_slope.x)), 1.0e-6f);
+	const float inv_y = 1.0f / MAX(std::fabs(float(p_slope.y)), 1.0e-6f);
+	const float center_x = SIGN(float(p_slope.x)) * float(p_to_center.x);
+	const float center_y = SIGN(float(p_slope.y)) * float(p_to_center.y);
+	r_enter = MAX((center_x - 0.5f) * inv_x, (center_y - 0.5f) * inv_y);
+	r_leave = MIN((center_x + 0.5f) * inv_x, (center_y + 0.5f) * inv_y);
+}
+
 float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput &p_in, uint32_t p_map_base, uint32_t p_light_flags, const Vector3 &p_world, const Vector3 &p_normal, float p_tan_half_angle) {
 	if (p_in.out_rays_traced != nullptr) {
 		*p_in.out_rays_traced = 0;
@@ -3646,7 +3678,8 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 	level = resident_level;
 	mip = probe.mip;
 	const float texel = std::ldexp(1.0f, int32_t(level + mip) + CLIPMAP_TEXEL0_EXPONENT);
-	const float offset = texel * SMRT_NORMAL_BIAS_TEXELS * std::sqrt(MAX(1.0f - n_dot_l * n_dot_l, 0.0f));
+	const float bias_scale = CLAMP(p_in.bias_scale, 0.25f, 1.0f);
+	const float offset = texel * SMRT_DIRECTIONAL_NORMAL_BIAS_TEXELS * bias_scale * std::sqrt(MAX(1.0f - n_dot_l * n_dot_l, 0.0f));
 	const Vector3 receiver = p_world + p_normal * offset;
 	const Vector2 t(row_dot(level0.rows[0], receiver), row_dot(level0.rows[1], receiver));
 	const float depth = row_dot(level0.rows[2], receiver);
@@ -3656,10 +3689,10 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 	// Receiver tangent-plane depth slope per meter along the clipmap's X and Y axes.
 	const Vector3 lx(level0.rows[0][0] * level0.texel_scale, level0.rows[0][1] * level0.texel_scale, level0.rows[0][2] * level0.texel_scale);
 	const Vector3 ly(level0.rows[1][0] * level0.texel_scale, level0.rows[1][1] * level0.texel_scale, level0.rows[1][2] * level0.texel_scale);
-	const float inv_ndl = n_dot_l > 0.0f ? (1.0f / MAX(n_dot_l, 0.10f)) : 0.0f;
+	const float inv_ndl = n_dot_l > 0.0f ? (1.0f / MAX(n_dot_l, 0.4f / SMRT_DIRECTIONAL_MAX_SLOPE)) : 0.0f;
 	const Vector2 rp_slope(
-			CLAMP(float(p_normal.dot(lx)) * inv_ndl, -4.0f, 4.0f),
-			CLAMP(float(p_normal.dot(ly)) * inv_ndl, -4.0f, 4.0f));
+			CLAMP(float(p_normal.dot(lx)) * inv_ndl, -SMRT_DIRECTIONAL_MAX_SLOPE, SMRT_DIRECTIONAL_MAX_SLOPE),
+			CLAMP(float(p_normal.dot(ly)) * inv_ndl, -SMRT_DIRECTIONAL_MAX_SLOPE, SMRT_DIRECTIONAL_MAX_SLOPE));
 
 	if (p_in.prefiltered_distant && prefiltered_distant_level(level, count)) {
 		return prefiltered_distant(p_in, first, count, t, depth, level, mip);
@@ -3686,8 +3719,9 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 
 	const uint32_t rays = MIN(p_in.rays, SMRT_MAX_RAYS);
 	const uint32_t steps = CLAMP(p_in.steps, 1u, SMRT_MAX_STEPS);
-	const float first_height = texel * SMRT_FIRST_STEP_TEXELS;
-	const float level_extent = CLIPMAP_LEVEL0_EXTENT * std::ldexp(1.0f, int32_t(level));
+	const float first_height = texel * SMRT_FIRST_STEP_TEXELS * bias_scale;
+	const float depth_bias = SMRT_DEPTH_BIAS_TEXELS * (0.5f + 0.5f * bias_scale);
+	const float level_extent = CLIPMAP_LEVEL0_EXTENT * scale;
 	const float sub_scale = CLAMP((n_dot_l - 0.15f) * 2.5f, 0.0f, 1.0f);
 	const Vector2 sub_noise(
 			float(p_in.noise.x) + 0.381966f - std::floor(float(p_in.noise.x) + 0.381966f),
@@ -3695,57 +3729,110 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 	auto trace_ray = [&](uint32_t p_ray) -> bool {
 		// Stratified sub-texel origin jitter on the receiver's tangent plane gives stochastic bilinear
 		// anti-aliasing even for near-ground contact shadows whose penumbra is narrower than one texel.
-		// Clamp tangent-plane depth shift to <= 0 (uphill only) so curved or bumpy NextGeo geometry
-		// never projects behind its own depth buffer surface.
-		const Vector2 sub_tx = smrt_square(p_ray, rays, sub_noise) * sub_scale;
+		// Decorrelate from smrt_disk's radial stratification so X- and Z-aligned edges match, and clamp
+		// tangent-plane depth shift to <= 0 (uphill only) so curved or bumpy NextGeo geometry never
+		// projects behind its own depth buffer surface.
+		const float sub_u = float(p_ray) * 0.7548777f + float(sub_noise.x);
+		const float sub_v = float(p_ray) * 0.618034f + float(sub_noise.y);
+		const Vector2 sub_tx = Vector2(sub_u - std::floor(sub_u) - 0.5f, sub_v - std::floor(sub_v) - 0.5f) * sub_scale;
 		const Vector2 ray_t = t + sub_tx * scale;
 		const float ray_depth = depth + MIN(float(rp_slope.x * sub_tx.x) + float(rp_slope.y * sub_tx.y), 0.0f) * texel;
+		// The ray's slope across the light: a point of the light's disk, in tangent units.
+		const Vector2 slope = smrt_disk(p_ray, rays, p_in.noise) * p_tan_half_angle;
 		float init_stored = 0.0f;
 		float init_texel = texel;
+		bool occluded = false;
+		// The last texel read: whether the ray was behind its surface there, that surface's depth, the height at which
+		// the ray leaves the texel, and its depth bias.
 		bool prev_behind = false;
+		float prev_stored = ray_depth;
+		float prev_leave = 0.0f;
+		float prev_bias = texel * depth_bias;
 		float z_prev = ray_depth;
 		if (_smrt_clipmap_depth(p_in, first, count, ray_t, level, mip, init_stored, init_texel)) {
 			const float init_scale = init_texel * texels_per_meter;
-			const Vector2 init_center((std::floor(float(ray_t.x) / init_scale) + 0.5f) * init_scale, (std::floor(float(ray_t.y) / init_scale) + 0.5f) * init_scale);
-			const Vector2 init_delta_tx = (init_center - ray_t) / init_scale;
+			const Vector2 init_tx = ray_t / init_scale;
+			const Vector2 init_delta_tx(0.5f - (float(init_tx.x) - std::floor(float(init_tx.x))), 0.5f - (float(init_tx.y) - std::floor(float(init_tx.y))));
 			const float init_depth = ray_depth + MIN(float(rp_slope.x * init_delta_tx.x) + float(rp_slope.y * init_delta_tx.y), 0.0f) * init_texel;
-			prev_behind = init_stored < init_depth - init_texel * SMRT_DEPTH_BIAS_TEXELS;
+			const float init_bias = init_texel * depth_bias;
+			float init_enter = 0.0f;
+			float init_leave = 0.0f;
+			_smrt_texel_span(slope, init_delta_tx, init_enter, init_leave);
+			prev_behind = init_stored < init_depth - init_bias;
+			prev_stored = init_stored;
+			prev_leave = init_leave * init_texel;
+			prev_bias = init_bias;
 			z_prev = init_depth;
+			occluded = prev_behind && ray_depth - init_stored < prev_leave;
 		}
-		// The ray's slope across the light: a point of the light's disk, in tangent units.
-		const Vector2 slope = smrt_disk(p_ray, rays, p_in.noise) * p_tan_half_angle;
+		// How much the receiver's plane falls along the ray, per meter toward the light. Below -1 it rises faster than the
+		// ray: toward a part of the light below the receiver's horizon. Whatever is there shadows, the receiver's own
+		// surface too, so the plane test does not apply.
+		const float plane_fall = float(rp_slope.dot(slope));
 		const float slope_length = float(slope.length());
-		float last_height = level_extent;
-		if (slope_length > 0.0f) {
-			last_height = MIN(SMRT_MAX_TEXELS * texel / slope_length, level_extent);
-		}
-		last_height = MAX(last_height, first_height);
+		// Steps inside the receiver's first texel would read the same depth again; start at a continuous 0.75
+		// texel-heights so step heights do not jump across shadow texel boundaries.
+		const float height_per_texel = texel / MAX(slope_length, 1.0e-6f);
+		const float reach = SMRT_MAX_TEXELS * height_per_texel;
+		const float last_height = MAX(MIN(reach, 4.0f * level_extent), first_height);
+		const float start_height = CLAMP(0.75f * height_per_texel, first_height, last_height);
 		const float jitter = smrt_jitter(p_ray, p_in.noise);
-		bool occluded = false;
 		for (uint32_t step = 0; step < steps && !occluded; step++) {
-			const float height = smrt_step(step, steps, jitter, first_height, last_height);
+			const bool last_step = step + 1u == steps;
+			float height = smrt_step(step, steps, jitter, start_height, last_height);
+			if (last_step && prev_behind) {
+				// Still behind a surface: go on to where the ray passes it.
+				height = MAX(height, MIN(ray_depth - prev_stored, reach));
+			}
 			const float z_curr = ray_depth - height;
 			const Vector2 sample_t = ray_t + slope * (height * texels_per_meter);
 			float stored = 0.0f;
 			float sample_texel = texel;
 			if (_smrt_clipmap_depth(p_in, first, count, sample_t, level, mip, stored, sample_texel)) {
-				const float bias = sample_texel * SMRT_DEPTH_BIAS_TEXELS;
-				const float step_dz = MAX(z_prev - z_curr, 0.0f);
-				const float thickness = MAX(step_dz * 0.5f, sample_texel * 2.0f);
-				const bool behind = stored < z_curr - bias;
-				// Crossing a taller caster's silhouette can reveal a lower blocker
-				// already below the previous step. Keep it separate from the receiver
-				// using the same slope limit as the receiver plane, plus one texel.
-				const float receiver_bound = ray_depth - 4.0f * (height * slope_length + sample_texel);
-				if ((behind && (z_curr - stored <= thickness)) || (prev_behind && !behind && stored < MAX(z_prev, receiver_bound) - bias) || (step + 1u == steps && behind)) {
+				const float bias = sample_texel * depth_bias;
+				const float sample_scale = sample_texel * texels_per_meter;
+				const Vector2 sample_tx = sample_t / sample_scale;
+				const Vector2 to_center(0.5f - (float(sample_tx.x) - std::floor(float(sample_tx.x))), 0.5f - (float(sample_tx.y) - std::floor(float(sample_tx.y))));
+				// A texel holds the depth at its center. Where the receiver's plane is nearer to the light there than the
+				// ray is, only a blocker above the plane counts.
+				const float plane_step = float(rp_slope.dot(to_center)) * sample_texel;
+				const float plane = plane_fall < -1.0f ? ray_depth : ray_depth + MIN(plane_fall * height + plane_step, 0.0f);
+				const bool behind = stored < MIN(z_curr, plane) - bias;
+				float enter = 0.0f;
+				float leave = 0.0f;
+				_smrt_texel_span(slope, to_center, enter, leave);
+				leave = height + leave * sample_texel;
+				const float entry_height = MAX(height + enter * sample_texel, 0.0f);
+				// Nothing is known between the last texel and this one. A surface seen in only one of them is taken to end
+				// halfway.
+				const float middle = 0.5f * (prev_leave + entry_height);
+				if (behind) {
+					// The ray passes the surface before it leaves the texel.
+					occluded = ray_depth - stored < leave;
+				} else {
+					// The ray is above this surface. Coming from behind another one, a lower blocker revealed at its
+					// silhouette may already be below the previous step: keep it separate from the receiver with its plane,
+					// a slope of 4 over the ray's offset and one texel. Else the ray passed the surface after the middle,
+					// clamped to 2 texels backward and adjusted for the receiver's slope so concave ground does not shadow itself.
+					const float receiver_bound = ray_depth - 4.0f * (height * slope_length + sample_texel);
+					const float mid_hit = MAX(middle, entry_height - 2.0f * sample_texel / MAX(slope_length, 1.0e-6f));
+					const float mid_limit = plane_fall < -1.0f ? (ray_depth - mid_hit) : MIN(ray_depth - mid_hit, plane - mid_hit * (1.0f + MIN(plane_fall, 0.0f)));
+					const float limit = prev_behind ? MAX(z_prev, receiver_bound) : MIN(z_prev, mid_limit);
+					occluded = stored < limit - (prev_behind ? MIN(bias, prev_bias) : bias) && stored < plane - bias;
+				}
+				if (prev_behind && (ray_depth - prev_stored < middle || prev_stored > plane - bias)) {
+					// The ray passed the last surface before the middle, or before the receiver's plane rose above it.
 					occluded = true;
 				}
 				prev_behind = behind;
-			} else {
-				prev_behind = false;
+				prev_stored = stored;
+				prev_leave = leave;
+				prev_bias = bias;
+				z_prev = z_curr;
 			}
-			z_prev = z_curr;
 		}
+		// Without a page to read at its last step, a ray stays behind the surface it was behind.
+		occluded = occluded || prev_behind;
 		return !occluded;
 	};
 	// GodotNext: #319 Step 3. Trace 2 stratified probe rays first; trace the remaining rays only when

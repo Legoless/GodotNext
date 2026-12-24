@@ -9,11 +9,11 @@
 // GodotNext: nextgi_view_math. One reconstruction for every NextGI pass.
 #include "nextgi_view_inc.glsl"
 
-// GodotNext: nextgi_blue_noise (#54). R2-rotated 64x64 tile lookup, wrapping by bitmask.
+// GodotNext: nextgi_blue_noise (#54).
+#include "nextgi_blue_noise_inc.glsl"
+
 vec2 nextgi_blue_noise_sample(ivec2 p_pixel, uint p_frame) {
-	vec2 offset = fract(vec2(p_frame) * vec2(0.7548776662, 0.5698402910)) * 64.0;
-	ivec2 coord = (p_pixel + ivec2(offset)) & ivec2(63);
-	return texelFetch(blue_noise_tex, coord, 0).rg;
+	return nextgi_blue_noise_value(texelFetch(blue_noise_tex, nextgi_blue_noise_texel(p_pixel, p_frame), 0).rg);
 }
 
 layout(set = 0, binding = 1) uniform sampler2D depth_tex;
@@ -71,9 +71,11 @@ page_rects;
 layout(rgba16f, set = 0, binding = 15) uniform image2D probe_image;
 // GodotNext: nextgi_probe_mean (#313 Part B). Per-probe RGBA16F mean irradiance (rgb) and probe distance (a).
 layout(rgba16f, set = 0, binding = 21) uniform image2D probe_mean_image;
-// GodotNext: per-probe RGBA16F normalized world-space L1-SH directional dipole (xyz) and probe distance (a).
+// GodotNext: nextgi_probe_l1. Per-probe RGBA16F world-space dipole of the light (xyz, length 0 to 1) and probe distance (a).
 layout(rgba16f, set = 0, binding = 50) uniform image2D probe_dir_image;
 layout(rgba16f, set = 0, binding = 16) uniform image2D ambient_image;
+// GodotNext: nextgi_near_visibility. How open each pixel is within one probe spacing, 1 for fully open. Same size as ambient_image.
+layout(r8, set = 0, binding = 51) uniform writeonly image2D near_visibility_image;
 layout(rgba16f, set = 0, binding = 17) uniform image2D indirect_image;
 
 layout(set = 0, binding = 18, std430) restrict readonly buffer NextGIGatherParams {
@@ -131,7 +133,7 @@ layout(set = 0, binding = 18, std430) restrict readonly buffer NextGIGatherParam
 	float fog_depth_end;
 	float fog_depth_curve;
 	uint rough_from_probes; // GodotNext: nextgi_rough_from_probes (#312). 1 when denoised probe_mean_image is ready for rough reflections.
-	uint fog_pad1;
+	float short_range_ao; // Debug scale of the near visibility's darkening, 1 in normal use.
 	vec4 fog_light_color;
 	float far_distance;
 	uint far_occlusion_only;
@@ -143,6 +145,8 @@ layout(set = 0, binding = 18, std430) restrict readonly buffer NextGIGatherParam
 #endif
 	vec4 view_to_world[3]; // GodotNext: nextgi_view_math. The normal-roughness buffer is in view space.
 	mat4 view_proj; // Precomputed view-projection (avoids per-ray inverse(inv_view_proj) in screen trace).
+	mat4 inv_projection; // GodotNext: nextgi_near_visibility. Depth to view space.
+	uint near_noise_frame; // Runs only under camera jitter, for noise that a temporal upscaler or TAA averages.
 }
 params;
 

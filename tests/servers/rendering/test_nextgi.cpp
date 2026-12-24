@@ -46,6 +46,7 @@ TEST_FORCE_LINK(test_nextgi)
 #include "editor/editor_node.h"
 #include "editor/scene/3d/nextgi_editor_plugin.h"
 #include "servers/rendering/rendering_context_driver.h"
+#include "tests/servers/rendering/glsl_shim.h"
 #include "tests/test_utils.h"
 
 #ifdef RD_ENABLED
@@ -64,6 +65,7 @@ TEST_FORCE_LINK(test_nextgi)
 #include "servers/rendering/renderer_rd/environment/next_gi_hit_materials.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_relight.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_wrc.h"
+#include "servers/rendering/renderer_rd/forward_clustered/megalights_inputs.h"
 // GodotNext: megalights_visibility (#146) / megalights_denoiser (#135) / megalights_fog_translucency (#137)
 #include "servers/rendering/renderer_rd/shaders/effects/ml_denoise_spatial.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/effects/ml_denoise_temporal.glsl.gen.h"
@@ -77,16 +79,46 @@ TEST_FORCE_LINK(test_nextgi)
 #include "servers/rendering/renderer_rd/shaders/effects/ml_trace_vsm.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_denoise_diffuse.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_gather.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/nextgi_gather_swrt.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/nextgi_hit_lighting.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_reference.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/nextgi_reflect.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_rq_selftest.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_rt_shadows.glsl.gen.h" // GodotNext: rt_shadows (#141)
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_selftest.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_src_relight.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_wrc_update.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/path_tracer.glsl.gen.h" // GodotNext: path_tracer (#167)
+#include "servers/rendering/renderer_rd/shaders/forward_clustered/scene_forward_clustered.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/nextgeo/resolve_compute.glsl.gen.h"
+#include "servers/rendering/storage/virtual_shadow_map_storage.h"
 // GodotNext: denoise_reset_regions
 #include "servers/rendering/renderer_rd/effects/denoise.h"
+#include "servers/rendering/renderer_rd/environment/nextgi_blue_noise.h"
 #endif // RD_ENABLED
+
+// The arithmetic of the screen probes and the near visibility, from the shaders themselves.
+namespace GLSL {
+
+#include "servers/rendering/renderer_rd/shaders/environment/nextgi_view_inc.glsl"
+
+struct GatherParams {
+	mat4 inv_projection;
+	vec4 screen_jitter;
+	uint near_noise_frame = 0;
+};
+
+static const float PI = Math::PI;
+static GatherParams params;
+static sampler2D depth_tex;
+static vec2 (*nextgi_blue_noise_sample)(ivec2 p_pixel, uint p_frame) = nullptr;
+
+#include "servers/rendering/renderer_rd/shaders/environment/nextgi_blue_noise_inc.glsl"
+#include "servers/rendering/renderer_rd/shaders/environment/nextgi_near_visibility_inc.glsl"
+#include "servers/rendering/renderer_rd/shaders/environment/nextgi_probe_gate_inc.glsl"
+#include "servers/rendering/renderer_rd/shaders/environment/nextgi_probe_inc.glsl"
+
+} // namespace GLSL
 
 namespace TestNextGI {
 
@@ -340,11 +372,12 @@ TEST_CASE("[NextGI][Editor] The shader baker gets a bake-only version of every N
 		CHECK(versions[0].first->is_variant_enabled(variant));
 		CHECK_EQ(versions[5].first->is_variant_enabled(variant), variant != 4 && variant != 6 && variant != 7 && variant != 8 && variant != 9);
 	}
-	// WRC bakes every runtime variant, World Cache (6, 7) included; the software sibling disables World Cache (6, 7).
+	// WRC bakes every runtime variant, World Cache (6, 7) and probe hit lighting (8, 9) included; the software sibling
+	// disables both, which need ray query.
 	CHECK_EQ(versions[3].first->get_variant_count(), RendererRD::NextGIWRC::get_shader_variant_defines().size());
 	for (int variant = 0; variant < versions[3].first->get_variant_count(); variant++) {
 		CHECK(versions[3].first->is_variant_enabled(variant));
-		CHECK_EQ(versions[8].first->is_variant_enabled(variant), variant != 6 && variant != 7);
+		CHECK_EQ(versions[8].first->is_variant_enabled(variant), variant < 6);
 	}
 	// Relight bakes both radiance formats on both tiers; the runtime picks one from the device.
 	for (int base : { 1, 6 }) {
@@ -356,21 +389,21 @@ TEST_CASE("[NextGI][Editor] The shader baker gets a bake-only version of every N
 }
 
 #if defined(METAL_ENABLED) && defined(MODULE_GLSLANG_ENABLED)
-static bool metal_container_compiles(ShaderRD &p_shader) {
-	p_shader.initialize({ "" });
+static bool metal_container_compiles(ShaderRD &p_shader, const String &p_variant_defines = "", RenderingDeviceCommons::ShaderStage p_stage = RenderingDeviceCommons::SHADER_STAGE_COMPUTE) {
+	p_shader.initialize({ p_variant_defines });
 	const RID version = p_shader.version_create(false);
 	if (!version.is_valid()) {
 		return false;
 	}
 	const Vector<String> sources = p_shader.version_build_variant_stage_sources(version, 0);
 	p_shader.version_free(version);
-	if (sources.size() <= RenderingDeviceCommons::SHADER_STAGE_COMPUTE) {
+	if (sources.size() <= p_stage) {
 		return false;
 	}
 	String error;
 	const Vector<uint8_t> spirv = compile_glslang_shader(
-			RenderingDeviceCommons::SHADER_STAGE_COMPUTE,
-			sources[RenderingDeviceCommons::SHADER_STAGE_COMPUTE],
+			p_stage,
+			sources[p_stage],
 			RenderingDeviceCommons::SHADER_LANGUAGE_VULKAN_VERSION_1_1,
 			RenderingDeviceCommons::SHADER_SPIRV_VERSION_1_6,
 			&error);
@@ -379,18 +412,25 @@ static bool metal_container_compiles(ShaderRD &p_shader) {
 		return false;
 	}
 	RenderingDeviceCommons::ShaderStageSPIRVData stage;
-	stage.shader_stage = RenderingDeviceCommons::SHADER_STAGE_COMPUTE;
+	stage.shader_stage = p_stage;
 	stage.spirv = spirv;
 	Vector<RenderingDeviceCommons::ShaderStageSPIRVData> stages;
 	stages.push_back(stage);
 
-	const MetalDeviceProfile *profile = MetalDeviceProfile::get_profile(MetalDeviceProfile::Platform::macOS, MetalDeviceProfile::GPU::Apple7, os_version::MACOS_13_0);
+	// Ray generation shaders need Apple9 and MSL 3.2.
+	const bool raygen = p_stage == RenderingDeviceCommons::SHADER_STAGE_RAYGEN;
+	const MetalDeviceProfile *profile = MetalDeviceProfile::get_profile(MetalDeviceProfile::Platform::macOS, raygen ? MetalDeviceProfile::GPU::Apple9 : MetalDeviceProfile::GPU::Apple7, raygen ? os_version::MACOS_26_0 : os_version::MACOS_13_0);
 	if (profile == nullptr) {
 		return false;
 	}
 	RenderingShaderContainerFormatMetal format(profile, true);
-	Ref<RenderingShaderContainer> container = format.create_container();
-	return container.is_valid() && container->set_code_from_spirv(p_shader.get_name(), stages);
+	Ref<RenderingShaderContainerMetal> container = format.create_container();
+	if (container.is_null() || !container->set_code_from_spirv(p_shader.get_name(), stages)) {
+		return false;
+	}
+	// The container accepts a shader the Metal compiler rejected, or never saw because the toolchain is missing, and
+	// keeps its source only. Such a shader did not compile.
+	return container->mtl_shaders.size() == 1 && container->mtl_shaders[0].library_size > 0;
 }
 
 TEST_CASE("[NextGI][Metal] The Metal shader container compiles the ray-query ShaderRDs") {
@@ -409,6 +449,46 @@ TEST_CASE("[NextGI][Metal] The Metal shader container compiles the ray-query Sha
 	{
 		NextgiReferenceShaderRD shader;
 		CHECK(metal_container_compiles(shader));
+	}
+}
+
+TEST_CASE("[NextGI][Metal] The Metal shader container compiles the WRC's probe hit lighting") {
+	const Vector<String> defines = RendererRD::NextGIWRC::get_shader_variant_defines();
+	REQUIRE(defines.size() == 10);
+	// The trace (8) in both forms the runtime builds: the four chunk buffers, and the bindless arena table.
+	const String variants[] = { defines[8], "\n#define NEXTGI_USE_ARENA_TABLE\n" + defines[8], defines[9], "\n#define NEXTGI_USE_ARENA_TABLE\n" + defines[9] };
+	for (const String &variant : variants) {
+		NextgiWrcUpdateShaderRD shader;
+		CHECK_MESSAGE(metal_container_compiles(shader, variant), variant);
+	}
+	NextgiHitLightingShaderRD raygen;
+	CHECK(metal_container_compiles(raygen, "", RenderingDeviceCommons::SHADER_STAGE_RAYGEN));
+}
+
+TEST_CASE("[NextGI][Metal] The Metal shader container compiles the diffuse probe denoiser") {
+	for (const char *mode : { "\n#define MODE_PROBE_SPATIAL\n", "\n#define MODE_PROBE_TEMPORAL\n", "\n#define MODE_STABILIZE\n", "\n#define MODE_PROBE_NORMAL\n" }) {
+		NextgiDenoiseDiffuseShaderRD shader;
+		CHECK_MESSAGE(metal_container_compiles(shader, mode), mode);
+	}
+}
+
+TEST_CASE("[NextGI][Metal] The Metal shader container compiles the gather's probe mean, integrate and reflection passes") {
+	const Vector<String> defines = RendererRD::NextGIGather::get_shader_variant_defines();
+	REQUIRE(defines.size() == 13);
+	for (int variant : { 1, 5, 12 }) {
+		{
+			NextgiGatherShaderRD shader;
+			CHECK_MESSAGE(metal_container_compiles(shader, defines[variant]), defines[variant]);
+		}
+		{
+			NextgiGatherSwrtShaderRD shader;
+			CHECK_MESSAGE(metal_container_compiles(shader, defines[variant]), defines[variant]);
+		}
+	}
+	// Hit lighting's reflection pass.
+	for (const char *defines_text : { "", "\n#define NEXTGI_DETAIL_COUNTERS\n" }) {
+		NextgiReflectShaderRD shader;
+		CHECK_MESSAGE(metal_container_compiles(shader, defines_text), defines_text);
 	}
 }
 #endif // METAL_ENABLED && MODULE_GLSLANG_ENABLED
@@ -3802,6 +3882,17 @@ TEST_CASE("[NextGI] WRC layout, relocation and diffuse handoff") {
 	CHECK(Math::is_equal_approx(RendererRD::nextgi_wrc_handoff_distance(3.0f), 1.5f));
 	CHECK(Math::is_equal_approx(RendererRD::nextgi_wrc_handoff_distance(12.0f), 3.0f));
 
+	// The coarsest level holds 16 probes 8 m apart, 60 m to each side of its snapped origin. A ray that
+	// would end past them has nothing to hand off to, so it must not stop there and count as open sky.
+	const Vector3 camera(0.0f, 0.0f, 0.0f);
+	CHECK(RendererRD::nextgi_wrc_covers(camera, Vector3(59.0f, 0.0f, 0.0f)));
+	CHECK_FALSE(RendererRD::nextgi_wrc_covers(camera, Vector3(61.0f, 0.0f, 0.0f)));
+	CHECK(RendererRD::nextgi_wrc_covers(Vector3(97.0f, 0.0f, 0.0f), Vector3(61.0f, 0.0f, 0.0f)));
+	CHECK(Math::is_equal_approx(RendererRD::nextgi_wrc_ray_handoff(camera, Vector3(40.0f, 0.0f, 0.0f), Vector3(1.0f, 0.0f, 0.0f), 1.5f), 12.0f));
+	CHECK(RendererRD::nextgi_wrc_ray_handoff(camera, Vector3(50.0f, 0.0f, 0.0f), Vector3(1.0f, 0.0f, 0.0f), 1.5f) < 0.0f);
+	CHECK(Math::is_equal_approx(RendererRD::nextgi_wrc_ray_handoff(camera, Vector3(50.0f, 0.0f, 0.0f), Vector3(-1.0f, 0.0f, 0.0f), 1.5f), 12.0f));
+	CHECK(RendererRD::nextgi_wrc_ray_handoff(camera, Vector3(97.0f, 0.0f, 0.0f), Vector3(0.0f, 1.0f, 0.0f), 1.5f) < 0.0f);
+
 	const Vector3 probe(1.0f, 2.0f, 3.0f);
 	CHECK_EQ(RendererRD::nextgi_wrc_relocate(probe, Vector3(10, 0, 0), 0.2f, 2.0f), probe);
 	const Vector3 moved = RendererRD::nextgi_wrc_relocate(probe, Vector3(10, 0, 0), 0.5f, 2.0f);
@@ -6713,7 +6804,7 @@ TEST_CASE("[NextGI] Probe mean reduction texture contract, variant defines, and 
 }
 
 TEST_CASE("[NextGI][Denoise] The diffuse probe denoiser runs on probe means and zeroes background probes (#313 Part B)") {
-	// NextGIGather::_denoise_probes() runs the spatial and temporal modes on probe_mean_image at probe resolution, in
+	// NextGIGather::_denoise_probes() runs the temporal and spatial modes on probe_mean_image at probe resolution, in
 	// the mean's format, with probe_stride 1.
 	CHECK_EQ(RendererRD::nextgi_probe_mean_format(), RenderingDevice::DATA_FORMAT_R16G16B16A16_SFLOAT);
 
@@ -6749,6 +6840,886 @@ TEST_CASE("[NextGI][Denoise] The diffuse probe denoiser runs on probe means and 
 	const String guard_body = temporal.substr(temporal_guard, temporal_end - temporal_guard);
 	CHECK(guard_body.contains("imageStore(probe_radiance_out, texel, vec4(0.0));"));
 	CHECK(guard_body.contains("imageStore(history_length_image, probe, uvec4(0u));"));
+}
+
+TEST_CASE("[NextGI][Denoise] The probe denoiser accumulates unfiltered probes first and filters them once") {
+	using namespace RendererRD;
+	// What a texture holds: how many frames were averaged into it, and how many spatial passes it went through.
+	struct Content {
+		int frames = 0;
+		int spatial_passes = 0;
+	};
+	NextGIProbeSignal means = { RID::from_uint64(1), RID::from_uint64(2), RID::from_uint64(3) };
+	NextGIProbeSignal dipoles = { RID::from_uint64(4), RID::from_uint64(5), RID::from_uint64(6) };
+	const RID mean_image = means.image;
+	const RID dipole_image = dipoles.image;
+	HashMap<RID, Content> content;
+
+	for (int frame = 0; frame < 6; frame++) {
+		// MODE_PROBE_MEAN writes this frame's probes.
+		content[mean_image] = { 1, 0 };
+		content[dipole_image] = { 1, 0 };
+		int temporal_passes = 0;
+		int spatial_passes = 0;
+		for (const NextGIProbeDenoiseStep &step : nextgi_probe_denoise_steps(means, dipoles, frame > 0)) {
+			CHECK_NE(step.source, step.output);
+			REQUIRE(content.has(step.source));
+			const Content source = content[step.source];
+			switch (step.type) {
+				case NextGIProbeDenoiseStep::TYPE_COPY: {
+					content[step.output] = source;
+				} break;
+				case NextGIProbeDenoiseStep::TYPE_TEMPORAL: {
+					// The temporal pass runs before any filter, on this frame's probes and an unfiltered history.
+					CHECK_EQ(spatial_passes, 0);
+					CHECK_EQ(source.frames, 1);
+					CHECK_EQ(source.spatial_passes, 0);
+					CHECK_NE(step.history, step.output);
+					REQUIRE(content.has(step.history));
+					CHECK_EQ(content[step.history].frames, frame);
+					CHECK_EQ(content[step.history].spatial_passes, 0);
+					content[step.output] = { frame + 1, 0 };
+					temporal_passes++;
+				} break;
+				case NextGIProbeDenoiseStep::TYPE_SPATIAL: {
+					// The spatial pass reads the finished average.
+					CHECK_EQ(source.frames, frame + 1);
+					content[step.output] = { source.frames, source.spatial_passes + 1 };
+					spatial_passes++;
+				} break;
+			}
+		}
+		// Both the means and the dipoles are accumulated. The first frame has no history: its raw probes seed it.
+		CHECK_EQ(temporal_passes, frame > 0 ? 2 : 0);
+		CHECK_EQ(spatial_passes, 1);
+
+		// The caller's swap. Integration and rough reflections keep reading the same two textures.
+		SWAP(means.scratch, means.history);
+		SWAP(dipoles.scratch, dipoles.history);
+		CHECK_EQ(means.image, mean_image);
+		CHECK_EQ(dipoles.image, dipole_image);
+		CHECK_EQ(content[mean_image].frames, frame + 1);
+		CHECK_EQ(content[mean_image].spatial_passes, 1);
+		CHECK_EQ(content[dipole_image].frames, frame + 1);
+		CHECK_EQ(content[dipole_image].spatial_passes, 0);
+		for (const RID &history : { means.history, dipoles.history }) {
+			CHECK_EQ(content[history].frames, frame + 1);
+			CHECK_EQ(content[history].spatial_passes, 0);
+		}
+	}
+}
+
+// One probe of the temporal pass without motion. The functions are the shader's own.
+struct ProbeAccumulator {
+	GLSL::vec3 light; // The average.
+	GLSL::vec2 variance; // One frame's noise: the luminance's and the largest component's.
+	uint32_t history_length = 0;
+	bool started = false;
+
+	// p_sigma is the spread of the neighborhood. By default it is wide enough to clamp nothing.
+	void add(const GLSL::vec3 &p_current, const GLSL::vec3 &p_mean, const GLSL::vec3 &p_sigma = GLSL::vec3(1.0e6f), float p_count = 9.0f) {
+		history_length = started ? GLSL::nextgi_gate_history_length(history_length, 16) : 0;
+		light = GLSL::nextgi_gate_accumulate(p_current, light, variance.y, history_length, 16, p_mean, p_sigma, p_count);
+		variance = GLSL::nextgi_gate_noise(p_current, light, variance, history_length, 16, p_mean);
+		started = true;
+	}
+
+	void add(float p_current, float p_mean) {
+		add(GLSL::vec3(p_current), GLSL::vec3(p_mean));
+	}
+
+	float average() const { return light.x; }
+	float noise() const { return variance.x; }
+};
+
+// A probe as the spatial pass reads it.
+struct GateProbe {
+	float luminance = 0.0f;
+	float noise = 0.0f;
+	uint32_t history_length = 0;
+	float weight = 1.0f;
+};
+
+static GateProbe gate_probe(const ProbeAccumulator &p_probe) {
+	return { p_probe.average(), p_probe.noise(), p_probe.history_length, 1.0f };
+}
+
+static float gate_filter(const GateProbe (&p_probes)[9]) {
+	GLSL::vec4 ring[9];
+	GLSL::vec2 noise[9];
+	for (int i = 0; i < 9; i++) {
+		ring[i] = GLSL::vec4(GLSL::vec3(p_probes[i].luminance), p_probes[i].weight);
+		noise[i] = GLSL::vec2(p_probes[i].noise, p_probes[i].history_length);
+	}
+	return GLSL::nextgi_gate_filter(ring, noise).x;
+}
+
+TEST_CASE("[NextGI][Denoise] The probe gate keeps real differences and averages noise") {
+	const float weights[9] = { 0.4f, 1.0f, 0.7f, 1.0f, 1.0f, 0.9f, 0.0f, 0.8f, 0.2f };
+
+	// Identical probes are unchanged, with and without noise, at every history length.
+	for (const uint32_t history_length : { 0u, 2u, 3u, 16u, 32u }) {
+		for (const float noise : { 0.0f, 0.02f }) {
+			GateProbe ring[9];
+			for (int i = 0; i < 9; i++) {
+				ring[i] = { 0.3f, noise, history_length, weights[i] };
+			}
+			CHECK(gate_filter(ring) == doctest::Approx(0.3f).epsilon(1e-6));
+		}
+	}
+
+	// A neighborhood without any light stays black and finite.
+	GateProbe black[9];
+	for (GateProbe &probe : black) {
+		probe.history_length = 16;
+	}
+	CHECK_EQ(gate_filter(black), 0.0f);
+
+	// Up to 3 frames: the full average with the plane and normal weights, whatever the noise estimate says.
+	for (const uint32_t history_length : { 0u, 1u, 2u }) {
+		GateProbe ring[9];
+		float sum = 0.0f;
+		float weight_sum = 0.0f;
+		for (int i = 0; i < 9; i++) {
+			ring[i] = { 0.1f + 0.1f * float(i), 0.0f, history_length, weights[i] };
+			sum += ring[i].luminance * weights[i];
+			weight_sum += weights[i];
+		}
+		CHECK(gate_filter(ring) == doctest::Approx(sum / weight_sum).epsilon(1e-5));
+	}
+
+	// From 8 frames on, a 40% step between neighbors survives on both sides at a one-frame noise of 14%, which is what
+	// 64 rays per probe give under an open sky.
+	for (const uint32_t frames : { 8u, 17u, 33u }) {
+		for (const float center : { 1.0f, 0.6f }) {
+			GateProbe ring[9];
+			for (int i = 0; i < 9; i++) {
+				// The left column lies across the step.
+				ring[i] = { (i % 3 == 0) ? 1.6f - center : center, 0.14f * 0.14f, frames - 1, 1.0f };
+			}
+			CHECK(gate_filter(ring) == doctest::Approx(center).epsilon(0.005));
+			// The same ring is blurred as long as the probe is new.
+			for (GateProbe &probe : ring) {
+				probe.history_length = 0;
+			}
+			CHECK(Math::abs(gate_filter(ring) - center) > 0.1f);
+		}
+	}
+	// In between the step sharpens a part at a time. A gate that shut at once would change the whole picture in one
+	// frame.
+	{
+		float previous = 0.0f;
+		float largest = 0.0f;
+		for (uint32_t frames = 1; frames <= 40; frames++) {
+			GateProbe ring[9];
+			for (int i = 0; i < 9; i++) {
+				ring[i] = { i % 3 == 0 ? 0.6f : 1.0f, 0.01f, frames - 1, 1.0f };
+			}
+			const float light = gate_filter(ring);
+			if (frames > 1) {
+				CHECK(light >= previous - 1e-6f);
+				largest = MAX(largest, light - previous);
+			}
+			previous = light;
+		}
+		CHECK(previous == doctest::Approx(1.0f).epsilon(1e-3));
+		// The full average is 0.133 below the probe's own light.
+		CHECK(largest < 0.3f * 0.1334f);
+	}
+	// The same for a probe that differs from all its neighbors, which outnumber it. The differences here are far above
+	// the noise, so only the free weight counts.
+	{
+		float previous = 0.0f;
+		for (uint32_t frames = 1; frames <= 10; frames++) {
+			GateProbe ring[9];
+			for (int i = 0; i < 9; i++) {
+				ring[i] = { i == 4 ? 1.0f : 0.5f, 1.0e-4f, frames - 1, 1.0f };
+			}
+			const float share = (gate_filter(ring) - 0.5f) * 2.0f;
+			CHECK(share - previous < 0.35f);
+			CHECK(share >= previous);
+			previous = share;
+		}
+		CHECK(previous == doctest::Approx(1.0f).epsilon(1e-3));
+	}
+	// A neighbor's weight falls like a normal distribution with twice the standard deviation of the noise.
+	for (const uint32_t frames : { 8u, 17u, 33u }) {
+		for (const float sigmas : { 1.0f, 2.0f, 4.0f }) {
+			CAPTURE(frames);
+			CAPTURE(sigmas);
+			const float noise = 0.02f;
+			// The difference relative to the mean of the two, in units of the noise of a difference of two averages.
+			const float half_difference = 0.5f * sigmas * Math::sqrt(2.0f * noise / frames);
+			GateProbe ring[9];
+			for (int i = 0; i < 9; i++) {
+				ring[i] = { i == 4 ? 1.0f - half_difference : 1.0f + half_difference, noise, frames - 1, i == 4 || i == 5 ? 1.0f : 0.0f };
+			}
+			const float moved = (gate_filter(ring) - ring[4].luminance) / (2.0f * half_difference);
+			const float expected = Math::exp(-sigmas * sigmas / 8.0f);
+			CHECK(moved == doctest::Approx(expected / (1.0f + expected)).epsilon(1e-3));
+		}
+	}
+	// A difference of one standard deviation is noise: those neighbors keep most of their weight.
+	{
+		const float sigma = Math::sqrt(2.0f * 0.02f / 17.0f);
+		GateProbe ring[9];
+		for (int i = 0; i < 9; i++) {
+			ring[i] = { i == 4 ? 1.0f : 1.0f + sigma, 0.02f, 16, 1.0f };
+		}
+		CHECK(gate_filter(ring) > 1.0f + 0.8f * sigma);
+	}
+
+	// The gate acts the same at every exposure, also far below the light of an open sky.
+	{
+		GateProbe ring[9];
+		for (int i = 0; i < 9; i++) {
+			ring[i] = { 0.02f + 0.05f * float((i * 5) % 9), 0.05f, uint32_t(i == 4 ? 7 : i), weights[i] };
+		}
+		const float reference = gate_filter(ring);
+		for (const float exposure : { 1.0e-3f, 0.02f, 50.0f, 1.0e3f }) {
+			GateProbe scaled[9];
+			for (int i = 0; i < 9; i++) {
+				scaled[i] = ring[i];
+				scaled[i].luminance *= exposure;
+			}
+			CHECK(gate_filter(scaled) / exposure == doctest::Approx(reference).epsilon(1e-4));
+		}
+	}
+
+	// Newly revealed neighbors have no noise estimate yet. They must not make the ring look quiet.
+	{
+		GateProbe settled[9];
+		GateProbe revealed[9];
+		for (int i = 0; i < 9; i++) {
+			settled[i] = { i == 4 ? 1.0f : 1.1f, 0.04f, 8, 1.0f };
+			revealed[i] = { settled[i].luminance, i == 4 ? 0.04f : 0.0f, i == 4 ? 8u : 0u, 1.0f };
+		}
+		CHECK(gate_filter(revealed) == doctest::Approx(gate_filter(settled)).epsilon(1e-6));
+	}
+}
+
+TEST_CASE("[NextGI][Denoise] The probe noise estimate recovers a known variance and holds still") {
+	const float sigma = 0.14f;
+	for (const float light : { 0.3f, 3.0e-4f }) {
+		RandomPCG random(20261222);
+		const int probe_count = 4096;
+		LocalVector<ProbeAccumulator> probes;
+		probes.resize(probe_count);
+		for (int frame = 0; frame < 100; frame++) {
+			double mean = 0.0;
+			double change = 0.0;
+			double one_frame_change = 0.0;
+			double spread = 0.0;
+			for (ProbeAccumulator &probe : probes) {
+				const float before = probe.noise();
+				const float current = light * (1.0f + random.randfn(0.0f, sigma));
+				probe.add(current, light);
+				mean += probe.noise();
+				change += Math::abs(probe.noise() - before);
+				const double difference = (double(current) - probe.average()) / light;
+				one_frame_change += Math::abs(difference * difference - sigma * sigma);
+				spread += Math::pow(probe.average() / double(light) - 1.0, 2.0);
+			}
+			const uint32_t frames = probes[0].history_length + 1;
+			CAPTURE(frame);
+			if (frame == 0) {
+				CHECK_EQ(mean, 0.0);
+			} else if (frame == 1 || frame == 3 || frame == 7 || frame == 16 || frame == 99) {
+				CHECK(mean / probe_count / (sigma * sigma) == doctest::Approx(1.0).epsilon(0.04));
+			}
+			// What the gate takes for the noise left in an average is right while the history grows, at the cap of 16
+			// frames and long after it, where a fixed weight keeps 1 / 33 of the variance.
+			if (frame == 2 || frame == 7 || frame == 16 || frame == 20 || frame == 28 || frame == 40 || frame == 99) {
+				CHECK(spread / probe_count / (sigma * sigma / frames) == doctest::Approx(1.0).epsilon(0.08));
+			}
+			if (frame == 99) {
+				CHECK_EQ(frames, 33u);
+				// The gate's width moves an order of magnitude less per frame than a one-frame estimate would.
+				CHECK(change < 0.15 * one_frame_change);
+			}
+		}
+	}
+
+	// A noisy step in the light: the gated average keeps it, and noise alone is smoothed.
+	RandomPCG random(7);
+	double step_error = 0.0;
+	double flat_before = 0.0;
+	double flat_after = 0.0;
+	const int trials = 400;
+	for (int trial = 0; trial < trials; trial++) {
+		ProbeAccumulator step[9];
+		ProbeAccumulator flat[9];
+		for (int frame = 0; frame < 8; frame++) {
+			for (int i = 0; i < 9; i++) {
+				const float light = i % 3 == 0 ? 0.6f : 1.0f;
+				step[i].add(light * (1.0f + random.randfn(0.0f, sigma)), 0.87f);
+				flat[i].add(1.0f + random.randfn(0.0f, sigma), 1.0f);
+			}
+		}
+		GateProbe step_ring[9];
+		GateProbe flat_ring[9];
+		for (int i = 0; i < 9; i++) {
+			step_ring[i] = gate_probe(step[i]);
+			flat_ring[i] = gate_probe(flat[i]);
+		}
+		step_error += gate_filter(step_ring) - 1.0;
+		flat_before += Math::pow(double(flat[4].average()) - 1.0, 2.0);
+		flat_after += Math::pow(double(gate_filter(flat_ring)) - 1.0, 2.0);
+	}
+	CHECK(Math::abs(step_error / trials) < 0.02);
+	CHECK(flat_after < 0.35 * flat_before);
+}
+
+// This frame's p_count probes on one surface, for the first of them: the temporal pass's own neighborhood statistics.
+static void add_probe_group(ProbeAccumulator &r_probe, const GLSL::vec3 *p_current, int p_count) {
+	GLSL::vec3 mean;
+	GLSL::vec3 mean_sq;
+	for (int i = 0; i < p_count; i++) {
+		mean += p_current[i] / p_count;
+		mean_sq += p_current[i] * p_current[i] / p_count;
+	}
+	r_probe.add(p_current[0], mean, GLSL::sqrt(GLSL::max(mean_sq - mean * mean, GLSL::vec3(0.0f))), p_count);
+}
+
+// A plane of probes, wrapping at the edges.
+struct ProbePlane {
+	static constexpr int SIZE = 24;
+	ProbeAccumulator probes[SIZE * SIZE];
+	GLSL::vec3 current[SIZE * SIZE];
+
+	// Gray light with noise, and a lamp that only a share of the probes hits in a frame. Returns the mean light.
+	GLSL::vec3 light(RandomPCG &p_random, float p_room, float p_noise, const GLSL::vec3 &p_lamp = GLSL::vec3(0.0f), float p_hits = 1.0f) {
+		GLSL::vec3 mean;
+		for (GLSL::vec3 &probe : current) {
+			probe = GLSL::vec3(p_room * (1.0f + p_random.randfn(0.0f, p_noise)));
+			if (p_random.randf() < p_hits) {
+				probe += p_lamp / p_hits;
+			}
+			mean += probe / float(SIZE * SIZE);
+		}
+		return mean;
+	}
+
+	// Returns the mean of the averages.
+	GLSL::vec3 accumulate() {
+		GLSL::vec3 mean;
+		for (int y = 0; y < SIZE; y++) {
+			for (int x = 0; x < SIZE; x++) {
+				GLSL::vec3 neighbors[9];
+				for (int i = 0; i < 9; i++) {
+					// The probe itself comes first.
+					const int cell = (i + 4) % 9;
+					neighbors[i] = current[(y + cell / 3 - 1 + SIZE) % SIZE * SIZE + (x + cell % 3 - 1 + SIZE) % SIZE];
+				}
+				ProbeAccumulator &probe = probes[y * SIZE + x];
+				add_probe_group(probe, neighbors, 9);
+				mean += probe.light / float(SIZE * SIZE);
+			}
+		}
+		return mean;
+	}
+};
+
+TEST_CASE("[NextGI][Denoise] The history clamp keeps the light of small lamps in every color, from the second frame on") {
+	const GLSL::vec3 white(1.0f, 1.0f, 1.0f);
+	const GLSL::vec3 red(1.0f, 0.0f, 0.0f);
+	const GLSL::vec3 blue(0.0f, 0.0f, 1.0f);
+	const GLSL::vec3 neon_blue(0.05f, 0.2f, 1.0f);
+	const GLSL::vec3 neon_pink(1.0f, 0.05f, 0.6f);
+	constexpr float LAMP = 0.1f;
+
+	// A lamp in a dim room that only a few probes hit in a frame. The frames that miss it look dark and quiet. A blue
+	// lamp hardly changes the luminance of the room.
+	for (const GLSL::vec3 &color : { white, red, blue, neon_blue, neon_pink }) {
+		for (const float hits : { 0.9f, 0.5f, 0.3f, 0.1f, 0.03f }) {
+			CAPTURE(Vector3(color));
+			CAPTURE(hits);
+			RandomPCG random(31);
+			ProbePlane plane;
+			GLSL::vec3 measured;
+			GLSL::vec3 truth;
+			constexpr int FRAMES = 200;
+			for (int frame = -60; frame < FRAMES; frame++) {
+				const GLSL::vec3 light = plane.light(random, 0.05f, 0.1f, color * LAMP, hits);
+				const GLSL::vec3 average = plane.accumulate();
+				if (frame >= 0) {
+					measured += average / FRAMES;
+					truth += light / FRAMES;
+				}
+			}
+			// The lamp's own light, in its strongest component.
+			const bool is_red = color.x >= color.z;
+			const float kept = ((is_red ? measured.x : measured.z) - 0.05f) / ((is_red ? truth.x : truth.z) - 0.05f);
+			CHECK(kept > 0.95f);
+			CHECK(kept < 1.06f);
+		}
+	}
+
+	// The same right after a cut or on a surface that has just come into view, against the plain average of the frames.
+	for (const GLSL::vec3 &color : { white, red, blue }) {
+		for (const float hits : { 0.3f, 0.1f, 0.03f }) {
+			CAPTURE(Vector3(color));
+			CAPTURE(hits);
+			constexpr int STARTS = 8;
+			constexpr int FRAMES = 12;
+			float measured[FRAMES] = {};
+			float truth[FRAMES] = {};
+			for (int start = 0; start < STARTS; start++) {
+				RandomPCG random(100 + start);
+				ProbePlane plane;
+				float sum = 0.0f;
+				for (int frame = 0; frame < FRAMES; frame++) {
+					const GLSL::vec3 light = plane.light(random, 0.02f, 0.1f, color * LAMP, hits);
+					const GLSL::vec3 average = plane.accumulate();
+					sum += (color.x > 0.0f ? light.x : light.z) - 0.02f;
+					truth[frame] += sum / float(frame + 1);
+					measured[frame] += (color.x > 0.0f ? average.x : average.z) - 0.02f;
+				}
+			}
+			for (int frame = 1; frame < FRAMES; frame++) {
+				CAPTURE(frame);
+				CHECK(measured[frame] / truth[frame] > 0.95f);
+				CHECK(measured[frame] / truth[frame] < 1.02f);
+			}
+		}
+	}
+
+	// A history of one frame has no noise estimate, so nothing clamps it. The next frame does.
+	const GLSL::vec3 dark(0.02f);
+	CHECK(GLSL::nextgi_gate_accumulate(dark, white, 0.0f, 1, 16, dark, GLSL::vec3(0.0f), 9.0f).x == doctest::Approx(0.51f));
+	CHECK(GLSL::nextgi_gate_accumulate(dark, white, 0.0f, 2, 16, dark, GLSL::vec3(0.0f), 9.0f).x == doctest::Approx(0.02f));
+}
+
+TEST_CASE("[NextGI][Denoise] Probes with few matching neighbors keep the light of small lamps and do not add to it") {
+	const GLSL::vec3 white(1.0f, 1.0f, 1.0f);
+	const GLSL::vec3 red(1.0f, 0.0f, 0.0f);
+	const GLSL::vec3 blue(0.0f, 0.0f, 1.0f);
+	constexpr float ROOM = 0.05f;
+	constexpr float LAMP = 0.1f;
+
+	// The probes on one surface, the share of them that hits the lamp in a frame, and the most of the lamp's light that
+	// the average may hold. A probe alone with a lamp that 3% hit goes 33 frames between two hits. By then it has forgotten
+	// most of its noise, so a hit still pulls its history up.
+	struct Group {
+		int probes;
+		float hits;
+		float limit;
+	};
+	const Group groups[] = {
+		{ 1, 0.3f, 1.03f }, { 1, 0.1f, 1.1f }, { 1, 0.03f, 1.9f },
+		{ 2, 0.3f, 1.03f }, { 2, 0.1f, 1.03f }, { 2, 0.03f, 1.05f },
+		{ 3, 0.3f, 1.03f }, { 3, 0.1f, 1.03f }, { 3, 0.03f, 1.05f }
+	};
+	for (const GLSL::vec3 &color : { white, red, blue }) {
+		for (const Group &group : groups) {
+			CAPTURE(Vector3(color));
+			CAPTURE(group.probes);
+			CAPTURE(group.hits);
+			RandomPCG random(35);
+			constexpr int TRIALS = 500;
+			constexpr int FRAMES = 140;
+			double measured = 0.0;
+			double truth = 0.0;
+			for (int trial = 0; trial < TRIALS; trial++) {
+				ProbeAccumulator probe;
+				for (int frame = -60; frame < FRAMES; frame++) {
+					GLSL::vec3 current[3];
+					for (int i = 0; i < group.probes; i++) {
+						current[i] = GLSL::vec3(ROOM * (1.0f + random.randfn(0.0f, 0.1f)));
+						if (random.randf() < group.hits) {
+							current[i] += color * (LAMP / group.hits);
+						}
+					}
+					add_probe_group(probe, current, group.probes);
+					if (frame >= 0) {
+						measured += (color.x > 0.0f ? probe.light.x : probe.light.z) - ROOM;
+						truth += (color.x > 0.0f ? current[0].x : current[0].z) - ROOM;
+					}
+				}
+			}
+			CHECK(measured / truth > 0.97);
+			CHECK(measured / truth < group.limit);
+		}
+	}
+
+	// Light that turns on everywhere still arrives faster than the plain average brings it: 0.51 after 10 frames. The
+	// limits are what has arrived of a light that rises from 0.1 to 1.
+	struct Rise {
+		int probes;
+		float noise;
+		float after_2;
+		float after_10;
+	};
+	for (const Rise &rise : { Rise{ 1, 0.14f, 0.69f, 0.8f }, Rise{ 2, 0.14f, 0.75f, 0.85f }, Rise{ 1, 0.3f, 0.33f, 0.58f }, Rise{ 2, 0.3f, 0.47f, 0.67f } }) {
+		CAPTURE(rise.probes);
+		CAPTURE(rise.noise);
+		RandomPCG random(36);
+		constexpr int TRIALS = 1500;
+		double after_2 = 0.0;
+		double after_10 = 0.0;
+		for (int trial = 0; trial < TRIALS; trial++) {
+			ProbeAccumulator probe;
+			for (int frame = -60; frame < 10; frame++) {
+				GLSL::vec3 current[2];
+				for (GLSL::vec3 &light : current) {
+					light = GLSL::vec3((frame < 0 ? 0.1f : 1.0f) * MAX(1.0f + random.randfn(0.0f, rise.noise), 0.0f));
+				}
+				add_probe_group(probe, current, rise.probes);
+				after_2 += frame == 1 ? probe.average() / TRIALS : 0.0;
+			}
+			after_10 += probe.average() / TRIALS;
+		}
+		CHECK(after_2 > rise.after_2);
+		CHECK(after_10 > rise.after_10);
+	}
+
+	// The range follows the brighter of the history and this frame where fewer than four probes match, for the dipole's
+	// largest component too, and the history alone from four on.
+	const GLSL::vec3 hit(1.0f);
+	const GLSL::vec3 dim(0.1f);
+	for (const int probes : { 1, 2, 3, 4, 9 }) {
+		CAPTURE(probes);
+		const float light = probes < 4 ? 1.0f : 0.1f;
+		const float history = 1.0f - MAX(2.5f * 0.2f / Math::sqrt(float(probes)) * light, probes == 1 ? 0.25f : 0.0f);
+		CHECK(GLSL::nextgi_gate_accumulate(hit, dim, 0.04f, 16, 16, hit, GLSL::vec3(0.0f), probes).x == doctest::Approx(history + (1.0f - history) / 17.0f));
+	}
+	const GLSL::vec3 turned = GLSL::nextgi_gate_accumulate(GLSL::vec3(0.0f, 0.0f, -1.0f), dim, 0.04f, 16, 16, GLSL::vec3(0.0f, 0.0f, -1.0f), GLSL::vec3(0.0f), 2.0f);
+	CHECK(turned.x == doctest::Approx(0.1f * 16.0f / 17.0f));
+	CHECK(turned.z == doctest::Approx((-1.0f + 2.5f * 0.2f / Math::sqrt(2.0f)) * 16.0f / 17.0f - 1.0f / 17.0f));
+}
+
+TEST_CASE("[NextGI][Denoise] Light that goes out leaves the history fast where the noise is low, and never slower than the average forgets") {
+	// Light that changes everywhere is not noise: after two frames the old light is gone.
+	{
+		RandomPCG random(32);
+		ProbePlane plane;
+		float average = 0.0f;
+		for (int frame = 0; frame < 60; frame++) {
+			plane.light(random, 1.0f, 0.14f);
+			average = plane.accumulate().x;
+		}
+		CHECK(average == doctest::Approx(1.0).epsilon(0.02));
+		for (int frame = 0; frame < 2; frame++) {
+			plane.light(random, 0.1f, 0.14f);
+			average = plane.accumulate().x;
+		}
+		CHECK(average < 0.16f);
+	}
+
+	// With fewer probes on the same surface to compare with, the clamp is wider. The limits are what is left of a light
+	// that falls from 1 to 0.1.
+	struct Group {
+		int probes;
+		float noise;
+		float after_2;
+		float after_10;
+	};
+	for (const Group &group : { Group{ 2, 0.14f, 0.21f, 0.14f }, Group{ 1, 0.14f, 0.29f, 0.18f }, Group{ 2, 0.3f, 0.44f, 0.26f }, Group{ 1, 0.3f, 0.7f, 0.46f } }) {
+		CAPTURE(group.probes);
+		CAPTURE(group.noise);
+		RandomPCG random(33);
+		constexpr int TRIALS = 1500;
+		double after_2 = 0.0;
+		double after_10 = 0.0;
+		for (int trial = 0; trial < TRIALS; trial++) {
+			ProbeAccumulator probe;
+			for (int frame = -60; frame < 10; frame++) {
+				GLSL::vec3 current[2];
+				for (GLSL::vec3 &light : current) {
+					light = GLSL::vec3((frame < 0 ? 1.0f : 0.1f) * MAX(1.0f + random.randfn(0.0f, group.noise), 0.0f));
+				}
+				add_probe_group(probe, current, group.probes);
+				after_2 += frame == 1 ? probe.average() / TRIALS : 0.0;
+			}
+			after_10 += probe.average() / TRIALS;
+		}
+		CHECK(after_2 < group.after_2);
+		CHECK(after_10 < group.after_10);
+	}
+
+	// A small lamp that goes out looks like frames that miss it, so only the average forgets it: 1 / 17 per frame.
+	for (const GLSL::vec3 &lamp : { GLSL::vec3(0.1f), GLSL::vec3(0.0f, 0.0f, 0.1f) }) {
+		for (const float hits : { 0.3f, 0.1f }) {
+			CAPTURE(Vector3(lamp));
+			CAPTURE(hits);
+			RandomPCG random(34);
+			ProbePlane plane;
+			for (int frame = 0; frame < 100; frame++) {
+				plane.light(random, 0.02f, 0.1f, lamp, hits);
+				plane.accumulate();
+			}
+			float before = 0.0f;
+			for (const ProbeAccumulator &probe : plane.probes) {
+				before += (probe.light.z - 0.02f) / float(ProbePlane::SIZE * ProbePlane::SIZE);
+			}
+			for (int frame = 1; frame <= 30; frame++) {
+				plane.light(random, 0.02f, 0.1f);
+				const float left = (plane.accumulate().z - 0.02f) / before;
+				CAPTURE(frame);
+				CHECK(left < Math::pow(16.0f / 17.0f, float(frame)) + 0.01f);
+			}
+		}
+	}
+
+	// What a frame adds to the noise: a dark one at most what two standard deviations explain, and only for the clamp.
+	// Up to 3 frames the estimate is too rough for that.
+	const GLSL::vec2 noise(0.04f, 0.04f);
+	const GLSL::vec3 one(1.0f);
+	const GLSL::vec2 dark = GLSL::nextgi_gate_noise(GLSL::vec3(0.5f), one, noise, 16, 16, one);
+	CHECK(dark.x == doctest::Approx(0.04f * 15.0f / 16.0f + 0.25f * 17.0f / 16.0f / 16.0f));
+	CHECK(dark.y == doctest::Approx(0.04f * 15.0f / 16.0f + 4.0f * 0.04f / 16.0f));
+	const GLSL::vec2 bright = GLSL::nextgi_gate_noise(GLSL::vec3(1.5f), one, noise, 16, 16, one);
+	CHECK(bright.x == doctest::Approx(dark.x));
+	CHECK(bright.y == doctest::Approx(dark.x));
+	const GLSL::vec2 early = GLSL::nextgi_gate_noise(GLSL::vec3(0.5f), one, noise, 3, 16, one);
+	CHECK(early.y == doctest::Approx(early.x));
+	// A change of the blue alone is a small one of the luminance and a full one of the largest component.
+	const GLSL::vec2 blue = GLSL::nextgi_gate_noise(GLSL::vec3(1.0f, 1.0f, 1.5f), one, GLSL::vec2(0.0f), 16, 16, one);
+	CHECK(blue.x == doctest::Approx(0.0361f * 0.0361f * 17.0f / 16.0f / 16.0f).epsilon(1e-3));
+	CHECK(blue.y == doctest::Approx(0.25f * 17.0f / 16.0f / 16.0f));
+
+	// A probe without neighbors on its surface has no spread to go by: a quarter of the light, or its own noise.
+	const GLSL::vec3 half(0.5f);
+	CHECK(GLSL::nextgi_gate_accumulate(half, one, 0.0f, 16, 16, half, GLSL::vec3(0.0f), 1.0f).x == doctest::Approx(0.625f + (0.5f - 0.625f) / 17.0f));
+	CHECK(GLSL::nextgi_gate_accumulate(half, one, 0.09f, 16, 16, half, GLSL::vec3(0.0f), 1.0f).x == doctest::Approx(1.0f + (0.5f - 1.0f) / 17.0f));
+	// A direction has components near zero. Its largest one sets the range for all.
+	const GLSL::vec3 frame_direction(0.5f, 0.1f, 0.0f);
+	const GLSL::vec3 turned = GLSL::nextgi_gate_accumulate(frame_direction, GLSL::vec3(0.5f, 0.0f, -0.01f), 0.04f, 16, 16, frame_direction, GLSL::vec3(0.0f), 9.0f);
+	CHECK(turned.y == doctest::Approx((0.1f - 2.5f * 0.2f / 3.0f * 0.5f) * 16.0f / 17.0f + 0.1f / 17.0f).epsilon(1e-4));
+
+	// A reset and a history cap of 0 pass this frame through.
+	for (const uint32_t cap : { 0u, 16u }) {
+		const uint32_t history_length = cap == 0 ? GLSL::nextgi_gate_history_length(5, cap) : 0;
+		const GLSL::vec3 current(0.2f, 0.4f, 0.6f);
+		const GLSL::vec3 passed = GLSL::nextgi_gate_accumulate(current, one, 0.09f, history_length, cap, half, GLSL::vec3(0.1f), 9.0f);
+		CHECK_EQ(Vector3(passed), Vector3(current));
+		const GLSL::vec2 passed_noise = GLSL::nextgi_gate_noise(current, passed, noise, history_length, cap, half);
+		CHECK_EQ(passed_noise.x, 0.0f);
+		CHECK_EQ(passed_noise.y, 0.0f);
+	}
+}
+
+TEST_CASE("[NextGI][Denoise] Without motion every probe finds its own history, also in a row or column the screen edge cuts") {
+	constexpr int EXTENT = 16;
+	// 1080 and 900 lines cut the last row above its middle, 1081 leaves it one line, and 1440 cuts nothing.
+	for (const Size2i &size : { Size2i(1920, 1080), Size2i(1600, 900), Size2i(1921, 1081), Size2i(2560, 1440) }) {
+		CAPTURE(size);
+		const GLSL::ivec2 screen(size.x, size.y);
+		const Size2i probes = RendererRD::nextgi_probe_mean_size(size.x, size.y);
+		Projection view_projection;
+		view_projection.set_perspective(75.0f, size.aspect(), 0.05f, 4000.0f);
+		view_projection = view_projection * Projection(Transform3D(Basis::from_euler(Vector3(-0.3f, 0.7f, 0.0f)), Vector3(1.0f, 2.0f, 8.0f)).affine_inverse());
+		const GLSL::mat4 project{ view_projection };
+		const GLSL::mat4 reconstruct{ view_projection.inverse() };
+		float largest_error = 0.0f;
+		for (int y = 0; y < probes.y; y++) {
+			for (int x = 0; x < probes.x; x++) {
+				const GLSL::ivec2 probe(x, y);
+				const GLSL::ivec2 anchor = GLSL::nextgi_denoise_anchor(probe, EXTENT, screen);
+				CHECK(anchor.x < size.x);
+				CHECK(anchor.y < size.y);
+				const GLSL::vec2 center = GLSL::vec2(anchor) + 0.5;
+				const GLSL::vec2 own = GLSL::nextgi_denoise_previous_probe(probe, center, EXTENT, screen);
+				CHECK_EQ(own.x, float(x));
+				CHECK_EQ(own.y, float(y));
+				// The same through the shader's own way from the depth buffer to the previous frame's pixel.
+				const GLSL::vec3 world = GLSL::nextgi_view_reconstruct(reconstruct, center / GLSL::vec2(screen), 0.9);
+				const GLSL::vec3 previous = GLSL::nextgi_view_project(project, world);
+				const GLSL::vec2 found = GLSL::nextgi_denoise_previous_probe(probe, GLSL::vec2(previous.x, previous.y) * GLSL::vec2(screen), EXTENT, screen);
+				largest_error = MAX(largest_error, GLSL::length(found - GLSL::vec2(probe)));
+				// A surface that moved by a probe's width comes from the next probe.
+				const GLSL::vec2 next = GLSL::nextgi_denoise_previous_probe(probe, center - GLSL::vec2(EXTENT, 0.0), EXTENT, screen);
+				CHECK_EQ(next.x, float(x - 1));
+				CHECK_EQ(next.y, float(y));
+			}
+		}
+		// A lookup beside the probe blurs it again in every frame. At 1 / 17 per frame, a 2x2 average 0.0625 beside it
+		// leaves the probe only half of its own light.
+		CHECK(largest_error < 0.002f);
+	}
+	const String temporal = RendererRD::NextGIDenoise::build_shader_source(RendererRD::NextGIDenoise::MODE_PROBE_TEMPORAL);
+	CHECK(temporal.contains("vec2 prev_probe_f = nextgi_denoise_previous_probe(probe, prev_pixel, int(params.probe_extent), params.screen_size);"));
+	CHECK(temporal.contains("ivec2 anchor = nextgi_denoise_anchor(probe, int(params.probe_extent), params.screen_size);"));
+}
+
+TEST_CASE("[NextGI][Denoise] The history lookup between probes keeps their contrast and stays within their range") {
+	const auto lookup = [](const float (&p_light)[16], const float (&p_match)[16], float p_x, float p_y) {
+		GLSL::vec4 taps[16];
+		for (int i = 0; i < 16; i++) {
+			taps[i] = GLSL::vec4(GLSL::vec3(p_light[i], -p_light[i], 2.0f * p_light[i]), p_match[i]);
+		}
+		const GLSL::vec3 light = GLSL::nextgi_history_lookup(taps, GLSL::vec2(p_x, p_y));
+		CHECK(light.y == doctest::Approx(-light.x));
+		CHECK(light.z == doctest::Approx(2.0f * light.x));
+		return light.x;
+	};
+	float all[16];
+	float ramp[16];
+	for (int i = 0; i < 16; i++) {
+		all[i] = 1.0f;
+		ramp[i] = 1.0f + float(i % 4) + 10.0f * float(i / 4);
+	}
+	for (int step = 0; step < 16; step++) {
+		const float t = float(step) / 16.0f;
+		CAPTURE(t);
+		const GLSL::vec4 weights = GLSL::nextgi_history_weights(t);
+		CHECK(weights[0] + weights[1] + weights[2] + weights[3] == doctest::Approx(1.0f));
+		// Exact on a ramp in both directions, and on a probe itself.
+		CHECK(lookup(ramp, all, t, 0.25f) == doctest::Approx(2.0f + t + 12.5f));
+		CHECK(lookup(ramp, all, 0.25f, t) == doctest::Approx(2.25f + 10.0f + 10.0f * t));
+	}
+	CHECK(lookup(ramp, all, 0.0f, 0.0f) == 12.0f);
+	for (int axis = 0; axis < 2; axis++) {
+		CAPTURE(axis);
+		const float across[4] = { 3.0f, 1.0f, 1.0f, 0.0f };
+		float bend[16];
+		float steps[16];
+		float rejected[16];
+		float poor[16];
+		for (int i = 0; i < 16; i++) {
+			const int along = axis == 0 ? i % 4 : i / 4;
+			bend[i] = across[along];
+			steps[i] = 1.0f + float(along);
+			rejected[i] = along == 0 ? 0.0f : 1.0f;
+			poor[i] = along == 0 ? 0.5f : 1.0f;
+		}
+		// Halfway between two probes the four along the axis weigh -1, 9, 9 and -1 sixteenths, and the result may leave
+		// the range of the inner two. A rejected outer probe takes the light of the inner one beside it, and one that
+		// matches half as well weighs half as much.
+		CHECK(lookup(bend, all, 0.5f, 0.5f) == doctest::Approx(15.0f / 16.0f));
+		CHECK(lookup(steps, rejected, 0.5f, 0.5f) == doctest::Approx(39.0f / 16.0f));
+		CHECK(lookup(steps, poor, 0.5f, 0.5f) == doctest::Approx(40.5f / 16.5f));
+	}
+
+	RandomPCG random(35);
+	for (int round = 0; round < 2000; round++) {
+		CAPTURE(round);
+		float light[16];
+		float match[16];
+		float lowest = 1e30f;
+		float highest = -1e30f;
+		bool inner = false;
+		for (int i = 0; i < 16; i++) {
+			light[i] = random.randf() < 0.2f ? 50.0f : random.randf();
+			match[i] = random.randf() < 0.4f ? 0.0f : 0.1f + 0.9f * random.randf();
+			if (match[i] > 0.0f) {
+				lowest = MIN(lowest, light[i]);
+				highest = MAX(highest, light[i]);
+				inner = inner || i == 5 || i == 6 || i == 9 || i == 10;
+			}
+		}
+		// Whatever is rejected, the result is a light between those of the matching probes. A rejected one has no say.
+		const float x = random.randf() * 0.999f;
+		const float y = random.randf() * 0.999f;
+		const float found = lookup(light, match, x, y);
+		if (!inner) {
+			CHECK_EQ(found, 0.0f);
+			continue;
+		}
+		CHECK(found >= lowest);
+		CHECK(found <= highest);
+		for (int i = 0; i < 16; i++) {
+			if (match[i] == 0.0f) {
+				light[i] = 1e6f;
+			}
+		}
+		CHECK_EQ(lookup(light, match, x, y), found);
+	}
+
+	// Detail that repeats every 3, 4 and 6 probes, under a camera that moves for 48 frames, every frame half a probe or
+	// less off its probes. At half a probe, one 2x2 average keeps only half of the first.
+	const auto contrast_left = [](float p_offset, float p_period, bool p_curve, float p_phase = 0.0f) {
+		constexpr int SIZE = 48;
+		float fresh[SIZE];
+		float history[SIZE];
+		for (int i = 0; i < SIZE; i++) {
+			fresh[i] = 1.0f + 0.5f * Math::cos(float(Math::TAU) * (float(i) + p_phase) / p_period);
+			history[i] = fresh[i];
+		}
+		for (int frame = 0; frame < 48; frame++) {
+			const float at = frame % 2 == 0 ? p_offset : -p_offset;
+			float next[SIZE];
+			for (int i = 0; i < SIZE; i++) {
+				const int base = int(Math::floor(at));
+				const float t = at - float(base);
+				float found = 0.0f;
+				if (p_curve) {
+					GLSL::vec4 taps[16];
+					for (int k = 0; k < 16; k++) {
+						taps[k] = GLSL::vec4(GLSL::vec3(history[Math::posmod(i + base + k % 4 - 1, SIZE)]), 1.0);
+					}
+					found = GLSL::nextgi_history_lookup(taps, GLSL::vec2(t, 0.0)).x;
+				} else {
+					found = Math::lerp(history[Math::posmod(i + base, SIZE)], history[Math::posmod(i + base + 1, SIZE)], t);
+				}
+				next[i] = Math::lerp(found, fresh[i], 1.0f / 17.0f);
+			}
+			memcpy(history, next, sizeof(history));
+		}
+		float product = 0.0f;
+		float square = 0.0f;
+		for (int i = 0; i < SIZE; i++) {
+			product += (history[i] - 1.0f) * (fresh[i] - 1.0f);
+			square += (fresh[i] - 1.0f) * (fresh[i] - 1.0f);
+		}
+		return product / square;
+	};
+	for (const float pixels : { 1.0f, 2.0f, 5.0f, 8.0f }) {
+		for (const float period : { 3.0f, 4.0f, 6.0f }) {
+			CAPTURE(pixels);
+			CAPTURE(period);
+			// With the peaks on the probes, and between them, where the range of the 4x4 cuts a part of the curve.
+			for (const float phase : { 0.0f, 0.25f }) {
+				CAPTURE(phase);
+				const float curve = contrast_left(pixels / 16.0f, period, true, phase);
+				CHECK(curve > contrast_left(pixels / 16.0f, period, false, phase) + 0.02f);
+				CHECK(curve < 1.02f);
+			}
+		}
+	}
+	// One lookup 1/8 of a probe off keeps 0.9806 of this detail with the curve and 0.884 with the average. With 1 / 17 of
+	// the light new in every frame, that leaves 1 / (17 - 16 * 0.9806) = 0.76 and 0.35 of it, less a little because the
+	// lookup also shifts the detail.
+	CHECK(contrast_left(2.0f / 16.0f, 4.0f, true) > 0.7f);
+	CHECK(contrast_left(2.0f / 16.0f, 4.0f, false) < 0.36f);
+	CHECK(contrast_left(0.0f, 4.0f, true) == doctest::Approx(1.0f));
+}
+
+TEST_CASE("[NextGI][Denoise] The probe denoise shaders run the gate's functions and accumulate the dipole beside the light") {
+	using namespace RendererRD;
+	const String spatial = NextGIDenoise::build_shader_source(NextGIDenoise::MODE_PROBE_SPATIAL);
+	const String temporal = NextGIDenoise::build_shader_source(NextGIDenoise::MODE_PROBE_TEMPORAL);
+
+	// The neighbor weight is the plane and the normal. The distances from the camera say nothing about the light.
+	CHECK(spatial.contains("float w = w_depth * w_normal;"));
+	CHECK_FALSE(spatial.contains("w_hit"));
+	CHECK(spatial.contains("ring[i] = vec4(q_radiance.rgb, w);"));
+	CHECK(spatial.contains("ring_noise[i] = vec2(imageLoad(probe_noise_image, q_texel).r, float(imageLoad(history_length_image, q_probe).r));"));
+	CHECK(spatial.contains("imageStore(probe_radiance_out, texel, vec4(nextgi_gate_filter(ring, ring_noise), center.a));"));
+	CHECK(spatial.contains("layout(r8ui, set = 0, binding = 5) uniform readonly uimage2D history_length_image;"));
+	CHECK(spatial.contains("layout(rg16f, set = 0, binding = 6) uniform readonly image2D probe_noise_image;"));
+
+	CHECK(temporal.contains("history_length = nextgi_gate_history_length(uint(floor(hist_len_accum / hist_weight_sum + 0.5)), params.history_cap);"));
+	// The clamp takes the noise of the largest component, for the dipole too. The spatial filter above reads the other one.
+	CHECK(temporal.contains("out_rgb = nextgi_gate_accumulate(current.rgb, history.rgb, history_noise.y, history_length, params.history_cap, mean, debug_sigma, count);"));
+	CHECK(temporal.contains("out_noise = nextgi_gate_noise(current.rgb, out_rgb, history_noise, history_length, params.history_cap, mean);"));
+	CHECK(temporal.contains("hist_noise_accum += imageLoad(probe_noise_prev, c_texel).rg * w;"));
+	CHECK(temporal.contains("imageStore(probe_noise_image, texel, vec4(out_noise, 0.0, 0.0));"));
+	CHECK(temporal.contains("layout(rg16f, set = 0, binding = 15) uniform writeonly image2D probe_noise_image;"));
+	CHECK(temporal.contains("layout(rg16f, set = 0, binding = 16) uniform readonly image2D probe_noise_prev;"));
+	// The dipole's own pass leaves the length and the noise alone, on background probes too, and stores the probe's
+	// distance like the light does, which is what marks it as valid for integration and rough reflections.
+	const int main_pos = temporal.find("void main() {", temporal.find("nextgi_denoise_temporal_probe_normal("));
+	REQUIRE_GT(main_pos, 0);
+	const String body = temporal.substr(main_pos);
+	CHECK_EQ(body.count("if (params.write_state != 0u) {"), 2);
+	CHECK_EQ(body.count("imageStore(history_length_image"), 2);
+	CHECK_EQ(body.count("imageStore(probe_noise_image"), 2);
+	CHECK(body.contains("imageStore(probe_radiance_out, texel, vec4(out_rgb, distance_to_camera));"));
+	CHECK(NextGIDenoise::TemporalParams().write_state);
+
+	const String integrate = NextGIGather::build_shader_source(1);
+	CHECK(integrate.contains("if (!(p_dir.a > 0.0)) {"));
 }
 
 TEST_CASE("[NextGI][Denoise] Specular denoise 3-texture ring rotates history without overwriting temporal output (#314)") {
@@ -6882,10 +7853,10 @@ TEST_CASE("[NextGI][WRC] HWRT WRC lookups test the highest-weight probe first an
 }
 
 TEST_CASE("[NextGI][WRC] Hit lighting's WRC lookups test the highest-weight probe first and fall back on occlusion (#311 Part B)") {
-	// hl_wrc_sample() in nextgi_hit_lighting.glsl has its own copy of nextgi_wrc_sample()'s Part B logic.
+	// hl_wrc_lookup() in nextgi_hit_lighting.glsl has its own copy of nextgi_wrc_sample()'s Part B logic.
 	const String src = RendererRD::NextGIHitMaterials::build_hit_lighting_shader_source();
 	REQUIRE_FALSE(src.is_empty());
-	const int fn = src.find("vec3 hl_wrc_sample(vec3 p_world, vec3 p_dir, out bool r_hit_cache) {");
+	const int fn = src.find("vec3 hl_wrc_lookup(vec3 p_world, vec3 p_dir, bool p_irradiance, out bool r_hit_cache) {");
 	REQUIRE_GE(fn, 0);
 	const int best = src.find("ivec3 best_offset = ivec3(greaterThanEqual(frac, vec3(0.5)));", fn);
 	CHECK_GT(best, fn);
@@ -7023,7 +7994,7 @@ TEST_CASE("[NextGI][Gather] Anchor pass pulls buried screen-probe origins clear 
 	CHECK(integrate_src.contains("float normal_cov = smoothstep(0.0, 0.15, weight / fallback_weight);"));
 }
 
-TEST_CASE("[NextGI][Denoise] Diffuse probe denoiser uses 16x16 precomputed tile normals and 2x2 bilinear temporal reprojection") {
+TEST_CASE("[NextGI][Denoise] Diffuse probe denoiser uses 16x16 precomputed tile normals and a gated 4x4 temporal reprojection") {
 	const String probe_normal = RendererRD::NextGIDenoise::build_shader_source(RendererRD::NextGIDenoise::MODE_PROBE_NORMAL);
 	const String spatial = RendererRD::NextGIDenoise::build_shader_source(RendererRD::NextGIDenoise::MODE_PROBE_SPATIAL);
 	const String temporal = RendererRD::NextGIDenoise::build_shader_source(RendererRD::NextGIDenoise::MODE_PROBE_TEMPORAL);
@@ -7042,9 +8013,11 @@ TEST_CASE("[NextGI][Denoise] Diffuse probe denoiser uses 16x16 precomputed tile 
 	CHECK(mark.contains("mark_probe_tile_normal("));
 	CHECK(mark.contains("texelFetch(probe_normal_tex, p_probe_id, 0)"));
 	CHECK(mark.contains("float normal_cov = smoothstep(0.0, 0.15, weight / fallback_weight);"));
-	CHECK(temporal.contains("vec2 prev_probe_f = (prev_pixel - vec2(half_extent)) / float(params.probe_extent);"));
-	CHECK(temporal.contains("hist_accum += c_hist.rgb * w;"));
-	CHECK(temporal.contains("vec3 clamp_half = count >= 2.0 ? (2.5 * debug_sigma) : max(0.25 * mean, vec3(0.02));"));
+	CHECK(temporal.contains("ivec2 offset = ivec2(i % 4, i / 4) - 1;"));
+	CHECK(temporal.contains("hist_taps[i] = vec4(c_hist.rgb, (0.25 + 0.75 * dw) * nw);"));
+	CHECK(temporal.contains("if (offset.x < 0 || offset.y < 0 || offset.x > 1 || offset.y > 1) {"));
+	CHECK(temporal.contains("float bw = (offset.x == 0 ? (1.0 - frac_probe.x) : frac_probe.x) * (offset.y == 0 ? (1.0 - frac_probe.y) : frac_probe.y);"));
+	CHECK(temporal.contains("history.rgb = nextgi_history_lookup(hist_taps, frac_probe);"));
 
 	RendererRD::NextGIDenoise::DiffuseParams dp;
 	RendererRD::NextGIDenoise::TemporalParams tp;
@@ -7082,59 +8055,874 @@ TEST_CASE("[NextGI][WRC] Translucency L1-SH irradiance and foliage indirect back
 	CHECK(Math::is_equal_approx(RendererRD::nextgi_foliage_backlight_visibility(Vector3(0.0f, 0.0f, 0.0f), Vector3(0.0f, 0.0f, 0.0f), 1.0f), 1.0f));
 }
 
-TEST_CASE("[NextGI][Gather] Screen-probe directional L1-SH irradiance preserves flat-surface energy and modulates normal-mapped relief") {
-	// Flat surface (pixel normal == probe normal) always evaluates to exact 1.0 regardless of dipole direction.
-	const Vector3 up(0.0f, 1.0f, 0.0f);
-	const Vector3 iso_dipole(0.0f, 0.5f, 0.0f);
-	const Vector3 gap_dipole = Vector3(0.6f, 0.8f, 0.0f).normalized() * 0.9f;
-	CHECK(Math::is_equal_approx(RendererRD::nextgi_screen_probe_directional_scale(iso_dipole, 3.0f, up, up), 1.0f));
-	CHECK(Math::is_equal_approx(RendererRD::nextgi_screen_probe_directional_scale(gap_dipole, 3.0f, up, up), 1.0f));
+static Vector3 xyz(const GLSL::vec4 &p_v) {
+	return Vector3(p_v.x, p_v.y, p_v.z);
+}
 
-	// Invalid probe distance (<= 0) falls back to neutral 1.0.
-	CHECK(Math::is_equal_approx(RendererRD::nextgi_screen_probe_directional_scale(iso_dipole, 0.0f, Vector3(1.0f, 0.0f, 0.0f), up), 1.0f));
-
-	// Isotropic upper-hemisphere dipole (0.5 * probe_normal): 90-degree normal bump receives ~0.70 irradiance,
-	// while an undercut normal attenuates smoothly to ~0.40 without crushing drooping surfaces to black.
-	CHECK(RendererRD::nextgi_screen_probe_directional_scale(iso_dipole, 3.0f, Vector3(1.0f, 0.0f, 0.0f), up) == doctest::Approx(1.0f / 1.425f));
-	CHECK(RendererRD::nextgi_screen_probe_directional_scale(iso_dipole, 3.0f, Vector3(0.0f, -1.0f, 0.0f), up) == doctest::Approx(0.575f / 1.425f));
-
-	// Directional canopy gap tilted toward +X: micro-facet facing the gap brightens (> 1.08),
-	// micro-facet facing away darkens (< 0.65), and an opposing crevice clamps at the 0.25 floor.
-	const float toward = RendererRD::nextgi_screen_probe_directional_scale(gap_dipole, 3.0f, Vector3(0.6f, 0.8f, 0.0f).normalized(), up);
-	const float away = RendererRD::nextgi_screen_probe_directional_scale(gap_dipole, 3.0f, Vector3(-0.8f, 0.6f, 0.0f).normalized(), up);
-	const float opposite = RendererRD::nextgi_screen_probe_directional_scale(gap_dipole, 3.0f, Vector3(-0.6f, -0.8f, 0.0f).normalized(), up);
-	CHECK(toward > 1.08f);
-	CHECK(away < 0.65f);
-	CHECK(opposite == doctest::Approx(0.25f));
-
-	// Verify shader wiring in MODE_PROBE_MEAN (12) and MODE_INTEGRATE (1) for both HWRT and SWRT.
-	const String probe_mean_src = RendererRD::NextGIGather::build_shader_source(12);
-	const String integrate_src = RendererRD::NextGIGather::build_shader_source(1);
-	const String sw_probe_mean_src = RendererRD::NextGIGather::build_swrt_shader_source(12);
-	const String sw_integrate_src = RendererRD::NextGIGather::build_swrt_shader_source(1);
-	for (const String &src : { probe_mean_src, sw_probe_mean_src }) {
-		CHECK(src.contains("layout(rgba16f, set = 0, binding = 50) uniform image2D probe_dir_image;"));
-		CHECK(src.contains("imageStore(probe_dir_image, id, vec4(dipole, has_normal ? probe_dist : 0.0));"));
+// The dipole MODE_PROBE_MEAN computes for the light p_light(direction), summed over a grid of jitters.
+template <typename F>
+static Vector3 probe_dipole(uint32_t p_stride, uint32_t p_ray_count, const Vector3 &p_normal, F p_light) {
+	const Vector3 up = Math::abs(p_normal.z) < 0.999f ? Vector3(0, 0, 1) : Vector3(1, 0, 0);
+	const Vector3 tangent = up.cross(p_normal).normalized();
+	const Vector3 bitangent = p_normal.cross(tangent);
+	const GLSL::uvec2 strata = GLSL::nextgi_probe_strata(p_stride, p_ray_count);
+	// Fine enough in azimuth for a light with a hard edge.
+	constexpr int AZIMUTHS = 64;
+	constexpr int ELEVATIONS = 16;
+	double m0 = 0.0;
+	Vector3 m1;
+	for (int j = 0; j < AZIMUTHS * ELEVATIONS; j++) {
+		const GLSL::vec2 jitter((j % AZIMUTHS + 0.5f) / AZIMUTHS, (j / AZIMUTHS + 0.5f) / ELEVATIONS);
+		for (uint32_t i = 0; i < p_ray_count; i++) {
+			// The ray is cosine distributed. Its light counts for the whole stratum.
+			const GLSL::uvec2 stratum(i % p_stride, i / p_stride);
+			const Vector3 ray(GLSL::nextgi_probe_ray_direction(stratum, jitter, strata));
+			const GLSL::vec4 local = GLSL::nextgi_probe_ray_stratum(stratum, jitter, strata);
+			const float light = local.w * p_light(tangent * ray.x + bitangent * ray.y + p_normal * ray.z);
+			m0 += light;
+			m1 += (tangent * local.x + bitangent * local.y + p_normal * local.z) * light;
+		}
 	}
-	for (const String &src : { integrate_src, sw_integrate_src }) {
-		CHECK(src.contains("vec4 p_dir = imageLoad(probe_dir_image, id);"));
-		CHECK(src.contains("nextgi_probe_dir_scale(p_dir, bent_normal, p_normal)"));
-		CHECK(src.contains("nextgi_short_range_ao("));
+	return m1 / m0;
+}
+
+TEST_CASE("[NextGI][Gather] A probe's rays cover the hemisphere and its dipole is the integral of light * direction") {
+	struct RaySet {
+		uint32_t stride;
+		uint32_t rays;
+	};
+	// The Medium, High and Epic presets.
+	for (const RaySet &set : { RaySet{ 4, 8 }, RaySet{ 4, 16 }, RaySet{ 8, 64 } }) {
+		CAPTURE(set.rays);
+		const GLSL::uvec2 strata = GLSL::nextgi_probe_strata(set.stride, set.rays);
+		CHECK_EQ(strata.x * strata.y, set.rays);
+		// The strata tile the hemisphere, and every direction lies inside its stratum.
+		double solid_angle_sum = 0.0;
+		double cosine_sum = 0.0;
+		float lowest = 1.0f;
+		for (uint32_t i = 0; i < set.rays; i++) {
+			const GLSL::uvec2 stratum(i % set.stride, i / set.stride);
+			for (float t : { 0.002f, 0.3f, 0.5f, 0.998f }) {
+				const Vector3 dir = xyz(GLSL::nextgi_probe_ray_stratum(stratum, GLSL::vec2(0.5f, t), strata));
+				const Vector3 ray(GLSL::nextgi_probe_ray_direction(stratum, GLSL::vec2(0.5f, t), strata));
+				for (const Vector3 &v : { dir, ray }) {
+					CHECK(v.length() == doctest::Approx(1.0).epsilon(1e-5));
+					const float r2 = 1.0f - v.z * v.z;
+					CHECK(r2 >= float(stratum.y) / strata.y - 1e-5f);
+					CHECK(r2 <= float(stratum.y + 1) / strata.y + 1e-5f);
+					const float azimuth = (stratum.x + 0.5f) / strata.x * float(Math::TAU);
+					CHECK(Vector2(v.x, v.y).normalized().dot(Vector2(Math::cos(azimuth), Math::sin(azimuth))) > 0.9999f);
+				}
+				lowest = MIN(lowest, float(ray.z));
+			}
+			cosine_sum += Math::pow(double(GLSL::nextgi_probe_ray_direction(stratum, GLSL::vec2(0.5f, 0.5f), strata).z), 2.0) / set.rays;
+			solid_angle_sum += GLSL::nextgi_probe_ray_stratum(stratum, GLSL::vec2(0.5f, 0.5f), strata).w;
+		}
+		CHECK(solid_angle_sum == doctest::Approx(1.0).epsilon(1e-5));
+		// Cosine distributed rays from the normal to the horizon: the mean of cos^2 is 1/2.
+		CHECK(cosine_sum == doctest::Approx(0.5).epsilon(1e-4));
+		CHECK(lowest < 0.05f);
+
+		const Vector3 normal = Vector3(0.3f, 0.8f, -0.5f).normalized();
+		const Vector3 side = normal.cross(Vector3(0, 1, 0)).normalized();
+		// Constant light over the hemisphere: half the normal.
+		const Vector3 constant = probe_dipole(set.stride, set.rays, normal, [](const Vector3 &) { return 3.0f; });
+		CHECK((constant - normal * 0.5f).length() < 1e-3);
+		// Light from one half of the hemisphere: half the normal and half the side.
+		const Vector3 half = probe_dipole(set.stride, set.rays, normal, [&](const Vector3 &p_dir) { return p_dir.dot(side) > 0.0f ? 1.0f : 0.0f; });
+		CHECK((half - (normal + side) * 0.5f).length() < 0.01);
+		// Light that grows with the cosine: integral of cos^2 over integral of cos. A stratum has one radiance, so the
+		// wide strata near the horizon blur such a gradient, and two rows blur it more than four.
+		const Vector3 zenith = probe_dipole(set.stride, set.rays, normal, [&](const Vector3 &p_dir) { return float(p_dir.dot(normal)); });
+		CHECK((zenith - normal * (2.0f / 3.0f)).length() < (strata.y > 2 ? 0.05 : 0.08));
+		// Light from a small part of the sky: a vector toward it, close to a unit vector with enough rows.
+		const Vector3 gap_dir = (normal * 2.0f + side).normalized();
+		const Vector3 gap = probe_dipole(set.stride, set.rays, normal, [&](const Vector3 &p_dir) { return p_dir.dot(gap_dir) > 0.98f ? 1.0f : 1e-6f; });
+		CHECK(gap.length() > (strata.y > 2 ? 0.95 : 0.9));
+		CHECK(gap.length() <= 1.0);
+		CHECK(gap.normalized().dot(gap_dir) > (strata.y > 2 ? 0.98 : 0.95));
+	}
+
+	for (int variant : { 0, 7, 8 }) {
+		const String src = RendererRD::NextGIGather::build_shader_source(variant);
+		CHECK(src.contains("vec3 dir = nextgi_orient(normal, nextgi_probe_ray_direction(local, stratum_jitter, nextgi_probe_strata(rstride, params.ray_count)));"));
 	}
 }
 
-TEST_CASE("[NextGI][Gather] Integrated short-range horizon AO preserves flat planes at all view angles and occludes corners") {
-	const float half_pi = float(Math::PI) * 0.5f;
-	// Open flat plane evaluates to identically 1.0 regardless of view tilt (0 deg to 85 deg).
-	for (float deg : { -80.0f, -45.0f, 0.0f, 30.0f, 60.0f, 85.0f }) {
-		const float n = Math::deg_to_rad(deg);
-		CHECK(RendererRD::nextgi_short_range_gtao_slice_visibility(n - half_pi, n + half_pi, n) == doctest::Approx(1.0f).epsilon(1e-4));
+TEST_CASE("[NextGI][Gather] The L1 irradiance keeps the light's energy and range and never goes negative") {
+	const Vector3 axis = Vector3(0.2f, -0.6f, 0.4f).normalized();
+	const Vector3 side = axis.cross(Vector3(0, 1, 0)).normalized();
+	const auto toward = [&](float p_cos) { return axis * p_cos + side * Math::sqrt(MAX(1.0f - p_cos * p_cos, 0.0f)); };
+	for (float r : { 0.0f, 0.05f, 0.25f, 0.5f, 0.75f, 0.9f, 1.0f }) {
+		CAPTURE(r);
+		// The cosine to the axis is evenly distributed over the sphere.
+		constexpr int STEPS = 2000;
+		double mean = 0.0;
+		float previous = -1.0f;
+		for (int i = 0; i < STEPS; i++) {
+			const float e = RendererRD::nextgi_l1_irradiance(axis * r, toward((i + 0.5f) / STEPS * 2.0f - 1.0f));
+			CHECK(e >= 0.0f);
+			CHECK(e >= previous - 1e-4f);
+			previous = e;
+			mean += e / STEPS;
+		}
+		CHECK(mean == doctest::Approx(1.0).epsilon(1e-3));
+		const float facing = RendererRD::nextgi_l1_irradiance(axis * r, axis);
+		const float opposite = RendererRD::nextgi_l1_irradiance(axis * r, -axis);
+		CHECK(facing - opposite == doctest::Approx(4.0f * r).epsilon(1e-3));
+		CHECK(opposite == doctest::Approx((1.0f - r) / (1.0f + r)).epsilon(1e-3));
 	}
-	// Front-facing 90-degree corner (one half blocked up to view vector): exact 0.50 visibility.
-	CHECK(RendererRD::nextgi_short_range_gtao_slice_visibility(0.0f, half_pi, 0.0f) == doctest::Approx(0.5f).epsilon(1e-4));
-	// Deep pit (both horizons at view vector): 0.0 visibility.
-	CHECK(RendererRD::nextgi_short_range_gtao_slice_visibility(0.0f, 0.0f, 0.0f) == doctest::Approx(0.0f).epsilon(1e-4));
-	// Asymmetric overhang blocking past V into +T side (h1 = +45 deg, h2 = +90 deg): exact 0.25 visibility.
-	CHECK(RendererRD::nextgi_short_range_gtao_slice_visibility(half_pi * 0.5f, half_pi, 0.0f) == doctest::Approx(0.25f).epsilon(1e-4));
+	// Light from one direction: 4 facing it, as for a point light of the same energy, and 0 on the far side.
+	CHECK(RendererRD::nextgi_l1_irradiance(axis, axis) == doctest::Approx(4.0f).epsilon(1e-3));
+	CHECK(RendererRD::nextgi_l1_irradiance(axis, -axis) < 1e-3);
+	// Almost even light: the linear irradiance 1 + 2 r cos, so a slope of 2.
+	const float small = 0.01f;
+	const float slope = (RendererRD::nextgi_l1_irradiance(axis * small, toward(0.1f)) - RendererRD::nextgi_l1_irradiance(axis * small, toward(-0.1f))) / (0.2f * small);
+	CHECK(slope == doctest::Approx(2.0f).epsilon(0.02));
+	// Two lights have a dipole of 0.5: an even hemisphere (1 + cos), and one direction plus as much even light
+	// (0.5 + 2 cos). Facing the light, the result lies between their exact irradiances.
+	for (float cos_n : { 0.6f, 0.8f, 1.0f }) {
+		const float e = RendererRD::nextgi_l1_irradiance(axis * 0.5f, toward(cos_n));
+		CHECK(e >= 1.0f + cos_n);
+		CHECK(e <= 0.5f + 2.0f * cos_n);
+	}
+}
+
+TEST_CASE("[NextGI][Gather] The probe's directional factor keeps flat surfaces and shades normal-mapped relief") {
+	const Vector3 up(0.0f, 1.0f, 0.0f);
+	const Vector3 even(0.0f, 0.5f, 0.0f);
+	const Vector3 gap = Vector3(0.6f, 0.8f, 0.0f) * 0.9f;
+	const auto scale = [](const Vector3 &p_dipole, const Vector3 &p_normal, const Vector3 &p_probe_normal) {
+		const float factor = GLSL::nextgi_probe_dir_scale(GLSL::vec4(GLSL::vec3(p_dipole), 3.0f), GLSL::vec3(p_normal), GLSL::vec3(p_probe_normal));
+		CHECK(RendererRD::nextgi_screen_probe_directional_scale(p_dipole, 3.0f, p_normal, p_probe_normal) == doctest::Approx(factor).epsilon(1e-3));
+		return factor;
+	};
+
+	// The same normal gives exactly 1 for every light, also for light that comes from behind the probe's plane.
+	RandomPCG rng(11);
+	for (int i = 0; i < 500; i++) {
+		const Vector3 normal = Vector3(rng.randf() - 0.5f, rng.randf() - 0.5f, rng.randf() - 0.5f).normalized();
+		const Vector3 other = Vector3(rng.randf() - 0.5f, rng.randf() - 0.5f, rng.randf() - 0.5f).normalized();
+		const Vector3 dipole = Vector3(rng.randf() - 0.5f, rng.randf() - 0.5f, rng.randf() - 0.5f).normalized() * rng.randf();
+		CHECK_EQ(scale(dipole, normal, normal), 1.0f);
+		const float factor = scale(dipole, other, normal);
+		CHECK(factor >= 0.05f);
+		CHECK(factor <= 4.0f);
+	}
+	CHECK_EQ(scale(-up, up, up), 1.0f);
+
+	// A probe without a valid dipole and light without a direction change nothing.
+	CHECK_EQ(RendererRD::nextgi_screen_probe_directional_scale(even, 0.0f, Vector3(1, 0, 0), up), 1.0f);
+	CHECK_EQ(GLSL::nextgi_probe_dir_scale(GLSL::vec4(GLSL::vec3(even), 0.0f), GLSL::vec3(1, 0, 0), GLSL::vec3(up)), 1.0f);
+	CHECK(scale(Vector3(), Vector3(1, 0, 0), up) == doctest::Approx(1.0f));
+
+	// Even light over the probe's hemisphere, E = 1/3 + 2 q^2: 7/3 facing up and 5/6 facing sideways.
+	CHECK(scale(even, Vector3(1, 0, 0), up) == doctest::Approx(5.0f / 14.0f).epsilon(1e-3));
+	CHECK(scale(even, -up, up) == doctest::Approx(1.0f / 7.0f).epsilon(1e-3));
+
+	// A gap in a canopy: relief that faces it gets brighter, relief that faces away much darker.
+	CHECK(scale(gap, Vector3(0.6f, 0.8f, 0.0f), up) > 1.25f);
+	CHECK(scale(gap, Vector3(-0.8f, 0.6f, 0.0f), up) < 0.25f);
+	CHECK(scale(gap, Vector3(-0.6f, -0.8f, 0.0f), up) == doctest::Approx(0.05f));
+	// Light that grazes the probe's plane: a wall that faces it gets the full range.
+	CHECK(scale(Vector3(1, 0, 0), Vector3(1, 0, 0), up) == doctest::Approx(4.0f));
+
+	for (const String &src : { RendererRD::NextGIGather::build_shader_source(12), RendererRD::NextGIGather::build_swrt_shader_source(12) }) {
+		CHECK(src.contains("layout(rgba16f, set = 0, binding = 50) uniform image2D probe_dir_image;"));
+		CHECK(src.contains("imageStore(probe_dir_image, id, vec4(dipole, has_normal ? probe_dist : 0.0));"));
+		CHECK(src.contains("const uvec2 strata = nextgi_probe_strata(rstride, rcount);"));
+		CHECK(src.contains("vec4 stratum = nextgi_probe_ray_stratum(uvec2(ix, iy), stratum_jitter, strata);"));
+	}
+	for (const String &src : { RendererRD::NextGIGather::build_shader_source(1), RendererRD::NextGIGather::build_swrt_shader_source(1) }) {
+		CHECK(src.contains("vec4 p_dir = imageLoad(probe_dir_image, id);"));
+		// The pixel's own normal in both interpolation loops. The occlusion does not turn it.
+		CHECK_EQ(src.count("nextgi_probe_dir_scale(p_dir, normal, p_normal)"), 2);
+		CHECK_FALSE(src.contains("bent_normal"));
+	}
+	// Rough reflections read the same factor along the reflected direction.
+	for (const String &src : { RendererRD::NextGIGather::build_shader_source(5), RendererRD::NextGIGather::build_swrt_shader_source(5) }) {
+		CHECK_EQ(src.count("nextgi_probe_dir_scale(p_dir, p_refl_dir, p_normal_anchor)"), 2);
+		CHECK(src.contains("vec3 refl_dir = normalize(mix(reflect(-view_dir, normal), normal, roughness * roughness));"));
+	}
+	// Hit lighting has its own reflection pass, which must give rough surfaces the same light.
+	for (const String &src : { RendererRD::NextGIHitLighting::build_mark_shader_source(), RendererRD::NextGIHitLighting::build_mark_detail_shader_source() }) {
+		CHECK(src.contains("layout(rgba16f, set = 0, binding = 22) uniform restrict readonly image2D probe_dir_image;"));
+		CHECK_EQ(src.count("nextgi_probe_dir_scale(imageLoad(probe_dir_image, id), p_refl_dir, p_normal_anchor)"), 2);
+		CHECK(src.contains("vec3 refl_dir = normalize(mix(reflect(-view_dir, normal), normal, roughness * roughness));"));
+		CHECK(src.contains("shaded_from_probes = mark_sample_rough_probes(vec2(full), full_size, world, normal, refl_dir, view_to_world, radiance);"));
+	}
+#ifdef MODULE_GLSLANG_ENABLED
+	for (int variant : { 1, 5, 12 }) {
+		for (const String &src : { RendererRD::NextGIGather::build_shader_source(variant), RendererRD::NextGIGather::build_swrt_shader_source(variant) }) {
+			String error;
+			const Vector<uint8_t> spirv = compile_glslang_shader(
+					RenderingDeviceCommons::SHADER_STAGE_COMPUTE,
+					src,
+					RenderingDeviceCommons::SHADER_LANGUAGE_VULKAN_VERSION_1_1,
+					RenderingDeviceCommons::SHADER_SPIRV_VERSION_1_6,
+					&error);
+			CHECK_MESSAGE(!spirv.is_empty(), error);
+		}
+	}
+#endif // MODULE_GLSLANG_ENABLED
+}
+
+// What nextgi_blue_noise_sample() returns: the middle of one of 256 even levels.
+static float noise_level(RandomPCG &p_random) {
+	return (p_random.rand(256) + 0.5f) / 256.0f;
+}
+
+// Runs nextgi_near_visibility() on a small depth image of a few planes.
+struct NearVisibilityView {
+	Size2i size;
+	Projection inv_projection;
+	bool orthographic = false;
+	LocalVector<float> depth;
+
+	Vector3 position(const Vector2 &p_pixel, float p_depth) const {
+		const Vector4 view = inv_projection.xform(Vector4((p_pixel.x + 0.5f) / size.x * 2.0f - 1.0f, (p_pixel.y + 0.5f) / size.y * 2.0f - 1.0f, p_depth, 1.0f));
+		return Vector3(view.x, view.y, view.z) / view.w;
+	}
+
+	float depth_at(const Point2i &p_pixel) const {
+		return depth[p_pixel.y * size.x + p_pixel.x];
+	}
+
+	// Each pixel sees the plane nearest to the camera. Pixels that see none keep depth 0, the sky.
+	void render(const Projection &p_projection, const Size2i &p_size, const Vector<Plane> &p_planes) {
+		Projection correction;
+		correction.set_depth_correction();
+		const Projection projection = correction * p_projection;
+		inv_projection = projection.inverse();
+		orthographic = p_projection.is_orthogonal();
+		size = p_size;
+		depth.resize(p_size.x * p_size.y);
+		for (int y = 0; y < p_size.y; y++) {
+			for (int x = 0; x < p_size.x; x++) {
+				const Vector3 from = position(Vector2(x, y), 1.0f);
+				const Vector3 direction = orthographic ? Vector3(0, 0, -1) : from.normalized();
+				double nearest = 1.0e5;
+				for (const Plane &plane : p_planes) {
+					const double t = (plane.d - plane.normal.dot(from)) / plane.normal.dot(direction);
+					nearest = t > 0.0 ? MIN(nearest, t) : nearest;
+				}
+				float stored = 0.0f;
+				if (nearest < 1.0e5) {
+					const Vector3 point = from + direction * nearest;
+					const Vector4 clip = projection.xform(Vector4(point.x, point.y, point.z, 1.0f));
+					stored = MAX(float(clip.z / clip.w), 0.0f);
+				}
+				depth[y * p_size.x + x] = stored;
+			}
+		}
+	}
+
+	void bind() const {
+		GLSL::params.inv_projection.projection = inv_projection;
+		GLSL::params.screen_jitter = GLSL::vec4(size.x, size.y, 0.0f, 0.0f);
+		GLSL::depth_tex.data = depth.ptr();
+		GLSL::depth_tex.size = GLSL::ivec2(size.x, size.y);
+	}
+
+	// Without a neighbor along one axis the depth buffer does not hold the pixel's normal.
+	bool has_normal(const Point2i &p_pixel) const {
+		bind();
+		const float pixel_depth = depth_at(p_pixel);
+		const GLSL::ivec2 pixel(p_pixel.x, p_pixel.y);
+		const GLSL::ivec2 screen(size.x, size.y);
+		const GLSL::vec3 center = GLSL::nextgi_near_position(pixel, pixel_depth);
+		return pixel_depth > 0.0f && GLSL::length(GLSL::nextgi_near_tangent(pixel, GLSL::ivec2(1, 0), screen, pixel_depth, center)) > 0.0f && GLSL::length(GLSL::nextgi_near_tangent(pixel, GLSL::ivec2(0, 1), screen, pixel_depth, center)) > 0.0f;
+	}
+
+	float near_visibility(const Point2i &p_pixel, const Vector2 &p_noise, float p_dither) const {
+		bind();
+		static GLSL::ivec2 pixel;
+		static GLSL::vec2 noise;
+		static float dither;
+		pixel = GLSL::ivec2(p_pixel.x, p_pixel.y);
+		noise = GLSL::vec2(p_noise.x, p_noise.y);
+		dither = p_dither;
+		// The dither is the noise of another pixel.
+		GLSL::nextgi_blue_noise_sample = [](GLSL::ivec2 p_noise_pixel, uint32_t p_frame) {
+			return p_noise_pixel == pixel ? noise : GLSL::vec2(dither);
+		};
+		return GLSL::nextgi_near_visibility(pixel, GLSL::ivec2(size.x, size.y), depth_at(p_pixel));
+	}
+
+	float mean_near_visibility(const Rect2i &p_pixels, int p_frames) const {
+		RandomPCG rng(5);
+		double sum = 0.0;
+		for (int frame = 0; frame < p_frames; frame++) {
+			for (int y = p_pixels.position.y; y < p_pixels.get_end().y; y++) {
+				for (int x = p_pixels.position.x; x < p_pixels.get_end().x; x++) {
+					sum += near_visibility(Point2i(x, y), Vector2(noise_level(rng), noise_level(rng)), noise_level(rng));
+				}
+			}
+		}
+		return sum / (double(p_frames) * p_pixels.get_area());
+	}
+};
+
+static float slice_share(float p_angle, float p_gamma) {
+	return GLSL::nextgi_slice_share(p_angle, p_gamma, GLSL::nextgi_slice_light(p_gamma));
+}
+
+static uint32_t occluder_sectors(float p_lateral, float p_toward, float p_side, float p_gamma, float p_dither) {
+	return GLSL::nextgi_occluder_sectors(p_lateral, p_toward, p_side, p_gamma, GLSL::nextgi_slice_light(p_gamma), p_dither);
+}
+
+TEST_CASE("[NextGI][Gather] The blue-noise tile has even levels, no low frequencies and two unrelated channels") {
+	constexpr int SIZE = 64;
+	const auto at = [](int p_x, int p_y, int p_channel) {
+		return (double(nextgi_blue_noise_tile[(p_y % SIZE * SIZE + p_x % SIZE) * 2 + p_channel]) + 0.5) / 256.0 - 0.5;
+	};
+	const double variance = (1.0 - 1.0 / (256.0 * 256.0)) / 12.0;
+	double cross = 0.0;
+	for (int channel = 0; channel < 2; channel++) {
+		CAPTURE(channel);
+		// Each of the 256 levels equally often.
+		int histogram[256] = {};
+		double right = 0.0;
+		double below = 0.0;
+		double means = 0.0;
+		for (int y = 0; y < SIZE; y++) {
+			for (int x = 0; x < SIZE; x++) {
+				histogram[nextgi_blue_noise_tile[(y * SIZE + x) * 2 + channel]]++;
+				right += at(x, y, channel) * at(x + 1, y, channel);
+				below += at(x, y, channel) * at(x, y + 1, channel);
+				cross += channel == 0 ? at(x, y, 0) * at(x, y, 1) : 0.0;
+				double mean = 0.0;
+				for (int i = 0; i < 9; i++) {
+					mean += at(x + i % 3, y + i / 3, channel) / 9.0;
+				}
+				means += mean * mean;
+			}
+		}
+		for (int level = 0; level < 256; level++) {
+			CHECK_EQ(histogram[level], 16);
+		}
+		// White noise has 0 here. Neighbors of blue noise differ.
+		CHECK(right / (SIZE * SIZE) < -0.15 * variance);
+		CHECK(below / (SIZE * SIZE) < -0.15 * variance);
+		// A 3x3 filter leaves 1/9 of the variance of white noise, and much less of this.
+		CHECK(means / (SIZE * SIZE) < 0.3 * variance / 9.0);
+	}
+	CHECK(Math::abs(cross / (SIZE * SIZE)) < 0.05 * variance);
+
+	// A pass reads the middle of a level, never 0 or 1.
+	for (int level = 0; level < 256; level++) {
+		const GLSL::vec2 value = GLSL::nextgi_blue_noise_value(GLSL::vec2(float(level) / 255.0f));
+		CHECK(value.x == doctest::Approx((level + 0.5f) / 256.0f));
+		CHECK(value.x > 0.0f);
+		CHECK(value.x < 1.0f);
+	}
+	const char *read = "return nextgi_blue_noise_value(texelFetch(%s, nextgi_blue_noise_texel(p_pixel, p_frame), 0).rg);";
+	const String trace_file = "servers/rendering/renderer_rd/shaders/environment/nextgi_world_cache_trace.glsl";
+	CHECK(RendererRD::NextGIGather::build_shader_source(0).contains(vformat(read, "blue_noise_tex")));
+	CHECK(RendererRD::NextGIGather::build_swrt_shader_source(0).contains(vformat(read, "blue_noise_tex")));
+	CHECK(RendererRD::NextGIHitLighting::build_mark_shader_source().contains(vformat(read, "blue_noise_tex")));
+	CHECK(RendererRD::NextGIHitMaterials::build_hit_lighting_shader_source().contains(vformat(read, "hit_light_blue_noise")));
+	CHECK(FileAccess::get_file_as_string(trace_file).contains(vformat(read, "hit_light_blue_noise")));
+}
+
+TEST_CASE("[NextGI][Gather] The blue-noise tile keeps moving after days of frames") {
+	// The offset is the fraction of a large product, and a float has 24 bits for both. 4194304 and 11200000 frames are
+	// 19 and 52 hours at 60 frames per second.
+	for (const uint32_t start : { 0u, 1000u, 4194304u, 11200000u, 4294967290u }) {
+		CAPTURE(start);
+		HashSet<int> offsets;
+		for (uint32_t i = 0; i < 64; i++) {
+			const GLSL::ivec2 texel = GLSL::nextgi_blue_noise_texel(GLSL::ivec2(1900, 1000), start + i);
+			CHECK((texel.x >= 0 && texel.x < 64 && texel.y >= 0 && texel.y < 64));
+			offsets.insert(texel.y * 64 + texel.x);
+		}
+		CHECK_EQ(offsets.size(), 64u);
+	}
+	CHECK_EQ(GLSL::nextgi_noise_frame(1023u), 1023.0f);
+	CHECK_EQ(GLSL::nextgi_noise_frame(1024u), 0.0f);
+
+	// The white-noise paths and the MegaLights rays run on the same kind of frame number.
+	const String gather = RendererRD::NextGIGather::build_shader_source(0);
+	CHECK(gather.contains("nextgi_noise_frame(params.frame) * vec2(0.75487766, 0.56984029)"));
+	CHECK_FALSE(gather.contains("float(params.frame)"));
+	const String shaders = "servers/rendering/renderer_rd/shaders/";
+	const String trace = FileAccess::get_file_as_string(shaders + "environment/nextgi_world_cache_trace.glsl");
+	CHECK(trace.contains("vec2 tile_jitter = fract(nextgi_noise_frame(frame) * vec2(0.7548776662, 0.5698402910));"));
+	CHECK(FileAccess::get_file_as_string(shaders + "effects/ml_trace_vsm.glsl").contains("vsm_blue_noise_sample(fpx, float((params.sample_config.z + k * 13u) & 1023u))"));
+}
+
+TEST_CASE("[NextGI][Gather] A slice's share of the light is the cosine-weighted integral from the horizon") {
+	const float half_pi = float(Math::PI) * 0.5f;
+	for (float degrees : { -88.0f, -45.0f, 0.0f, 30.0f, 70.0f, 88.0f }) {
+		CAPTURE(degrees);
+		const float gamma = Math::deg_to_rad(degrees);
+		CHECK(slice_share(gamma - half_pi, gamma) == doctest::Approx(0.0f).epsilon(1e-5));
+		CHECK(slice_share(gamma + half_pi, gamma) == doctest::Approx(1.0f).epsilon(1e-5));
+		// Angles below the surface count as its horizon.
+		CHECK_EQ(slice_share(gamma - half_pi - 1.0f, gamma), slice_share(gamma - half_pi, gamma));
+		CHECK_EQ(slice_share(gamma + half_pi + 1.0f, gamma), slice_share(gamma + half_pi, gamma));
+		constexpr int STEPS = 20000;
+		const double full = Math::cos(gamma) + gamma * Math::sin(gamma);
+		double integral = 0.0;
+		for (int i = 0; i < STEPS; i++) {
+			const double angle = gamma - half_pi + (i + 0.5) * Math::PI / STEPS;
+			integral += Math::abs(Math::sin(angle)) * Math::cos(angle - gamma) * Math::PI / STEPS;
+			if (i % 1000 == 999) {
+				const float share = slice_share(gamma - half_pi + (i + 1) * float(Math::PI) / STEPS, gamma);
+				CHECK(share == doctest::Approx(integral / full).epsilon(1e-3));
+			}
+		}
+		CHECK(integral == doctest::Approx(full).epsilon(1e-5));
+	}
+	// Half of the light of a surface that faces the camera comes from each side of the view direction.
+	CHECK(slice_share(0.0f, 0.0f) == doctest::Approx(0.5f));
+	CHECK_EQ(GLSL::bitCount(GLSL::nextgi_sectors_below(1.0f, 0.0f) & ~GLSL::nextgi_sectors_below(0.5f, 0.0f)), 16);
+	CHECK_EQ(GLSL::nextgi_sectors_below(1.0f, 0.99f), 0xFFFFFFFFu);
+	CHECK_EQ(GLSL::nextgi_sectors_below(0.0f, 0.99f), 0u);
+}
+
+TEST_CASE("[NextGI][Gather] An occluder covers its own wedge of the light") {
+	constexpr int DITHERS = 256;
+	const auto covered = [](float p_lateral, float p_toward, float p_side, float p_gamma) {
+		int sectors = 0;
+		for (int i = 0; i < DITHERS; i++) {
+			sectors += GLSL::bitCount(occluder_sectors(p_lateral, p_toward, p_side, p_gamma, i / float(DITHERS)));
+		}
+		return sectors / (32.0f * DITHERS);
+	};
+	const float half_pi = float(Math::PI) * 0.5f;
+	// On a surface that faces the camera, the light between two angles on one side is (cos(2a) - cos(2b)) / 4.
+	// As far up as it is wide: everything from 45 degrees to the ground, a quarter of the light. The other side and all
+	// that is above stay open.
+	CHECK(covered(1.0f, 1.0f, 1.0f, 0.0f) == doctest::Approx(0.25f).epsilon(0.005));
+	CHECK(covered(1.0f, 1.0f, -1.0f, 0.0f) == doctest::Approx(0.25f).epsilon(0.005));
+	CHECK_EQ(occluder_sectors(1.0f, 1.0f, 1.0f, 0.0f, 0.0f), 0xFF000000u);
+	CHECK_EQ(occluder_sectors(1.0f, 1.0f, -1.0f, 0.0f, 0.0f), 0x000000FFu);
+	// A blade ten times as high above the ground as it is far to the side lets the light below it through. A horizon
+	// would block all of it, nearly half.
+	const float front = Math::atan2(1.0f, 10.0f);
+	const float back = Math::atan2(1.0f, 8.0f);
+	CHECK(covered(1.0f, 10.0f, 1.0f, 0.0f) == doctest::Approx((Math::cos(2.0f * front) - Math::cos(2.0f * back)) * 0.25f).epsilon(0.0002));
+	CHECK(covered(1.0f, 10.0f, 1.0f, 0.0f) < 0.01f);
+
+	// The dither makes the sectors right on average, whatever the angle of the surface.
+	RandomPCG rng(17);
+	for (int i = 0; i < 200; i++) {
+		const float gamma = (rng.randf() * 2.0f - 1.0f) * 0.49f * float(Math::PI);
+		const float lateral = 0.01f + rng.randf();
+		const float toward = rng.randf() * 4.0f - 2.0f;
+		const float side = i % 2 == 0 ? 1.0f : -1.0f;
+		const float near_share = slice_share(side * Math::atan2(lateral, toward), gamma);
+		const float far_share = slice_share(side * Math::atan2(lateral, toward - 2.0f * lateral), gamma);
+		CHECK(covered(lateral, toward, side, gamma) == doctest::Approx(Math::abs(far_share - near_share)).epsilon(0.002));
+	}
+
+	// A deeper object covers what a shallower one covers, and never less: the visibility falls with depth.
+	for (float gamma : { -1.0f, 0.0f, 1.2f }) {
+		uint32_t previous = 0;
+		for (float depth : { 0.0f, 0.5f, 1.0f, 2.0f, 4.0f, 50.0f }) {
+			const float low = slice_share(Math::atan2(1.0f, 1.5f), gamma);
+			const float high = slice_share(Math::atan2(1.0f, 1.5f - depth), gamma);
+			const uint32_t sectors = GLSL::nextgi_sectors_below(high, 0.3f) & ~GLSL::nextgi_sectors_below(low, 0.3f);
+			CHECK_EQ(sectors & previous, previous);
+			previous = sectors;
+			if (depth == 2.0f) {
+				CHECK_EQ(sectors, occluder_sectors(1.0f, 1.5f, 1.0f, gamma, 0.3f));
+			}
+		}
+	}
+
+	// A wall next to the pixel, as high as the slice sees: every angle of one side, so half of the light.
+	uint32_t wall = 0;
+	for (int i = 0; i <= 400; i++) {
+		wall |= occluder_sectors(1.0f, i * 0.5f, 1.0f, 0.0f, 0.0f);
+	}
+	CHECK_EQ(GLSL::bitCount(wall), 16);
+	CHECK(slice_share(half_pi, 0.0f) == doctest::Approx(1.0f));
+}
+
+TEST_CASE("[NextGI][Gather] The near visibility is exactly 1 on planes and darkens crevices alike at every distance") {
+	const Size2i size(80, 72);
+	const float aspect = float(size.x) / size.y;
+	NearVisibilityView view;
+	// A part of a narrow view, a wide view with strong perspective, and an orthographic view.
+	for (const Projection &projection : { Projection::create_perspective(0.8f, aspect, 0.05f, 4000.0f), Projection::create_perspective(75.0f, aspect, 0.05f, 4000.0f), Projection::create_orthogonal_aspect(5.0f, aspect, 0.05f, 100.0f) }) {
+		for (float distance : { 0.3f, 10.0f, 90.0f }) {
+			for (float tilt : { 0.0f, 45.0f, 70.0f, 80.0f, 85.0f }) {
+				for (float turn : { 0.0f, 35.0f, 90.0f, 200.0f }) {
+					const float a = Math::deg_to_rad(tilt);
+					const float b = Math::deg_to_rad(turn);
+					const Vector3 normal(Math::sin(a) * Math::cos(b), Math::sin(a) * Math::sin(b), Math::cos(a));
+					view.render(projection, size, { Plane(normal, Vector3(0, 0, -distance)) });
+					// Corners and edges included, except a pixel between the sky and the edge of the image: without a
+					// neighbor along one axis the depth buffer does not hold its normal.
+					float lowest = 1.0f;
+					RandomPCG rng(23);
+					for (int y = 0; y < size.y; y += y == size.y - 8 ? 7 : 8) {
+						for (int x = 0; x < size.x; x += x == size.x - 8 ? 7 : 8) {
+							if (view.has_normal(Point2i(x, y))) {
+								lowest = MIN(lowest, view.near_visibility(Point2i(x, y), Vector2(noise_level(rng), noise_level(rng)), noise_level(rng)));
+							}
+						}
+					}
+					CAPTURE(distance);
+					CAPTURE(tilt);
+					CAPTURE(turn);
+					CHECK_EQ(lowest, 1.0f);
+				}
+			}
+		}
+	}
+
+	// Grooves seen from above. Two walls that meet at 90 degrees leave their corner half of the light, and the mask,
+	// whose steps are sparse and end after 16 pixels, somewhat more. The value does not depend on the distance.
+	const Projection narrow = Projection::create_perspective(0.8f, aspect, 0.05f, 4000.0f);
+	const Rect2i corner(size.x / 2 - 2, size.y / 2 - 2, 4, 4);
+	float previous = 1.0f;
+	for (float opening : { 150.0f, 90.0f, 60.0f }) {
+		CAPTURE(opening);
+		const float a = Math::deg_to_rad(90.0f - opening * 0.5f);
+		const float analytic = (1.0f - Math::cos(Math::deg_to_rad(opening))) * 0.5f;
+		float reference = 0.0f;
+		for (float distance : { 2.0f, 200.0f }) {
+			const Vector3 bottom(0, 0, -distance);
+			view.render(narrow, size, { Plane(Vector3(Math::sin(a), 0, Math::cos(a)), bottom), Plane(Vector3(-Math::sin(a), 0, Math::cos(a)), bottom) });
+			const float visibility = view.mean_near_visibility(corner, 200);
+			CHECK(visibility > analytic - 0.01f);
+			CHECK(visibility < analytic + 0.17f);
+			CHECK(visibility < previous);
+			reference = reference == 0.0f ? visibility : reference;
+			CHECK(visibility == doctest::Approx(reference).epsilon(0.01));
+		}
+		previous = reference;
+		// Outside its reach the groove changes nothing.
+		CHECK(view.mean_near_visibility(Rect2i(size.x / 2 + 18, size.y / 2 - 8, 4, 16), 4) == 1.0f);
+	}
+	CHECK(previous == doctest::Approx(0.40f).epsilon(0.05));
+
+	// A crack in a flat floor, only three pixels deep and six wide. Fewer steps land in it than in a groove without an
+	// end, but it still loses a quarter of its light. The floor beside it stays open.
+	{
+		const Vector3 floor(0, 0, -10);
+		const float pixel = 10.0f * 2.0f * Math::tan(Math::deg_to_rad(0.4f)) / size.y;
+		const Vector3 bottom = floor - Vector3(0, 0, 3.0f * pixel);
+		view.render(narrow, size, { Plane(Vector3(0, 0, 1), floor) });
+		const LocalVector<float> top(view.depth);
+		view.render(narrow, size, { Plane(Vector3(1, 0, 1).normalized(), bottom), Plane(Vector3(-1, 0, 1).normalized(), bottom) });
+		const float groove = view.mean_near_visibility(corner, 200);
+		for (uint32_t i = 0; i < top.size(); i++) {
+			// The farther surface: the floor with the crack cut out of it.
+			view.depth[i] = MIN(view.depth[i], top[i]);
+		}
+		const float crack = view.mean_near_visibility(corner, 200);
+		CHECK(crack > groove);
+		CHECK(crack < 0.78f);
+		CHECK_EQ(view.mean_near_visibility(Rect2i(10, 20, 4, 4), 4), 1.0f);
+	}
+
+	// The far side of a depth edge does not darken the near side.
+	view.render(narrow, size, { Plane(Vector3(0, 0, 1), Vector3(0, 0, -10)) });
+	for (int y = 0; y < size.y; y++) {
+		for (int x = 0; x < size.x / 2; x++) {
+			view.depth[y * size.x + x] *= 0.5f;
+		}
+	}
+	CHECK_EQ(view.mean_near_visibility(Rect2i(size.x / 2, 20, 8, 8), 4), 1.0f);
+	// Neither does the sky, also around a single pixel.
+	for (float &depth : view.depth) {
+		depth = 0.0f;
+	}
+	view.depth[30 * size.x + 30] = 0.01f;
+	CHECK_EQ(view.mean_near_visibility(Rect2i(30, 30, 1, 1), 4), 1.0f);
+}
+
+TEST_CASE("[NextGI][Gather] The multi-bounce lift never goes below the near visibility and keeps open surfaces unchanged") {
+	for (float albedo : { 0.0f, 0.02f, 0.18f, 0.35f, 0.5f, 0.8f, 1.0f, 3.0f }) {
+		CAPTURE(albedo);
+		CHECK_EQ(RendererRD::nextgi_near_occlusion(1.0f, albedo), 1.0f);
+		CHECK_EQ(RendererRD::nextgi_near_occlusion(0.0f, albedo), 0.0f);
+		float previous = 0.0f;
+		for (int i = 0; i <= 100; i++) {
+			const float visibility = i / 100.0f;
+			const float occlusion = RendererRD::nextgi_near_occlusion(visibility, albedo);
+			CHECK(occlusion >= visibility);
+			CHECK(occlusion <= 1.0f);
+			CHECK(occlusion >= previous);
+			CHECK(occlusion >= RendererRD::nextgi_near_occlusion(visibility, albedo * 0.5f) - 1e-6f);
+			previous = occlusion;
+			// Materials brighter than 0.5 count as 0.5.
+			if (albedo >= 0.5f) {
+				CHECK_EQ(occlusion, RendererRD::nextgi_near_occlusion(visibility, 0.5f));
+			}
+		}
+	}
+	// Dark rock keeps its crevices, a bright wall gets some light back.
+	CHECK(RendererRD::nextgi_near_occlusion(0.5f, 0.05f) == doctest::Approx(0.5f).epsilon(0.02));
+	CHECK(RendererRD::nextgi_near_occlusion(0.5f, 0.5f) > 0.66f);
+}
+
+TEST_CASE("[NextGI][Gather] The integrate pass writes the near visibility to its own image and leaves the ambient alone") {
+	const String setting = "rendering/global_illumination/nextgi/debug/short_range_ao";
+	REQUIRE(ProjectSettings::get_singleton()->has_setting(setting));
+	CHECK_EQ(double(ProjectSettings::get_singleton()->property_get_revert(setting)), 1.0);
+	CHECK_EQ(RendererRD::NextGI::get_near_visibility_format(), RenderingDevice::DATA_FORMAT_R8_UNORM);
+	// The noise moves every frame under a camera jitter. Without TAA or a temporal upscaler nothing averages it, so it
+	// holds still.
+	for (const uint32_t frame : { 0u, 1u, 17u, 4194304u }) {
+		CHECK_EQ(RendererRD::nextgi_near_noise_frame(Vector2(), frame), 0u);
+		CHECK_EQ(RendererRD::nextgi_near_noise_frame(Vector2(0.0002f, 0.0f), frame), frame);
+	}
+
+	for (const String &src : { RendererRD::NextGIGather::build_shader_source(1), RendererRD::NextGIGather::build_swrt_shader_source(1) }) {
+		REQUIRE_FALSE(src.is_empty());
+		CHECK(src.contains("float nextgi_near_visibility(ivec2 p_pixel, ivec2 p_screen, float p_depth) {"));
+		CHECK_EQ(src.count("params.near_noise_frame"), 2);
+		CHECK(src.contains("layout(r8, set = 0, binding = 51) uniform writeonly image2D near_visibility_image;"));
+		// The debug scale: 0 is fully open everywhere, without the work, and 1 the full term.
+		CHECK(src.contains("float near_visibility = params.short_range_ao > 0.0 ? mix(1.0, nextgi_near_visibility(ipixel, screen_i, depth), params.short_range_ao) : 1.0;"));
+		// The sky is open. Every pixel is written.
+		CHECK(src.contains("imageStore(near_visibility_image, pixel, vec4(1.0));"));
+		CHECK(src.contains("imageStore(near_visibility_image, pixel, vec4(near_visibility));"));
+		CHECK_FALSE(src.contains("out_irr *="));
+		// The scale takes the padding word before fog_light_color, so no other member moves.
+		const int64_t member = src.find("float short_range_ao;");
+		REQUIRE(member >= 0);
+		CHECK(src.substr(0, member).strip_edges().ends_with("uint rough_from_probes;"));
+		CHECK(src.substr(member + String("float short_range_ao;").length()).strip_edges().begins_with("vec4 fog_light_color;"));
+		const int64_t projection = src.find("mat4 inv_projection;");
+		REQUIRE(projection >= 0);
+		CHECK(src.substr(0, projection).strip_edges().ends_with("mat4 view_proj;"));
+		CHECK(src.substr(projection + String("mat4 inv_projection;").length()).strip_edges().begins_with("uint near_noise_frame;"));
+#ifdef MODULE_GLSLANG_ENABLED
+		String error;
+		const Vector<uint8_t> spirv = compile_glslang_shader(
+				RenderingDeviceCommons::SHADER_STAGE_COMPUTE,
+				src,
+				RenderingDeviceCommons::SHADER_LANGUAGE_VULKAN_VERSION_1_1,
+				RenderingDeviceCommons::SHADER_SPIRV_VERSION_1_6,
+				&error);
+		CHECK_MESSAGE(!spirv.is_empty(), error);
+#endif // MODULE_GLSLANG_ENABLED
+	}
+}
+
+// CPU model of the opaque pass: the share of its light a NextGI reflection keeps in a crevice. p_guide is the alpha of
+// the prepass's normal-roughness texture.
+static float reflection_occlusion(float p_guide, float p_max_trace_roughness, float p_visibility, float p_albedo) {
+	const float roughness = (p_guide > 0.5f ? 1.0f - p_guide : p_guide) / (127.0f / 255.0f);
+	return roughness > p_max_trace_roughness ? RendererRD::nextgi_near_occlusion(p_visibility, p_albedo) : 1.0f;
+}
+
+TEST_CASE("[NextGI][Forward] Reflections too rough to trace keep the ambient's share in crevices, traced ones keep all") {
+	for (float limit : { 0.0f, 0.25f, 0.4f, 0.7f }) {
+		for (int step = 0; step <= 127; step++) {
+			CAPTURE(limit);
+			CAPTURE(step);
+			// The prepass's encoding in 8 bits: the upper half is for dynamic instances.
+			for (float guide : { step / 255.0f, (255 - step) / 255.0f }) {
+				for (float visibility : { 0.0f, 0.3f, 0.7f, 1.0f }) {
+					const float expected = step > limit * 127.0f ? RendererRD::nextgi_near_occlusion(visibility, 0.18f) : 1.0f;
+					CHECK_EQ(reflection_occlusion(guide, limit, visibility, 0.18f), expected);
+				}
+			}
+		}
+	}
+
+	// The passes that write the reflection compare the same value with the same limit. What they do not trace has full
+	// confidence, so the opaque pass never mixes in light without the factor.
+	for (const String &src : { RendererRD::NextGIGather::build_shader_source(5), RendererRD::NextGIGather::build_swrt_shader_source(5) }) {
+		CHECK(src.contains("float roughness = nextgi_reflect_decode_roughness(guide.a);"));
+		CHECK(src.contains("if (roughness <= params.max_trace_roughness) {"));
+		const int64_t rough = src.find("shaded_from_probes = nextgi_sample_rough_probes(");
+		REQUIRE(rough >= 0);
+		CHECK(src.substr(rough, 700).contains("confidence = 1.0;"));
+	}
+	const String mark = RendererRD::NextGIHitLighting::build_mark_shader_source();
+	CHECK(mark.contains("float roughness = nextgi_reflect_decode_roughness(guide.a);"));
+	const int64_t rough = mark.find("if (roughness > max_trace_roughness) {");
+	REQUIRE(rough >= 0);
+	const int64_t rough_end = mark.find("return;", rough);
+	CHECK(mark.substr(rough, rough_end - rough).contains("imageStore(reflection_image, pixel, vec4(radiance, 1.0));"));
+	// The factor is not in the reflection image: the specular denoiser filters rough and traced pixels together.
+	const String filters[] = { mark, RendererRD::NextGIGather::build_shader_source(5), RendererRD::NextGIDenoise::build_specular_shader_source(0), RendererRD::NextGIDenoise::build_specular_shader_source(1), RendererRD::NextGIDenoise::build_specular_shader_source(2) };
+	for (const String &src : filters) {
+		REQUIRE_FALSE(src.is_empty());
+		CHECK_FALSE(src.contains("nextgi_near_occlusion"));
+	}
+}
+
+// The light that a traced reflection of p_roughness finds in an endless V-shaped groove under an even sky of 1, averaged
+// over the views into it. The rays are nextgi_reflect_sample_ggx()'s. r_visibility is the groove's near visibility.
+static float groove_reflection(float p_opening_degrees, float p_albedo, float p_roughness, float &r_visibility) {
+	const float half = Math::deg_to_rad(p_opening_degrees) * 0.5f;
+	const Vector3 normal(Math::cos(half), Math::sin(half), 0.0f); // Up is y, along the groove is z.
+	const Vector3 along(0.0f, 0.0f, 1.0f);
+	const Vector3 across = normal.cross(along);
+	r_visibility = Math::sin(half) * Math::sin(half);
+	// Every point of the walls sees the same share of the sky, so the light between them has a closed form.
+	const float wall = p_albedo * r_visibility / (1.0f - p_albedo * (1.0f - r_visibility));
+	const float alpha = p_roughness * p_roughness;
+	double sky = 0.0;
+	double weights = 0.0;
+	for (int i = 0; i < 32; i++) {
+		for (int j = 0; j < 8; j++) {
+			const float azimuth = half * ((i + 0.5f) / 16.0f - 1.0f);
+			const float slope = float(Math::PI) * 0.25f * ((j + 0.5f) / 4.0f - 1.0f);
+			const Vector3 view(Math::sin(azimuth) * Math::cos(slope), Math::cos(azimuth) * Math::cos(slope), Math::sin(slope));
+			const float facing = view.dot(normal);
+			if (facing <= 0.05f) {
+				continue;
+			}
+			for (int k = 0; k < 64; k++) {
+				const float u = (k + 0.5f) / 64.0f;
+				const float phi = float(Math::TAU) * Math::fmod(k * 0.618034f, 1.0f);
+				const float cos_theta = Math::sqrt((1.0f - u) / (1.0f + (alpha * alpha - 1.0f) * u));
+				const float sin_theta = Math::sqrt(MAX(1.0f - cos_theta * cos_theta, 0.0f));
+				const Vector3 h = along * (sin_theta * Math::cos(phi)) + across * (sin_theta * Math::sin(phi)) + normal * cos_theta;
+				Vector3 ray = h * (2.0f * view.dot(h)) - view;
+				if (ray.dot(normal) <= 0.0f) {
+					ray = normal * (2.0f * facing) - view;
+				}
+				const bool open = Math::abs(Math::atan2(ray.x, ray.y)) < half;
+				sky += open ? facing : 0.0f;
+				weights += facing;
+			}
+		}
+	}
+	const float open_share = sky / weights;
+	return open_share + (1.0f - open_share) * wall;
+}
+
+TEST_CASE("[NextGI][Forward] The near visibility brings rough reflections closer to traced ones at the roughness limit") {
+	const float limit = RendererRD::NextGI::get_quality_params(RendererRD::NextGI::QUALITY_HIGH).max_trace_roughness;
+	for (float albedo : { 0.1f, 0.3f, 0.5f }) {
+		for (float opening : { 60.0f, 90.0f, 120.0f, 150.0f, 170.0f }) {
+			CAPTURE(albedo);
+			CAPTURE(opening);
+			float visibility = 0.0f;
+			const float traced = groove_reflection(opening, albedo, limit, visibility);
+			// The probes hold the light of the open ground, 1. Just above the limit a reflection is that light times
+			// the factor. Without the factor, or with one that fades out at the limit, the step is larger.
+			const float step = Math::log(RendererRD::nextgi_near_occlusion(visibility, albedo) / traced);
+			const float step_without = Math::log(1.0f / traced);
+			CHECK(step_without > 0.0f);
+			CHECK(Math::abs(step) < step_without * 0.7f);
+			if (opening >= 120.0f) {
+				CHECK(Math::abs(step) < 0.15f);
+			}
+		}
+		float visibility = 0.0f;
+		CHECK(groove_reflection(180.0f, albedo, limit, visibility) == doctest::Approx(1.0f).epsilon(1e-3));
+		CHECK_EQ(RendererRD::nextgi_near_occlusion(visibility, albedo), doctest::Approx(1.0f));
+	}
+}
+
+TEST_CASE("[NextGI][Forward] The opaque pass takes the near visibility only with the gather's ambient") {
+	using RendererRD::NextGI;
+	CHECK(NextGI::view_uses_near_visibility(true, false, false, true));
+	// Without NextGI, under Lumen Lite, with reflections only, and before the first integration.
+	CHECK_FALSE(NextGI::view_uses_near_visibility(false, false, false, true));
+	CHECK_FALSE(NextGI::view_uses_near_visibility(true, true, false, true));
+	CHECK_FALSE(NextGI::view_uses_near_visibility(true, false, true, true));
+	CHECK_FALSE(NextGI::view_uses_near_visibility(true, false, false, false));
+
+	SceneForwardClusteredShaderRD shader;
+	String defines = "\n#define MAX_ROUGHNESS_LOD 7.0\n#define SDFGI_OCT_SIZE 8\n#define MAX_DIRECTIONAL_LIGHT_DATA_STRUCTS 8\n#define MAX_LIGHTMAP_TEXTURES 8\n#define MAX_LIGHTMAPS 8\n#define MATERIAL_UNIFORM_SET 3\n";
+	defines += RendererVirtualShadowMapStorage::get_glsl_defines();
+	defines += String("\n") + RendererRD::MegaLightsInputs::glsl_pack_prelude();
+	// The opaque pass's variants that read the ambient buffer, the NextGeo resolves included.
+	const Vector<String> modes = {
+		"",
+		"\n#define UBERSHADER\n",
+		"\n#define USE_LIGHTMAP\n",
+		"\n#define USE_MULTIVIEW\n",
+		"\n#define MODE_SEPARATE_SPECULAR\n#define MOTION_VECTORS\n",
+		"\n#define MODE_VISIBILITY_RESOLVE\n",
+		"\n#define MODE_VISIBILITY_RESOLVE\n#define MODE_SEPARATE_SPECULAR\n",
+		"\n#define MODE_NEXTGEO_GBUFFER_LIGHTING\n",
+	};
+	Vector<ShaderRD::VariantDefine> variants;
+	for (int i = 0; i < modes.size(); i++) {
+		variants.push_back(ShaderRD::VariantDefine(i, modes[i], false));
+	}
+	shader.initialize(variants, defines);
+	const RID version = shader.version_create(false);
+	REQUIRE(version.is_valid());
+	for (int i = 0; i < modes.size(); i++) {
+		CAPTURE(modes[i]);
+		const Vector<String> stages = shader.version_build_variant_stage_sources(version, i);
+		REQUIRE_EQ(stages.size(), int(RD::SHADER_STAGE_MAX));
+		const String &src = stages[RD::SHADER_STAGE_FRAGMENT];
+#ifdef MODULE_GLSLANG_ENABLED
+		String error;
+		const Vector<uint8_t> spirv = compile_glslang_shader(RenderingDeviceCommons::SHADER_STAGE_FRAGMENT, src, RenderingDeviceCommons::SHADER_LANGUAGE_VULKAN_VERSION_1_1, RenderingDeviceCommons::SHADER_SPIRV_VERSION_1_3, &error);
+		CHECK_MESSAGE(!spirv.is_empty(), error);
+#endif // MODULE_GLSLANG_ENABLED
+		if (i > 0) {
+			continue; // The source is not preprocessed: apart from the define, every variant has the same text.
+		}
+		CHECK(src.contains("layout(set = 1, binding = 81) uniform texture2D nextgi_near_visibility_buffer;"));
+		CHECK(src.contains("layout(set = 1, binding = 81) uniform texture2DArray nextgi_near_visibility_buffer;"));
+		CHECK(src.contains("vec3 rho = min(p_albedo, vec3(0.5));"));
+		CHECK(src.contains("vec3 a = 2.0404 * rho - 0.3324;"));
+		CHECK(src.contains("vec3 b = -4.7951 * rho + 0.6417;"));
+		CHECK(src.contains("vec3 c = 2.7552 * rho + 0.6903;"));
+		CHECK(src.contains("return max(vec3(p_visibility), ((p_visibility * a + b) * p_visibility + c) * p_visibility);"));
+
+		// Everything the term does is behind its own flag, which only the opaque pass of a NextGI view sets. Without it
+		// the factor is 1, so other views and transparent surfaces do not change.
+		CHECK(src.contains("#define SCREEN_SPACE_EFFECTS_FLAGS_NEXTGI_NEAR_VISIBILITY (1 << 8)"));
+		CHECK_EQ(src.count("SCREEN_SPACE_EFFECTS_FLAGS_NEXTGI_NEAR_VISIBILITY"), 2);
+		CHECK(src.contains("vec3 nextgi_near_ambient_occlusion = vec3(1.0);"));
+		// Read where the ambient is read, which picks another texel under MSAA, and with the same filter.
+		CHECK(src.contains("textureLod(sampler2D(nextgi_near_visibility_buffer, SAMPLER_LINEAR_CLAMP), coord, 0.0).r;"));
+		CHECK(src.contains("textureLod(sampler2DArray(nextgi_near_visibility_buffer, SAMPLER_LINEAR_CLAMP), vec3(coord, ViewIndex), 0.0).r;"));
+		// The specular occlusion after it takes a dark ambient as a sign of occlusion. It reads the ambient without the
+		// near visibility, or rough reflections would lose the same light twice and traced ones once.
+		CHECK(src.contains("nextgi_near_ambient_loss = buffer_ambient.rgb * (1.0 - nextgi_near_ambient_occlusion) * buffer_ambient.a;"));
+		CHECK_EQ(src.count("nextgi_near_ambient_loss ="), 2);
+		CHECK(src.contains("vec3 open_ambient_light = ambient_light + nextgi_near_ambient_loss;"));
+		CHECK(src.contains("float specular_occlusion = (open_ambient_light.r * 0.3 + open_ambient_light.g * 0.59 + open_ambient_light.b * 0.11) * 2.0;"));
+		CHECK(src.contains("ambient_light *= bounce_occlusion;\n\t\t\topen_ambient_light *= bounce_occlusion;"));
+		CHECK(src.contains("ambient_light *= ao;\n\t\topen_ambient_light *= ao;"));
+		CHECK(src.find("nextgi_near_ambient_loss = buffer_ambient.rgb") < src.find("buffer_ambient.rgb *= nextgi_near_ambient_occlusion;"));
+		// Once on the ambient, once on the reflections made from it. Traced reflections keep their own light.
+		CHECK_EQ(src.count("buffer_ambient.rgb *= nextgi_near_ambient_occlusion;"), 1);
+		CHECK_EQ(src.count("indirect_specular_light *= nextgi_near_ambient_occlusion;"), 1);
+		CHECK_EQ(src.count("buffer_reflection.rgb *= nextgi_near_ambient_occlusion;"), 1);
+		// By the prepass's roughness, which the reflection pass reads, at the texel the reflection comes from.
+		CHECK(src.contains("if (nextgi_reflect_decode_roughness(prepass_roughness) > implementation_data.nextgi_max_trace_roughness) {"));
+		CHECK(src.contains("float prepass_roughness = textureLod(sampler2D(normal_roughness_buffer, SAMPLER_NEAREST_CLAMP), coord, 0.0).a;"));
+		CHECK(src.contains("float prepass_roughness = textureLod(sampler2DArray(normal_roughness_buffer, SAMPLER_NEAREST_CLAMP), vec3(coord, ViewIndex), 0.0).a;"));
+		const int64_t applied = src.find("buffer_ambient.rgb *= nextgi_near_ambient_occlusion;");
+		CHECK(applied < src.find("nextgi_buffer_ambient = buffer_ambient;"));
+		// SSAO keeps its own buffer and is applied on its own.
+		CHECK(src.contains("layout(set = 1, binding = 27) uniform texture2D ao_buffer;"));
+		CHECK(applied < src.find("ao = min(ao, ssao);"));
+	}
+	shader.version_free(version);
+
+#ifdef MODULE_GLSLANG_ENABLED
+	// The compute forms of the NextGeo resolves.
+	const String compute_modes[] = { "\n#define NEXTGEO_RESOLVE_COMPUTE\n#define MODE_VISIBILITY_RESOLVE\n", "\n#define NEXTGEO_RESOLVE_COMPUTE\n#define MODE_NEXTGEO_GBUFFER_LIGHTING\n" };
+	for (const String &mode : compute_modes) {
+		CAPTURE(mode);
+		ResolveComputeShaderRD compute;
+		compute.initialize(Vector<String>({ mode }), defines);
+		const RID compute_version = compute.version_create(false);
+		REQUIRE(compute_version.is_valid());
+		const Vector<String> stages = compute.version_build_variant_stage_sources(compute_version, 0);
+		compute.version_free(compute_version);
+		REQUIRE_EQ(stages.size(), int(RD::SHADER_STAGE_MAX));
+		String error;
+		const Vector<uint8_t> spirv = compile_glslang_shader(RenderingDeviceCommons::SHADER_STAGE_COMPUTE, stages[RD::SHADER_STAGE_COMPUTE], RenderingDeviceCommons::SHADER_LANGUAGE_VULKAN_VERSION_1_1, RenderingDeviceCommons::SHADER_SPIRV_VERSION_1_3, &error);
+		CHECK_MESSAGE(!spirv.is_empty(), error);
+		CHECK(stages[RD::SHADER_STAGE_COMPUTE].contains("nextgi_near_visibility_buffer"));
+#ifdef METAL_ENABLED
+		ResolveComputeShaderRD metal;
+		CHECK(TestNextGI::metal_container_compiles(metal, defines + mode));
+#endif // METAL_ENABLED
+	}
+#endif // MODULE_GLSLANG_ENABLED
 }
 #endif // RD_ENABLED

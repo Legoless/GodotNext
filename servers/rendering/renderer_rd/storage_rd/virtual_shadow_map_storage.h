@@ -179,6 +179,8 @@ private:
 		uint32_t request_capacity = 0;
 		uint32_t phase = 0;
 		uint32_t deferred_budget = 0; // GodotNext: vsm_caching (#212).
+		uint32_t error_level = 0; // GodotNext: vsm_caching (#212). page_error_level() of the view.
+		uint32_t pad[3] = {};
 	};
 	static_assert(sizeof(AllocatePushConstant) % 16 == 0, "Push constants are a multiple of 16 bytes.");
 	// A directional light of the current view (VSMViewParams::directional).
@@ -273,6 +275,7 @@ private:
 		uint32_t frame = 0;
 		uint32_t cache_frames = 0;
 		uint32_t deferred_budget = 0; // GodotNext: vsm_caching (#212).
+		uint32_t error_level = 0;
 		uint32_t omni_count = 0;
 		uint32_t spot_count = 0;
 		uint32_t area_count = 0;
@@ -652,6 +655,8 @@ public:
 		bool has_dynamic_casters = false;
 		// Optional per-view kept DIRTY_STATIC cap from NextGeo VSM adaptive slicing (0 = unlimited).
 		uint32_t nanite_static_defer_budget = 0;
+		// The geometry error, in shadow texels, that the NextGeo shadow cull draws this view's pages with.
+		float max_texel_error = 1.0f;
 	};
 	// GodotNext: vsm_caching (#212).
 	uint32_t get_deferred_invalidation_budget() const { return deferred_invalidation_budget; }

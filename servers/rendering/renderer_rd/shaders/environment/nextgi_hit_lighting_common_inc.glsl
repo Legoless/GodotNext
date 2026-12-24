@@ -68,6 +68,9 @@ const uint NEXTGI_HL_RECORD_FLAG_FRONT_FACE = 1u << 24u;
 const uint NEXTGI_HL_RECORD_FLAG_TRANSLUCENT = 1u << 25u;
 const uint NEXTGI_HL_RECORD_FLAG_MIRROR = 1u << 26u;
 const uint NEXTGI_HL_RECORD_FLAG_DIFFUSE_GI = 1u << 27u;
+// A World Radiance Cache probe texel (set with DIFFUSE_GI): pixel is a texel of the WRC's hit scratch image, and
+// packed_geom.w holds the texel's temporal blend weight instead of the resume distance.
+const uint NEXTGI_HL_RECORD_FLAG_WRC = 1u << 28u;
 
 // NextGIHitLightGPU.shadow_flags.x bits.
 const uint NEXTGI_HL_LIGHT_FLAG_SHADOW = 1u << 0u;
@@ -90,7 +93,7 @@ const uint NEXTGI_HL_PARAM_FLAG_WORLD_CACHE = 1u << 4u;
 // packed_geom: x = packHalf2x16(bary.xy),
 //              y = packSnorm2x16(oct_encode(ray_dir)),
 //              z = packHalf2x16(vec2(cone_width, cone_spread)),
-//              w = floatBitsToUint(resume_distance).
+//              w = floatBitsToUint(resume_distance), or of the blend weight for NEXTGI_HL_RECORD_FLAG_WRC.
 struct NextGIHitLightRecord {
 	vec4 origin_t;
 	uvec4 id_pixel;
@@ -179,6 +182,12 @@ uint nextgi_light_grid_world_to_cell(vec3 p_world, vec3 p_grid_min, float p_inv_
 	}
 	uvec3 c = uvec3(f);
 	return c.x + c.y * NEXTGI_LIGHT_GRID_DIM + c.z * NEXTGI_LIGHT_GRID_DIM * NEXTGI_LIGHT_GRID_DIM;
+}
+
+// A point in the cell nearest to p_world: its own cell inside the grid, a border cell outside.
+vec3 nextgi_light_grid_clamp(vec3 p_world, vec3 p_grid_min, float p_inv_cell_size) {
+	float cell_size = 1.0 / p_inv_cell_size;
+	return clamp(p_world, p_grid_min + vec3(0.5 * cell_size), p_grid_min + vec3((float(NEXTGI_LIGHT_GRID_DIM) - 0.5) * cell_size));
 }
 
 float nextgi_hl_omni_attenuation(float p_distance, float p_inv_range, float p_decay) {

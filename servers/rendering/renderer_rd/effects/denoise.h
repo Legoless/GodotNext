@@ -47,13 +47,14 @@ namespace RendererRD {
 
 // GodotNext: NextGI diffuse denoiser (#53, D8).
 //
-// The gather stores 16 rays per 16x16 probe tile, four texels per axis, and the probe image's alpha
-// carries the distance from the camera. All three passes walk the probe grid and keep the ray index
-// inside the tile, so a texel only mixes the same ray direction of neighboring probes.
+// The gather's probe means hold one texel per 16x16 screen tile, and their alpha carries the distance from the
+// camera. The temporal pass runs first, on this frame's unfiltered probes. The spatial pass runs once on the
+// accumulated probes, and its output never enters the history. With a larger probe_stride both passes keep the ray
+// index inside the tile, so a texel only mixes the same ray direction of neighboring probes.
 class NextGIDenoise {
 public:
 	enum Mode {
-		MODE_PROBE_SPATIAL = 0, // 3x3 probe filter with depth, normal and hit-distance weights.
+		MODE_PROBE_SPATIAL = 0, // 3x3 probe filter with depth and normal weights and a noise gate.
 		MODE_PROBE_TEMPORAL = 1, // Per-probe reprojection, history rejection, clamp and cap.
 		MODE_STABILIZE = 2, // Per-pixel, non-accumulating stabilizer after the upsample.
 		MODE_PROBE_NORMAL = 3, // Full 16x16 depth-gated tile-average probe normal pre-pass.
@@ -70,11 +71,13 @@ public:
 		uint32_t probe_extent = 16;
 	};
 
-	// One spatial pass. #53 step 2 asks for two iterations: call this twice with probe_radiance and
-	// probe_radiance_out swapped, which leaves the result in the first texture.
+	// One spatial pass over the accumulated probes. Its output is for this frame only: feeding it back into the
+	// history would blur the probes a little more every frame.
 	struct DiffuseParams {
-		RID probe_radiance; // Ray-texel radiance read by the filter.
-		RID probe_radiance_out; // Ray-texel destination; must differ from probe_radiance.
+		RID probe_radiance; // Accumulated radiance, the temporal pass's output.
+		RID probe_radiance_out; // Destination; must differ from probe_radiance.
+		RID history_length; // Probe-sized r8ui image written by this frame's temporal pass.
+		RID probe_noise; // rg16f image written by this frame's temporal pass, sized like probe_radiance.
 		RID depth; // Full-resolution depth, reverse-Z.
 		RID normal_roughness; // Full-resolution normal (xyz, encoded) and roughness (w) guide.
 		RID probe_normal; // Probe-sized rgba8 texture holding precomputed 16x16 view-space tile normals.
@@ -90,7 +93,7 @@ public:
 	// One temporal pass: reproject the previous history, reject, clamp to the neighbourhood and cap.
 	// The caller writes the result to probe_radiance_out and swaps the history textures.
 	struct TemporalParams {
-		RID probe_radiance; // Current frame, already spatially filtered.
+		RID probe_radiance; // Current frame, unfiltered.
 		RID probe_radiance_out; // Accumulated frame; must differ from probe_radiance.
 		RID probe_history; // Previous frame's accumulated radiance.
 		RID depth;
@@ -100,11 +103,19 @@ public:
 		RID history_length_prev; // Probe-sized r8ui input image from previous frame (double-buffered).
 		RID prev_probe_normal; // Probe-sized rgba8 texture holding previous frame's encoded probe normal.
 		RID cur_probe_normal; // Probe-sized rgba8 texture holding current frame's encoded probe normal.
+		// rg16f output image: one frame's relative variance, averaged over the history. The luminance's for the spatial
+		// pass, the largest component's for the next frame's clamp.
+		RID probe_noise;
+		RID probe_noise_prev; // rg16f input image from previous frame (double-buffered).
 		RID reset_mask; // Storage buffer of one uint per probe; non-zero resets the probe.
+		// Off for a second signal of the same probes (the directional dipole): it reprojects and rejects like the
+		// radiance, so the history length and the noise stay the radiance's.
+		bool write_state = true;
 		Size2i probe_size;
 		Size2i screen_size;
 		// GodotNext: nextgi_view_math. Both are NextGIView matrices: the depth texture's clip
 		// space (reverse Z, flip_y). inv_view_proj reconstructs world positions from depth.
+		// Probes sit on fixed pixels, so prev_view_proj is the previous view with this frame's jitter.
 		Projection prev_view_proj;
 		Projection inv_view_proj;
 		Vector3 camera_pos;
@@ -399,6 +410,7 @@ private:
 		uint32_t probe_stride;
 		uint32_t probe_extent;
 		uint32_t debug_views;
+		uint32_t write_state;
 	};
 
 	struct StabilizePushConstant {

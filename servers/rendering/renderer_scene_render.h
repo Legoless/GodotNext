@@ -350,6 +350,10 @@ public:
 		AABB world_aabb;
 		uint32_t layer_mask = 0xFFFFFFFFu;
 		uint32_t dirty_flags = 0u;
+		// Directional pages whose texels are this size (meters) or larger are not affected: detail that streamed in
+		// is finer than they show (RendererVirtualShadowMapStorage::InvalidationBox).
+		static constexpr float NO_TEXEL_LIMIT = 3.4e38f;
+		float texel_limit = NO_TEXEL_LIMIT;
 	};
 
 	struct RenderSDFGIData {

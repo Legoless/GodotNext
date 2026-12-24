@@ -94,8 +94,8 @@ layout(set = 0, binding = 21, std430) buffer NextGIWRCCounters {
 	uint energy_bits;
 	uint fog_samples;
 	uint fog_ambient_bits;
-	uint pad_a;
-	uint pad_b;
+	uint uncached_hits; // Probe rays whose hit had no SRC (or World Cache) radiance. Like rays and hits, without relocation retraces.
+	uint hit_lit; // Texels the hit-lighting pass lit (MODE_HIT_RESOLVE), retraced ones included.
 	uint translucent_probes;
 	uint translucent_rays;
 	uint translucent_hits;
@@ -466,6 +466,64 @@ ivec2 nextgi_wrc_visibility_texel(uint probe, ivec2 local) {
 	return ivec2(tile) * 8 + local;
 }
 
+#if defined(MODE_HIT_LIGHTING_GI) || defined(MODE_HIT_RESOLVE)
+// next_gi_wrc.h: nextgi_wrc_hit_scratch_texel(). 64 tiles of 8x8 per row, one tile per worklist slot.
+ivec2 nextgi_wrc_hit_scratch_texel(uint work_slot, ivec2 local) {
+	return ivec2(work_slot % 64u, work_slot / 64u) * 8 + local;
+}
+#endif
+
+#ifdef MODE_HIT_LIGHTING_GI
+// The hit that left this texel provisional, if any. The relocation retrace replaces the first trace's, so a
+// texel queues at most one record.
+bool wrc_pending = false;
+NextGIHit wrc_pending_hit;
+vec3 wrc_pending_origin = vec3(0.0);
+float wrc_pending_blend = 1.0;
+
+void nextgi_wrc_queue_hit(ivec2 local, vec3 direction) {
+	uint work_slot = gl_WorkGroupID.x;
+	if (!wrc_pending || work_slot >= hit_push.max_probes) {
+		return;
+	}
+	uint slot = atomicAdd(wrc_hl_counters.data.marked_hits, 1u);
+	if (slot >= hit_push.max_probes * 64u) {
+		return;
+	}
+	NextGIHit hit = wrc_pending_hit;
+	uint material_key = NEXTGI_HL_KEY_GI_FALLBACK;
+	if (hit.custom_index < hit_push.record_count) {
+		NextGIInstanceRecord inst = records.data[hit.custom_index];
+		if (hit.geometry_index < inst.surface_count) {
+			NextGIHitSurfaceGI hs = wrc_hit_surfaces.data[inst.surface_base + hit.geometry_index];
+			if (hs.material_id < hit_push.material_count) {
+				material_key = nextgi_hit_light_gi_material_key(wrc_hit_materials.data[hs.material_id].shader_slot, hs.material_id);
+			}
+		}
+	}
+	uint flags = (hit.front_face ? NEXTGI_HL_RECORD_FLAG_FRONT_FACE : 0u) | NEXTGI_HL_RECORD_FLAG_DIFFUSE_GI | NEXTGI_HL_RECORD_FLAG_WRC;
+	uvec2 texel = uvec2(nextgi_wrc_hit_scratch_texel(work_slot, local));
+	NextGIHitLightRecord rec;
+	rec.origin_t = vec4(wrc_pending_origin, hit.t);
+	rec.id_pixel = uvec4(
+			(hit.custom_index & 0xFFFFFFu) | flags,
+			(hit.geometry_index & 0xFFFFu) | ((material_key & 0xFFFFu) << 16u),
+			hit.primitive,
+			texel.x | (texel.y << 16u));
+	// 64 rays over the sphere: the cone widens by sqrt(4 PI / 64) = 0.44 per meter, so the material is filtered.
+	rec.packed_geom = uvec4(
+			packHalf2x16(hit.bary),
+			packSnorm2x16(nextgi_hl_oct_encode(direction)),
+			packHalf2x16(vec2(0.01, 0.44)),
+			floatBitsToUint(wrc_pending_blend));
+	wrc_hit_records_out.data[slot] = rec;
+	uint gi_prev = atomicAdd(wrc_hl_counters.data.gi_marked_hits, 1u);
+	if (gi_prev == 0xFFFFFFFFu) {
+		wrc_hl_counters.data.sink = gi_prev;
+	}
+}
+#endif
+
 // GodotNext: nextgi_wrc_history (#266). nextgi_wrc_texel_keeps_history() in next_gi_wrc.cpp:
 // a texel's radiance belongs to what its ray saw last time (previous_t, its visibility distance,
 // 0 for a miss). A ray that turned from a miss into a hit or back, or whose hit moved by more
@@ -616,11 +674,22 @@ void nextgi_wrc_trace() {
 			wc_found = nextgi_wrc_wc_lookup(hit_world, hit_world_normal, params.camera.xyz, looked_up);
 		}
 		if (!wc_found) {
+#ifndef MODE_TRANSLUCENCY_TRACE
+			atomicAdd(counters.uncached_hits, 1u);
+#endif
 			looked_up = history ? previous : vec3(0.0);
 		}
 #else
 		if (!nextgi_src_lookup(hit, looked_up, uncovered)) {
+#ifndef MODE_TRANSLUCENCY_TRACE
+			atomicAdd(counters.uncached_hits, 1u);
+#endif
 			looked_up = history ? previous : vec3(0.0);
+#ifdef MODE_HIT_LIGHTING_GI
+			wrc_pending = true;
+			wrc_pending_hit = hit;
+			wrc_pending_origin = probe_pos;
+#endif
 		}
 #endif
 		sample_radiance = looked_up;
@@ -643,6 +712,9 @@ void nextgi_wrc_trace() {
 #endif
 	}
 	float blend = history && previous_offset.w > 0.5 ? 0.1 : 1.0;
+#ifdef MODE_HIT_LIGHTING_GI
+	wrc_pending_blend = blend;
+#endif
 	vec3 blended = mix(previous, sample_radiance, blend);
 	imageStore(radiance_image, radiance_texel, vec4(blended, 1.0));
 	imageStore(visibility_image, visibility_texel, vec4(hit.hit ? hit.t : 0.0, hit.hit ? hit.t * hit.t : 0.0, 0.0, 0.0));
@@ -687,6 +759,9 @@ void nextgi_wrc_trace() {
 	}
 	barrier();
 	if (wrc_retrace) {
+#ifdef MODE_HIT_LIGHTING_GI
+		wrc_pending = false;
+#endif
 		NextGIHit hit2;
 		vec3 sample_rad2 = nextgi_wrc_miss_radiance(direction);
 		bool back_face2 = false;
@@ -716,6 +791,12 @@ void nextgi_wrc_trace() {
 #else
 			if (!nextgi_src_lookup(hit2, looked_up2, uncovered2)) {
 				looked_up2 = vec3(0.0);
+#ifdef MODE_HIT_LIGHTING_GI
+				wrc_pending = true;
+				wrc_pending_hit = hit2;
+				wrc_pending_origin = wrc_relocated_pos;
+				wrc_pending_blend = 1.0;
+#endif
 			}
 #endif
 			sample_rad2 = looked_up2;
@@ -742,7 +823,41 @@ void nextgi_wrc_trace() {
 			imageStore(offset_image, cell, vec4(wrc_total_offset, new_fraction > 0.30 ? 2.0 : 1.0));
 		}
 	}
+#ifdef MODE_HIT_LIGHTING_GI
+	nextgi_wrc_queue_hit(local, direction);
+#endif
 }
+
+#ifdef MODE_HIT_RESOLVE
+// Finishes the texels nextgi_wrc_trace() left provisional. A successful lookup would have stored
+// mix(previous, looked_up, blend); the provisional value is previous with history, and 0 with blend 1
+// without (#266), so mixing the lit hit into it gives the same result.
+void nextgi_wrc_resolve_hits() {
+	uint work_slot = gl_WorkGroupID.x;
+	if (work_slot >= params.dispatch.y) {
+		return;
+	}
+	ivec2 local = ivec2(gl_LocalInvocationID.xy);
+	ivec2 scratch_texel = nextgi_wrc_hit_scratch_texel(work_slot, local);
+	vec4 lit = imageLoad(hit_scratch_image, scratch_texel);
+	if (lit.a <= 0.0) {
+		return;
+	}
+	// Clear again for the next update: a texel nothing lights must read alpha 0.
+	imageStore(hit_scratch_image, scratch_texel, vec4(0.0));
+	ivec2 radiance_texel = nextgi_wrc_radiance_texel(probe_worklist.data[work_slot] & 0xFFFFu, local);
+	vec3 provisional = imageLoad(radiance_image, radiance_texel).rgb;
+	vec3 resolved = mix(provisional, lit.rgb, min(lit.a, 1.0));
+	imageStore(radiance_image, radiance_texel, vec4(resolved, 1.0));
+	// The trace counted the provisional energy. The difference wraps when it is negative, and the total
+	// is the sum over the stored texels again, plus what the trace counted for rays a relocation replaced.
+	const vec3 luminance = vec3(0.2126, 0.7152, 0.0722);
+	uint provisional_energy = uint(clamp(dot(provisional, luminance) * 64.0, 0.0, 4095.0));
+	uint resolved_energy = uint(clamp(dot(resolved, luminance) * 64.0, 0.0, 4095.0));
+	atomicAdd(counters.energy_bits, resolved_energy - provisional_energy);
+	atomicAdd(counters.hit_lit, 1u);
+}
+#endif
 
 // GodotNext: the two halves of each octahedral edge represent the same directions
 // in reverse order. A bilinear tap across the fold must fetch its mirrored neighbor.
@@ -917,6 +1032,8 @@ void main() {
 	nextgi_translucency_mark_main();
 #elif defined(MODE_TRANSLUCENCY_PROJECT)
 	nextgi_wrc_project();
+#elif defined(MODE_HIT_RESOLVE)
+	nextgi_wrc_resolve_hits();
 #else
 	nextgi_wrc_trace();
 #endif

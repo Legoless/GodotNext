@@ -36,12 +36,14 @@
 // spot or omni light's disk of radius LIGHT_PARAM_SIZE across the direction to the light, an area light's
 // rectangle). Each ray is marched in S steps through the map at the receiver's mip, from a first step
 // VSM_SMRT_FIRST_STEP_TEXELS texels above the receiver to the point where it has moved VSM_SMRT_MAX_TEXELS
-// texels across the map (geometric spacing, jittered per ray). A step behind the stored depth occludes its
-// ray; the shadow factor is the share of rays that reach the light. R = 0, or a light without size, takes
-// one 2 x 2 filtered tap. The receiver reads the page the marking pass requested for it (the same level,
-// face and mip) and falls back to coarser mips and levels; a sample with no page at all is lit. With
-// Prefiltered Distant on (VSMProjectionParams misc.x), receivers in a directional light's last
-// VSM_PREFILTERED_DISTANT_LEVELS levels take vsm_prefiltered_distant() instead.
+// texels across the map (geometric spacing, jittered per ray). A directional ray starts 0.75 texel-heights above
+// the receiver (clamped to first_height..last_height). A step behind the stored depth occludes its ray. For a directional light the surface must also be
+// above the receiver's plane, and the ray must pass it inside the texel, or halfway to the next step at most;
+// the shadow factor is the share of rays that reach the light. R = 0, or a light without size, takes one 2 x 2
+// filtered tap. The receiver reads the page the marking pass requested for it (the same level, face and mip) and
+// falls back to coarser mips and levels; a sample with no page at all is lit, unless a directional ray was behind
+// a surface before it. With Prefiltered Distant on (VSMProjectionParams misc.x), receivers in a directional
+// light's last VSM_PREFILTERED_DISTANT_LEVELS levels take vsm_prefiltered_distant() instead.
 //
 // RendererVirtualShadowMapStorage::shadow_directional() and shadow_local() are the CPU models; keep them in
 // step. Include after vsm_mark_inc.glsl, vsm_page_table_inc.glsl and vsm_raster_inc.glsl. The including
@@ -326,7 +328,7 @@ bool vsm_smrt_dir_prepare_ex(uint p_map_base, uint p_light_flags, vec3 p_world, 
 	mip = probe.mip;
 	float bias_scale = clamp(p_bias_scale, 0.25, 1.0);
 	float texel = exp2(float(int(level + mip) + VSM_CLIPMAP_TEXEL0_EXPONENT));
-	float offset = texel * VSM_SMRT_NORMAL_BIAS_TEXELS * bias_scale * sqrt(max(1.0 - n_dot_l * n_dot_l, 0.0));
+	float offset = texel * VSM_SMRT_DIRECTIONAL_NORMAL_BIAS_TEXELS * bias_scale * sqrt(max(1.0 - n_dot_l * n_dot_l, 0.0));
 	vec3 receiver = p_world + p_normal * offset;
 	vec2 t = vec2(vsm_row(level0.row0, receiver), vsm_row(level0.row1, receiver));
 	float depth = vsm_row(level0.row2, receiver);
@@ -335,8 +337,8 @@ bool vsm_smrt_dir_prepare_ex(uint p_map_base, uint p_light_flags, vec3 p_world, 
 	// Receiver tangent-plane depth slope per meter along the clipmap's X and Y axes.
 	vec3 lx = level0.row0.xyz * level0.texel_scale;
 	vec3 ly = level0.row1.xyz * level0.texel_scale;
-	float inv_ndl = n_dot_l > 0.0 ? (1.0 / max(n_dot_l, 0.10)) : 0.0;
-	vec2 rp_slope = clamp(vec2(dot(p_normal, lx), dot(p_normal, ly)) * inv_ndl, vec2(-4.0), vec2(4.0));
+	float inv_ndl = n_dot_l > 0.0 ? (1.0 / max(n_dot_l, 0.4 / VSM_SMRT_DIRECTIONAL_MAX_SLOPE)) : 0.0;
+	vec2 rp_slope = clamp(vec2(dot(p_normal, lx), dot(p_normal, ly)) * inv_ndl, vec2(-VSM_SMRT_DIRECTIONAL_MAX_SLOPE), vec2(VSM_SMRT_DIRECTIONAL_MAX_SLOPE));
 
 	if (vsm_projection.data.misc.x != 0u && count > VSM_PREFILTERED_DISTANT_LEVELS && level + VSM_PREFILTERED_DISTANT_LEVELS >= count) {
 		r_immediate = vsm_prefiltered_distant(first, count, t, depth, level, mip);
@@ -376,7 +378,7 @@ bool vsm_smrt_dir_prepare_ex(uint p_map_base, uint p_light_flags, vec3 p_world, 
 	r_state.depth = depth;
 	r_state.depth_bias_scale = mix(1.0, bias_scale, 0.5);
 	r_state.first_height = texel * VSM_SMRT_FIRST_STEP_TEXELS * bias_scale;
-	r_state.level_extent = VSM_CLIPMAP_LEVEL0_EXTENT * exp2(float(level));
+	r_state.level_extent = VSM_CLIPMAP_LEVEL0_EXTENT * scale;
 	r_state.tan_half_angle = p_tan_half_angle;
 	r_state.sub_scale = clamp((n_dot_l - 0.15) * 2.5, 0.0, 1.0);
 	r_state.t = t;
@@ -389,55 +391,110 @@ bool vsm_smrt_dir_prepare(uint p_map_base, uint p_light_flags, vec3 p_world, vec
 	return vsm_smrt_dir_prepare_ex(p_map_base, p_light_flags, p_world, p_normal, p_tan_half_angle, p_view_depth, p_noise, p_skip_backface, 1.0, r_state, r_immediate);
 }
 
+// _smrt_texel_span(): the heights at which a ray enters (x, 0 or less) and leaves (y) the texel it is in, from its current
+// height, in texels. p_to_center: from the ray to the texel's center.
+vec2 vsm_smrt_texel_span(vec2 p_slope, vec2 p_to_center) {
+	vec2 inv_slope = vec2(1.0) / max(abs(p_slope), vec2(1.0e-6));
+	vec2 center = sign(p_slope) * p_to_center;
+	vec2 enter = (center - vec2(0.5)) * inv_slope;
+	vec2 leave = (center + vec2(0.5)) * inv_slope;
+	return vec2(max(enter.x, enter.y), min(leave.x, leave.y));
+}
+
 // Traces one directional SMRT ray (index p_ray of p_state.rays). Returns true when lit.
 bool vsm_smrt_dir_trace_ray(VSMDirSMRTState p_state, uint p_ray, vec2 p_noise) {
-	vec2 sub_tx = vsm_smrt_square(p_ray, p_state.rays, p_state.sub_noise) * p_state.sub_scale;
+	// Decorrelate sub-texel origin jitter from smrt_disk's radial stratification so X- and Z-aligned edges match.
+	vec2 sub_tx = (fract(float(p_ray) * vec2(0.7548777, 0.618034) + p_state.sub_noise) - vec2(0.5)) * p_state.sub_scale;
 	vec2 ray_t = p_state.t + sub_tx * p_state.scale;
 	float ray_depth = p_state.depth + min(dot(p_state.rp_slope, sub_tx), 0.0) * p_state.texel;
+	vec2 slope = vsm_smrt_disk(p_ray, p_state.rays, p_noise) * p_state.tan_half_angle;
 	float init_stored;
 	float init_texel;
+	bool occluded = false;
+	// The last texel read: whether the ray was behind its surface there, that surface's depth, the height at which the
+	// ray leaves the texel, and its depth bias.
 	bool prev_behind = false;
+	float prev_stored = ray_depth;
+	float prev_leave = 0.0;
+	float prev_bias = p_state.texel * VSM_SMRT_DEPTH_BIAS_TEXELS * p_state.depth_bias_scale;
 	float z_prev = ray_depth;
 	if (vsm_smrt_clipmap_depth(p_state.first, p_state.count, ray_t, p_state.level, p_state.mip, init_stored, init_texel)) {
 		float init_scale = init_texel * p_state.texels_per_meter;
-		vec2 init_center = (floor(ray_t / init_scale) + vec2(0.5)) * init_scale;
-		vec2 init_delta_tx = (init_center - ray_t) / init_scale;
+		vec2 init_delta_tx = vec2(0.5) - fract(ray_t / init_scale);
 		float init_depth = ray_depth + min(dot(p_state.rp_slope, init_delta_tx), 0.0) * init_texel;
-		prev_behind = init_stored < init_depth - init_texel * VSM_SMRT_DEPTH_BIAS_TEXELS * p_state.depth_bias_scale;
+		float init_bias = init_texel * VSM_SMRT_DEPTH_BIAS_TEXELS * p_state.depth_bias_scale;
+		prev_behind = init_stored < init_depth - init_bias;
+		prev_stored = init_stored;
+		prev_leave = vsm_smrt_texel_span(slope, init_delta_tx).y * init_texel;
+		prev_bias = init_bias;
 		z_prev = init_depth;
+		occluded = prev_behind && ray_depth - init_stored < prev_leave;
 	}
-	vec2 slope = vsm_smrt_disk(p_ray, p_state.rays, p_noise) * p_state.tan_half_angle;
+	// How much the receiver's plane falls along the ray, per meter toward the light. Below -1 it rises faster than the
+	// ray: toward a part of the light below the receiver's horizon. Whatever is there shadows, the receiver's own surface
+	// too, so the plane test does not apply.
+	float plane_fall = dot(p_state.rp_slope, slope);
 	float slope_length = length(slope);
-	float last_height = p_state.level_extent;
-	if (slope_length > 0.0) {
-		last_height = min(VSM_SMRT_MAX_TEXELS * p_state.texel / slope_length, p_state.level_extent);
-	}
-	last_height = max(last_height, p_state.first_height);
+	// Steps inside the receiver's first texel would read the same depth again; start at a continuous 0.75 texel-heights
+	// so step heights do not jump across shadow texel boundaries.
+	float height_per_texel = p_state.texel / max(slope_length, 1.0e-6);
+	float reach = VSM_SMRT_MAX_TEXELS * height_per_texel;
+	float last_height = max(min(reach, 4.0 * p_state.level_extent), p_state.first_height);
+	float start_height = clamp(0.75 * height_per_texel, p_state.first_height, last_height);
 	float jitter = vsm_smrt_jitter(p_ray, p_noise);
-	bool occluded = false;
 	for (uint step_index = 0u; step_index < p_state.steps && !occluded; step_index++) {
-		float height = vsm_smrt_step(step_index, p_state.steps, jitter, p_state.first_height, last_height);
+		bool last_step = step_index + 1u == p_state.steps;
+		float height = vsm_smrt_step(step_index, p_state.steps, jitter, start_height, last_height);
+		if (last_step && prev_behind) {
+			// Still behind a surface: go on to where the ray passes it.
+			height = max(height, min(ray_depth - prev_stored, reach));
+		}
 		float z_curr = ray_depth - height;
 		vec2 sample_t = ray_t + slope * (height * p_state.texels_per_meter);
 		float stored;
 		float sample_texel;
 		if (vsm_smrt_clipmap_depth(p_state.first, p_state.count, sample_t, p_state.level, p_state.mip, stored, sample_texel)) {
 			float bias = sample_texel * VSM_SMRT_DEPTH_BIAS_TEXELS * p_state.depth_bias_scale;
-			float step_dz = max(z_prev - z_curr, 0.0);
-			float thickness = max(step_dz * 0.5, sample_texel * 2.0);
-			bool behind = stored < z_curr - bias;
-			// A lower blocker revealed at a silhouette may be below the previous
-			// step. Allow the receiver's slope limit over the ray offset plus one texel.
-			float receiver_bound = ray_depth - 4.0 * (height * slope_length + sample_texel);
-			if ((behind && (z_curr - stored <= thickness)) || (prev_behind && !behind && stored < max(z_prev, receiver_bound) - bias) || (step_index + 1u == p_state.steps && behind)) {
+			vec2 sample_tx = sample_t / (sample_texel * p_state.texels_per_meter);
+			vec2 to_center = vec2(0.5) - fract(sample_tx);
+			// A texel holds the depth at its center. Where the receiver's plane is nearer to the light there than the
+			// ray is, only a blocker above the plane counts.
+			float plane_step = dot(p_state.rp_slope, to_center) * sample_texel;
+			float plane = plane_fall < -1.0 ? ray_depth : ray_depth + min(plane_fall * height + plane_step, 0.0);
+			bool behind = stored < min(z_curr, plane) - bias;
+			vec2 span = vsm_smrt_texel_span(slope, to_center) * sample_texel;
+			float leave = height + span.y;
+			float entry_height = max(height + span.x, 0.0);
+			// Nothing is known between the last texel and this one. A surface seen in only one of them is taken to end
+			// halfway.
+			float middle = 0.5 * (prev_leave + entry_height);
+			if (behind) {
+				// The ray passes the surface before it leaves the texel.
+				occluded = ray_depth - stored < leave;
+			} else {
+				// The ray is above this surface. Coming from behind another one, a lower blocker revealed at its silhouette
+				// may already be below the previous step: allow a slope of 4 over the ray offset plus one texel, above the
+				// receiver's plane. Else the ray passed the surface after the middle, clamped to 2 texels backward and
+				// adjusted for the receiver's slope so concave ground does not shadow itself.
+				float receiver_bound = ray_depth - 4.0 * (height * slope_length + sample_texel);
+				float mid_hit = max(middle, entry_height - 2.0 * sample_texel / max(slope_length, 1.0e-6));
+				float mid_limit = plane_fall < -1.0 ? (ray_depth - mid_hit) : min(ray_depth - mid_hit, plane - mid_hit * (1.0 + min(plane_fall, 0.0)));
+				float limit = prev_behind ? max(z_prev, receiver_bound) : min(z_prev, mid_limit);
+				occluded = stored < limit - (prev_behind ? min(bias, prev_bias) : bias) && stored < plane - bias;
+			}
+			if (prev_behind && (ray_depth - prev_stored < middle || prev_stored > plane - bias)) {
+				// The ray passed the last surface before the middle, or before the receiver's plane rose above it.
 				occluded = true;
 			}
 			prev_behind = behind;
-		} else {
-			prev_behind = false;
+			prev_stored = stored;
+			prev_leave = leave;
+			prev_bias = bias;
+			z_prev = z_curr;
 		}
-		z_prev = z_curr;
 	}
+	// Without a page to read at its last step, a ray stays behind the surface it was behind.
+	occluded = occluded || prev_behind;
 	return !occluded;
 }
 

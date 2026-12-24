@@ -485,10 +485,15 @@ TEST_CASE("[NextGI][WorldCache] Debug visualization enum parity and HWRT World C
 	CHECK(gather_wc_src.contains("nextgi_wc_lookup"));
 
 	const Vector<String> wrc_defines = NextGIWRC::get_shader_variant_defines();
-	REQUIRE(wrc_defines.size() == 8);
+	REQUIRE(wrc_defines.size() == 10);
 	CHECK(wrc_defines[6].contains("MODE_WORLD_CACHE"));
 	CHECK(wrc_defines[7].contains("MODE_TRANSLUCENCY_TRACE"));
 	CHECK(wrc_defines[7].contains("MODE_WORLD_CACHE"));
+	// The World Cache answers every hit itself, so the probe hit lighting variants never combine with it.
+	CHECK(wrc_defines[8].contains("MODE_HIT_LIGHTING_GI"));
+	CHECK_FALSE(wrc_defines[8].contains("MODE_WORLD_CACHE"));
+	CHECK(wrc_defines[9].contains("MODE_HIT_RESOLVE"));
+	CHECK_FALSE(wrc_defines[9].contains("MODE_WORLD_CACHE"));
 	const String wrc_wc_src = NextGIWRC::build_update_shader_source(6);
 	CHECK(wrc_wc_src.contains("nextgi_wrc_wc_lookup"));
 }

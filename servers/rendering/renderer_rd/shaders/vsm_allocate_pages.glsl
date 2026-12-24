@@ -38,7 +38,8 @@
 // marking pass (vsm_mark_pages.glsl), one dispatch per mode, in this order:
 // MODE_UPDATE: one thread per physical page. A page whose entry was cleared (a freed light, a new
 //   pool) is free again (orphaned); a page whose entry is requested is kept and stamped with the
-//   frame; a page no view requested for cache_frames frames, or whose clipmap slot scrolled to new
+//   frame, and its static layer is dirty when it was drawn with a larger geometry error than this
+//   view's (every VSM_PAGE_REFRESH_FRAMES-th such page per frame); a page no view requested for cache_frames frames, or whose clipmap slot scrolled to new
 //   ground without a request, is dropped; the rest stay cached. Free and cached pages go into
 //   buckets: 0 for free pages, then cache_frames - age, so the oldest cached pages come first.
 // MODE_SCAN: one thread: the buckets' offsets and the free list's length.
@@ -166,6 +167,10 @@ layout(push_constant, std430) uniform Params {
 	uint request_capacity;
 	uint phase;
 	uint deferred_budget; // GodotNext: vsm_caching (#212). 0 = unlimited.
+	uint error_level; // GodotNext: vsm_caching (#212). PageRecord error level of the pages this view draws.
+	uint pad0;
+	uint pad1;
+	uint pad2;
 }
 params;
 
@@ -219,6 +224,11 @@ void main() {
 			vsm_count(VSM_STATE_ORPHANED);
 		} else if ((entry & VSM_ENTRY_REQUESTED) != 0u) {
 			page.y = params.frame;
+			// GodotNext: vsm_caching (#212). Drawn while the cut used a larger error: refresh it, some pages per frame.
+			if (((page.w & VSM_PAGE_ERROR_MASK) >> VSM_PAGE_ERROR_SHIFT) > params.error_level && (entry & VSM_ENTRY_DIRTY_STATIC) == 0u && (p + params.frame) % VSM_PAGE_REFRESH_FRAMES == 0u) {
+				vsm_page_table.entries[index] = entry | VSM_ENTRY_DIRTY_STATIC;
+				page.w |= VSM_PAGE_FLAG_ERROR_REFRESH;
+			}
 		} else {
 			uint age = params.frame - page.y;
 			// GodotNext: vsm_caching (#212). Evict unrequested pages whose static layer is dirty so their
@@ -232,7 +242,7 @@ void main() {
 			} else {
 				vsm_count(VSM_STATE_CACHED);
 				if ((page.w & VSM_PAGE_FLAG_HAS_DYNAMIC_CURR) != 0u) {
-					page.w = VSM_PAGE_FLAG_HAS_DYNAMIC_PREV;
+					page.w = (page.w & VSM_PAGE_ERROR_MASK) | VSM_PAGE_FLAG_HAS_DYNAMIC_PREV;
 				}
 				if (age != 0u) {
 					bucket = params.cache_frames - age;
@@ -652,19 +662,25 @@ void main() {
 			}
 		}
 	}
+	bool refresh_deferred = false;
 	if (allocated && p < params.pool_pages && (entry & VSM_ENTRY_DIRTY_MASK) != 0u) {
 		uint flags = pages.data[p].w;
+		refresh_deferred = deferred_static && (flags & VSM_PAGE_FLAG_ERROR_REFRESH) != 0u;
+		flags &= ~VSM_PAGE_FLAG_ERROR_REFRESH;
 		// Layer 1 may be redrawn while the static depth still waits.
 		if ((emit_flags & VSM_ENTRY_DIRTY_DYNAMIC) != 0u) {
 			uint prev = (flags & VSM_PAGE_FLAG_HAS_DYNAMIC_CURR) != 0u ? VSM_PAGE_FLAG_HAS_DYNAMIC_PREV : 0u;
 			flags = (flags & ~(VSM_PAGE_FLAG_HAS_DYNAMIC_PREV | VSM_PAGE_FLAG_HAS_DYNAMIC_CURR)) | prev;
 		}
+		if ((emit_flags & VSM_ENTRY_DIRTY_STATIC) != 0u) {
+			flags = (flags & ~VSM_PAGE_ERROR_MASK) | (params.error_level << VSM_PAGE_ERROR_SHIFT);
+		}
 		uint deferred_count = (flags & VSM_PAGE_DEFER_MASK) >> VSM_PAGE_DEFER_SHIFT;
-		uint next_count = deferred_static ? min(deferred_count + 1u, VSM_DEFER_BUCKET_COUNT - 1u) : 0u;
+		uint next_count = deferred_static ? min(deferred_count + 1u, VSM_DEFER_BUCKET_COUNT - 1u) : ((emit_flags & VSM_ENTRY_DIRTY_STATIC) != 0u ? 0u : deferred_count);
 		pages.data[p].w = (flags & ~VSM_PAGE_DEFER_MASK) | (next_count << VSM_PAGE_DEFER_SHIFT);
 	}
 	uint cleared = VSM_ENTRY_REQUESTED | VSM_ENTRY_COARSE | VSM_ENTRY_DIRTY_DYNAMIC | VSM_ENTRY_SCROLLED;
-	if (!deferred_static) {
+	if (!deferred_static || refresh_deferred) { // A deferred refresh leaves a valid page, not a dirty one.
 		cleared |= VSM_ENTRY_DIRTY_STATIC;
 	}
 	if (allocated) {

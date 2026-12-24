@@ -460,6 +460,18 @@ public:
 	// Six bits above the layer flags count consecutive deferrals of a requested static page.
 	static constexpr uint32_t PAGE_DEFER_SHIFT = 2;
 	static constexpr uint32_t PAGE_DEFER_MASK = (DEFER_BUCKET_COUNT - 1u) << PAGE_DEFER_SHIFT;
+	// The geometry error the static layer was drawn with, log2 of its shadow texels (page_error_level()). A requested
+	// page drawn with a larger error than the view's is drawn again (nextgeo_vsm_coupled_max_texel_error() raises the
+	// error while the main view's cluster lists overflow).
+	static constexpr uint32_t PAGE_ERROR_SHIFT = 8;
+	static constexpr uint32_t PAGE_ERROR_MASK = 3u << PAGE_ERROR_SHIFT;
+	// Only for that error, while one view allocates: the depth is still valid, so a page the deferral budget holds back
+	// loses ENTRY_DIRTY_STATIC again, and is not evicted for it.
+	static constexpr uint32_t PAGE_FLAG_ERROR_REFRESH = 1u << 10;
+	// A view refreshes every PAGE_REFRESH_FRAMES-th page, so the error's return does not redraw them all in one frame.
+	static constexpr uint32_t PAGE_REFRESH_FRAMES = 8;
+	static bool page_refresh_due(uint32_t p_page, uint32_t p_frame) { return (p_page + p_frame) % PAGE_REFRESH_FRAMES == 0u; }
+	static uint32_t page_error_level(float p_max_texel_error) { return p_max_texel_error >= 4.0f ? 2u : (p_max_texel_error >= 2.0f ? 1u : 0u); }
 	// The per-map state buffer: MAP_STATE_REGIONS regions of the page table's map count (uints).
 	enum MapStateRegion : uint32_t {
 		MAP_STATE_REQUESTS, // Entries first requested in the view, per map.
@@ -593,7 +605,7 @@ public:
 	// requests, then the rest), in place on a page table and the page records. Pages go out in
 	// free-list order (bucket, then page index); the GPU hands them out in atomic order, so only the
 	// counts and the outcomes that do not depend on that order compare.
-	static AllocationCounts allocate_model(uint32_t *r_table, uint64_t p_table_entries, PageRecord *r_pages, uint32_t p_pool_pages, uint32_t p_grid_width, const uint32_t *p_requests, uint32_t p_request_count, uint32_t p_frame, uint32_t p_cache_frames, uint32_t p_resident_count = 0, uint32_t p_deferred_budget = 0, const uint32_t *p_page_coverage = nullptr);
+	static AllocationCounts allocate_model(uint32_t *r_table, uint64_t p_table_entries, PageRecord *r_pages, uint32_t p_pool_pages, uint32_t p_grid_width, const uint32_t *p_requests, uint32_t p_request_count, uint32_t p_frame, uint32_t p_cache_frames, uint32_t p_resident_count = 0, uint32_t p_deferred_budget = 0, const uint32_t *p_page_coverage = nullptr, uint32_t p_error_level = 0);
 	// GodotNext: vsm_caching (#212, plan §21.3 contract S5).
 	static const char *const SETTING_DEFERRED_INVALIDATION_BUDGET;
 	static constexpr uint32_t CACHE_MOTION_COOLDOWN_FRAMES = 8;
@@ -627,14 +639,18 @@ public:
 	static uint32_t classify_shadow_cache_dynamic(const CacheClassificationInput &p_input);
 	// Monotonic mapping from screen pixel count to [0, DEFER_BUCKET_COUNT) (highest coverage first).
 	static uint32_t coverage_bucket(uint32_t p_pixels);
-	// std430 layout of VSMInvalidationBox in vsm_invalidate.glsl (32 bytes).
+	// std430 layout of VSMInvalidationBox in vsm_invalidate.glsl (48 bytes).
 	struct InvalidationBox {
 		float min_pos[3] = {};
 		uint32_t layer_mask = 0xFFFFFFFFu;
 		float max_pos[3] = {};
 		uint32_t dirty_flags = 0u;
+		// Directional pages whose texels are this size (meters) or larger keep their depth: the change is finer than
+		// they can show (geometry detail that streamed in).
+		float texel_limit = 3.4e38f;
+		uint32_t pad[3] = {};
 	};
-	static_assert(sizeof(InvalidationBox) == 32, "InvalidationBox matches VSMInvalidationBox in vsm_invalidate.glsl.");
+	static_assert(sizeof(InvalidationBox) == 48, "InvalidationBox matches VSMInvalidationBox in vsm_invalidate.glsl.");
 	// One map invalidation for vsm_invalidate.glsl MODE_MAPS (a uvec4).
 	struct PendingMapInvalidation {
 		uint32_t map = 0;
@@ -646,17 +662,21 @@ public:
 	// Drops the pending invalidations of maps [p_first_map, p_first_map + p_map_count), which were freed.
 	static void prune_map_invalidations(LocalVector<PendingMapInvalidation> &r_pending, uint32_t p_first_map, uint32_t p_map_count);
 	// A scenario's swept-bounds invalidation events (RendererSceneRender::RenderVSMInvalidation: world_aabb,
-	// layer_mask, dirty_flags) are kept until a page-marking view applies them, so the list is capped: past
-	// MAX_PENDING_INVALIDATIONS events a new one merges into the last (a larger box only invalidates more pages).
+	// layer_mask, dirty_flags, texel_limit) are kept until a page-marking view applies them, so the list is capped: past
+	// MAX_PENDING_INVALIDATIONS events a new one merges into the last of its kind, the same dirty flags with or without
+	// a texel limit (a larger box only invalidates more pages, but a dynamic box must not take a static one's limit).
 	static constexpr uint32_t MAX_PENDING_INVALIDATIONS = 16384;
 	template <typename T>
 	static void append_invalidation(LocalVector<T> &r_list, const T &p_event) {
-		if (r_list.size() >= MAX_PENDING_INVALIDATIONS) {
-			T &last = r_list[r_list.size() - 1];
-			last.world_aabb.merge_with(p_event.world_aabb);
-			last.layer_mask |= p_event.layer_mask;
-			last.dirty_flags |= p_event.dirty_flags;
-			return;
+		constexpr float NO_LIMIT = 3.4e38f;
+		for (uint32_t i = MAX_PENDING_INVALIDATIONS - 1; i < r_list.size(); i++) {
+			T &last = r_list[i];
+			if (last.dirty_flags == p_event.dirty_flags && (last.texel_limit < NO_LIMIT) == (p_event.texel_limit < NO_LIMIT)) {
+				last.world_aabb.merge_with(p_event.world_aabb);
+				last.layer_mask |= p_event.layer_mask;
+				last.texel_limit = MAX(last.texel_limit, p_event.texel_limit);
+				return;
+			}
 		}
 		r_list.push_back(p_event);
 	}
@@ -1037,12 +1057,20 @@ public:
 	// A ray ends this many texels of the sampled mip from the receiver's texel in the map, so it reads at
 	// most the neighboring page: half a page. This clamps the penumbra.
 	static constexpr float SMRT_MAX_TEXELS = float(PAGE_SIZE / 2);
-	// The first step's height above the receiver, toward the light, in texels of the sampled mip.
+	// The first step's height above the receiver, toward the light, in texels of the sampled mip. A directional light's
+	// rays start higher, at 0.75 texel-heights: this is their lower limit.
 	static constexpr float SMRT_FIRST_STEP_TEXELS = 2.0f;
 	// The receiver's offset along its normal (times the sine of its angle to the light) and the depth bias
-	// of every compare, in texels of the mip a sample reads.
+	// of every compare, in texels of the mip a sample reads. A directional light's rays, 2 x 2 tap and Prefiltered
+	// Distant take a smaller offset: a ray's blocker must also be above the receiver's plane at the texel's center, so
+	// the offset only has to cover how far the surface departs from that plane. Too large an offset lets light in at
+	// contacts and on grazing surfaces. MegaLights only knows the shading normal and keeps the larger one.
 	static constexpr float SMRT_NORMAL_BIAS_TEXELS = 1.5f;
+	static constexpr float SMRT_DIRECTIONAL_NORMAL_BIAS_TEXELS = 0.5f;
 	static constexpr float SMRT_DEPTH_BIAS_TEXELS = 1.0f;
+	// The steepest receiver plane followed, in depth per distance across the directional map (89 degrees). The smart bias
+	// applies down to an N.L of 0.02, where the slope is 50.
+	static constexpr float SMRT_DIRECTIONAL_MAX_SLOPE = 50.0f;
 	// Local lights: no step goes further than this share of the way from the receiver to the light, and
 	// the march ends once the ray sweeps this tangent angle (tan 5 deg) across the light face so penumbras
 	// stay resolution-independent across mips and cache-coherent for near-light casters.
@@ -1089,7 +1117,13 @@ public:
 	static float directional_horizon_offset(float p_tan_half_angle);
 	static float local_horizon_offset(float p_radius, float p_distance);
 	// CPU model of vsm_screen_space_receiver_trace()'s depth-comparison and smart-bias rules in vsm_shadow_mask.glsl.
-	static bool screen_space_receiver_sample_occluded(float p_ray_lin_z, float p_buf_lin_z, float p_footprint, float p_n_dot_v, float p_n_dot_l);
+	// p_reach is screen_space_receiver_reach(): the trace's lengths are shares of the view's height at the receiver,
+	// given as shares of the depth at which a view of 75 degrees sees that height. A long lens then does not treat a
+	// surface as being a meter thick. A wider view keeps the depth (p_view_depth, infinite for an orthographic view):
+	// the height would make thin objects thicker.
+	static constexpr float SCREEN_TRACE_VIEW_HEIGHT = 1.5346540f; // 2 * tan(75 / 2 degrees).
+	static float screen_space_receiver_reach(float p_footprint, uint32_t p_screen_height, float p_view_depth) { return MIN(p_footprint * float(p_screen_height) / SCREEN_TRACE_VIEW_HEIGHT, p_view_depth); }
+	static bool screen_space_receiver_sample_occluded(float p_ray_lin_z, float p_buf_lin_z, float p_footprint, float p_reach, float p_n_dot_v, float p_n_dot_l);
 	static float screen_space_smart_bias_advance(float p_clear_dist, float p_footprint, float &r_bias_scale);
 	// The level and mip the projection reads for a receiver: the marking pass's fine request
 	// (mark_directional_point()), so the sample finds the page the view asked for.
@@ -1143,6 +1177,7 @@ public:
 		bool adaptive_rays = false;
 		bool penumbra_tile = false;
 		bool skip_backface = true;
+		float bias_scale = 1.0f; // Directional: screen_space_smart_bias_advance()'s, where the screen trace found the way clear.
 		uint32_t *out_rays_traced = nullptr;
 	};
 	// The nearest depth of a pool texel (the larger packed value of the two layers), +INF when empty.

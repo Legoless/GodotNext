@@ -179,6 +179,10 @@ public:
 	virtual AABB multimesh_get_aabb(RID p_multimesh);
 	// GodotNext: vsm_caching (#212). True when the MultiMesh is indirect or updated recently.
 	virtual bool multimesh_is_vsm_dynamic(RID p_multimesh) const { return false; }
+	// GodotNext: vsm_caching (#212). The largest nextgeo_vsm_instance_scale() of the elements, or a value no scale
+	// reaches when it is not tracked (a custom AABB, 2D transforms, or transforms the CPU never saw).
+	static constexpr float MULTIMESH_SCALE_UNKNOWN = 3.4e38f;
+	virtual float multimesh_get_max_element_scale(RID p_multimesh) const { return MULTIMESH_SCALE_UNKNOWN; }
 
 	// GodotNext: nextgeo_foliage_instancing (#151, plan §21.4 N10). GPU expansion metadata for eligible 3D non-indirect MultiMeshes.
 	struct MultiMeshNextGeoInfo {
