@@ -76,6 +76,10 @@ comparisons against black-box UE 5.9. **UE 5.9 parity unverified.**
   still from each forest camera, 70% bounce reduced error in dark areas in three of four views but raised
   whole-frame MAE by 0.17 to 0.55 compared with 100%. The trailer retains the approved 70% in all eight.
   These are review measurements only. **UE 5.9 parity unverified.**
+- **After cleanup.** Both checkouts retain the scene imports and reference recordings. The eight native
+  comparison recordings passed their checksum checks. All 3,000 frames of the 4K trailer matched the
+  assembled chapters, and playback and frame stepping passed. Allow for a full rebuild of intermediate
+  objects on the next compile and a cold derived data cache on the next UE capture.
 - Separate finding outside this change. `Environment.nextgi_energy` is stored and passed on, but no renderer
   code reads it. No issue filed yet.
 
