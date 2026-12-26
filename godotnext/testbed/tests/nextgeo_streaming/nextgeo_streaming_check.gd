@@ -51,6 +51,7 @@ func _ready() -> void:
 	ProjectSettings.set_setting("rendering/nextgeo/debug_stats", true)
 	ProjectSettings.set_setting("rendering/nextgeo/debug_stats_interval", 1)
 	ProjectSettings.set_setting("rendering/nextgeo/max_pixel_error", 0.0)
+	ProjectSettings.set_setting("rendering/nextgeo/occlusion", false) # Compared with the CPU cut, which has no Hi-Z.
 	ProjectSettings.set_setting("rendering/limits/nextgeo/geometry_cache_mb", CACHE_MB)
 	ProjectSettings.set_setting("rendering/limits/nextgeo/page_upload_kib_per_frame", 256)
 	ProjectSettings.set_setting("rendering/nextgeo/streaming/debug_io_delay_ms", Vector2(0.0, 0.0))

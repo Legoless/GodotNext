@@ -3660,7 +3660,7 @@ void fragment_shader(in SceneData scene_data) {
 									vsm_normal = -geo_normal;
 								}
 #endif
-								shadow = vsm_shadow_directional_ex(directional_lights.data[i].vsm_map_base, dir_vsm_flags, vsm_world_position(vertex), vsm_world_normal(vsm_normal), sqrt(vsm_size / (2.0 - vsm_size)), depth_z, vsm_pixel_noise(), bool(VSM_CULL_BACKFACES), true, vsm_unused_rays);
+								shadow = vsm_shadow_directional_ex(directional_lights.data[i].vsm_map_base, dir_vsm_flags, vsm_world_position(vertex), vsm_world_normal(vsm_normal), sqrt(vsm_size / (2.0 - vsm_size)), depth_z, vsm_pixel_noise(), vsm_level_noise(), bool(VSM_CULL_BACKFACES), true, vsm_unused_rays);
 							}
 						} else if (sc_use_directional_soft_shadows() && directional_lights.data[i].softshadow_angle > 0) {
 #else
@@ -3925,7 +3925,7 @@ void fragment_shader(in SceneData scene_data) {
 			} else
 #endif
 			if (vsm_transmittance && directional_lights.data[i].shadow_opacity > 0.001) {
-				float vsm_thickness = vsm_transmittance_directional(directional_lights.data[i].vsm_map_base, directional_lights.data[i].vsm_flags, vsm_world_position(vertex - geo_normal * directional_lights.data[i].shadow_transmittance_bias.x), -vertex.z);
+				float vsm_thickness = vsm_transmittance_directional(directional_lights.data[i].vsm_map_base, directional_lights.data[i].vsm_flags, vsm_world_position(vertex - geo_normal * directional_lights.data[i].shadow_transmittance_bias.x), -vertex.z, vsm_level_noise());
 				if (vsm_thickness >= 0.0) {
 					transmittance_z = vsm_thickness;
 				}

@@ -124,12 +124,13 @@ static_assert(sizeof(TSR_STABILITY_TUNING) / sizeof(TSR_STABILITY_TUNING[0]) == 
 
 // Slots in the stability uniform buffer; TSR_STABILITY_TUNING never exceeds it.
 inline constexpr uint32_t TSR_PERSISTENT_MAX_FRAMES = 4;
-// K: a slot is overwritten every K frames, in turn. Above two history convergence
-// times (2 x 16 frames) and sharing no factor with the jitter phase counts at the
+// K: a slot is overwritten every K frames, in turn. Above two confidence
+// ramps (2 x 16 frames) and sharing no factor with the jitter phase counts at the
 // T-line scales (8, 18 and 32), so successive captures differ in jitter phase.
 inline constexpr uint32_t TSR_PERSISTENT_INTERVAL_FRAMES = 35;
-// Frames after a history reset before the first capture: #194 raises a pixel's
-// confidence by 1/16 per frame, so the history has converged by then.
+// Frames after a history reset before the first capture: the length of the
+// confidence ramp (#194, 1/16 per frame). Up to 100% render scale a 200% history
+// still holds about a sixth of its first frame then, and a tenth after 26 frames.
 inline constexpr uint32_t TSR_PERSISTENT_WARMUP_FRAMES = 16;
 
 // Confidence a resurrected sample starts with at a full-size persistent frame

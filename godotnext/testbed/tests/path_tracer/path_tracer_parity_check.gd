@@ -806,11 +806,31 @@ func _check_motion_blur() -> void:
 	var trail_sharp := _mean_rgb(sharp_info, 0.42, 0.35, 0.56, 0.65)
 	ProjectSettings.set_setting("rendering/global_illumination/nextgi/path_tracing_motion_blur_shutter", 1.0)
 
+	# An object that has stopped is not blurred, also where the camera does not see it.
+	for i in 3:
+		_mover.position = _cam.to_global(Vector3(i, 0.0, 3.0))
+		await get_tree().process_frame
+	for i in 3:
+		await get_tree().process_frame
+	var stopped_count := int(_vp.get_path_tracing_info().get("motion_moving_instances", -1))
+	# One that keeps moving there is, also while the scene frees other instances: that stores the moves before the draw.
+	var short_lived: Array[MeshInstance3D] = []
+	for i in 8:
+		short_lived.push_back(MeshInstance3D.new())
+		add_child(short_lived[i])
+	for i in 8:
+		_mover.position = _cam.to_global(Vector3(-0.5 * i, 0.0, 3.0))
+		short_lived[i].queue_free()
+		await get_tree().process_frame
+	var unseen_count := int(_vp.get_path_tracing_info().get("motion_moving_instances", 0))
+
 	var nonfinite := int(blur_info.get("nonfinite", 0)) + int(sharp_info.get("nonfinite", 0))
-	var ok := nonfinite == 0 and motion_active and moving_count >= 1 and trail_blur.x > trail_sharp.x + 0.05
+	var ok := nonfinite == 0 and motion_active and moving_count >= 1 and trail_blur.x > trail_sharp.x + 0.05 and stopped_count == 0 and unseen_count == 1
 	_record("motion_blur", ok, {
 		"motion_blur_active": motion_active,
 		"motion_moving_instances": moving_count,
+		"moving_instances_after_stop": stopped_count,
+		"moving_instances_unseen": unseen_count,
 		"trail_blur_r": trail_blur.x,
 		"trail_sharp_r": trail_sharp.x,
 		"nonfinite": nonfinite,

@@ -607,6 +607,25 @@ inline bool nextgeo_vsm_sw_route(const float p_transform[3][4], float p_scale, c
 	return edge_texels < p_threshold_texels;
 }
 
+// Page bounds in a directional map from extents already in its texels (level 0) and depth. Matches
+// vsm_dir_projected_page_bounds() in cluster_cull.glsl.
+inline bool nextgeo_vsm_dir_projected_page_bounds(float p_min_tx, float p_max_tx, float p_min_ty, float p_max_ty, float p_min_d, const RendererVirtualShadowMapStorage::MapData &p_md, uint32_t p_mip, const Vector2i &p_slot, Vector2 &r_px_min, Vector2 &r_px_max, float &r_min_depth) {
+	using VSM = RendererVirtualShadowMapStorage;
+	const uint32_t mask = (VSM::PAGES_PER_SIDE >> p_mip) - 1u;
+	const int32_t mip_ox = p_md.origin[0] >> int32_t(p_mip);
+	const int32_t mip_oy = p_md.origin[1] >> int32_t(p_mip);
+	const int32_t abs_px = mip_ox + int32_t((uint32_t(p_slot.x) - uint32_t(mip_ox)) & mask);
+	const int32_t abs_py = mip_oy + int32_t((uint32_t(p_slot.y) - uint32_t(mip_oy)) & mask);
+	const float page_texels = float(VSM::PAGE_SIZE << p_mip);
+	const float inv_mip_scale = 1.0f / float(1u << p_mip);
+	const float pmin_x = float(abs_px) * page_texels;
+	const float pmin_y = float(abs_py) * page_texels;
+	r_px_min = Vector2((p_min_tx - pmin_x) * inv_mip_scale, (p_min_ty - pmin_y) * inv_mip_scale);
+	r_px_max = Vector2((p_max_tx - pmin_x) * inv_mip_scale, (p_max_ty - pmin_y) * inv_mip_scale);
+	r_min_depth = p_min_d;
+	return r_px_max.x >= 0.0f && r_px_min.x <= float(VSM::PAGE_SIZE) && r_px_max.y >= 0.0f && r_px_min.y <= float(VSM::PAGE_SIZE);
+}
+
 // Projects 8 world corners onto one VSM dirty page (mip, slot), returning whether the convex hull can
 // overlap the page, plus the page-local pixel bounds [0, PAGE_SIZE], minimum linear depth, and whether
 // the box straddles a local face's near plane. Matches cluster_cull.glsl VSM_VIEW.
@@ -638,19 +657,7 @@ inline bool nextgeo_vsm_corners_page_bounds(const Vector3 p_corners[8], const Re
 				min_d = MIN(min_d, tz);
 			}
 		}
-		const uint32_t mask = (VSM::PAGES_PER_SIDE >> p_mip) - 1u;
-		const int32_t mip_ox = p_md.origin[0] >> int32_t(p_mip);
-		const int32_t mip_oy = p_md.origin[1] >> int32_t(p_mip);
-		const int32_t abs_px = mip_ox + int32_t((uint32_t(p_slot.x) - uint32_t(mip_ox)) & mask);
-		const int32_t abs_py = mip_oy + int32_t((uint32_t(p_slot.y) - uint32_t(mip_oy)) & mask);
-		const float page_texels = float(VSM::PAGE_SIZE << p_mip);
-		const float inv_mip_scale = 1.0f / float(1u << p_mip);
-		const float pmin_x = float(abs_px) * page_texels;
-		const float pmin_y = float(abs_py) * page_texels;
-		r_px_min = Vector2((min_tx - pmin_x) * inv_mip_scale, (min_ty - pmin_y) * inv_mip_scale);
-		r_px_max = Vector2((max_tx - pmin_x) * inv_mip_scale, (max_ty - pmin_y) * inv_mip_scale);
-		r_min_depth = min_d;
-		return r_px_max.x >= 0.0f && r_px_min.x <= float(VSM::PAGE_SIZE) && r_px_max.y >= 0.0f && r_px_min.y <= float(VSM::PAGE_SIZE);
+		return nextgeo_vsm_dir_projected_page_bounds(min_tx, max_tx, min_ty, max_ty, min_d, p_md, p_mip, p_slot, r_px_min, r_px_max, r_min_depth);
 	}
 
 	const float n = float(VSM::PAGES_PER_SIDE >> p_mip);
@@ -725,6 +732,27 @@ inline bool nextgeo_vsm_aabb_page_bounds(const Vector3 &p_min, const Vector3 &p_
 		corners[c] = Vector3((c & 1) ? p_max.x : p_min.x, (c & 2) ? p_max.y : p_min.y, (c & 4) ? p_max.z : p_min.z);
 	}
 	return nextgeo_vsm_corners_page_bounds(corners, p_md, p_mip, p_slot, r_px_min, r_px_max, r_min_depth, r_straddles_near);
+}
+
+// A sphere's own page bounds in a directional map (its box is up to sqrt(3) wider). One texel covers rounding near the
+// world's origin; 32-bit positions lose about a texel of level 0 per 2 km from it. Matches vsm_sphere_page_bounds() in
+// cluster_cull.glsl.
+inline bool nextgeo_vsm_sphere_page_bounds(const Vector3 &p_center, float p_radius, const RendererVirtualShadowMapStorage::MapData &p_md, uint32_t p_mip, const Vector2i &p_slot, Vector2 &r_px_min, Vector2 &r_px_max, float &r_min_depth, bool &r_straddles_near) {
+	using VSM = RendererVirtualShadowMapStorage;
+	if (p_md.kind != uint32_t(VSM::MAP_KIND_DIRECTIONAL) || p_mip >= VSM::MIP_COUNT || !(p_radius >= 0.0f)) {
+		const Vector3 extent(p_radius, p_radius, p_radius);
+		return nextgeo_vsm_aabb_page_bounds(p_center - extent, p_center + extent, p_md, p_mip, p_slot, r_px_min, r_px_max, r_min_depth, r_straddles_near);
+	}
+	r_straddles_near = false;
+	float c[3];
+	float e[3];
+	for (int row = 0; row < 3; row++) {
+		const float *r = p_md.rows[row];
+		c[row] = VSM::row_dot(r, p_center);
+		const float reach = Math::abs(r[0]) * Math::abs(p_center.x) + Math::abs(r[1]) * Math::abs(p_center.y) + Math::abs(r[2]) * Math::abs(p_center.z);
+		e[row] = p_radius * 1.0001f * Math::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]) + reach * 5.0e-7f + (row < 2 ? 1.0f : 0.0f);
+	}
+	return nextgeo_vsm_dir_projected_page_bounds(c[0] - e[0], c[0] + e[0], c[1] - e[1], c[1] + e[1], c[2] - e[2], p_md, p_mip, p_slot, r_px_min, r_px_max, r_min_depth);
 }
 
 inline bool nextgeo_vsm_local_aabb_page_bounds(const float p_transform[3][4], const Vector3 &p_local_min, const Vector3 &p_local_max, const RendererVirtualShadowMapStorage::MapData &p_md, uint32_t p_mip, const Vector2i &p_slot, Vector2 &r_px_min, Vector2 &r_px_max, float &r_min_depth, bool &r_straddles_near) {
@@ -1540,35 +1568,28 @@ inline bool nextgeo_vsm_retry_setup(
 		}
 		selected = pending_count;
 	} else {
-		// Pass 1: VSM_ENTRY_COARSE fallback pages first (zero-VRAM fallback protection for directional resident mips
-		// 4-6 and local root pages).
-		if (p_dirty != nullptr) {
+		// Pages without a whole copy first: a failure leaves them without some or all of their shadow. The others get theirs back
+		// (MODE_RESTORE). In each half ENTRY_COARSE fallback pages first (zero-VRAM fallback protection for directional
+		// resident mips 4-6 and local root pages), then dirty-index order (coarsest clipmap levels first).
+		for (uint32_t pick = 0u; pick < 4u && selected < k; pick++) {
 			for (uint32_t w = 0u; w < word_count && selected < k; w++) {
-				uint32_t bits = r_cur.retry[NEXTGEO_VSM_RETRY_P_BASE + w];
+				uint32_t bits = r_cur.retry[NEXTGEO_VSM_RETRY_P_BASE + w] & ~r_cur.retry[NEXTGEO_VSM_RETRY_S_BASE + w];
 				while (bits != 0u && selected < k) {
 					const uint32_t b = nextgeo_vsm_lsb32(bits);
 					bits &= bits - 1u;
 					const uint32_t i = (w << 5u) + b;
-					if ((p_dirty[d_begin + i].flags & VSM::ENTRY_COARSE) != 0u) {
+					uint32_t rank = 3u; // Without the dirty records, dirty-index order alone.
+					if (p_dirty != nullptr) {
+						const uint32_t flags = p_dirty[d_begin + i].flags;
+						rank = (VSM::dirty_record_whole(d_begin + i, flags) ? 2u : 0u) + ((flags & VSM::ENTRY_COARSE) != 0u ? 0u : 1u);
+					}
+					if (rank == pick) {
 						r_cur.retry[NEXTGEO_VSM_RETRY_S_BASE + w] |= (1u << b);
 						first_i = MIN(first_i, i);
 						last_i = MAX(last_i, i);
 						selected++;
 					}
 				}
-			}
-		}
-		// Pass 2: remaining pending pages in dirty-index order (coarsest clipmap levels first).
-		for (uint32_t w = 0u; w < word_count && selected < k; w++) {
-			uint32_t bits = r_cur.retry[NEXTGEO_VSM_RETRY_P_BASE + w] & ~r_cur.retry[NEXTGEO_VSM_RETRY_S_BASE + w];
-			while (bits != 0u && selected < k) {
-				const uint32_t b = nextgeo_vsm_lsb32(bits);
-				bits &= bits - 1u;
-				const uint32_t i = (w << 5u) + b;
-				r_cur.retry[NEXTGEO_VSM_RETRY_S_BASE + w] |= (1u << b);
-				first_i = MIN(first_i, i);
-				last_i = MAX(last_i, i);
-				selected++;
 			}
 		}
 	}
@@ -1638,7 +1659,8 @@ inline float nextgeo_vsm_coupled_max_texel_error(float p_prev_vsm_error, float p
 
 // Mirrors VSM_SETUP COMMIT (push.round == retry_rounds + 1). Marks (P_R \ S_R) U F_R as partial in r_page_table,
 // counts first marks into r_main.counters.partial_pages, records residual pages for next view's slice rule,
-// and publishes retry telemetry into r_main.counters.
+// and publishes retry telemetry into r_main.counters. Returns the residual pages: the unfinished ones that do not get all
+// of their old depth back (dirty_record_whole()). The others must not shrink the next view's slice.
 inline uint32_t nextgeo_vsm_retry_commit(
 		const NextGeoVSMRetryBlock &p_last,
 		NextGeoVSMRetryBlock &r_main,
@@ -1668,7 +1690,7 @@ inline uint32_t nextgeo_vsm_retry_commit(
 			const uint32_t b = nextgeo_vsm_lsb32(rem);
 			rem &= rem - 1u;
 			const uint32_t dirty_idx = d_begin + (w << 5u) + b;
-			residual++;
+			residual += p_dirty != nullptr && VSM::dirty_record_whole(dirty_idx, p_dirty[dirty_idx].flags) ? 0u : 1u;
 			if (p_dirty != nullptr && r_page_table != nullptr) {
 				const VSM::DirtyPageRecord &rec = p_dirty[dirty_idx];
 				const uint32_t mip = rec.packed_page & 0xFFu;

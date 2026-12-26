@@ -258,7 +258,7 @@ public:
 	static_assert(MAX_PHASE_CLUSTERS * 2u - 1u <= RendererRD::NEXTGEO_VIS_NORMAL_MAX);
 	static constexpr uint32_t HIZ_MAX_MIPS = 16;
 	static constexpr uint32_t REQUEST_CAPACITY = 32768;
-	static constexpr uint32_t REQUEST_USED_WORDS = 2048;
+	static constexpr uint32_t REQUEST_USED_WORDS = 65536; // One projected error per page slot (the 4095 MiB arena holds 65,520 slots of 64 KiB).
 	static constexpr uint32_t REQUEST_DEDUP_WORDS = 4096;
 	static constexpr uint32_t MAX_SHADOW_VIEWS = 80;
 	static constexpr uint32_t SHADOW_NODES_PER_VIEW = 8192;
@@ -386,7 +386,7 @@ private:
 	void _release_hiz();
 	RID _storage(uint32_t p_bytes);
 	RID _uniform_set(const LocalVector<RD::Uniform> &p_uniforms, int p_variant);
-	void _set_common_uniforms(LocalVector<RD::Uniform> &r_uniforms, RID p_counters, RID p_hiz_tex, RID p_input, RID p_output, RID p_groups, RID p_clusters, RID p_bvh_args_out, RID p_request_buf, bool p_include_splines = true);
+	void _set_common_uniforms(LocalVector<RD::Uniform> &r_uniforms, RID p_counters, RID p_hiz_tex, RID p_input, RID p_output, RID p_groups, RID p_clusters, RID p_bvh_args_out, RID p_request_buf, bool p_include_splines = true, RID p_deferred = RID());
 	void _set_shadow_uniforms(LocalVector<RD::Uniform> &r_uniforms, RID p_counters, RID p_input, RID p_output, RID p_groups, RID p_clusters, RID p_bvh_args_out, bool p_include_splines = true);
 	void _set_raster_bin_uniforms(LocalVector<RD::Uniform> &r_uniforms);
 	void _harvest_shadow_timestamps();
@@ -508,6 +508,7 @@ private:
 	RID request_ring[3];
 	uint32_t request_ring_cursor = 0;
 	bool request_ring_pending[3] = { false, false, false };
+	uint32_t request_ring_frame[3] = { 0, 0, 0 }; // The storage frame whose page table each request buffer was filled with.
 	LocalVector<uint64_t> pending_readback_tokens;
 	RID dummy_page_buf;
 	RID dummy_rw_buf;
@@ -521,6 +522,7 @@ private:
 	uint32_t hiz_mips = 0;
 	Size2i hiz_size;
 	bool hiz_primed = false;
+	RID hiz_depth; // The view depth hiz_texture[0] was built from; another view's Hi-Z must not steer this one.
 
 	bool initialized = false;
 	bool failed = false;

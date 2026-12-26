@@ -168,6 +168,26 @@ struct StagedPagePriorityComparator {
 	}
 };
 
+struct StagedPagePtrPriorityComparator {
+	template <typename T>
+	_FORCE_INLINE_ bool operator()(const T *p_a, const T *p_b) const {
+		return StagedPagePriorityComparator()(*p_a, *p_b);
+	}
+};
+
+// A waiting page follows its newest request: an older one changes nothing, and those of one frame are merged.
+template <typename T>
+void _merge_page_request(T &r_waiting, bool p_visible, float p_distance, float p_px_error, uint64_t p_request_frame) {
+	if (p_request_frame < r_waiting.request_frame) {
+		return;
+	}
+	const bool newer = p_request_frame > r_waiting.request_frame;
+	r_waiting.visible = p_visible || (!newer && r_waiting.visible);
+	r_waiting.distance = newer ? p_distance : MIN(r_waiting.distance, p_distance);
+	r_waiting.px_error = newer ? p_px_error : MAX(r_waiting.px_error, p_px_error);
+	r_waiting.request_frame = p_request_frame;
+}
+
 static constexpr uint32_t MAX_ACTIVE_READ_BATCHES = 8;
 static constexpr uint32_t MAX_ACTIVE_SCAN_BATCHES = 4;
 static constexpr uint32_t MIN_ITEMS_PER_IO_BATCH = 32;
@@ -918,24 +938,7 @@ void RendererVirtualMeshStorage::mesh_set_virtual_geometry(RID p_mesh, const Ren
 				}
 			}
 
-			const uint32_t cluster_offset = _alloc_clusters(cluster_bytes);
-			if (cluster_offset != UINT32_MAX && pinned_ok > 0) {
-				info.cluster_table_offset = cluster_offset;
-				info.cluster_table_size = cluster_bytes;
-				_upload_clusters(info.cluster_table_offset, info.cluster_blob.ptr(), info.cluster_table_size);
-				if (!info.cluster_skin_offsets.is_empty() && _ensure_cluster_skin_buffer()) {
-					const uint32_t dst_off = info.cluster_table_offset / 4u;
-					const uint32_t upload_bytes = uint32_t(info.cluster_skin_offsets.size()) * sizeof(uint32_t);
-					if (dst_off + upload_bytes <= cluster_skin_capacity) {
-						_upload_cluster_skin(dst_off, reinterpret_cast<const uint8_t *>(info.cluster_skin_offsets.ptr()), upload_bytes);
-					}
-				}
-				info.record.page_table_offset = info.cluster_table_offset / sizeof(ClusterGPUDesc);
-				info.record.page_count = pinned_ok;
-				if (info.record.cluster_count == 0) {
-					info.record.cluster_count = max_local_cluster_end;
-				}
-			} else {
+			if (!_publish_root_clusters(info, pinned_ok)) {
 				_free_mesh_page_slots(info);
 				info.cluster_blob.clear();
 				info.cluster_refine.clear();
@@ -1086,10 +1089,14 @@ void RendererVirtualMeshStorage::mesh_clear_virtual_geometry(RID p_mesh, uint32_
 	for (const QueuedPageKey &key : dead_keys) {
 		pending_requests.erase(key);
 	}
-	for (int32_t i = int32_t(staged_pages.size()) - 1; i >= 0; i--) {
-		if (staged_pages[uint32_t(i)].mesh == p_mesh) {
-			staged_pages.remove_at(uint32_t(i));
+	dead_keys.clear();
+	for (const KeyValue<QueuedPageKey, StagedPage> &E : staged_pages) {
+		if (E.key.mesh == p_mesh) {
+			dead_keys.push_back(E.key);
 		}
+	}
+	for (const QueuedPageKey &key : dead_keys) {
+		staged_pages.erase(key);
 	}
 
 	if (meshes.is_empty()) {
@@ -2231,11 +2238,10 @@ uint64_t RendererVirtualMeshStorage::get_effective_max_storage_buffer_range() co
 RendererVirtualMeshStorage::PageArenaLayout RendererVirtualMeshStorage::compute_page_arena_layout(uint64_t p_desired_bytes, uint32_t p_slot_page_size, uint32_t p_required_pinned_slots, uint64_t p_max_storage_buffer_range) {
 	PageArenaLayout layout;
 	const uint64_t slot_sz = MAX<uint64_t>(p_slot_page_size, 256u);
-	constexpr uint64_t HARD_CAP = 0x7FFF0000ull;
-	const uint64_t raw_cap = (p_max_storage_buffer_range > 0) ? MIN<uint64_t>(HARD_CAP, p_max_storage_buffer_range) : HARD_CAP;
+	const uint64_t raw_cap = (p_max_storage_buffer_range > 0) ? MIN<uint64_t>(PAGE_ARENA_MAX_BYTES, p_max_storage_buffer_range) : PAGE_ARENA_MAX_BYTES;
 	const uint64_t aligned_cap = (raw_cap / slot_sz) * slot_sz;
 
-	const uint64_t desired_clamped_hard = MIN<uint64_t>(p_desired_bytes, HARD_CAP);
+	const uint64_t desired_clamped_hard = MIN<uint64_t>(p_desired_bytes, PAGE_ARENA_MAX_BYTES);
 	const uint64_t desired_slots = MAX<uint64_t>(desired_clamped_hard / slot_sz, 1ull);
 	const uint64_t requested_aligned = desired_slots * slot_sz;
 	layout.requested_bytes = requested_aligned;
@@ -2346,11 +2352,11 @@ uint64_t RendererVirtualMeshStorage::_desired_page_arena_bytes() const {
 		if (ProjectSettings::get_singleton() != nullptr && ProjectSettings::get_singleton()->has_setting("rendering/limits/nextgeo/geometry_cache_mb")) {
 			mb = int64_t(ProjectSettings::get_singleton()->get_setting("rendering/limits/nextgeo/geometry_cache_mb"));
 		}
-		mb = CLAMP<int64_t>(mb, 1, 2047);
+		mb = CLAMP<int64_t>(mb, 1, int64_t(PAGE_ARENA_MAX_BYTES >> 20));
 		bytes = uint64_t(mb) * 1024ull * 1024ull;
 	}
 	const uint64_t slot_sz = MAX<uint64_t>(slot_page_size, 256u);
-	bytes = MIN<uint64_t>(bytes, 0x7FFF0000ull);
+	bytes = MIN<uint64_t>(bytes, PAGE_ARENA_MAX_BYTES);
 	const uint64_t slots = MAX<uint64_t>(bytes / slot_sz, 1ull);
 	return slots * slot_sz;
 }
@@ -2365,6 +2371,14 @@ uint64_t RendererVirtualMeshStorage::_desired_page_upload_budget_bytes() const {
 	}
 	kib = MAX<int64_t>(kib, 64);
 	return uint64_t(kib) * 1024ull;
+}
+
+uint32_t RendererVirtualMeshStorage::_staged_page_cap() const {
+	if (max_staged_pages_override > 0) {
+		return max_staged_pages_override;
+	}
+	const uint64_t budget_pages = _desired_page_upload_budget_bytes() / MAX<uint64_t>(slot_page_size, 1ull);
+	return uint32_t(CLAMP<uint64_t>(2ull * budget_pages, MAX_STAGED_PAGES, UINT32_MAX));
 }
 
 void RendererVirtualMeshStorage::_lru_unlink(uint32_t p_slot) {
@@ -2414,6 +2428,41 @@ void RendererVirtualMeshStorage::_touch_page_slot(uint32_t p_slot) {
 	}
 }
 
+// Marks a page and all its ancestors used and raises them to p_px_error. A page that this frame's walk already passed with at
+// least that error has passed it on to its ancestors, so the walk stops there: thousands of pages share most of theirs.
+void RendererVirtualMeshStorage::_touch_page_and_ancestors(const RID &p_mesh, uint32_t p_page_id, float p_px_error) {
+	MeshInfo *info = meshes.getptr(p_mesh);
+	if (info == nullptr || !info->page_dag_ready || p_page_id >= info->total_page_count) {
+		return;
+	}
+	if (info->page_walk.size() != info->total_page_count) {
+		info->page_walk.resize_initialized(info->total_page_count);
+		info->page_walk_error.resize_initialized(info->total_page_count);
+	}
+	page_walk_stack.clear();
+	page_walk_stack.push_back(p_page_id);
+	while (!page_walk_stack.is_empty()) {
+		const uint32_t cur = page_walk_stack[page_walk_stack.size() - 1];
+		page_walk_stack.remove_at(page_walk_stack.size() - 1);
+		if (info->page_walk[cur] == page_walk && info->page_walk_error[cur] >= p_px_error) {
+			continue;
+		}
+		info->page_walk[cur] = page_walk;
+		info->page_walk_error[cur] = p_px_error;
+		if (cur < info->page_to_slot.size() && info->page_to_slot[cur] != INVALID_PAGE_SLOT) {
+			_touch_page_slot(info->page_to_slot[cur]);
+			_raise_page_slot_priority(info->page_to_slot[cur], p_px_error);
+		}
+		if (cur < info->page_parents.size()) {
+			for (uint32_t parent_page : info->page_parents[cur]) {
+				if (parent_page < info->total_page_count) {
+					page_walk_stack.push_back(parent_page);
+				}
+			}
+		}
+	}
+}
+
 void RendererVirtualMeshStorage::_raise_page_slot_priority(uint32_t p_slot, float p_px_error) {
 	if (p_slot >= page_slots.size() || !page_slots[p_slot].occupied || !(p_px_error > 0.0f)) {
 		return;
@@ -2427,20 +2476,61 @@ void RendererVirtualMeshStorage::_raise_page_slot_priority(uint32_t p_slot, floa
 }
 
 float RendererVirtualMeshStorage::_page_slot_priority(const PageSlot &p_slot) const {
-	if (!(p_slot.priority > 0.0f) || frame <= p_slot.priority_frame) {
+	// Only frames with a GPU report count: while nothing is drawn, nothing renews the drawn pages, but the waiting ones keep
+	// their error.
+	const uint64_t now = last_used_report_frame > 0 ? last_used_report_frame : frame;
+	if (!(p_slot.priority > 0.0f) || now <= p_slot.priority_frame) {
 		return MAX(p_slot.priority, 0.0f);
 	}
-	const float age = float(frame - p_slot.priority_frame);
+	const float age = float(now - p_slot.priority_frame);
 	return p_slot.priority * Math::pow(0.5f, age / float(PAGE_PRIORITY_HALF_LIFE_FRAMES));
+}
+
+bool RendererVirtualMeshStorage::_page_slot_unused(const PageSlot &p_slot) const {
+	// Judge against the newest GPU report: a frame without one says nothing about what is drawn.
+	return last_used_report_frame > 0
+			? p_slot.last_used_frame + PAGE_UNUSED_GRACE_FRAMES < last_used_report_frame
+			: p_slot.last_used_frame < frame;
+}
+
+// The error an incoming page must beat to take this one's slot. An unseen page is not free at once: it goes before a drawn
+// page of the same error, but one that fixes 2000 px and may come back into view outlasts those that fix a few.
+float RendererVirtualMeshStorage::_page_slot_replace_value(const PageSlot &p_slot) const {
+	if (!_page_slot_unused(p_slot)) {
+		return _page_slot_priority(p_slot);
+	}
+	if (last_used_report_frame == 0) {
+		return 0.0f; // Nothing is known about what is drawn.
+	}
+	const uint64_t age = last_used_report_frame - p_slot.last_used_frame;
+	if (age > PAGE_OUT_OF_VIEW_FRAMES) {
+		return 0.0f;
+	}
+	return _page_slot_priority(p_slot) * Math::pow(0.5f, float(age) / float(PAGE_UNSEEN_HALF_LIFE_FRAMES));
+}
+
+// Frames without a GPU report say nothing about the view. After a pause of them (a full-screen menu) the first report, which
+// a jittered page may miss, must not count them all at once. The order of use stays.
+void RendererVirtualMeshStorage::_skip_unreported_frames(uint64_t p_frames) {
+	for (PageSlot &ps : page_slots) {
+		ps.last_used_frame = MIN(ps.last_used_frame + p_frames, frame);
+		ps.priority_frame = MIN(ps.priority_frame + p_frames, frame);
+	}
+	for (KeyValue<QueuedPageKey, StagedPage> &E : staged_pages) {
+		E.value.request_frame = MIN(E.value.request_frame + p_frames, frame);
+	}
+	for (KeyValue<QueuedPageKey, PrioritizedPageRequest> &E : pending_requests) {
+		E.value.request_frame = MIN(E.value.request_frame + p_frames, frame);
+	}
 }
 
 uint32_t RendererVirtualMeshStorage::_replace_page_slot_by_priority(const MeshInfo &p_info, uint32_t p_page_id, float p_px_error, PageReplacementQueue &r_queue) {
 	if (!(p_px_error > 0.0f)) {
 		return INVALID_PAGE_SLOT;
 	}
+	SortArray<PageReplacementCandidate, PageReplacementCandidateComparator> heap;
 	if (!r_queue.built) {
 		r_queue.built = true;
-		r_queue.cursor = 0;
 		r_queue.candidates.clear();
 		for (uint32_t s = 0; s < page_slots.size(); s++) {
 			const PageSlot &ps = page_slots[s];
@@ -2452,24 +2542,26 @@ uint32_t RendererVirtualMeshStorage::_replace_page_slot_by_priority(const MeshIn
 				continue;
 			}
 			PageReplacementCandidate c;
-			c.priority = _page_slot_priority(ps);
+			c.value = _page_slot_replace_value(ps);
 			c.slot = s;
+			c.last_used_frame = ps.last_used_frame;
 			c.mesh = ps.mesh;
 			c.page_id = ps.page_id;
 			r_queue.candidates.push_back(c);
 		}
-		r_queue.candidates.sort();
+		heap.make_heap(0, r_queue.candidates.size(), r_queue.candidates.ptr());
 	}
 
 	const float limit = p_px_error * PAGE_REPLACEMENT_PRIORITY_RATIO;
-	while (r_queue.cursor < r_queue.candidates.size()) {
-		const PageReplacementCandidate c = r_queue.candidates[r_queue.cursor];
-		if (!(c.priority < limit)) {
-			return INVALID_PAGE_SLOT; // Sorted ascending: no cheaper leaf remains.
+	while (!r_queue.candidates.is_empty()) {
+		const PageReplacementCandidate c = r_queue.candidates[0];
+		if (!(c.value < limit)) {
+			return INVALID_PAGE_SLOT; // No cheaper leaf remains.
 		}
-		r_queue.cursor++;
+		heap.pop_heap(0, r_queue.candidates.size(), r_queue.candidates.ptr());
+		r_queue.candidates.resize(r_queue.candidates.size() - 1);
 		const PageSlot &ps = page_slots[c.slot];
-		if (!ps.occupied || ps.pinned || ps.mesh != c.mesh || ps.page_id != c.page_id || _page_slot_priority(ps) > c.priority) {
+		if (!ps.occupied || ps.pinned || ps.mesh != c.mesh || ps.page_id != c.page_id || _page_slot_replace_value(ps) > c.value) {
 			continue; // Reused or re-prioritized since the queue was built.
 		}
 		const MeshInfo *info = meshes.getptr(ps.mesh);
@@ -2479,10 +2571,11 @@ uint32_t RendererVirtualMeshStorage::_replace_page_slot_by_priority(const MeshIn
 		if (ps.mesh == p_info.mesh && p_page_id < p_info.page_parents.size() && p_info.page_parents[p_page_id].has(ps.page_id)) {
 			continue; // Never evict a parent of the incoming page.
 		}
+		const bool drawn = !_page_slot_unused(ps); // Evicting clears the slot.
 		if (_evict_slot(c.slot, true) && !free_page_slots.is_empty()) {
 			const uint32_t slot = free_page_slots[free_page_slots.size() - 1];
 			free_page_slots.remove_at(free_page_slots.size() - 1);
-			total_page_replacements++;
+			total_page_replacements += drawn ? 1u : 0u;
 			return slot;
 		}
 	}
@@ -2507,6 +2600,36 @@ void RendererVirtualMeshStorage::_evict_all_non_pinned_leaf_first() {
 			cur = next;
 		}
 	}
+}
+
+// Uploads the clusters of a mesh's pinned root pages. A mesh that has no place in the cluster table yet gets one.
+bool RendererVirtualMeshStorage::_publish_root_clusters(MeshInfo &r_info, uint32_t p_pinned_pages) {
+	if (r_info.cluster_blob.is_empty()) {
+		return false;
+	}
+	if (r_info.cluster_table_size == 0) {
+		const uint32_t cluster_bytes = uint32_t(r_info.cluster_blob.size());
+		const uint32_t cluster_offset = p_pinned_pages > 0 ? _alloc_clusters(cluster_bytes) : UINT32_MAX;
+		if (cluster_offset == UINT32_MAX) {
+			return false;
+		}
+		r_info.cluster_table_offset = cluster_offset;
+		r_info.cluster_table_size = cluster_bytes;
+		r_info.record.page_table_offset = cluster_offset / sizeof(ClusterGPUDesc);
+		r_info.record.page_count = p_pinned_pages;
+		if (r_info.record.cluster_count == 0) {
+			r_info.record.cluster_count = cluster_bytes / sizeof(ClusterGPUDesc);
+		}
+	}
+	_upload_clusters(r_info.cluster_table_offset, r_info.cluster_blob.ptr(), r_info.cluster_table_size);
+	if (!r_info.cluster_skin_offsets.is_empty() && _ensure_cluster_skin_buffer()) {
+		const uint32_t dst_off = r_info.cluster_table_offset / 4u;
+		const uint32_t upload_bytes = uint32_t(r_info.cluster_skin_offsets.size()) * sizeof(uint32_t);
+		if (dst_off + upload_bytes <= cluster_skin_capacity) {
+			_upload_cluster_skin(dst_off, reinterpret_cast<const uint8_t *>(r_info.cluster_skin_offsets.ptr()), upload_bytes);
+		}
+	}
+	return true;
 }
 
 bool RendererVirtualMeshStorage::_ensure_page_arena() {
@@ -2539,6 +2662,8 @@ bool RendererVirtualMeshStorage::_ensure_page_arena() {
 	const uint32_t total_slots = layout.slot_count;
 	const uint32_t actual_bytes = layout.arena_bytes;
 	if (!_resize_pages(actual_bytes)) {
+		page_capacity = 0; // The old buffer is gone too, so going back to its size must create it again.
+		WARN_PRINT_ONCE(vformat("NextGeo: could not create a geometry cache of %d MiB. Lower rendering/limits/nextgeo/geometry_cache_mb.", uint64_t(actual_bytes) >> 20));
 		return false;
 	}
 	last_page_arena_layout = layout;
@@ -2579,24 +2704,23 @@ bool RendererVirtualMeshStorage::_ensure_page_arena() {
 		for (uint32_t c = 0; c < info.cluster_skin_bones.size(); c++) {
 			info.cluster_skin_bones[c].clear();
 		}
+		uint32_t pinned_ok = 0;
 		for (uint32_t p = 0; p < info.root_page_count; p++) {
 			uint32_t c_count = 0;
 			if (int(p) < info.desc.root_pages.size() && _is_valid_raw_page(info.desc.root_pages[int(p)], c_count)) {
 				const uint32_t slot = _allocate_page_slot(true);
-				if (slot != INVALID_PAGE_SLOT) {
-					_install_page_in_slot(info, p, slot, info.desc.root_pages[int(p)], true, false);
+				if (slot != INVALID_PAGE_SLOT && _install_page_in_slot(info, p, slot, info.desc.root_pages[int(p)], true, false)) {
+					pinned_ok++;
 				}
 			}
 		}
-		if (info.cluster_table_size > 0 && !info.cluster_blob.is_empty()) {
-			_upload_clusters(info.cluster_table_offset, info.cluster_blob.ptr(), info.cluster_table_size);
-			if (!info.cluster_skin_offsets.is_empty() && _ensure_cluster_skin_buffer()) {
-				const uint32_t dst_off = info.cluster_table_offset / 4u;
-				const uint32_t upload_bytes = uint32_t(info.cluster_skin_offsets.size()) * sizeof(uint32_t);
-				if (dst_off + upload_bytes <= cluster_skin_capacity) {
-					_upload_cluster_skin(dst_off, reinterpret_cast<const uint8_t *>(info.cluster_skin_offsets.ptr()), upload_bytes);
-				}
-			}
+		const bool was_missing = info.cluster_table_size == 0; // Registered while the arena could not be created.
+		if (_publish_root_clusters(info, pinned_ok) && was_missing) {
+			mesh_records[info.mesh_index] = info.record;
+			mesh_record_dirty[info.mesh_index] = 1;
+			mesh_records_dirty = true;
+			residency_changed_mesh_errors[info.mesh_index] = REFINED_ERROR_UNBOUNDED;
+			residency_changed_meshes.insert(info.mesh_index);
 		}
 		_recompute_mesh_refine_ok(info);
 	}
@@ -2618,8 +2742,11 @@ uint32_t RendererVirtualMeshStorage::_allocate_page_slot(bool p_pinned) {
 			const uint32_t next = page_slots[cur].lru_next;
 			const PageSlot &ps = page_slots[cur];
 			if (!ps.pinned && ps.occupied) {
-				const bool unused_this_frame = ps.last_used_frame < frame;
-				if (pass == 1 || unused_this_frame) {
+				const bool unused = _page_slot_unused(ps);
+				if (pass == 0 && !unused) {
+					break; // The list is in order of last use.
+				}
+				if (pass == 1 || unused) {
 					const MeshInfo *info = meshes.getptr(ps.mesh);
 					const bool has_resident_child = info != nullptr && ps.page_id < info->resident_child_count.size() && info->resident_child_count[ps.page_id] > 0;
 					if (!has_resident_child && _evict_slot(cur, true) && !free_page_slots.is_empty()) {
@@ -2637,7 +2764,7 @@ uint32_t RendererVirtualMeshStorage::_allocate_page_slot(bool p_pinned) {
 		// Pinned root pages are never dropped: grow the arena if every slot is already pinned,
 		// staying within the device's maxStorageBufferRange (#306).
 		const uint64_t max_storage_range = get_effective_max_storage_buffer_range();
-		const uint64_t hard_cap = (max_storage_range > 0) ? MIN<uint64_t>(0x7FFF0000ull, max_storage_range) : 0x7FFF0000ull;
+		const uint64_t hard_cap = (max_storage_range > 0) ? MIN<uint64_t>(PAGE_ARENA_MAX_BYTES, max_storage_range) : PAGE_ARENA_MAX_BYTES;
 		const uint64_t grown = uint64_t(page_slots.size() + 16u) * uint64_t(slot_page_size);
 		if (grown <= hard_cap) {
 			const uint64_t saved_override = page_arena_override_bytes;
@@ -2911,6 +3038,7 @@ bool RendererVirtualMeshStorage::_install_page_in_slot(MeshInfo &r_info, uint32_
 	ps.mesh = r_info.mesh;
 	ps.page_id = p_page_id;
 	ps.last_used_frame = frame;
+	ps.installed_frame = frame;
 	ps.occupied = true;
 	ps.pinned = p_pinned;
 	occupied_slot_count++;
@@ -3254,6 +3382,19 @@ void RendererVirtualMeshStorage::submit_page_requests(const PageRequest *p_reque
 		non_main_view_requests += p_count;
 		return;
 	}
+	for (uint32_t i = 0; i < p_count; i++) {
+		_submit_page_request(p_requests[i], frame);
+	}
+}
+
+void RendererVirtualMeshStorage::_submit_page_request(const PageRequest &p_request, uint64_t p_request_frame) {
+	if (p_request.mesh_index >= mesh_order.size()) {
+		return;
+	}
+	MeshInfo *info = meshes.getptr(mesh_order[p_request.mesh_index]);
+	if (info == nullptr || p_request.page_id >= info->total_page_count) {
+		return;
+	}
 
 	auto queue_or_merge = [&](MeshInfo &r_info, uint32_t p_page_id, bool p_visible, float p_distance, float p_px_error) {
 		if (p_page_id >= r_info.total_page_count) {
@@ -3271,19 +3412,14 @@ void RendererVirtualMeshStorage::submit_page_requests(const PageRequest *p_reque
 		if (in_flight_pages.has(key)) {
 			return;
 		}
-		for (StagedPage &staged : staged_pages) {
-			if (staged.mesh == r_info.mesh && staged.page_id == p_page_id) {
-				staged.visible = staged.visible || p_visible;
-				staged.distance = MIN(staged.distance, p_distance);
-				staged.px_error = MAX(staged.px_error, p_px_error);
-				return;
-			}
+		StagedPage *staged = staged_pages.getptr(key);
+		if (staged != nullptr) {
+			_merge_page_request(*staged, p_visible, p_distance, p_px_error, p_request_frame);
+			return;
 		}
 		PrioritizedPageRequest *existing = pending_requests.getptr(key);
 		if (existing != nullptr) {
-			existing->visible = existing->visible || p_visible;
-			existing->distance = MIN(existing->distance, p_distance);
-			existing->px_error = MAX(existing->px_error, p_px_error);
+			_merge_page_request(*existing, p_visible, p_distance, p_px_error, p_request_frame);
 		} else {
 			PrioritizedPageRequest pr;
 			pr.mesh = r_info.mesh;
@@ -3294,62 +3430,48 @@ void RendererVirtualMeshStorage::submit_page_requests(const PageRequest *p_reque
 			pr.visible = p_visible;
 			pr.distance = p_distance;
 			pr.px_error = p_px_error;
+			pr.request_frame = p_request_frame;
 			pending_requests.insert(key, pr);
 		}
 	};
 
-	for (uint32_t i = 0; i < p_count; i++) {
-		const PageRequest &req = p_requests[i];
-		if (req.mesh_index >= mesh_order.size()) {
-			continue;
-		}
-		MeshInfo *info = meshes.getptr(mesh_order[req.mesh_index]);
-		if (info == nullptr || req.page_id >= info->total_page_count) {
-			continue;
-		}
-
-		// Touch resident ancestors and expand any missing ancestor pages so parents load first.
-		if (info->page_dag_ready) {
-			LocalVector<uint32_t> stack;
-			HashSet<uint32_t> visited;
-			stack.push_back(req.page_id);
-			visited.insert(req.page_id);
-			while (!stack.is_empty()) {
-				const uint32_t cur = stack[stack.size() - 1];
-				stack.remove_at(stack.size() - 1);
-				queue_or_merge(*info, cur, req.visible, req.distance, req.px_error);
-				if (cur < info->page_parents.size()) {
-					for (uint32_t parent_page : info->page_parents[cur]) {
-						if (parent_page < info->total_page_count && !visited.has(parent_page)) {
-							visited.insert(parent_page);
-							stack.push_back(parent_page);
-						}
+	// Touch resident ancestors and expand any missing ancestor pages so parents load first.
+	if (info->page_dag_ready) {
+		LocalVector<uint32_t> stack;
+		HashSet<uint32_t> visited;
+		stack.push_back(p_request.page_id);
+		visited.insert(p_request.page_id);
+		while (!stack.is_empty()) {
+			const uint32_t cur = stack[stack.size() - 1];
+			stack.remove_at(stack.size() - 1);
+			queue_or_merge(*info, cur, p_request.visible, p_request.distance, p_request.px_error);
+			if (cur < info->page_parents.size()) {
+				for (uint32_t parent_page : info->page_parents[cur]) {
+					if (parent_page < info->total_page_count && !visited.has(parent_page)) {
+						visited.insert(parent_page);
+						stack.push_back(parent_page);
 					}
 				}
 			}
-		} else {
-			queue_or_merge(*info, req.page_id, req.visible, req.distance, req.px_error);
 		}
+	} else {
+		queue_or_merge(*info, p_request.page_id, p_request.visible, p_request.distance, p_request.px_error);
 	}
 }
 
-void RendererVirtualMeshStorage::touch_used_page_slots(const uint32_t *p_used_words, uint32_t p_word_count) {
-	if (p_used_words == nullptr || p_word_count == 0) {
+void RendererVirtualMeshStorage::touch_used_page_slots(const float *p_px_errors, uint32_t p_slot_count, uint32_t p_report_frame) {
+	if (p_px_errors == nullptr || p_slot_count == 0) {
 		return;
 	}
-	for (uint32_t w = 0; w < p_word_count; w++) {
-		uint32_t word = p_used_words[w];
-		while (word != 0u) {
-			uint32_t bit = 0u;
-			while ((word & (1u << bit)) == 0u) {
-				bit++;
-			}
-			word &= ~(1u << bit);
-			const uint32_t slot = w * 32u + bit;
-			if (slot < page_slots.size() && page_slots[slot].occupied) {
-				_touch_page_slot(slot);
-				pending_used_slots.push_back(slot);
-			}
+	used_report_pending = true;
+	const uint32_t count = MIN(p_slot_count, uint32_t(page_slots.size()));
+	for (uint32_t slot = 0; slot < count; slot++) {
+		if (p_px_errors[slot] > 0.0f && page_slots[slot].occupied && page_slots[slot].installed_frame < p_report_frame) {
+			_touch_page_slot(slot);
+			UsedPageSlot used;
+			used.slot = slot;
+			used.px_error = p_px_errors[slot];
+			pending_used_slots.push_back(used);
 		}
 	}
 }
@@ -3493,7 +3615,9 @@ void RendererVirtualMeshStorage::_poll_worker_batches() {
 			if (info->page_to_slot[res.page_id] != INVALID_PAGE_SLOT) {
 				continue;
 			}
-			staged_pages.push_back(res);
+			// Requests for a page on its way were not recorded, so its wait starts now: a read slower than the wait would
+			// otherwise be dropped on arrival and started again for good.
+			staged_pages.insert({ res.mesh, res.page_id }, res)->value.request_frame = frame;
 		}
 
 		memdelete(batch);
@@ -3520,8 +3644,31 @@ void RendererVirtualMeshStorage::_poll_worker_batches() {
 			pr.visible = req.visible;
 			pr.distance = req.distance;
 			pr.px_error = req.px_error;
-			submit_page_requests(&pr, 1, true);
+			_submit_page_request(pr, req.request_frame);
 		}
+	}
+}
+
+// A page the view stopped asking for neither waits for a slot nor holds its ancestors. It waits for a whole jitter cycle first:
+// one that shows in only some of its frames would otherwise be dropped and read again in every cycle, for good.
+void RendererVirtualMeshStorage::_drop_expired_page_requests() {
+	LocalVector<QueuedPageKey> expired;
+	for (const KeyValue<QueuedPageKey, StagedPage> &E : staged_pages) {
+		if (E.value.request_frame + PAGE_OUT_OF_VIEW_FRAMES < last_used_report_frame) {
+			expired.push_back(E.key);
+		}
+	}
+	for (const QueuedPageKey &key : expired) {
+		staged_pages.erase(key);
+	}
+	expired.clear();
+	for (const KeyValue<QueuedPageKey, PrioritizedPageRequest> &E : pending_requests) {
+		if (E.value.request_frame + PAGE_OUT_OF_VIEW_FRAMES < last_used_report_frame) {
+			expired.push_back(E.key);
+		}
+	}
+	for (const QueuedPageKey &key : expired) {
+		pending_requests.erase(key);
 	}
 }
 
@@ -3555,6 +3702,7 @@ void RendererVirtualMeshStorage::_dispatch_worker_batches() {
 	LocalVector<IODagScanItem> dag_scans;
 	HashMap<RID, uint32_t> scan_index;
 	LocalVector<PrioritizedPageRequest> ready_requests;
+	uint32_t urgent_requests = 0;
 	for (KeyValue<QueuedPageKey, PrioritizedPageRequest> &E : pending_requests) {
 		MeshInfo *info = meshes.getptr(E.key.mesh);
 		if (info == nullptr || E.value.generation != info->generation || E.key.page_id >= info->total_page_count) {
@@ -3591,14 +3739,22 @@ void RendererVirtualMeshStorage::_dispatch_worker_batches() {
 		}
 		E.value.topo_depth = E.key.page_id < info->page_topo_depth.size() ? info->page_topo_depth[E.key.page_id] : 0u;
 		ready_requests.push_back(E.value);
+		urgent_requests += E.value.visible && E.value.px_error > staged_read_error ? 1u : 0u;
 	}
 
 	if (dag_scans.is_empty() && ready_requests.is_empty()) {
 		return;
 	}
 
+	// Fill the staging, best first. Past that, read only what could take a slot at once. Reading whatever ranks above the last
+	// staged page would never end in a still view: request errors vary from frame to frame, so pages near that rank would be
+	// read and dropped in turns.
+	const uint32_t staged_cap = _staged_page_cap();
+	const uint32_t held_pages = staged_pages.size() + in_flight_pages.size();
+	const uint32_t readable = MIN(ready_requests.size(), MAX(urgent_requests, staged_cap - MIN(staged_cap, held_pages)));
 	SortArray<PrioritizedPageRequest, StagedPagePriorityComparator> sorter;
-	sorter.sort(ready_requests.ptr(), ready_requests.size());
+	sorter.partial_sort(0, ready_requests.size(), readable, ready_requests.ptr());
+	ready_requests.resize(readable);
 
 	// Scan visible, closest, highest-error foreground meshes first so large foreground cliffs and
 	// hero trees never starve behind hundreds of distant small clutter meshes.
@@ -3789,79 +3945,70 @@ void RendererVirtualMeshStorage::_process_streaming_frame() {
 	residency_changed_records.clear();
 	residency_changed_errors.clear();
 	last_frame_upload_bytes = 0;
+	const uint64_t cpu_t0 = OS::get_singleton() != nullptr ? OS::get_singleton()->get_ticks_usec() : 0;
 
 	if (!meshes.is_empty()) {
 		_ensure_page_arena();
 	}
 
 	_poll_worker_batches();
+	_drop_expired_page_requests();
 
 	// Mark resident ancestors of staged / pending / in-flight pages as used this frame
 	// so LRU eviction never drops an ancestor needed by an incoming child.
-	auto touch_ancestors = [&](const RID &p_mesh_rid, uint32_t p_page_id, float p_px_error) {
-		const MeshInfo *info = meshes.getptr(p_mesh_rid);
-		if (info == nullptr || !info->page_dag_ready || p_page_id >= info->total_page_count) {
-			return;
-		}
-		LocalVector<uint32_t> stack;
-		HashSet<uint32_t> visited;
-		stack.push_back(p_page_id);
-		visited.insert(p_page_id);
-		while (!stack.is_empty()) {
-			const uint32_t cur = stack[stack.size() - 1];
-			stack.remove_at(stack.size() - 1);
-			if (cur < info->page_to_slot.size() && info->page_to_slot[cur] != INVALID_PAGE_SLOT) {
-				_touch_page_slot(info->page_to_slot[cur]);
-				_raise_page_slot_priority(info->page_to_slot[cur], p_px_error);
-			}
-			if (cur < info->page_parents.size()) {
-				for (uint32_t parent_page : info->page_parents[cur]) {
-					if (parent_page < info->total_page_count && !visited.has(parent_page)) {
-						visited.insert(parent_page);
-						stack.push_back(parent_page);
-					}
-				}
-			}
-		}
-	};
-	for (StagedPage &sp : staged_pages) {
+	page_walk++;
+	for (KeyValue<QueuedPageKey, StagedPage> &E : staged_pages) {
+		StagedPage &sp = E.value;
 		const MeshInfo *info = meshes.getptr(sp.mesh);
 		if (info != nullptr && sp.page_id < info->page_topo_depth.size()) {
 			sp.topo_depth = info->page_topo_depth[sp.page_id];
 		}
-		touch_ancestors(sp.mesh, sp.page_id, sp.visible ? sp.px_error : 0.0f);
+		_touch_page_and_ancestors(sp.mesh, sp.page_id, sp.visible ? sp.px_error : 0.0f);
 	}
 	for (const KeyValue<QueuedPageKey, PrioritizedPageRequest> &E : pending_requests) {
-		touch_ancestors(E.key.mesh, E.key.page_id, E.value.visible ? E.value.px_error : 0.0f);
+		_touch_page_and_ancestors(E.key.mesh, E.key.page_id, E.value.visible ? E.value.px_error : 0.0f);
 	}
 	for (const QueuedPageKey &key : in_flight_pages) {
-		touch_ancestors(key.mesh, key.page_id, 0.0f);
+		_touch_page_and_ancestors(key.mesh, key.page_id, 0.0f);
 	}
-	for (const uint32_t &used_slot : pending_used_slots) {
-		if (used_slot < page_slots.size() && page_slots[used_slot].occupied) {
-			_touch_page_slot(used_slot);
-			touch_ancestors(page_slots[used_slot].mesh, page_slots[used_slot].page_id, 0.0f);
+	if (used_report_pending) {
+		used_report_pending = false;
+		if (last_used_report_frame > 0 && frame - last_used_report_frame > PAGE_REPORT_PAUSE_FRAMES) {
+			_skip_unreported_frames(frame - last_used_report_frame - 1);
+		}
+		last_used_report_frame = frame;
+	}
+	// A drawn page is raised by its current error, so its priority decays down to that and never below.
+	for (const UsedPageSlot &used : pending_used_slots) {
+		if (used.slot < page_slots.size() && page_slots[used.slot].occupied) {
+			_touch_page_slot(used.slot);
+			_touch_page_and_ancestors(page_slots[used.slot].mesh, page_slots[used.slot].page_id, used.px_error);
 		}
 	}
 	pending_used_slots.clear();
 
-	if (!staged_pages.is_empty()) {
-		SortArray<StagedPage, StagedPagePriorityComparator> sorter;
-		sorter.sort(staged_pages.ptr(), staged_pages.size());
+	// Map elements do not move, and nothing is inserted or erased before the end of the upload loop.
+	LocalVector<StagedPage *> staged_order;
+	staged_order.reserve(staged_pages.size());
+	for (KeyValue<QueuedPageKey, StagedPage> &E : staged_pages) {
+		staged_order.push_back(&E.value);
+	}
+	if (!staged_order.is_empty()) {
+		SortArray<StagedPage *, StagedPagePtrPriorityComparator> sorter;
+		sorter.sort(staged_order.ptr(), staged_order.size());
 	}
 
 	const bool capture_gpu_ts = RSG::utilities != nullptr && RSG::virtual_mesh_storage == this;
 	if (capture_gpu_ts) {
 		RSG::utilities->capture_timestamp("NextGeo Page Upload");
 	}
-	const uint64_t cpu_t0 = OS::get_singleton() != nullptr ? OS::get_singleton()->get_ticks_usec() : 0;
-
 	const uint64_t budget_bytes = _desired_page_upload_budget_bytes();
 	uint64_t uploaded_bytes = 0;
+	staged_read_error = FLT_MAX; // Uploads make room in the staging, so nothing has to be read past its cap.
 
-	if (!staged_pages.is_empty()) {
+	if (!staged_order.is_empty()) {
 		LocalVector<uint8_t> consumed;
-		consumed.resize(staged_pages.size());
+		consumed.resize(staged_order.size());
 		for (uint32_t i = 0; i < consumed.size(); i++) {
 			consumed[i] = 0u;
 		}
@@ -3872,11 +4019,11 @@ void RendererVirtualMeshStorage::_process_streaming_frame() {
 		bool uploaded_any = true;
 		while (uploaded_any && uploaded_bytes < budget_bytes) {
 			uploaded_any = false;
-			for (uint32_t i = 0; i < staged_pages.size(); i++) {
+			for (uint32_t i = 0; i < staged_order.size(); i++) {
 				if (consumed[i]) {
 					continue;
 				}
-				const StagedPage &sp = staged_pages[i];
+				const StagedPage &sp = *staged_order[i];
 				MeshInfo *info = meshes.getptr(sp.mesh);
 				if (info == nullptr || info->generation != sp.generation || sp.page_id >= info->total_page_count || sp.raw.is_empty()) {
 					consumed[i] = 1u;
@@ -3888,14 +4035,19 @@ void RendererVirtualMeshStorage::_process_streaming_frame() {
 					continue;
 				}
 				if (!_all_parent_pages_resident(*info, sp.page_id)) {
-					// Ensure missing parents are queued if not already in flight or staged.
+					// Ensure missing parents are queued if not already in flight or staged. This is not a new request of
+					// the view: they wait no longer than the page that needs them.
 					PageRequest req;
 					req.mesh_index = info->mesh_index;
 					req.page_id = sp.page_id;
 					req.visible = sp.visible;
 					req.distance = sp.distance;
 					req.px_error = sp.px_error;
-					submit_page_requests(&req, 1, true);
+					_submit_page_request(req, sp.request_frame);
+					if (uploaded_bytes == 0 && staged_read_error == FLT_MAX) {
+						// Its parents rank no lower. Should every staged page wait for some, they must still be read.
+						staged_read_error = sp.px_error * PAGE_REPLACEMENT_PRIORITY_RATIO;
+					}
 					continue;
 				}
 
@@ -3908,19 +4060,22 @@ void RendererVirtualMeshStorage::_process_streaming_frame() {
 					break;
 				}
 
-				uint32_t slot = _allocate_page_slot(false);
-				if (slot == INVALID_PAGE_SLOT && sp.visible) {
-					// Every leaf is in use: replace one whose projected error is much smaller (pages are
-					// sorted by error, so once this fails no later page can replace either).
-					slot = _replace_page_slot_by_priority(*info, sp.page_id, sp.px_error, replacement_queue);
-				}
+				// A full arena gives up the page worth least, seen or not, and only for over twice its value (pages are
+				// sorted by error, so once this fails no later page can replace either).
+				const uint32_t slot = !free_page_slots.is_empty() || !sp.visible ? _allocate_page_slot(false) : _replace_page_slot_by_priority(*info, sp.page_id, sp.px_error, replacement_queue);
 				if (slot == INVALID_PAGE_SLOT) {
-					break; // Cache full of pinned, actively used or higher-priority pages.
+					// Cache full of pinned, actively used or higher-priority pages.
+					staged_read_error = 0.0f;
+					if (sp.visible && replacement_queue.built) {
+						staged_read_error = replacement_queue.candidates.is_empty() ? FLT_MAX : replacement_queue.candidates[0].value / PAGE_REPLACEMENT_PRIORITY_RATIO;
+					}
+					break;
 				}
 				if (_install_page_in_slot(*info, sp.page_id, slot, sp.raw, false, true)) {
 					page_slots[slot].priority = sp.visible ? sp.px_error : 0.0f;
 					page_slots[slot].priority_frame = frame;
 					uploaded_bytes += page_bytes;
+					staged_read_error = FLT_MAX;
 					consumed[i] = 1u;
 					uploaded_any = true;
 				} else {
@@ -3930,16 +4085,14 @@ void RendererVirtualMeshStorage::_process_streaming_frame() {
 			}
 		}
 
-		uint32_t write_idx = 0;
-		for (uint32_t i = 0; i < staged_pages.size(); i++) {
-			if (!consumed[i]) {
-				if (write_idx != i) {
-					staged_pages[write_idx] = staged_pages[i];
-				}
-				write_idx++;
+		const uint32_t staged_cap = _staged_page_cap();
+		uint32_t kept = 0; // The best ones wait on. The view asks for the others again as long as it needs them.
+		for (uint32_t i = 0; i < staged_order.size(); i++) {
+			if (consumed[i] || ++kept > staged_cap) {
+				const QueuedPageKey key = { staged_order[i]->mesh, staged_order[i]->page_id }; // Copy: erase frees the element.
+				staged_pages.erase(key);
 			}
 		}
-		staged_pages.resize(write_idx);
 	}
 
 	const uint64_t cpu_t1 = OS::get_singleton() != nullptr ? OS::get_singleton()->get_ticks_usec() : cpu_t0;

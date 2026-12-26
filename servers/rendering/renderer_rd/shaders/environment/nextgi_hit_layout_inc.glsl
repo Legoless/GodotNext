@@ -50,7 +50,7 @@
 // GodotNext: nextgi_world_cache (#294, #286). Bit 1 of NextGIHitSurface.flags: when bit 0 (attribute stream)
 // is clear (e.g. Simplified Material mode), attribute_chunk holds packed RGBA8 linear albedo + opacity,
 // attribute_offset holds packed R11G11B10F emission, bits 8..15 hold roughness (unorm8), and bits 16..23
-// hold metallic (unorm8), giving the simplified hit shader surface colour without compiling material groups.
+// hold metallic (unorm8) and bits 24..31 the specular (in steps of 1/254), giving the simplified hit shader surface colour without compiling material groups.
 #define NEXTGI_HIT_SURFACE_HAS_STREAM 1u
 #define NEXTGI_HIT_SURFACE_SIMPLIFIED_COLOR 2u
 
@@ -61,7 +61,7 @@ struct NextGIHitSurface {
 	uint attribute_chunk;
 	uint attribute_offset; // Bytes in the chunk (or R11G11B10F emission when NEXTGI_HIT_SURFACE_SIMPLIFIED_COLOR).
 	uint material_id; // Index into hit_materials, or 0xFFFFFFFF. Not "material": the hit template defines that name.
-	uint flags; // Bit 0: attribute stream; bit 1: simplified surface colour (bits 8..15 roughness, 16..23 metallic).
+	uint flags; // Bit 0: attribute stream; bit 1: simplified surface colour (bits 8..15 roughness, 16..23 metallic, 24..31 specular).
 };
 
 // One per material: its parameter buffer's slot in the set 2 table and its textures' slots.
@@ -386,7 +386,7 @@ hit_params;
 
 // The payload (32 bytes): shading = (albedo RGBA8 with the opacity in alpha, octahedral normal
 // 2x snorm16, roughness | metallic << 8 | ao << 16 | flags << 24, emission R11G11B10F); hit = (t, material
-// index, the group record's shader slot, instance custom index). Hit lighting requests (geometry index,
+// index, the group record's shader slot, instance custom index | specular << 24). Hit lighting requests (geometry index,
 // primitive index) in hit.yz instead, to address the actual triangle's SRC cards. The caller passes the ray cone in hit.xy
 // (width at the origin, spread angle per unit length), which the hit shaders read before they write. No
 // member is called "material": the material stages define that name for the material code.
@@ -394,6 +394,20 @@ struct NextGIHitPayload {
 	uvec4 shading;
 	uvec4 hit;
 };
+
+// An instance custom index has 24 bits. The material's specular, 0 to 1, takes the rest in steps of 1/254, which hold
+// the default of 0.5 exactly.
+uint nextgi_hit_pack_instance(uint p_custom_index, float p_specular) {
+	return (p_custom_index & 0xFFFFFFu) | (uint(round(clamp(p_specular, 0.0, 1.0) * 254.0)) << 24u);
+}
+
+uint nextgi_hit_payload_instance(uvec4 p_hit) {
+	return p_hit.w & 0xFFFFFFu;
+}
+
+float nextgi_hit_payload_specular(uvec4 p_hit) {
+	return min(float(p_hit.w >> 24u) / 254.0, 1.0);
+}
 
 #define NEXTGI_HIT_PAYLOAD_HIT 1u
 #define NEXTGI_HIT_PAYLOAD_FALLBACK 2u
@@ -508,7 +522,7 @@ NextGIHitPayload nextgi_hit_unrecorded_payload(vec3 p_ray_dir, float p_t, uint p
 	NextGIHitPayload p;
 	uint flags = NEXTGI_HIT_PAYLOAD_HIT | NEXTGI_HIT_PAYLOAD_FALLBACK | NEXTGI_HIT_PAYLOAD_FRONT_FACE;
 	p.shading = uvec4(packUnorm4x8(vec4(0.5, 0.5, 0.5, 1.0)), packSnorm2x16(nextgi_hit_oct_encode(-p_ray_dir)), 255u | (255u << 16u) | (flags << 24u), 0u);
-	p.hit = uvec4(floatBitsToUint(p_t), nextgi_hit_result_ids(0xFFFFFFFFu, p_shader_slot, p_triangle.x, p_triangle.y), p_custom_index);
+	p.hit = uvec4(floatBitsToUint(p_t), nextgi_hit_result_ids(0xFFFFFFFFu, p_shader_slot, p_triangle.x, p_triangle.y), nextgi_hit_pack_instance(p_custom_index, 0.5));
 	return p;
 }
 

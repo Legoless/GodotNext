@@ -33,15 +33,16 @@
 // vsm_page_table_inc.glsl (the VSM_* defines come from
 // RendererVirtualShadowMapStorage::get_glsl_defines()). The CPU models are
 // RendererVirtualShadowMapStorage::MapData and its row_dot(), face_texel(), face_mip(),
-// clipmap_texel0(), clipmap_in_window(), clipmap_page(), clipmap_level_mip(), light_reaches() and
-// light_reaches_cell();
+// clipmap_texel0(), clipmap_in_window(), clipmap_page(), clipmap_level_mip(), clipmap_level_share(),
+// light_reaches() and light_reaches_cell();
 // they use the same operation order, so keep both in step.
 //
 // One VSMMapData record per page-table map. Rows are (x, y, z, constant) coefficients of the world
 // position.
 // - Directional clipmap level: rows 0 and 1 give the absolute mip 0 virtual texel of the level (a
 //   power-of-two scale of the light plane's X and Y), row 2 the depth along the light, row 3 is
-//   (0, 0, 0, 1). origin is the level's window origin in absolute mip 0 pages.
+//   (x, y, 0, 1): the camera in the level's window, in the level's texels from the window's corner.
+//   origin is the level's window origin in absolute mip 0 pages.
 // - Spot, omni and area face: rows 0 to 3 are a perspective clip transform. The map's uv is
 //   (x / w, y / w) * 0.5 + 0.5 with no Y flip; a point is in the face when w > near_w, |x| <= w and
 //   |y| <= w; texel_scale * w is the face's mip 0 texel in meters at the point.
@@ -143,6 +144,16 @@ uvec2 vsm_clipmap_page(ivec2 level_texel, uint mip) {
 // the largest power of two that is not larger than the footprint.
 int vsm_clipmap_level_mip(float footprint, int bias) {
 	return vsm_float_exponent(footprint) - VSM_CLIPMAP_TEXEL0_EXPONENT + bias;
+}
+
+// The share of the samples at a level texel that take this level, at mip, over the next one: 1 up to the band of
+// VSM_CLIPMAP_BAND_PAGES pages, 0 from the border on. The border is a square around the exact camera (center: row3.xy
+// of the level) inside the level's window, so it does not jump when the window moves by a page. Only for a level whose
+// own texels are as large as the sample asks for or larger: a coarser mip has the next level's texels.
+float vsm_clipmap_level_share(ivec2 origin, vec2 center, ivec2 level_texel, uint mip) {
+	vec2 rel = abs(vec2(level_texel - origin * int(VSM_PAGE_SIZE)) + vec2(0.5) - center);
+	float border = float(VSM_PAGE_SIZE) * (float(VSM_PAGES_PER_SIDE / 2u) - float(1u << mip));
+	return clamp((border - max(rel.x, rel.y)) / float(VSM_CLIPMAP_BAND_PAGES * VSM_PAGE_SIZE), 0.0, 1.0);
 }
 
 // Whether a local light (LightData, view space) reaches a point; rel is the point minus the light's

@@ -374,6 +374,12 @@ bool hiz_occluded(vec4 world_min, vec4 world_max, mat4 proj_mat) {
 }
 
 #ifdef PHASE2
+// The leaf-group list phase 2 fills: leaf groups phase 1 deferred go straight to it.
+layout(set = 0, binding = 13, std430) buffer restrict writeonly GroupsOut {
+	uvec2 data[];
+}
+groups_out;
+
 void main() {
 	uint index = gl_GlobalInvocationID.x;
 	uint phase2_limit = min(counters.phase2_count, cull.cull.z);
@@ -385,6 +391,33 @@ void main() {
 	if ((record.flags & NEXTGEO_RECORD_VALID) == 0u ||
 			(record.flags & (NEXTGEO_RECORD_MULTIMESH_PARENT | NEXTGEO_RECORD_HAS_ASSEMBLY)) != 0u ||
 			record.virtual_mesh == 0xFFFFFFFFu) {
+		return;
+	}
+	if (entry.y != 0u) {
+		// A BVH node or leaf group phase 1 deferred. Its LOD, residency and frustum tests passed this frame; only this
+		// frame's depth is left to ask.
+		NextGeoMeshRecord mesh = meshes.data[record.virtual_mesh];
+		bool leaf = (entry.y & NEXTGEO_BVH_LEAF_BIT) != 0u;
+		uint child = entry.y & ~NEXTGEO_BVH_LEAF_BIT;
+		uint box = (leaf ? mesh.group_offset + child * 60u + 36u : mesh.bvh_node_offset + child * 80u + 20u) >> 2u;
+		vec3 expand = vec3(max(record.prev_world_aabb_max.w, 0.0) + instance_wind_max_sway(record.virtual_mesh)) + nextgeo_record_vertex_offset_growth(record);
+		vec3 lmin = vec3(uintBitsToFloat(dag.data[box]), uintBitsToFloat(dag.data[box + 1u]), uintBitsToFloat(dag.data[box + 2u])) - expand;
+		vec3 lmax = vec3(uintBitsToFloat(dag.data[box + 3u]), uintBitsToFloat(dag.data[box + 4u]), uintBitsToFloat(dag.data[box + 5u])) + expand;
+		if (nextgeo_local_aabb_hiz_occluded(record.transform, lmin, lmax, cull.view_proj)) {
+			return;
+		}
+		uint back = leaf ? atomicAdd(counters.phase2_group_count, 1u) : atomicAdd(counters.phase2_visible_count, 1u);
+		if (back >= cull.cull.z) {
+			atomicAdd(counters.overflow, 1u);
+			return;
+		}
+		if (leaf) {
+			atomicAdd(counters.group_count, 1u);
+			groups_out.data[back] = uvec2(entry.x, child);
+		} else {
+			atomicMax(bvh_args.data[9].x, (back + 64u) / 64u);
+			nodes.data[back] = entry; // The phase-2 traversal starts at this node instead of the root.
+		}
 		return;
 	}
 	NextGeoInstanceAttributes attr = instance_attrs.data[entry.x];
@@ -451,7 +484,8 @@ void main() {
 			atomicAdd(counters.overflow, 1u);
 			return;
 		}
-		phase2_nodes.data[slot] = uvec2(index, record.virtual_mesh);
+		// y = 0 is the whole instance. cluster_cull.glsl adds BVH nodes (y = node index, never 0) and leaf groups (NEXTGEO_BVH_LEAF_BIT set).
+		phase2_nodes.data[slot] = uvec2(index, 0u);
 		return;
 	}
 	uint slot = atomicAdd(counters.phase1_count, 1u);

@@ -1,19 +1,22 @@
 extends Node
 
-## #186 step 4: the Hi-Z screen march of both tiers stops at the first sample
-## that is behind the depth buffer by more than the hit thickness (10% of the
-## scene depth), or where the ray leaves the screen. The world trace resumes
-## at the last sample before that, pulled back toward the origin by 8 cm, or
+## #186 step 4: the Hi-Z screen march of both tiers stops at the first pixel
+## where the ray is behind the depth buffer by more than the hit thickness (10%
+## of the scene depth), or where it leaves the screen. The world trace resumes
+## at the last point before that, pulled back toward the origin by 8 cm, or
 ## by one software-tier voxel when that is larger.
 ##
 ## Layout. The camera looks down -Z at a small mirror left of its axis. The
 ## mirror is tilted so the reflection runs sideways (+X) across the screen and
 ## leaves at the right edge, inside the 1.5 m screen range. A thin dark wall
-## stands across that ray, facing it, close to the camera axis and seen at a
+## stands across that ray, facing it, just left of the camera and seen at a
 ## grazing angle: it is fully on screen, does not cover the mirror, and the
-## ray crosses it at about a third of the way to the screen exit. The first
-## march sample past the wall is behind the depth buffer by more than the
-## thickness, so the march skips the wall's own hit band. A red emissive panel
+## ray crosses it at about a third of the way to the screen exit. The camera
+## sees only the wall's far side and its near end, so on screen the ray passes
+## behind that end, nearly a meter behind it, before it reaches the wall: the
+## march must stop there, and only the world trace can find the wall (the march
+## looks at every pixel and would hit a wall whose near side is visible). A red
+## emissive panel
 ## and its light sit beyond the screen exit along the ray, off screen.
 ## Without the stop, the hardware tier keeps marching to the screen exit and
 ## resumes there, past the wall, and the mirror shows the red. With the stop
@@ -23,7 +26,7 @@ extends Node
 ## DEBUG_DRAW_NEXTGI_REFLECTION and its hit distance from
 ## DEBUG_DRAW_NEXTGI_SPECULAR_HIT, which must be the wall's on every tier. On
 ## the software tier the verification readback (debug/swrt_trace_readback) must
-## also stop on the wall.
+## also stop on the wall, and none of its rays may be a hit of the screen march.
 ##
 ## A control mirror with the same tilt sits above the wall's top edge. Its ray
 ## runs over the wall, so its hit distance must be past the wall on every tier,
@@ -35,7 +38,8 @@ extends Node
 
 const VIEW := Vector2i(960, 540)
 const SCREEN_RANGE_M := 1.5
-const CAMERA_POSITION := Vector3(0.0, 1.5, 1.7)
+## Just right of the wall's far side, which it sees at a grazing angle.
+const CAMERA_POSITION := Vector3(0.085, 1.5, 1.7)
 ## Far enough from the wall that the software tier's 15 cm origin offset leaves
 ## its rays a clear run to it (a ray that starts within about 5 cm of a thin
 ## surface skips it).
@@ -44,12 +48,7 @@ const MIRROR_POSITION := Vector3(-0.375, 1.5, 0.0)
 const MIRROR_SIZE := Vector2(0.4, 0.24)
 ## Offset of the hardware tier's ray origin from the mirror.
 const ORIGIN_OFFSET_M := 0.019
-## The wall's center. The ray runs across the view, so the 24 march samples are
-## close to 6.25 cm apart along it, and the hardware origin offset (0 to 5 cm
-## along the mirror normal) shifts them by up to 3.8 cm in X. With the wall's
-## front face at 6.25 cm, its hit band (10% of the depth, about 0.7 cm) stays
-## clear of every sample position, and the first sample past it is behind the
-## depth buffer by more than the band.
+## The wall's center, left of the camera.
 const WALL_X := 0.07
 const WALL_THICKNESS := 0.015
 const WALL_Z_FROM := -0.3
@@ -457,6 +456,7 @@ func _check_readback(p_info: Dictionary) -> PackedStringArray:
 	var mirror_rays := 0
 	var control_past := 0
 	var control_stopped := 0
+	var screen_hits := 0
 	var best := -1.0
 	var count := bytes.size() / 80
 	for index in count:
@@ -490,9 +490,13 @@ func _check_readback(p_info: Dictionary) -> PackedStringArray:
 				control_past += 1
 		elif stopped:
 			on_wall += 1
+			if flags & HIT_SCREEN:
+				screen_hits += 1
 		else:
 			past += 1
-	print("PULLBACK_RAYS mirror=%d on_wall=%d past=%d best_dot=%.3f control_past=%d control_stopped=%d" % [mirror_rays, on_wall, past, best, control_past, control_stopped])
+	print("PULLBACK_RAYS mirror=%d on_wall=%d screen_hits=%d past=%d best_dot=%.3f control_past=%d control_stopped=%d" % [mirror_rays, on_wall, screen_hits, past, best, control_past, control_stopped])
+	if screen_hits > 0:
+		reasons.append("%d software reflection rays end in a hit of the screen march; the wall must only be found by the world trace" % screen_hits)
 	if past > 0:
 		reasons.append("software reflection rays along the exit: %d hit the wall, %d pass it (best alignment %.2f, %d mirror rays)" % [on_wall, past, best, mirror_rays])
 	if on_wall < MIN_WALL_RAYS:

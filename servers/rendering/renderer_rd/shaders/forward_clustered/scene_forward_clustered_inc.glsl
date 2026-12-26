@@ -885,7 +885,7 @@ layout(set = 1, binding = 42, std430) restrict readonly buffer NextGIWRCForward 
 	uint page_rect_count;
 	uint fresh_levels; // GodotNext: nextgi_wrc_shift (#254). Unused here.
 	uint pad1;
-	uint pad2;
+	uint sky_enabled; // Unused here.
 	mat4 inv_view_proj;
 	vec4 volume; // x width, y height, z near, w far.
 	// GodotNext: nextgi_view_math. The same layout as NextGIWRCParams in
@@ -1007,9 +1007,7 @@ void nextgi_translucency_volume_pair(vec2 p_screen_uv, float p_linear_depth, vec
 	// Lambertian hemispherical irradiance / pi for direction n is L0 + 2 * (n . L1).
 	vec3 direction = normalize(p_world_direction);
 	vec3 l0 = vec3(red.r, green.r, blue.r);
-	vec3 l1 = 2.0 * (direction.x * vec3(red.g, green.g, blue.g) +
-			direction.y * vec3(red.b, green.b, blue.b) +
-			direction.z * vec3(red.a, green.a, blue.a));
+	vec3 l1 = 2.0 * (direction.x * vec3(red.g, green.g, blue.g) + direction.y * vec3(red.b, green.b, blue.b) + direction.z * vec3(red.a, green.a, blue.a));
 	r_front = max(l0 + l1, vec3(0.0));
 	r_back = max(l0 - l1, vec3(0.0));
 }

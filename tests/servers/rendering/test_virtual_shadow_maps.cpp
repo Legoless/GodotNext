@@ -166,6 +166,7 @@ TEST_CASE("[VSM] Marking and allocation constants and their GLSL defines") {
 	const String defines = VSM::get_glsl_defines();
 	CHECK(defines.contains("#define VSM_COARSE_FIRST_MIP 5u"));
 	CHECK(defines.contains("#define VSM_CLIPMAP_RESIDENT_MIP 4u"));
+	CHECK(defines.contains("#define VSM_CLIPMAP_BAND_PAGES 2u"));
 	CHECK(defines.contains("#define VSM_CLIPMAP_TEXEL0_EXPONENT (-10)"));
 	CHECK(defines.contains("#define VSM_MAP_KIND_NONE 4u"));
 	CHECK(defines.contains("#define VSM_STATE_RESIDENT 16u"));
@@ -179,8 +180,35 @@ TEST_CASE("[VSM] Marking and allocation constants and their GLSL defines") {
 	CHECK(defines.contains("#define VSM_STATE_BIAS_FRAME " + itos(VSM::STATE_BIAS_FRAME) + "u"));
 	CHECK(defines.contains("#define VSM_STATE_TOTAL_RESIDENT_OVERFLOW " + itos(VSM::STATE_TOTAL_RESIDENT_OVERFLOW) + "u"));
 	CHECK(defines.contains("#define VSM_OVERFLOW_BIAS_RAISED 65536u"));
+	CHECK(defines.contains("#define VSM_OVERFLOW_BIAS_MARKED_SHIFT 24u"));
 	CHECK(VSM::STATE_TOTAL_RESIDENT_OVERFLOW < VSM::STATE_BUCKETS);
 	CHECK(defines.contains("#define VSM_ENTRY_DIRTY_MASK " + itos(VSM::ENTRY_DIRTY_MASK) + "u"));
+	// Restoring unfinished pages, and the weighted deferral.
+	CHECK(defines.contains("#define VSM_STATE_TOTAL_RESTORED " + itos(VSM::STATE_TOTAL_RESTORED) + "u"));
+	CHECK(VSM::STATE_TOTAL_RESTORED < VSM::STATE_BUCKETS);
+	CHECK(defines.contains("#define VSM_SAVED_PAGES 512u"));
+	CHECK(defines.contains("#define VSM_POOL_LAYERS 2u"));
+	CHECK(defines.contains("#define VSM_PAGE_NEW 4294967293u"));
+	CHECK(defines.contains("#define VSM_DEFER_COST_UNITS 4096u"));
+	CHECK(defines.contains("#define VSM_DEFER_COST_BUDGET 3072u"));
+	CHECK(defines.contains("#define VSM_DEFER_NEW_PAGE_CLUSTERS 16384u"));
+	CHECK(defines.contains("#define VSM_STATE_DEFER_WAITING " + itos(VSM::STATE_DEFER_WAITING) + "u"));
+	CHECK(defines.contains("#define VSM_STATE_DEFER_EXEMPT " + itos(VSM::STATE_DEFER_EXEMPT) + "u"));
+	CHECK(VSM::STATE_DEFER_EXEMPT < VSM::STATE_VIEW_END);
+	CHECK(defines.contains("#define VSM_PAGE_FLAG_LIGHT_CHANGED 2048u"));
+	CHECK(defines.contains("#define VSM_PAGE_FLAG_RESTORED_STATIC 4096u"));
+	CHECK(defines.contains("#define VSM_PAGE_FLAG_RESTORED_DYNAMIC 8192u"));
+	CHECK(defines.contains("#define VSM_PAGE_MISSED_SHIFT 14u"));
+	CHECK(defines.contains("#define VSM_PAGE_MISSED_MASK 507904u"));
+	CHECK(defines.contains("#define VSM_RECORD_COST_MASK 4194303u"));
+	CHECK(defines.contains("#define VSM_RECORD_DYNAMIC_SHOWN 4194304u"));
+	CHECK(defines.contains("#define VSM_RECORD_LIGHT_CHANGED 8388608u"));
+	CHECK_EQ(VSM::RECORD_COST_MASK + VSM::RECORD_DYNAMIC_SHOWN + VSM::RECORD_LIGHT_CHANGED, ~uint32_t(VSM::ENTRY_FLAGS_MASK)); // Each bit once.
+	CHECK(uint64_t(VSM::SAVED_PAGES) * VSM::POOL_PAGE_BYTES == 16u * 1024u * 1024u);
+	// MODE_DEFER_APPLY takes every bucket value from DEFER_BUCKET_COUNT up for a page that is not waiting.
+	CHECK(VSM::PAGE_NEW >= uint32_t(VSM::DEFER_BUCKET_COUNT));
+	CHECK(VSM::PAGE_NEW != VSM::DEFER_SKIPPED);
+	CHECK(VSM::PAGE_NEW != VSM::BUCKET_NONE);
 }
 
 TEST_CASE("[VSM] Map data: clipmap levels differ by exact powers of two and faces cover their lights") {
@@ -195,6 +223,23 @@ TEST_CASE("[VSM] Map data: clipmap levels differ by exact powers of two and face
 			for (int column = 0; column < 3; column++) {
 				CHECK(data.rows[row][column] == std::ldexp(level0.rows[row][column], -int32_t(level)));
 			}
+		}
+	}
+	// Row 3 is the camera in the level's window, always in the page after the middle; without a camera, that page's middle.
+	CHECK(level0.rows[3][0] == float(VSM::VIRTUAL_SIZE / 2 + VSM::PAGE_SIZE / 2));
+	CHECK(level0.rows[3][1] == level0.rows[3][0]);
+	for (const Vector2 &center : { Vector2(0.3f, -0.7f), Vector2(-812.34f, 4096.0f), Vector2(7321.9f, -15000.1f) }) {
+		for (uint32_t level = 0; level < VSM::CLIPMAP_MAX_LEVELS; level++) {
+			const Vector2i origin = VSM::clipmap_level_origin(center, level);
+			const VSM::MapData data = VSM::map_data_clipmap(sun, level, origin, 100.0f, &center);
+			for (int axis = 0; axis < 2; axis++) {
+				const double expected = std::ldexp(double(center[axis]), -VSM::CLIPMAP_TEXEL0_EXPONENT - int32_t(level)) - double(origin[axis]) * VSM::PAGE_SIZE;
+				CHECK(std::fabs(double(data.rows[3][axis]) - expected) < 0.001);
+				CHECK(data.rows[3][axis] >= float(VSM::VIRTUAL_SIZE / 2));
+				CHECK(data.rows[3][axis] <= float(VSM::VIRTUAL_SIZE / 2 + VSM::PAGE_SIZE));
+			}
+			CHECK(data.rows[3][2] == 0.0f);
+			CHECK(data.rows[3][3] == 1.0f);
 		}
 	}
 	// So a level's texel is level 0's divided by 2^level with no rounding, for any point.
@@ -339,7 +384,7 @@ TEST_CASE("[VSM] Directional and local requests: levels, mips, overflow bias and
 	const Vector3 camera(0.3f, 2.0f, 0.7f);
 	const Vector2 center(sun.get_column(0).normalized().dot(camera), sun.get_column(1).normalized().dot(camera));
 	for (uint32_t level = 0; level < 7; level++) {
-		maps[level] = VSM::map_data_clipmap(sun, level, VSM::clipmap_level_origin(center, level), 100.0f);
+		maps[level] = VSM::map_data_clipmap(sun, level, VSM::clipmap_level_origin(center, level), 100.0f, &center);
 	}
 	const uint32_t sun_flags = VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, 7);
 	LocalVector<uint64_t> requests;
@@ -363,11 +408,32 @@ TEST_CASE("[VSM] Directional and local requests: levels, mips, overflow bias and
 	CHECK(requests[0] >= VSM::mip_entry_offset(5));
 	CHECK(requests[0] < VSM::mip_entry_offset(6));
 	bias[0] = 0;
-	// 30 m away: outside levels 0 to 3 (half extents 2 to 16 m), inside level 4 (32 m).
+	// 25 m away: outside levels 0 to 3 (half extents 2 to 16 m), inside level 4 (32 m).
 	requests.clear();
-	VSM::mark_directional_point(maps.ptr(), table_maps, bias.ptr(), 0, sun_flags, Vector3(30.3f, 0.0f, 0.7f), std::ldexp(1.0f, -10), 0, false, requests);
+	VSM::mark_directional_point(maps.ptr(), table_maps, bias.ptr(), 0, sun_flags, Vector3(25.3f, 0.0f, 0.7f), std::ldexp(1.0f, -10), 0, false, requests);
 	REQUIRE(requests.size() == 1);
 	CHECK(requests[0] / VSM::ENTRIES_PER_MAP == 4);
+	// 30 m away: in the band before level 4's border (29 to 31 m), so levels 4 and 5, each at mip 0.
+	requests.clear();
+	VSM::mark_directional_point(maps.ptr(), table_maps, bias.ptr(), 0, sun_flags, Vector3(30.3f, 0.0f, 0.7f), std::ldexp(1.0f, -10), 0, false, requests);
+	REQUIRE(requests.size() == 2);
+	for (uint32_t r = 0; r < 2; r++) {
+		CHECK(requests[r] / VSM::ENTRIES_PER_MAP == 4 + r);
+		CHECK(requests[r] % VSM::ENTRIES_PER_MAP < VSM::mip_entry_offset(1));
+	}
+	// 31.5 m away: past the border, though still in level 4's window: level 5 only.
+	requests.clear();
+	REQUIRE(VSM::clipmap_in_window(Vector2i(maps[4].origin[0], maps[4].origin[1]), VSM::clipmap_level_texel(VSM::clipmap_texel0(maps[0], Vector3(31.8f, 0.0f, 0.7f)), 4), 0));
+	VSM::mark_directional_point(maps.ptr(), table_maps, bias.ptr(), 0, sun_flags, Vector3(31.8f, 0.0f, 0.7f), std::ldexp(1.0f, -10), 0, false, requests);
+	REQUIRE(requests.size() == 1);
+	CHECK(requests[0] / VSM::ENTRIES_PER_MAP == 5);
+	// A footprint of two level 4 texels takes mip 1, which has level 5's texels: no border shows, and the window decides.
+	requests.clear();
+	VSM::mark_directional_point(maps.ptr(), table_maps, bias.ptr(), 0, sun_flags, Vector3(31.8f, 0.0f, 0.7f), std::ldexp(1.0f, -5), 0, false, requests);
+	REQUIRE(requests.size() == 1);
+	CHECK(requests[0] / VSM::ENTRIES_PER_MAP == 4);
+	CHECK(requests[0] % VSM::ENTRIES_PER_MAP >= VSM::mip_entry_offset(1));
+	CHECK(requests[0] % VSM::ENTRIES_PER_MAP < VSM::mip_entry_offset(2));
 	// Past the last level: no request.
 	requests.clear();
 	VSM::mark_directional_point(maps.ptr(), table_maps, bias.ptr(), 0, sun_flags, Vector3(500.0f, 0.0f, 0.7f), std::ldexp(1.0f, -10), 0, false, requests);
@@ -1097,7 +1163,7 @@ TEST_CASE("[VSM] Overflow sampling: resident pages and the last level's far-edge
 				center = Vector2(-page0 * float(1 + int32_t(rng.rand(64))), page0 * float(63 - int32_t(rng.rand(16))));
 			}
 			for (uint32_t level = 0; level < count; level++) {
-				maps[level] = VSM::map_data_clipmap(sun, level, VSM::clipmap_level_origin(center, level), 1.0e6f);
+				maps[level] = VSM::map_data_clipmap(sun, level, VSM::clipmap_level_origin(center, level), 1.0e6f, &center);
 				bias[level] = rng.rand(VSM::OVERFLOW_MAX_BIAS + 1);
 			}
 			// Pick a world point inside either a random level or the last level's far strip.
@@ -2593,11 +2659,13 @@ TEST_CASE("[VSM] Directional lights allocate their levels and scroll only the pa
 	for (uint32_t level = 0; level < 7; level++) {
 		CHECK(storage.get_clipmap_origin(sun, level) == Vector2i(-32, -32));
 	}
+	CHECK(storage.get_clipmap_center(sun) == Vector2());
 	fill_light(storage, sun, 11);
 
 	// Still: nothing scrolls. One level-0 page along the light's X: only level 0 scrolls, one column.
 	storage.directional_update(sun, basis, Vector3(0.01f, 0, 0), 100.0f);
 	CHECK(storage.scroll_calls == 0);
+	CHECK(storage.get_clipmap_center(sun) == Vector2(0.01f, 0.0f)); // The levels' borders follow the camera at once.
 	storage.directional_update(sun, basis, Vector3(0.07f, 0, -3.0f), 100.0f);
 	CHECK(storage.scroll_calls == 1);
 	CHECK(storage.scrolled_maps[0] == first);
@@ -3591,7 +3659,7 @@ TEST_CASE("[VSM] SMRT helpers, presets, settings and the sample flag (#222)") {
 	CHECK(defines.contains("#define VSM_PREFILTERED_DISTANT_TAPS 4u"));
 }
 
-TEST_CASE("[VSM] The projection reads the level and mip of the marking pass's fine request (#222)") {
+TEST_CASE("[VSM] The projection reads the level and mip of one of the marking pass's fine requests (#222)") {
 	using VSM = RendererVirtualShadowMapStorage;
 	RandomPCG rng(222);
 	const Basis sun(Vector3(0.3f, 0.9f, -0.2f).normalized(), 0.7f);
@@ -3600,15 +3668,24 @@ TEST_CASE("[VSM] The projection reads the level and mip of the marking pass's fi
 	const Vector2 center(float(sun.get_column(0).normalized().dot(camera)), float(sun.get_column(1).normalized().dot(camera)));
 	LocalVector<VSM::MapData> maps;
 	for (uint32_t level = 0; level < count; level++) {
-		maps.push_back(VSM::map_data_clipmap(sun, level, VSM::clipmap_level_origin(center, level), 10000.0f));
+		maps.push_back(VSM::map_data_clipmap(sun, level, VSM::clipmap_level_origin(center, level), 10000.0f, &center));
 	}
 	uint32_t map_bias[count];
+	uint32_t raised_bias[count];
+	uint32_t raised = 0;
 	for (uint32_t level = 0; level < count; level++) {
 		map_bias[level] = level % 3; // Overflow bias 0 to 2 mips.
+		// The allocation runs between the marking pass and the projection, and an overflow raises the bias. This view's
+		// pages were drawn with the one it marked them with.
+		raised_bias[level] = VSM::overflow_bias_update(map_bias[level], 50, 100, 7, true);
+		raised += VSM::overflow_bias(raised_bias[level]) == map_bias[level] + 1 ? 1 : 0;
+		CHECK(VSM::overflow_bias_marked(raised_bias[level]) == map_bias[level]);
 	}
+	CHECK(raised == count);
 	const uint32_t flags = VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count);
 	uint32_t compared = 0;
 	uint32_t outside = 0;
+	uint32_t picked[2] = {}; // In a level's band: how often the noise picks the level, and the next one.
 	for (uint32_t i = 0; i < 20000; i++) {
 		const Vector3 world = camera + Vector3(rng.random(-60.0f, 60.0f), rng.random(-20.0f, 20.0f), rng.random(-60.0f, 60.0f));
 		const float footprint = std::ldexp(1.0f, int32_t(rng.rand() % 16) - 12) * rng.random(1.0f, 2.0f);
@@ -3620,14 +3697,19 @@ TEST_CASE("[VSM] The projection reads the level and mip of the marking pass's fi
 		uint32_t level = 0;
 		uint32_t mip = 0;
 		const Vector2i texel0 = VSM::clipmap_texel0(maps[0], world);
-		const bool selected = VSM::clipmap_projection_select(maps.ptr(), count, map_bias, 0, count, texel0, footprint, lod_bias, level, mip);
+		const float level_noise = i % 16 == 0 ? 1.0f : rng.randf(); // The noise texture holds 1 too.
+		const bool selected = VSM::clipmap_projection_select(maps.ptr(), count, raised_bias, 0, count, texel0, footprint, lod_bias, level, mip, 0, level_noise);
 		CHECK(selected == !requests.is_empty());
 		if (!selected || requests.is_empty()) {
 			outside++;
 			continue;
 		}
-		// The first request is the fine one; decode its map, mip and page.
-		const uint32_t index = uint32_t(requests[0] & 0xFFFFFFFFu);
+		// The first request is the fine one, and in a level's band the second one is the next level's. Decode the map,
+		// mip and page of the one the noise picked.
+		const bool band = requests.size() > 1 && uint32_t(requests[1]) / VSM::ENTRIES_PER_MAP != uint32_t(requests[0]) / VSM::ENTRIES_PER_MAP;
+		const uint32_t pick = band && uint32_t(requests[0]) / VSM::ENTRIES_PER_MAP != level ? 1 : 0;
+		picked[pick] += band ? 1 : 0;
+		const uint32_t index = uint32_t(requests[pick] & 0xFFFFFFFFu);
 		const uint32_t map = index / VSM::ENTRIES_PER_MAP;
 		uint32_t request_mip = 0;
 		while (request_mip + 1 < VSM::MIP_COUNT && VSM::mip_entry_offset(request_mip + 1) <= index % VSM::ENTRIES_PER_MAP) {
@@ -3642,6 +3724,222 @@ TEST_CASE("[VSM] The projection reads the level and mip of the marking pass's fi
 	// Every point lies within the last level.
 	CHECK(compared == 20000);
 	CHECK(outside == 0);
+	CHECK(picked[0] > 100);
+	CHECK(picked[1] > 100);
+}
+
+TEST_CASE("[VSM] A clipmap level's border follows the exact camera, and two levels share the band before it (#219, #222)") {
+	using VSM = RendererVirtualShadowMapStorage;
+	const Basis sun; // The light's plane is the world's X and Y.
+	const auto map_around = [&](const Vector2 &p_center, uint32_t p_level) {
+		return VSM::map_data_clipmap(sun, p_level, VSM::clipmap_level_origin(p_center, p_level), 1000.0f, &p_center);
+	};
+	const auto window_holds = [](const VSM::MapData &p_map, const Vector2i &p_level_texel, uint32_t p_mip) {
+		return VSM::clipmap_in_window(Vector2i(p_map.origin[0], p_map.origin[1]), p_level_texel, p_mip);
+	};
+	const auto texel0_at = [&](float p_x, float p_y) {
+		return VSM::clipmap_texel0(VSM::map_data_clipmap(sun, 0, Vector2i(), 1000.0f), Vector3(p_x, p_y, 0.0f));
+	};
+	RandomPCG rng(62);
+
+	// 1) Wherever the camera is in its page, a level holds every point that may take it, at every overflow bias, and a
+	//    point in a level's band is before the next level's band.
+	{
+		uint32_t in_level = 0;
+		uint32_t in_band = 0;
+		uint32_t outside = 0;
+		uint32_t in_two_bands = 0;
+		for (uint32_t i = 0; i < 50000; i++) {
+			const Vector2 center(rng.random(-900.0f, 900.0f), rng.random(-900.0f, 900.0f));
+			const uint32_t level = rng.rand(8);
+			const uint32_t mip = rng.rand(VSM::OVERFLOW_MAX_BIAS + 1);
+			const uint32_t next_mip = rng.rand(VSM::OVERFLOW_MAX_BIAS + 1);
+			const float reach = 34.0f * VSM::clipmap_page_world_size(level);
+			const Vector2i texel0 = texel0_at(center.x + rng.random(-reach, reach), center.y + rng.random(-reach, reach));
+			const VSM::MapData map = map_around(center, level);
+			const VSM::MapData next = map_around(center, level + 1);
+			const Vector2i level_texel = VSM::clipmap_level_texel(texel0, level);
+			const Vector2i next_texel = VSM::clipmap_level_texel(texel0, level + 1);
+			const float share = VSM::clipmap_level_share(map, level_texel, mip);
+			in_level += share > 0.0f ? 1 : 0;
+			outside += share > 0.0f && !window_holds(map, level_texel, mip) ? 1 : 0;
+			if (share > 0.0f && share < 1.0f) {
+				in_band++;
+				in_two_bands += VSM::clipmap_level_share(next, next_texel, next_mip) < 1.0f || !window_holds(next, next_texel, next_mip) ? 1 : 0;
+			}
+		}
+		CHECK(in_level > 20000);
+		CHECK(in_band > 2000);
+		CHECK(outside == 0);
+		CHECK(in_two_bands == 0);
+	}
+
+	// 2) The camera crosses into the next page of level 3 in steps of 1/32 page. The window takes in a whole column of
+	//    pages at once and drops another. The share of a point changes by no more than the camera's step over the band.
+	{
+		const uint32_t level = 3;
+		const float page = VSM::clipmap_page_world_size(level);
+		float largest = 0.0f;
+		uint32_t window_changes = 0;
+		uint32_t share_changes = 0;
+		for (int32_t p = -132; p <= 132; p++) {
+			const Vector2i level_texel = VSM::clipmap_level_texel(texel0_at((10.0f + float(p) * 0.25f) * page, 0.3f), level);
+			for (int32_t s = -8; s < 8; s++) {
+				const VSM::MapData before = map_around(Vector2((10.0f + float(s) / 32.0f) * page, 0.3f), level);
+				const VSM::MapData after = map_around(Vector2((10.0f + float(s + 1) / 32.0f) * page, 0.3f), level);
+				const float change = std::fabs(VSM::clipmap_level_share(after, level_texel, 0) - VSM::clipmap_level_share(before, level_texel, 0));
+				largest = MAX(largest, change);
+				share_changes += change > 0.0f ? 1 : 0;
+				window_changes += window_holds(before, level_texel, 0) != window_holds(after, level_texel, 0) ? 1 : 0;
+			}
+		}
+		CHECK(window_changes == 8); // Four points in each of the two columns, all in one step.
+		CHECK(share_changes > 100);
+		CHECK(largest < 1.0f / (32.0f * float(VSM::CLIPMAP_BAND_PAGES)) + 1.0e-4f);
+	}
+
+	// 3) Evenly spread noise takes the level as often as its share says, and never a level without a request.
+	{
+		const uint32_t count = 8;
+		const uint32_t flags = VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count);
+		const Vector2 center(5.2f, -3.1f);
+		LocalVector<VSM::MapData> maps;
+		for (uint32_t level = 0; level < count; level++) {
+			maps.push_back(map_around(center, level));
+		}
+		const float footprint = std::ldexp(1.0f, VSM::CLIPMAP_TEXEL0_EXPONENT);
+		uint32_t in_band = 0;
+		uint32_t wrong_share = 0;
+		uint32_t unrequested = 0;
+		LocalVector<uint64_t> requests;
+		for (uint32_t i = 0; i < 2000; i++) {
+			const Vector3 world(center.x + rng.random(-40.0f, 40.0f), center.y + rng.random(-40.0f, 40.0f), 0.0f);
+			const Vector2i texel0 = VSM::clipmap_texel0(maps[0], world);
+			requests.clear();
+			VSM::mark_directional_point(maps.ptr(), count, nullptr, 0, flags, world, footprint, 0, false, requests);
+			REQUIRE(requests.size() >= 1);
+			REQUIRE(requests.size() <= 2);
+			const uint32_t finer = uint32_t(requests[0]) / VSM::ENTRIES_PER_MAP;
+			const uint32_t coarser = uint32_t(requests[requests.size() - 1]) / VSM::ENTRIES_PER_MAP;
+			uint32_t taken = 0;
+			for (uint32_t n = 0; n <= 256; n++) {
+				uint32_t level = 0;
+				uint32_t mip = 0;
+				REQUIRE(VSM::clipmap_projection_select(maps.ptr(), count, nullptr, 0, count, texel0, footprint, 0, level, mip, 0, float(n) / 256.0f));
+				unrequested += level != finer && level != coarser ? 1 : 0;
+				taken += n < 256 && level == finer ? 1 : 0;
+			}
+			const float share = VSM::clipmap_level_share(maps[finer], VSM::clipmap_level_texel(texel0, finer), 0);
+			in_band += requests.size() == 2 ? 1 : 0;
+			wrong_share += std::fabs(float(taken) / 256.0f - share) > 1.0f / 256.0f ? 1 : 0;
+			wrong_share += (share < 1.0f) != (requests.size() == 2) ? 1 : 0;
+		}
+		CHECK(in_band > 100);
+		CHECK(wrong_share == 0);
+		CHECK(unrequested == 0);
+	}
+
+	// 4) The cache. The camera walks, halts, trembles on a page's edge and walks back over ground that is all in view. A
+	//    page is drawn when it is first requested, and again once it left its level's window. No page is drawn more often
+	//    than when the window's edge is the border, but for the next level's pages under the first band, drawn once.
+	{
+		const uint32_t count = 4;
+		const uint32_t flags = VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count);
+		HashMap<Vector2i, uint32_t> draws[2]; // By level and absolute page. 0: the window's edge, 1: the band.
+		HashSet<Vector2i> cached[2];
+		LocalVector<uint64_t> requests;
+		float x = 0.01f;
+		for (uint32_t frame = 0; frame < 240; frame++) {
+			x += frame < 80 ? 0.031f : (frame < 160 ? (frame % 2 == 0 ? 0.05f : -0.05f) : -0.023f);
+			const Vector2 center(x, 0.02f);
+			LocalVector<VSM::MapData> maps;
+			for (uint32_t level = 0; level < count; level++) {
+				maps.push_back(map_around(center, level));
+			}
+			for (uint32_t rule = 0; rule < 2; rule++) {
+				LocalVector<Vector2i> dropped;
+				for (const Vector2i &page : cached[rule]) {
+					if (page.y < maps[page.x].origin[0] || page.y >= maps[page.x].origin[0] + int32_t(VSM::PAGES_PER_SIDE)) {
+						dropped.push_back(page);
+					}
+				}
+				for (const Vector2i &page : dropped) {
+					cached[rule].erase(page);
+				}
+			}
+			for (int32_t p = -384; p < 448; p++) {
+				const Vector3 world(float(p) / 32.0f + 0.01f, 0.02f, 0.0f);
+				const Vector2i texel0 = VSM::clipmap_texel0(maps[0], world);
+				const auto request = [&](uint32_t p_rule, uint32_t p_level) {
+					const Vector2i page(int32_t(p_level), VSM::clipmap_level_texel(texel0, p_level).x >> VSM::PAGE_SIZE_SHIFT);
+					if (!cached[p_rule].has(page)) {
+						cached[p_rule].insert(page);
+						draws[p_rule][page]++;
+					}
+				};
+				uint32_t level = 0;
+				while (level + 1 < count && !window_holds(maps[level], VSM::clipmap_level_texel(texel0, level), 0)) {
+					level++;
+				}
+				request(0, level);
+				requests.clear();
+				VSM::mark_directional_point(maps.ptr(), count, nullptr, 0, flags, world, std::ldexp(1.0f, VSM::CLIPMAP_TEXEL0_EXPONENT), 0, false, requests);
+				for (uint64_t key : requests) {
+					if ((key & VSM::REQUEST_COARSE) == 0) {
+						request(1, uint32_t(key) / VSM::ENTRIES_PER_MAP);
+					}
+				}
+			}
+		}
+		uint32_t total[2] = {};
+		uint32_t more = 0;
+		for (const KeyValue<Vector2i, uint32_t> &E : draws[0]) {
+			total[0] += E.value;
+		}
+		for (const KeyValue<Vector2i, uint32_t> &E : draws[1]) {
+			total[1] += E.value;
+			more += E.value > MAX(draws[0].has(E.key) ? draws[0][E.key] : 0u, 1u) ? 1 : 0;
+		}
+		CHECK(more == 0);
+		CHECK(total[1] < total[0]); // The trembling camera redraws the columns at the window's edges.
+	}
+
+	// 5) No test here runs the shaders' copies, so the lines that carry the rule are looked up. The GPU's requests are
+	//    compared with the CPU model's by tests/vsm/page_marking.gd.
+	const String shaders = "servers/rendering/renderer_rd/shaders/";
+	struct ShaderLine {
+		const char *file;
+		const char *line;
+	};
+	const ShaderLine shader_lines[] = {
+		{ "vsm_mark_inc.glsl", "vec2 rel = abs(vec2(level_texel - origin * int(VSM_PAGE_SIZE)) + vec2(0.5) - center);" },
+		{ "vsm_mark_inc.glsl", "float border = float(VSM_PAGE_SIZE) * (float(VSM_PAGES_PER_SIDE / 2u) - float(1u << mip));" },
+		{ "vsm_mark_inc.glsl", "return clamp((border - max(rel.x, rel.y)) / float(VSM_CLIPMAP_BAND_PAGES * VSM_PAGE_SIZE), 0.0, 1.0);" },
+		{ "vsm_mark_pages.glsl", "float share = level + 1u < count && level_mip <= int(level) ? vsm_clipmap_level_share(origin, vsm_maps.data[map].row3.xy, level_texel, mip) : 1.0;" },
+		{ "vsm_mark_pages.glsl", "if (!(share > 0.0)) {" },
+		{ "vsm_mark_pages.glsl", "if (share >= 1.0) {" },
+		{ "vsm_smrt_inc.glsl", "float share = level + 1u < p_count && level_mip <= int(level) ? vsm_clipmap_level_share(origin, vsm_maps.data[map].row3.xy, level_texel, mip) : 1.0;" },
+		{ "vsm_smrt_inc.glsl", "if (share < 1.0 && !(p_level_noise < share)) {" },
+		{ "vsm_smrt_inc.glsl", "if (vsm_clipmap_level_share(vsm_maps.data[map - 1u].origin, vsm_maps.data[map - 1u].row3.xy, texel0 >> int(p_level), p_mip) < 1.0) {" },
+		{ "vsm_smrt_inc.glsl", "VSMLookup neighbor = vsm_lookup_clipmap(table_maps, map, vsm_maps.data[map].origin, texel0 >> int(p_level + 1u), vsm_projection_overflow_bias(map));" },
+		{ "vsm_smrt_inc.glsl", "if (neighbor.valid && p_level + 1u + neighbor.mip < level + result.mip) {" },
+		{ "vsm_smrt_inc.glsl", "VSMLookup probe = vsm_clipmap_receiver_page(first, count, p_light_flags, initial_texel0, footprint, level, mip, resident_level);" },
+		{ "vsm_smrt_inc.glsl", "result = vsm_clipmap_receiver_page(first, count, p_light_flags, texel0, footprint, level, mip, found_level);" },
+		// The pages of a view whose requests overflowed are at the bias it marked them with.
+		{ "vsm_allocate_pages.glsl", "return bias | (decay << 8u) | (raised ? VSM_OVERFLOW_BIAS_RAISED : 0u) | ((bias_state & 0xFFu) << VSM_OVERFLOW_BIAS_MARKED_SHIFT);" },
+		{ "vsm_mark_pages.glsl", "return map_state.data[VSM_MAP_STATE_BIAS * view.data.misc.x + map] & 0xFFu;" },
+		{ "vsm_smrt_inc.glsl", "return vsm_map_state.data[VSM_MAP_STATE_BIAS * vsm_projection.data.counts.x + p_map] >> VSM_OVERFLOW_BIAS_MARKED_SHIFT;" },
+		// The renderer passes the exact camera on. Without it the border is the middle of the window's page.
+		{ "../storage_rd/virtual_shadow_map_storage.cpp", "p_light.max_distance, &center);" },
+		// The mask pass and the light loop give a pixel the same level.
+		{ "vsm_shadow_mask.glsl", "float level_noise = vsm_blue_noise_sample(px + uvec2(11u, 23u), mask_view.data.frame_info.x).x;" },
+		{ "vsm_shadow_mask.glsl", "view_depth, noise, level_noise, false, bias_scale, dir_state, immediate);" },
+		{ "scene_forward_lights_inc.glsl", "return vsm_blue_noise_sample(uvec2(NEXTGEO_FRAG_COORD.xy) + uvec2(11u, 23u), scene_data_block.data.taa_frame_count).x;" },
+		{ "effects/ml_trace_vsm.glsl", "float level_noise = vsm_blue_noise_sample(fpx + uvec2(11u, 23u), float((params.sample_config.z + k * 13u) & 1023u)).x;" },
+	};
+	for (const ShaderLine &rule : shader_lines) {
+		CHECK_MESSAGE(FileAccess::get_file_as_string(shaders + rule.file).contains(rule.line), rule.file, ": ", rule.line);
+	}
 }
 
 TEST_CASE("[VSM] Directional projection: shadow where the caster is, lit elsewhere and where no page is mapped (#222)") {
@@ -4311,6 +4609,151 @@ TEST_CASE("[VSM] A directional filter crossing back into the finer clipmap stays
 	CHECK(ground_shadow_directional(in, 2, 2.0001f, 0.0f, radius) > 0.15f);
 }
 
+TEST_CASE("[VSM] A directional sample in a level's band reads the level its noise picks, and one past the border the next level's page") {
+	using namespace TestVirtualShadowMapProjection;
+	// The camera is on the corner of a page, so level 0's window reaches 2 m on every side and its border is at 1.9375 m.
+	// The last column of pages on each side is in the window, but no pixel requests it.
+	const uint32_t count = 3;
+	const uint32_t flags = VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count);
+	const Vector2 camera(0.0f, 0.0f);
+	LocalVector<VSM::MapData> maps;
+	for (uint32_t level = 0; level < count; level++) {
+		maps.push_back(VSM::map_data_clipmap(down_sun(), level, VSM::clipmap_level_origin(camera, level), 1000.0f, &camera));
+	}
+	ProjectionScene scene;
+	scene.set_maps(maps);
+	// Physical page 0 is an occluder one meter above the receiver, page 1 is empty.
+	scene.pool_width = 2 * VSM::PAGE_SIZE;
+	scene.pool_height = VSM::PAGE_SIZE;
+	scene.pool.resize_initialized(2 * scene.pool_width * scene.pool_height);
+	for (uint32_t y = 0; y < VSM::PAGE_SIZE; y++) {
+		for (uint32_t x = 0; x < VSM::PAGE_SIZE; x++) {
+			scene.pool[y * scene.pool_width + x] = VSM::depth_pack(-1.0f);
+		}
+	}
+	const uint32_t blocker = VSM::entry_pack(0, 0, VSM::ENTRY_ALLOCATED);
+	const uint32_t empty = VSM::entry_pack(1, 0, VSM::ENTRY_ALLOCATED);
+	const int32_t side = int32_t(VSM::PAGES_PER_SIDE);
+	const auto requested = [&](int32_t p_slot) {
+		const int32_t page = p_slot < side / 2 ? p_slot : p_slot - side; // Level 0's window holds pages -32 to 31.
+		return page >= -(side / 2 - 1) && page < side / 2 - 1;
+	};
+	const auto set_level1 = [&](uint32_t p_entry) {
+		for (int32_t y = 0; y < side; y++) {
+			for (int32_t x = 0; x < side; x++) {
+				scene.table[VSM::entry_index(1, 0, x, y)] = p_entry;
+			}
+		}
+	};
+	for (int32_t y = 0; y < side; y++) {
+		for (int32_t x = 0; x < side; x++) {
+			scene.table[VSM::entry_index(0, 0, x, y)] = requested(x) && requested(y) ? blocker : 0u;
+		}
+	}
+	// Level 0's always-resident pages show no occluder, as where it is too thin for their texels.
+	for (int32_t y = 0; y < side >> VSM::CLIPMAP_RESIDENT_MIP; y++) {
+		for (int32_t x = 0; x < side >> VSM::CLIPMAP_RESIDENT_MIP; x++) {
+			scene.table[VSM::entry_index(0, VSM::CLIPMAP_RESIDENT_MIP, x, y)] = empty;
+		}
+	}
+	VSM::ProjectionInput in = scene.input();
+	in.footprint = std::ldexp(1.0f, VSM::CLIPMAP_TEXEL0_EXPONENT);
+	in.rays = VSM::SMRT_MAX_RAYS;
+	in.steps = VSM::SMRT_MAX_STEPS;
+	const float radius = Math::tan(Math::deg_to_rad(0.35f));
+	const Vector3 up(0, 1, 0);
+
+	// 1) A quarter of a texel before the border, level 0 is still taken (its share is above 0), and a quarter of the
+	//    2 x 2 filter lies past it. That part reads level 1's page, and level 0's coarse page only when there is none.
+	const float before_border = 1.9375f - std::ldexp(0.25f, VSM::CLIPMAP_TEXEL0_EXPONENT);
+	for (float x : { before_border, -before_border }) {
+		set_level1(0u);
+		CHECK(VSM::shadow_directional(in, 0, flags, Vector3(x, 0.0f, 0.0f), up, 0.0f) == doctest::Approx(0.25f));
+		set_level1(blocker);
+		CHECK(VSM::shadow_directional(in, 0, flags, Vector3(x, 0.0f, 0.0f), up, 0.0f) == doctest::Approx(0.0f));
+		CHECK(ground_shadow_directional(in, count, x, 0.0f, radius) < 0.01f);
+	}
+
+	// 2) In the middle of the band, with an occluder in level 0's pages and none in level 1's: the noise decides.
+	set_level1(empty);
+	for (float x : { 1.875f, -1.875f }) {
+		in.level_noise = 0.25f;
+		CHECK(VSM::shadow_directional(in, 0, flags, Vector3(x, 0.0f, 0.0f), up, 0.0f) == doctest::Approx(0.0f));
+		CHECK(VSM::transmittance_directional(in, 0, flags, Vector3(x, 0.0f, 0.0f), 4.0f) == doctest::Approx(1.0f));
+		in.level_noise = 0.75f;
+		CHECK(VSM::shadow_directional(in, 0, flags, Vector3(x, 0.0f, 0.0f), up, 0.0f) == doctest::Approx(1.0f));
+		CHECK(VSM::transmittance_directional(in, 0, flags, Vector3(x, 0.0f, 0.0f), 4.0f) == doctest::Approx(-1.0f));
+	}
+
+	// 3) The picked level's fine page is missing, or its draw was deferred: the receiver takes the other level's page,
+	//    which the band requested too, before the empty coarse pages.
+	const auto set_level0 = [&](uint32_t p_entry) {
+		for (int32_t y = 0; y < side; y++) {
+			for (int32_t x = 0; x < side; x++) {
+				scene.table[VSM::entry_index(0, 0, x, y)] = requested(x) && requested(y) ? p_entry : 0u;
+			}
+		}
+	};
+	for (int32_t y = 0; y < side >> VSM::CLIPMAP_RESIDENT_MIP; y++) {
+		for (int32_t x = 0; x < side >> VSM::CLIPMAP_RESIDENT_MIP; x++) {
+			scene.table[VSM::entry_index(1, VSM::CLIPMAP_RESIDENT_MIP, x, y)] = empty;
+		}
+	}
+	for (uint32_t missing : { 0u, blocker | VSM::ENTRY_SCROLLED }) {
+		for (float x : { 1.875f, -1.875f }) {
+			set_level0(blocker);
+			set_level1(missing);
+			in.level_noise = 0.75f; // Picks level 1.
+			CHECK(VSM::shadow_directional(in, 0, flags, Vector3(x, 0.0f, 0.0f), up, 0.0f) == doctest::Approx(0.0f));
+			CHECK(VSM::transmittance_directional(in, 0, flags, Vector3(x, 0.0f, 0.0f), 4.0f) == doctest::Approx(1.0f));
+			set_level0(missing);
+			set_level1(blocker);
+			in.level_noise = 0.25f; // Picks level 0.
+			CHECK(VSM::shadow_directional(in, 0, flags, Vector3(x, 0.0f, 0.0f), up, 0.0f) == doctest::Approx(0.0f));
+			CHECK(VSM::transmittance_directional(in, 0, flags, Vector3(x, 0.0f, 0.0f), 4.0f) == doctest::Approx(1.0f));
+		}
+		// Before the band only level 0 was requested, so its coarse page is read, whatever level 1 holds.
+		CHECK(VSM::shadow_directional(in, 0, flags, Vector3(1.0f, 0.0f, 0.0f), up, 0.0f) == doctest::Approx(1.0f));
+	}
+
+	// 4) Level 0's pages overflowed twice and are at mip 2, level 1's are not. Level 0's border is 28 pages out then, and
+	//    the part of the filter past it reads level 1's page at mip 0.
+	set_level0(0u);
+	set_level1(blocker);
+	for (int32_t y = 0; y < side >> 2; y++) {
+		for (int32_t x = 0; x < side >> 2; x++) {
+			const int32_t half = side >> 3; // Pages -8 to 7 at mip 2, of which the two at the ends are past the border.
+			const auto inside = [&](int32_t p_slot) { return p_slot != half - 1 && p_slot != half; };
+			scene.table[VSM::entry_index(0, 2, x, y)] = inside(x) && inside(y) ? blocker : 0u;
+		}
+	}
+	const uint32_t bias = 2u;
+	const uint32_t map_bias[count] = { bias | (bias << VSM::OVERFLOW_BIAS_MARKED_SHIFT), 0u, 0u };
+	in.map_bias = map_bias;
+	in.level_noise = 0.0f;
+	const float before_mip2_border = 1.75f - std::ldexp(0.25f, VSM::CLIPMAP_TEXEL0_EXPONENT + 2);
+	for (float x : { before_mip2_border, -before_mip2_border }) {
+		CHECK(VSM::shadow_directional(in, 0, flags, Vector3(x, 0.0f, 0.0f), up, 0.0f) == doctest::Approx(0.0f));
+	}
+	// Level 1's overflowed once: its pages are at mip 1, and one left at mip 0 from before does not count.
+	set_level1(empty);
+	for (int32_t y = 0; y < side >> 1; y++) {
+		for (int32_t x = 0; x < side >> 1; x++) {
+			scene.table[VSM::entry_index(1, 1, x, y)] = blocker;
+		}
+	}
+	const uint32_t both_biases[count] = { bias | (bias << VSM::OVERFLOW_BIAS_MARKED_SHIFT), 1u | (1u << VSM::OVERFLOW_BIAS_MARKED_SHIFT), 0u };
+	in.map_bias = both_biases;
+	for (float x : { before_mip2_border, -before_mip2_border }) {
+		CHECK(VSM::shadow_directional(in, 0, flags, Vector3(x, 0.0f, 0.0f), up, 0.0f) == doctest::Approx(0.0f));
+	}
+	in.map_bias = nullptr;
+
+	const String smrt = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/vsm_smrt_inc.glsl");
+	CHECK(smrt.contains("p_footprint, float(pick), level, mip) || level == p_level) {"));
+	CHECK(smrt.contains("if (other.valid && (!result.valid || level + other.mip < r_level + result.mip)) {"));
+}
+
 TEST_CASE("[VSM] SMRT inner penumbra, edge symmetry, resolution independence, thin-caster vanishing umbra, and no-leak bounds") {
 	using namespace TestVirtualShadowMapProjection;
 
@@ -4493,6 +4936,22 @@ TEST_CASE("[VSM] SMRT inner penumbra, edge symmetry, resolution independence, th
 TEST_CASE("[VSM] SMRT low contact caster preservation, sub-texel anti-aliasing, and acne-free sloped receivers") {
 	using namespace TestVirtualShadowMapProjection;
 
+	// Every check holds for a smooth normal and where the shadow mask pass knows that the normal is a triangle's. That
+	// jitters the rays over more texels where the texels are larger than a pixel, so the pixels are smaller here.
+	bool triangles = false;
+	SUBCASE("A smooth normal") {}
+	SUBCASE("A triangle's normal") {
+		triangles = true;
+	}
+	const auto sun_shadow = [&](const VSM::ProjectionInput &p_in, uint32_t p_light_flags, const Vector3 &p_world, const Vector3 &p_normal, float p_tan_half_angle) {
+		VSM::ProjectionInput sun_in = p_in;
+		if (triangles) {
+			sun_in.facet_normal = &p_normal;
+			sun_in.footprint *= 0.2f;
+		}
+		return VSM::shadow_directional(sun_in, 0, p_light_flags, p_world, p_normal, p_tan_half_angle);
+	};
+
 	// 1) smrt_step (geometric, directional) vs smrt_step_local (quadratic, bounded local):
 	//    both strictly increase across steps, clamp when last <= first, and geometric concentrates near-ground steps.
 	{
@@ -4577,9 +5036,9 @@ TEST_CASE("[VSM] SMRT low contact caster preservation, sub-texel anti-aliasing, 
 					for (float bias_scale : { 1.0f, 0.45f }) {
 						in.bias_scale = bias_scale;
 						in.rays = 0;
-						dark_tap += VSM::shadow_directional(in, 0, flags, pt, normal, 0.0f) > 0.95f ? 0 : 1;
+						dark_tap += sun_shadow(in, flags, pt, normal, 0.0f) > 0.95f ? 0 : 1;
 						in.rays = VSM::smrt_preset_rays(VSM::POOL_QUALITY_EPIC);
-						dark_rays += VSM::shadow_directional(in, 0, flags, pt, normal, tan_half) > 0.95f ? 0 : 1;
+						dark_rays += sun_shadow(in, flags, pt, normal, tan_half) > 0.95f ? 0 : 1;
 					}
 					in.bias_scale = 1.0f;
 				}
@@ -4610,7 +5069,7 @@ TEST_CASE("[VSM] SMRT low contact caster preservation, sub-texel anti-aliasing, 
 			for (uint32_t i = 0; i < 256; i++) {
 				const float x = -0.3f + float(i % 16) * 0.0413f;
 				in.noise = Vector2((float(i % 16) + 0.5f) / 16.0f, (float(i / 16) + 0.5f) / 16.0f);
-				lit += VSM::shadow_directional(in, 0, flags, Vector3(x, slope_k * x, 0.05f), normal, tan_half);
+				lit += sun_shadow(in, flags, Vector3(x, slope_k * x, 0.05f), normal, tan_half);
 			}
 			// The share of a disk on one side of a line at this distance from its center, in radii.
 			const float d = MIN(1.0f / (slope_k * tan_half), 1.0f);
@@ -4643,7 +5102,7 @@ TEST_CASE("[VSM] SMRT low contact caster preservation, sub-texel anti-aliasing, 
 					for (uint32_t i = 0; i < 1024; i++) {
 						in.noise = Vector2((float(i % 32) + 0.5f) / 32.0f, (float(i / 32) + 0.5f) / 32.0f);
 						const Vector3 point(-0.3f + float(i % 7) * 0.0413f, 0.0f, 0.05f);
-						error += std::fabs(VSM::shadow_directional(in, 0, flags, point, normal, tan_half) - (blocked ? 0.0f : 1.0f)) / 1024.0f;
+						error += std::fabs(sun_shadow(in, flags, point, normal, tan_half) - (blocked ? 0.0f : 1.0f)) / 1024.0f;
 					}
 					CHECK_MESSAGE(error == 0.0f, "preset ", int(quality), ", blocked ", blocked, ", slope ", deg, " degrees: ", error);
 				}
@@ -4669,7 +5128,7 @@ TEST_CASE("[VSM] SMRT low contact caster preservation, sub-texel anti-aliasing, 
 		float lit = 0.0f;
 		for (uint32_t i = 0; i < 256; i++) {
 			in.noise = Vector2((float(i % 16) + 0.5f) / 16.0f, (float(i / 16) + 0.5f) / 16.0f);
-			lit += VSM::shadow_directional(in, 0, VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count), Vector3(0.0f, 0.0f, 0.05f), normal, tan_half) / 256.0f;
+			lit += sun_shadow(in, VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count), Vector3(0.0f, 0.0f, 0.05f), normal, tan_half) / 256.0f;
 		}
 		const float d = 0.042f / (0.8f * tan_half);
 		const float visible = (std::acos(d) - d * std::sqrt(1.0f - d * d)) / float(Math::PI);
@@ -4690,7 +5149,7 @@ TEST_CASE("[VSM] SMRT low contact caster preservation, sub-texel anti-aliasing, 
 			for (uint32_t i = 0; i < 256; i++) {
 				in.noise = Vector2((float(i % 16) + 0.5f) / 16.0f, (float(i / 16) + 0.5f) / 16.0f);
 				const float x = p_from - float(i % 17) * p_step;
-				lit += VSM::shadow_directional(in, 0, flags, Vector3(x, p_slope * x, 0.05f), Vector3(-p_slope, 1.0f, 0.0f).normalized(), Math::tan(Math::deg_to_rad(p_half_angle))) / 256.0f;
+				lit += sun_shadow(in, flags, Vector3(x, p_slope * x, 0.05f), Vector3(-p_slope, 1.0f, 0.0f).normalized(), Math::tan(Math::deg_to_rad(p_half_angle))) / 256.0f;
 			}
 			return lit;
 		};
@@ -4739,8 +5198,8 @@ TEST_CASE("[VSM] SMRT low contact caster preservation, sub-texel anti-aliasing, 
 				in.noise = Vector2((float(i % 16) + 0.5f) / 16.0f, (float(i / 16) + 0.5f) / 16.0f);
 				const float x = -0.02f + float(i % 23) * 0.00091f;
 				const Vector3 point(x, slope_k * x, 0.05f);
-				lit += VSM::shadow_directional(in, 0, VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count), point, lit_side, tan_half) / 256.0f;
-				shaded_side += VSM::shadow_directional(in, 0, VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count), point, -lit_side, tan_half) / 256.0f;
+				lit += sun_shadow(in, VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count), point, lit_side, tan_half) / 256.0f;
+				shaded_side += sun_shadow(in, VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count), point, -lit_side, tan_half) / 256.0f;
 			}
 			CHECK_MESSAGE(lit == doctest::Approx(1.0f), "leaf at ", deg, " degrees to the light: ", lit);
 			if (deg < 40.0f) {
@@ -4781,7 +5240,7 @@ TEST_CASE("[VSM] SMRT low contact caster preservation, sub-texel anti-aliasing, 
 			float sum = 0.0f;
 			for (uint32_t i = 0; i < 16; i++) {
 				in.noise = Vector2((float(i % 4) + 0.5f) / 4.0f, (float(i / 4) + 0.5f) / 4.0f);
-				sum += VSM::shadow_directional(in, 0, VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count), Vector3(p_x, slope_k * p_x, 0.05f), normal, tan_half);
+				sum += sun_shadow(in, VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count), Vector3(p_x, slope_k * p_x, 0.05f), normal, tan_half);
 			}
 			return sum / 16.0f;
 		};
@@ -4814,7 +5273,7 @@ TEST_CASE("[VSM] SMRT low contact caster preservation, sub-texel anti-aliasing, 
 			float sum = 0.0f;
 			for (uint32_t i = 0; i < 16; i++) {
 				in.noise = Vector2((float(i % 4) + 0.5f) / 4.0f, (float(i / 4) + 0.5f) / 4.0f);
-				sum += VSM::shadow_directional(in, 0, flags, Vector3(p_x, 0.0f, 0.0f), normal, tan_half);
+				sum += sun_shadow(in, flags, Vector3(p_x, 0.0f, 0.0f), normal, tan_half);
 			}
 			return sum / 16.0f;
 		};
@@ -4826,6 +5285,44 @@ TEST_CASE("[VSM] SMRT low contact caster preservation, sub-texel anti-aliasing, 
 			if (s > 0.10f && s < 0.90f) {
 				partial++;
 			}
+		}
+		CHECK(partial >= 2u);
+	}
+
+	// 3c) The same on faces that the sun only grazes (n_dot_l 0.139, 0.070 and 0.044). Shadow texels stretch most on screen
+	//     there, so bare texel steps show as a comb. No light may pass through the caster either.
+	for (const float degrees : { 82.0f, 86.0f, 87.5f }) {
+		CAPTURE(degrees);
+		const uint32_t count = 4;
+		const float slope_k = Math::tan(Math::deg_to_rad(degrees));
+		const Vector3 normal = Vector3(0.0f, 1.0f, -slope_k).normalized();
+		ProjectionScene grazed;
+		grazed.set_maps(sun_levels(count));
+		grazed.allocate(0, 2); // 3.906 mm texels.
+		fill_heights(grazed, [&](float p_x, float p_z) {
+			const bool ridge = std::fabs(p_x) <= 0.08f && std::fabs(p_z) <= 0.08f; // 6 cm above the sloped face.
+			return slope_k * p_z + (ridge ? 0.06f : 0.0f);
+		});
+		VSM::ProjectionInput in = grazed.input();
+		in.footprint = std::ldexp(1.0f, -8);
+		in.rays = VSM::smrt_preset_rays(VSM::POOL_QUALITY_EPIC);
+		in.steps = VSM::smrt_preset_steps(VSM::POOL_QUALITY_EPIC);
+		const uint32_t flags = VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count);
+		const float tan_half = VSM::directional_tan_half_angle(1.0f - Math::cos(Math::deg_to_rad(0.53f)));
+		auto lit_at = [&](float p_x) {
+			float sum = 0.0f;
+			for (uint32_t i = 0; i < 16; i++) {
+				in.noise = Vector2((float(i % 4) + 0.5f) / 4.0f, (float(i / 4) + 0.5f) / 4.0f);
+				sum += sun_shadow(in, flags, Vector3(p_x, 0.0f, 0.0f), normal, tan_half);
+			}
+			return sum / 16.0f;
+		};
+		CHECK(lit_at(0.0f) < 0.05f);
+		CHECK(lit_at(0.20f) > 0.95f);
+		uint32_t partial = 0;
+		for (float x = 0.072f; x <= 0.088f; x += 0.0005f) {
+			const float s = lit_at(x);
+			partial += s > 0.10f && s < 0.90f ? 1u : 0u;
 		}
 		CHECK(partial >= 2u);
 	}
@@ -4910,12 +5407,469 @@ TEST_CASE("[VSM] SMRT low contact caster preservation, sub-texel anti-aliasing, 
 		for (uint32_t i = 0; i < 16; i++) {
 			const Vector3 pt(-0.1f + float(i) * 0.0013f, 0.0f, 0.02f);
 			in.rays = 0;
-			CHECK(VSM::shadow_directional(in, 0, flags, pt, tilted_normal, 0.0f) == doctest::Approx(1.0f));
+			CHECK(sun_shadow(in, flags, pt, tilted_normal, 0.0f) == doctest::Approx(1.0f));
 			in.rays = VSM::smrt_preset_rays(VSM::POOL_QUALITY_EPIC);
 			in.steps = VSM::smrt_preset_steps(VSM::POOL_QUALITY_EPIC);
 			in.noise = Vector2(float(i) / 16.0f, float((i * 5) % 16) / 16.0f);
-			CHECK(VSM::shadow_directional(in, 0, flags, pt, tilted_normal, tan_half) == doctest::Approx(1.0f));
+			CHECK(sun_shadow(in, flags, pt, tilted_normal, tan_half) == doctest::Approx(1.0f));
 		}
+	}
+}
+
+TEST_CASE("[VSM] The shadow mask pass smooths the terminator of a surface made of flat triangles") {
+	using namespace TestVirtualShadowMapProjection;
+
+	// A cylinder of 48 flat sides, of a radius of 40.3 shadow texels, with its axis turned in the map. Its terminator falls
+	// between a side that just faces the sun (N.L 0.02) and one that just faces away (N.L -0.11). Pixels are a fifth of a
+	// texel. Positions on the surface are in texels: around the cylinder from the edge between those two, and along it.
+	constexpr float TEXEL = 1.0f / 256.0f;
+	constexpr float RADIUS = 40.3f;
+	constexpr int SIDES = 48;
+	const float step = 2.0f * float(Math::PI) / float(SIDES);
+	const float turn_cos = Math::cos(0.31f);
+	const float turn_sin = Math::sin(0.31f);
+	const uint32_t count = 4;
+	const uint32_t flags = VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, count);
+	const float tan_half = Math::tan(Math::deg_to_rad(0.265f));
+	Vector2 corners[SIDES + 1];
+	for (int i = 0; i <= SIDES; i++) {
+		const float angle = (float(i) + 0.37f) * step;
+		corners[i] = Vector2(Math::sin(angle), Math::cos(angle)) * RADIUS;
+	}
+	const auto side_normal = [&](int p_side) {
+		const float angle = (float(p_side) + 0.87f) * step;
+		return Vector3(Math::sin(angle) * turn_cos, Math::cos(angle), Math::sin(angle) * turn_sin);
+	};
+	int away = 0;
+	while (side_normal(away).y > 0.0f) {
+		away++;
+	}
+	const float side_length = float(corners[0].distance_to(corners[1]));
+	const auto side_at = [&](float p_around) { return away + int(Math::floor(p_around / side_length)); };
+	const auto point_at = [&](float p_around, float p_along) {
+		const int side = side_at(p_around);
+		const Vector2 p = corners[side].lerp(corners[side + 1], p_around / side_length - float(side - away));
+		return Vector3(p.x * turn_cos - p_along * turn_sin, p.y, p.x * turn_sin + p_along * turn_cos) * TEXEL;
+	};
+	ProjectionScene scene;
+	scene.set_maps(sun_levels(count));
+	scene.allocate(0, 2);
+	fill_heights(scene, [&](float p_x, float p_z) {
+		const float u = (p_x * turn_cos + p_z * turn_sin) / TEXEL;
+		float y = -60.0f;
+		for (int i = 0; i < SIDES; i++) {
+			const Vector2 from = corners[i];
+			const Vector2 to = corners[i + 1];
+			if ((u - from.x) * (u - to.x) <= 0.0f && from.x != to.x) {
+				y = MAX(y, float(from.y + (to.y - from.y) * (u - from.x) / (to.x - from.x)));
+			}
+		}
+		return y * TEXEL;
+	});
+	enum Normal {
+		NORMAL_UNKNOWN, // Not a triangle's as far as the caller knows.
+		NORMAL_OWN,
+		NORMAL_NEARBY, // What the mask pass does.
+	};
+	const auto lit_at = [&](float p_around, float p_along, Normal p_normal, float p_bias_scale) {
+		VSM::ProjectionInput in = scene.input();
+		in.footprint = 0.2f * TEXEL;
+		in.rays = VSM::smrt_preset_rays(VSM::POOL_QUALITY_EPIC);
+		in.steps = VSM::smrt_preset_steps(VSM::POOL_QUALITY_EPIC);
+		in.bias_scale = p_bias_scale;
+		in.skip_backface = false;
+		const Vector3 point = point_at(p_around, p_along);
+		const Vector3 normal = side_normal(side_at(p_around));
+		float lit = 0.0f;
+		for (uint32_t i = 0; i < 256; i++) {
+			in.noise = Vector2((float(i % 16) + 0.5f) / 16.0f, (float(i / 16) + 0.5f) / 16.0f);
+			Vector3 facet_normal = normal;
+			if (p_normal == NORMAL_NEARBY) {
+				const uint32_t other = (i * 167 + 43) % 256; // The mask pass picks the pixel with a noise value of its own.
+				const Vector2 pick((float(other % 16) + 0.5f) / 16.0f, (float(other / 16) + 0.5f) / 16.0f);
+				const float radius = VSM::smrt_facet_normal_radius(VSM::smrt_facet_texel_share(TEXEL, in.footprint), TEXEL, in.footprint);
+				const Vector2i pixel = VSM::smrt_facet_normal_pixel(pick, radius);
+				const float around = p_around + 0.2f * float(pixel.x);
+				const Vector3 delta = point_at(around, p_along + 0.2f * float(pixel.y)) - point;
+				facet_normal = VSM::smrt_facet_nearby_normal(delta, normal, side_normal(side_at(around)), radius, in.footprint);
+			}
+			in.facet_normal = p_normal == NORMAL_UNKNOWN ? nullptr : &facet_normal;
+			in.facet_own_n_dot_l = normal.y;
+			lit += VSM::shadow_directional(in, 0, flags, point, normal, tan_half) / 256.0f;
+		}
+		return lit;
+	};
+
+	// 1) On the side that faces away, the texels of the map do not show, and it is not lifted into the light.
+	// 2) The two sides do not show either. The normal of a nearby pixel does this, not the wider jitter.
+	for (const float bias_scale : { 1.0f, 0.45f }) {
+		CAPTURE(bias_scale);
+		const auto measure = [&](Normal p_normal, float &r_spread, float &r_mean) {
+			r_spread = 0.0f;
+			r_mean = 0.0f;
+			uint32_t rows = 0;
+			for (float around = 0.25f; around < side_length; around += 1.0f) {
+				float sum = 0.0f;
+				float squares = 0.0f;
+				for (uint32_t i = 0; i < 24; i++) {
+					const float lit = lit_at(around, 13.0f * (float(i) + 0.5f) / 24.0f, p_normal, bias_scale);
+					sum += lit / 24.0f;
+					squares += lit * lit / 24.0f;
+				}
+				r_mean += sum;
+				r_spread += Math::sqrt(MAX(squares - sum * sum, 0.0f));
+				rows++;
+			}
+			r_mean /= float(rows);
+			r_spread /= float(rows);
+		};
+		float spread = 0.0f;
+		float mean = 0.0f;
+		measure(NORMAL_UNKNOWN, spread, mean);
+		CHECK_MESSAGE(spread > 0.3f, "the scene shows the texels without the mask pass: ", spread);
+		measure(NORMAL_NEARBY, spread, mean);
+		CHECK_MESSAGE(spread < 0.1f, "spread over the texels ", spread);
+		CHECK_MESSAGE(mean < (bias_scale < 1.0f ? 0.36f : 0.42f), "mean light ", mean);
+		CHECK_MESSAGE(mean > 0.15f, "mean light ", mean);
+
+		const auto side_step = [&](Normal p_normal) {
+			float difference = 0.0f;
+			for (uint32_t i = 0; i < 40; i++) {
+				const float along = 13.0f * (float(i) + 0.5f) / 40.0f;
+				difference += (lit_at(-0.1f, along, p_normal, bias_scale) - lit_at(0.1f, along, p_normal, bias_scale)) / 40.0f;
+			}
+			return difference;
+		};
+		const float own = side_step(NORMAL_OWN);
+		CHECK_MESSAGE(own > 0.3f, "the scene shows the sides without the nearby normal: ", own);
+		const float nearby = side_step(NORMAL_NEARBY);
+		CHECK_MESSAGE(Math::abs(nearby) < 0.12f, "step in light between the sides ", nearby);
+	}
+
+	// 3) The nearby pixel is within 1.2 texels and 8 pixels. Its normal counts on the same surface only: not on a leaf in
+	//    front of it, and not around a hard edge.
+	{
+		CHECK(VSM::smrt_facet_normal_radius(1.0f, 0.0625f, 0.0125f) == doctest::Approx(6.0f));
+		CHECK(VSM::smrt_facet_normal_radius(0.5f, 0.0625f, 0.0125f) == doctest::Approx(3.0f));
+		CHECK(VSM::smrt_facet_normal_radius(1.0f, 0.4f, 0.01f) == doctest::Approx(8.0f));
+		int furthest = 0;
+		Vector2 mean;
+		for (uint32_t i = 0; i < 4096; i++) {
+			const Vector2 noise((float(i % 64) + 0.5f) / 64.0f, (float(i / 64) + 0.5f) / 64.0f);
+			const Vector2i pixel = VSM::smrt_facet_normal_pixel(noise, 6.0f);
+			furthest = MAX(furthest, MAX(Math::abs(pixel.x), Math::abs(pixel.y)));
+			mean += Vector2(pixel) / 4096.0f;
+		}
+		CHECK(furthest == 6);
+		CHECK(mean.length() < 0.1f); // Within half a step of the 64 noise values.
+		const Vector3 up(0, 1, 0);
+		const Vector3 bent = Vector3(0.3f, 1.0f, 0.0f).normalized();
+		const Vector3 wall = Vector3(1.0f, 0.4f, 0.0f).normalized();
+		CHECK(VSM::smrt_facet_nearby_normal(Vector3(0.03f, 0.0f, 0.0f), up, bent, 6.0f, 0.0125f) == bent);
+		CHECK(VSM::smrt_facet_nearby_normal(Vector3(0.0f, 0.1f, 0.0f), up, bent, 6.0f, 0.0125f) == up);
+		CHECK(VSM::smrt_facet_nearby_normal(Vector3(0.03f, 0.0f, 0.0f), up, wall, 6.0f, 0.0125f) == up);
+	}
+
+	// 4) Nothing changes on a triangle that faces the sun by 0.6 or more, where one tap is read and in the distance the
+	//    prefiltered levels cover. Where the texels are no larger than a pixel, only one that faces well away changes.
+	{
+		CHECK(VSM::smrt_facet_texel_share(TEXEL, TEXEL) == 0.0f);
+		CHECK(VSM::smrt_facet_texel_share(TEXEL, 2.0f * TEXEL) == 0.0f);
+		CHECK(VSM::smrt_facet_texel_share(1.5f * TEXEL, TEXEL) == doctest::Approx(0.5f));
+		CHECK(VSM::smrt_facet_texel_share(5.0f * TEXEL, TEXEL) == 1.0f);
+
+		ProjectionScene slab;
+		slab.slab_half = 0.05f;
+		slab.slab_height = 0.1f;
+		slab.set_maps(sun_levels(count));
+		slab.allocate(0, 2);
+		slab.fill();
+		ProjectionScene distant;
+		distant.slab_x = 3.0f;
+		distant.slab_half = 0.05f;
+		distant.slab_height = 0.1f;
+		distant.set_maps(sun_levels(count));
+		distant.allocate(1, 2);
+		distant.fill();
+		uint32_t shadowed = 0;
+		const auto changed = [&](float p_n_dot_l, uint32_t p_rays, float p_tan_half_angle, float p_share, bool p_prefiltered) {
+			uint32_t different = 0;
+			shadowed = 0;
+			for (uint32_t i = 0; i < 200; i++) {
+				VSM::ProjectionInput in = (p_prefiltered ? distant : slab).input();
+				in.footprint = 0.2f * TEXEL;
+				in.rays = p_rays;
+				in.steps = VSM::smrt_preset_steps(VSM::POOL_QUALITY_EPIC);
+				in.prefiltered_distant = p_prefiltered;
+				in.facet_share = p_share;
+				in.skip_backface = false; // As the mask pass.
+				in.noise = Vector2(Math::fmod(float(i) * 0.61803f, 1.0f), Math::fmod(float(i) * 0.7548777f, 1.0f));
+				const Vector3 normal(Math::sqrt(1.0f - p_n_dot_l * p_n_dot_l), p_n_dot_l, 0.0f);
+				const Vector3 point((p_prefiltered ? 3.02f : 0.02f) + float(i) * 0.0002f, 0.0f, 0.01f);
+				const uint32_t light_flags = p_prefiltered ? VSM::light_flags(VSM::MAP_KIND_DIRECTIONAL, VSM::PREFILTERED_DISTANT_LEVELS + 1) : flags;
+				const float before = VSM::shadow_directional(in, 0, light_flags, point, normal, p_tan_half_angle);
+				in.facet_normal = &normal;
+				different += VSM::shadow_directional(in, 0, light_flags, point, normal, p_tan_half_angle) != before ? 1u : 0u;
+				shadowed += before < 1.0f ? 1u : 0u;
+			}
+			return different;
+		};
+		for (const float n_dot_l : { 0.6f, 0.8f, 1.0f }) {
+			CHECK(changed(n_dot_l, 8, tan_half, 1.0f, false) == 0u);
+			CHECK(shadowed > 0u);
+		}
+		CHECK(changed(0.45f, 8, tan_half, 1.0f, false) > 0u);
+		CHECK(changed(0.45f, 8, tan_half, 0.0f, false) == 0u);
+		CHECK(changed(-0.2f, 8, tan_half, 1.0f, false) > 0u);
+		// A triangle that faces away darkens with any size of texel, but later where they are no larger than a pixel.
+		CHECK(changed(-0.15f, 8, tan_half, 1.0f, false) > 0u);
+		CHECK(changed(-0.15f, 8, tan_half, 0.0f, false) == 0u);
+		CHECK(changed(-0.4f, 8, tan_half, 0.0f, false) > 0u);
+		CHECK(changed(0.45f, 0, tan_half, 1.0f, false) == 0u);
+		CHECK(changed(0.45f, 8, 0.0f, 1.0f, false) == 0u);
+		CHECK(changed(0.45f, 8, tan_half, 1.0f, true) == 0u);
+		CHECK(shadowed > 0u);
+
+		// The rule follows the triangle's normal alone, not the normal the ray was prepared with.
+		const Vector3 prepared(Math::sqrt(1.0f - 0.49f), 0.7f, 0.0f);
+		const Vector3 triangle(0.0f, 0.2f, Math::sqrt(1.0f - 0.04f));
+		uint32_t different = 0;
+		for (uint32_t i = 0; i < 200; i++) {
+			VSM::ProjectionInput in = slab.input();
+			in.footprint = 0.2f * TEXEL;
+			in.rays = 8;
+			in.steps = VSM::smrt_preset_steps(VSM::POOL_QUALITY_EPIC);
+			in.noise = Vector2(Math::fmod(float(i) * 0.61803f, 1.0f), Math::fmod(float(i) * 0.7548777f, 1.0f));
+			in.facet_normal = &triangle;
+			const Vector3 point(0.02f + float(i) * 0.0002f, 0.0f, 0.01f);
+			different += VSM::shadow_directional(in, 0, flags, point, prepared, tan_half) != VSM::shadow_directional(in, 0, flags, point, triangle, tan_half) ? 1u : 0u;
+		}
+		CHECK(different == 0u);
+	}
+
+	// 5) Open ground under a sun of 1 to 3 degrees stays lit. Without any normal offset it would shadow itself.
+	for (const float elevation : { 1.0f, 2.0f, 3.0f }) {
+		const float slope = Math::tan(Math::deg_to_rad(90.0f - elevation));
+		const Vector3 normal = Vector3(-slope, 1.0f, 0.0f).normalized();
+		ProjectionScene ground;
+		ground.set_maps(sun_levels(count));
+		ground.allocate(0, 2);
+		fill_heights(ground, [&](float p_x, float) { return slope * p_x; });
+		VSM::ProjectionInput in = ground.input();
+		in.footprint = 0.2f * TEXEL;
+		in.rays = VSM::smrt_preset_rays(VSM::POOL_QUALITY_EPIC);
+		in.steps = VSM::smrt_preset_steps(VSM::POOL_QUALITY_EPIC);
+		in.bias_scale = 0.45f;
+		in.facet_normal = &normal;
+		float lit = 0.0f;
+		for (uint32_t i = 0; i < 1024; i++) {
+			in.noise = Vector2((float(i % 8) + 0.5f) / 8.0f, (float(i / 8 % 8) + 0.5f) / 8.0f);
+			const float x = float(i / 64) * 0.00031f;
+			lit += VSM::shadow_directional(in, 0, flags, Vector3(x, slope * x, 0.05f), normal, tan_half) / 1024.0f;
+		}
+		CHECK_MESSAGE(lit > 0.99f, "sun at ", elevation, " degrees: ", lit);
+	}
+
+	// 6) A plane that faces away from the sun, with smooth normals that do not: a leaf card, or a rock with bent normals. The
+	//    map alone lets light through in the pattern of its texels, more the further the plane turns. The rule leaves some
+	//    even light where the plane only just faces away and none from SMRT_FACET_DARK_NDL on.
+	{
+		float before = 1.0f;
+		for (const float n_dot_l : { -0.05f, -0.1f, -0.15f, -0.2f, -0.26f, VSM::SMRT_FACET_DARK_NDL, -0.5f, -0.7f }) {
+			const float side = Math::sqrt(1.0f - n_dot_l * n_dot_l);
+			const float slope = -side / n_dot_l;
+			const Vector3 normal(side * turn_cos, n_dot_l, side * turn_sin);
+			ProjectionScene sheet;
+			sheet.set_maps(sun_levels(count));
+			sheet.allocate(0, 2);
+			bool casts = true;
+			const auto fill = [&]() {
+				fill_heights(sheet, [&](float p_x, float p_z) {
+					return (casts ? CLAMP((p_x * turn_cos + p_z * turn_sin) / TEXEL * slope, -60.0f, 60.0f) : -60.0f) * TEXEL;
+				});
+			};
+			fill();
+			const auto measure = [&](bool p_rule, float p_share, float &r_mean, float &r_spread) {
+				r_mean = 0.0f;
+				float squares = 0.0f;
+				for (uint32_t place = 0; place < 64; place++) {
+					const float along = 13.0f * (float(place) + 0.5f) / 64.0f;
+					const float across = (-4.0f + 8.0f * float((place * 29) % 64) / 64.0f) * n_dot_l;
+					const Vector3 point = Vector3(across * turn_cos - along * turn_sin, across * slope, across * turn_sin + along * turn_cos) * TEXEL;
+					float lit = 0.0f;
+					for (uint32_t i = 0; i < 64; i++) {
+						VSM::ProjectionInput in = sheet.input();
+						in.footprint = 0.2f * TEXEL;
+						in.rays = VSM::smrt_preset_rays(VSM::POOL_QUALITY_EPIC);
+						in.steps = VSM::smrt_preset_steps(VSM::POOL_QUALITY_EPIC);
+						in.skip_backface = false;
+						in.noise = Vector2((float(i % 8) + 0.5f) / 8.0f, (float(i / 8) + 0.5f) / 8.0f);
+						in.facet_normal = p_rule ? &normal : nullptr;
+						in.facet_share = p_share;
+						lit += VSM::shadow_directional(in, 0, flags, point, normal, tan_half) / 64.0f;
+					}
+					r_mean += lit / 64.0f;
+					squares += lit * lit / 64.0f;
+				}
+				r_spread = Math::sqrt(MAX(squares - r_mean * r_mean, 0.0f));
+			};
+			CAPTURE(n_dot_l);
+			float mean = 0.0f;
+			float spread = 0.0f;
+			measure(false, 0.0f, mean, spread);
+			CHECK_MESSAGE(spread > 0.15f, "the scene shows the texels without the rule: ", spread);
+			measure(true, 1.0f, mean, spread);
+			CHECK_MESSAGE(spread < 0.1f, "spread over the texels ", spread);
+			CHECK_MESSAGE(mean < before + 0.02f, "mean light ", mean, " after ", before);
+			CHECK((n_dot_l > VSM::SMRT_FACET_DARK_NDL ? mean > 0.0f : mean == 0.0f));
+			before = mean;
+			// The size of the texels does not matter once the plane has turned further by the FINE N.L.
+			if (n_dot_l <= VSM::SMRT_FACET_DARK_NDL - VSM::SMRT_FACET_FINE_NDL) {
+				for (const float share : { 0.0f, 0.5f }) {
+					measure(true, share, mean, spread);
+					CHECK_MESSAGE(mean == 0.0f, "at a share of ", share, " mean light ", mean);
+				}
+			}
+			// Out of the shadow map, over ground 60 texels below: lit as without the rule.
+			casts = false;
+			fill();
+			measure(true, 1.0f, mean, spread);
+			CHECK_MESSAGE(mean == 1.0f, "a sheet that casts no shadow gets ", mean);
+		}
+	}
+
+	// 7) The same sheet, not in the map, close over flat ground that is: grass with its shadows off. From three
+	//    texels on the ground is not taken for the sheet, at two only in a few places of one turned little from the light.
+	{
+		ProjectionScene ground;
+		ground.set_maps(sun_levels(count));
+		ground.allocate(0, 2);
+		fill_heights(ground, [&](float, float) { return 0.0f; });
+		for (const float n_dot_l : { -0.2f, -0.3f, -0.5f, -0.7f }) {
+			const float side = Math::sqrt(1.0f - n_dot_l * n_dot_l);
+			const Vector3 normal(side * turn_cos, n_dot_l, side * turn_sin);
+			for (const float share : { 0.0f, 1.0f }) {
+				for (const float height : { 2.0f, 3.0f, 4.0f, 6.0f }) {
+					float lit = 0.0f;
+					for (uint32_t i = 0; i < 256; i++) {
+						VSM::ProjectionInput in = ground.input();
+						in.footprint = 0.2f * TEXEL;
+						in.rays = VSM::smrt_preset_rays(VSM::POOL_QUALITY_EPIC);
+						in.steps = VSM::smrt_preset_steps(VSM::POOL_QUALITY_EPIC);
+						in.skip_backface = false;
+						in.noise = Vector2((float(i % 8) + 0.5f) / 8.0f, (float(i / 8 % 8) + 0.5f) / 8.0f);
+						in.facet_normal = &normal;
+						in.facet_share = share;
+						const Vector3 point = Vector3(0.137f * float(i % 16), height, 0.059f * float(i)) * TEXEL;
+						lit += VSM::shadow_directional(in, 0, flags, point, normal, tan_half) / 256.0f;
+					}
+					CHECK_MESSAGE(lit > (height > 3.0f ? 0.99f : 0.9f), "N.L ", n_dot_l, ", ", height, " texels over the ground, share ", share, ": ", lit);
+				}
+			}
+		}
+	}
+
+	// 8) A ridge between a side that faces the sun and one that does not: the nearby normal must not darken the lit side.
+	for (const float n_dot_l : { 0.2f, 0.35f, 0.55f }) {
+		const Vector2 lit_normal(Math::sqrt(1.0f - n_dot_l * n_dot_l), n_dot_l);
+		const Vector2 far_normal(Math::sqrt(1.0f - 0.09f), -0.3f);
+		REQUIRE(lit_normal.dot(far_normal) > VSM::SMRT_FACET_EDGE_COS);
+		ProjectionScene ridge;
+		ridge.set_maps(sun_levels(count));
+		ridge.allocate(0, 2);
+		fill_heights(ridge, [&](float p_x, float p_z) {
+			const float u = (p_x * turn_cos + p_z * turn_sin) / TEXEL;
+			return (u <= 0.0f ? MIN(-u * lit_normal.x / lit_normal.y, 60.0f) : -60.0f) * TEXEL;
+		});
+		const auto world = [&](const Vector2 &p_normal) { return Vector3(p_normal.x * turn_cos, p_normal.y, p_normal.x * turn_sin); };
+		const Vector3 own = world(lit_normal);
+		const Vector3 far_side = world(far_normal);
+		CAPTURE(n_dot_l);
+		for (const float from_edge : { 0.1f, 0.6f }) {
+			float lit = 0.0f;
+			for (uint32_t i = 0; i < 1024; i++) {
+				VSM::ProjectionInput in = ridge.input();
+				in.footprint = 0.2f * TEXEL;
+				in.rays = VSM::smrt_preset_rays(VSM::POOL_QUALITY_EPIC);
+				in.steps = VSM::smrt_preset_steps(VSM::POOL_QUALITY_EPIC);
+				in.skip_backface = false;
+				in.noise = Vector2((float(i % 8) + 0.5f) / 8.0f, (float(i / 8 % 8) + 0.5f) / 8.0f);
+				in.facet_own_n_dot_l = n_dot_l;
+				// The picked pixel is up to 1.2 texels away, on the far side of the edge or not.
+				const float pick = from_edge + 1.2f * ((float((i * 167 + 43) % 256) + 0.5f) / 128.0f - 1.0f);
+				in.facet_normal = pick > 0.0f ? &own : &far_side;
+				const Vector2 across = Vector2(-lit_normal.y, lit_normal.x) * from_edge;
+				const float along = 13.0f * float(i) / 1024.0f;
+				const Vector3 point = Vector3(across.x * turn_cos - along * turn_sin, across.y, across.x * turn_sin + along * turn_cos) * TEXEL;
+				lit += VSM::shadow_directional(in, 0, flags, point, own, tan_half) / 1024.0f;
+			}
+			CHECK_MESSAGE(lit > 0.8f, from_edge, " texels from the edge: ", lit);
+		}
+	}
+
+	// 9) Only the mask pass knows the triangle. The others pass a smooth or a normal-mapped normal. No test here runs the
+	//    shader's copy, so the lines that carry the rule are looked up (tests/vsm/facets.gd renders it).
+	const String shaders = "servers/rendering/renderer_rd/shaders/";
+	const String mask = FileAccess::get_file_as_string(shaders + "vsm_shadow_mask.glsl");
+	for (const char *line : {
+				 "if (len2 > 1.0e-12 * dot(dx, dx) * dot(dy, dy)) {",
+				 "vec3 to_camera = vsm_projection.data.footprint.x > 0.0 ? -p_view_pos : vec3(0.0, 0.0, 1.0);",
+				 "r_triangle = true;",
+				 "float foretold_depth = 2.0 * near_depth - far_depth;",
+				 "side_line = dot(miss, miss) < VSM_SMRT_FACET_LINE_MISS * VSM_SMRT_FACET_LINE_MISS * min(first2, dot(second, second));",
+				 "miss2 = min(first2, dot(miss, miss));",
+				 "if (best < 0.0 || miss2 < best) {",
+				 "straight = straight && line;",
+				 "return straight || abs(facing) > VSM_SMRT_FACET_FACING_COS;",
+				 "return mask_triangle_normal(uvec2(q), view_pos, normal) && dot(normal, p_normal) > VSM_SMRT_FACET_EDGE_COS ? normal : p_normal;",
+				 "world_normal = mask_geometric_normal(px, depth, view_pos, shading_normal, triangle);",
+				 "float facet = smrt ? vsm_smrt_facet_texel_share(dir_state.texel, footprint) : 0.0;",
+				 "if (smrt && (!triangle || dot(world_normal, light.dir_size.xyz) < (facet > 0.0 ? VSM_SMRT_FACET_NDL_MAX : -VSM_SMRT_FACET_FINE_NDL))) {",
+				 "own_normal = certain ? own_normal : world_normal;",
+				 "float own_n_dot_l = dot(own_normal, light.dir_size.xyz);",
+				 "if (triangle || (certain && own_n_dot_l < 0.0)) {",
+				 "smrt_world = world_pos; // The screen trace",
+				 "if (certain) {",
+				 "float radius = facet * min(VSM_SMRT_FACET_NORMAL_TEXELS * dir_state.texel / max(footprint, 1.0e-6), VSM_SMRT_FACET_NORMAL_MAX_PIXELS);",
+				 "normal = mask_nearby_normal(px, world_pos, own_normal, pick, radius, footprint);",
+				 "vsm_smrt_dir_facet(dir_state, smrt_world, normal, facet, bias_scale);",
+				 "dir_state.light = vsm_smrt_facet_light(dir_state, normal, own_n_dot_l, facet);",
+				 "} else if (dir_state.light <= 0.0) {",
+				 "pixel_shadow = dir_state.light * float(probe_lit) * 0.5;",
+		 }) {
+		CHECK_MESSAGE(mask.contains(line), "vsm_shadow_mask.glsl: ", line);
+	}
+	CHECK(mask.count("pixel_shadow = dir_state.light * float(probe_lit) / float(dir_state.rays);") == 2);
+	const String smrt = FileAccess::get_file_as_string(shaders + "vsm_smrt_inc.glsl");
+	for (const char *line : {
+				 "return clamp(p_texel / max(p_footprint, 1.0e-6) - 1.0, 0.0, 1.0);",
+				 "float share = p_share * (1.0 - clamp((n_dot_l - VSM_SMRT_FACET_NDL_MIN) / (VSM_SMRT_FACET_NDL_MAX - VSM_SMRT_FACET_NDL_MIN), 0.0, 1.0));",
+				 "mix(1.0, VSM_SMRT_FACET_NORMAL_BIAS_SCALE, share) * clamp(p_bias_scale, 0.25, 1.0) * sqrt(max(1.0 - n_dot_l * n_dot_l, 0.0));",
+				 "r_state.sub_scale = n_dot_l > 0.0 ? clamp((n_dot_l - 0.15) * 2.5, 0.0, 1.0) : p_share;",
+				 "r_state.sub_width = mix(1.0, VSM_SMRT_FACET_JITTER_TEXELS, share);",
+				 "r_state.light = 1.0;",
+				 "vec2 to_center = (vec2(0.5) - fract(p_state.t / (stored_texel * p_state.texels_per_meter))) * stored_texel;",
+				 "r_state.facet_offset = offset;",
+				 "vec2 outward = vec2(dot(p_normal, level0.row0.xyz), dot(p_normal, level0.row1.xyz)) * level0.texel_scale;",
+				 "float plane = p_state.depth + (dot(outward, to_center) + p_state.facet_offset) / min(p_n_dot_l, -0.05);",
+				 "if (stored < max(p_state.depth, plane + stored_texel)) {",
+				 "inward, p_state.level, p_state.mip, stored, stored_texel) && stored < p_state.depth;",
+				 "vec2 inward = p_state.t - outward * (VSM_SMRT_FACET_INWARD_TEXELS * p_state.scale / max(length(outward), 1.0e-6));",
+				 "float light = clamp(1.0 - (n_dot_l + VSM_SMRT_FACET_FINE_NDL * (1.0 - p_share)) / VSM_SMRT_FACET_DARK_NDL, 0.0, 1.0);",
+				 "light = mix(light, 1.0, clamp(p_own_n_dot_l / VSM_SMRT_FACET_LIT_NDL, 0.0, 1.0));",
+				 "return light < 1.0 && vsm_smrt_facet_in_map(p_state, p_normal, n_dot_l) ? light : 1.0;",
+		 }) {
+		CHECK_MESSAGE(smrt.contains(line), "vsm_smrt_inc.glsl: ", line);
+	}
+	for (const char *path : { "forward_clustered/scene_forward_clustered.glsl", "scene_forward_lights_inc.glsl", "effects/ml_trace_vsm.glsl" }) {
+		const String source = FileAccess::get_file_as_string(shaders + path);
+		CHECK_FALSE(source.is_empty());
+		CHECK_FALSE(source.contains("vsm_smrt_dir_facet("));
+		CHECK_FALSE(source.contains("vsm_smrt_facet_light("));
+	}
+	const String defines = VSM::get_glsl_defines();
+	for (const char *name : { "JITTER_TEXELS 2.0", "NORMAL_BIAS_SCALE 0.5", "NDL_MIN 0.3", "NDL_MAX 0.6", "DARK_NDL -0.4", "LIT_NDL 0.15", "FINE_NDL 0.2", "INWARD_TEXELS 1.5", "LINE_MISS 0.1", "FACING_COS 0.3", "EDGE_COS 0.5", "NORMAL_TEXELS 1.2", "NORMAL_MAX_PIXELS 8.0" }) {
+		CHECK(defines.contains(String("#define VSM_SMRT_FACET_") + name));
 	}
 }
 
@@ -5599,12 +6553,13 @@ TEST_CASE("[VSM][NextGeo] Partly rendered pages: the marker, its writers, its co
 		}
 		CHECK(scroll_src.contains("vsm_page_table.entries[slot] = (entry | VSM_ENTRY_SCROLLED) & ~VSM_ENTRY_OVERFLOW;"));
 		// The files the scan exempts keep their every VSM_ENTRY_OVERFLOW pinned, so a new read in any of them changes a
-		// count: the scroll pass's comment and clear, the allocation's comment, pool overflow write and allocated-entry
-		// clear, and (below) VSM_DEFER's guard and clear.
+		// count: the scroll pass's comment and clear, the allocation's comment, pool overflow write, allocated-entry
+		// clear and MODE_RESTORE's clear, and (below) VSM_DEFER's guard and clear.
 		CHECK_EQ(scroll_src.count("VSM_ENTRY_OVERFLOW"), 2);
-		CHECK_EQ(alloc_src.count("VSM_ENTRY_OVERFLOW"), 3);
+		CHECK_EQ(alloc_src.count("VSM_ENTRY_OVERFLOW"), 4);
 		CHECK_EQ(alloc_src.count("vsm_page_table.entries[index] = entry | VSM_ENTRY_OVERFLOW;"), 1);
 		CHECK_EQ(alloc_src.count("cleared |= VSM_ENTRY_OVERFLOW;"), 1);
+		CHECK_EQ(alloc_src.count("vsm_page_table.entries[index] = (entry & ~(VSM_ENTRY_SCROLLED | VSM_ENTRY_OVERFLOW)) | (page.w & VSM_ENTRY_DIRTY_MASK);"), 1);
 		for (const String *src : { &cluster_src, &cull_src }) {
 			const int define = src->find("#define VSM_PAGE_TABLE_MARK_PARTIAL");
 			CHECK_GE(define, 0);
@@ -5695,6 +6650,426 @@ TEST_CASE("[VSM][NextGeo] Partly rendered pages: the marker, its writers, its co
 		CHECK_EQ(nextgeo_vsm_cull_capacity(capacity, 16u), 16u);
 		CHECK_EQ(nextgeo_vsm_cull_capacity(capacity, NEXTGEO_VSM_NODE_CAPACITY), capacity);
 	}
+}
+
+TEST_CASE("[VSM] An unfinished page gets its old depth back") {
+	constexpr uint32_t STATIC = VSM::ENTRY_DIRTY_STATIC;
+	constexpr uint32_t DYNAMIC = VSM::ENTRY_DIRTY_DYNAMIC;
+	constexpr uint32_t ALLOCATED = VSM::ENTRY_ALLOCATED;
+
+	// The dirty records MODE_CLEAR saves: kept pages among the first SAVED_PAGES. Scrolled, uncached and new pages (EMIT
+	// flags those records scrolled) have no depth worth keeping.
+	CHECK(VSM::dirty_record_saved(0u, ALLOCATED | STATIC));
+	CHECK(VSM::dirty_record_saved(0u, ALLOCATED | DYNAMIC));
+	CHECK(VSM::dirty_record_saved(VSM::SAVED_PAGES - 1u, ALLOCATED | STATIC | DYNAMIC | VSM::ENTRY_COARSE));
+	CHECK_FALSE(VSM::dirty_record_saved(VSM::SAVED_PAGES, ALLOCATED | STATIC));
+	CHECK_FALSE(VSM::dirty_record_saved(0u, ALLOCATED | STATIC | VSM::ENTRY_SCROLLED));
+	CHECK_FALSE(VSM::dirty_record_saved(0u, ALLOCATED | STATIC | VSM::ENTRY_UNCACHED));
+	// A page whose dynamic layer was already shown once keeps a copy of its static layer only.
+	CHECK(VSM::dirty_record_saved(0u, ALLOCATED | STATIC | DYNAMIC | VSM::RECORD_DYNAMIC_SHOWN));
+	CHECK_FALSE(VSM::dirty_record_whole(0u, ALLOCATED | STATIC | DYNAMIC | VSM::RECORD_DYNAMIC_SHOWN));
+	CHECK(VSM::dirty_record_whole(0u, ALLOCATED | STATIC | DYNAMIC | VSM::RECORD_LIGHT_CHANGED | VSM::RECORD_COST_MASK));
+	CHECK_FALSE(VSM::dirty_record_whole(VSM::SAVED_PAGES, ALLOCATED | STATIC));
+
+	// A small pool through a view: MODE_CLEAR, a raster that finishes only some pages, MODE_RESTORE.
+	struct Case {
+		const char *name;
+		uint32_t record_flags;
+		uint32_t entry_flags; // Of the entry MODE_EMIT left behind.
+		enum { FINISHED,
+			PARTIAL, // Some casters dropped (vsm_entry_mark_partial()).
+			SKIPPED, // Past the slice (VSM_DEFER): none drawn.
+		} raster;
+		bool restored;
+	};
+	const Case cases[] = {
+		{ "both layers", STATIC | DYNAMIC, 0u, Case::PARTIAL, true },
+		{ "dynamic layer of a page whose static refresh waits", DYNAMIC, STATIC, Case::PARTIAL, true },
+		{ "finished", STATIC, 0u, Case::FINISHED, false },
+		{ "past the slice", STATIC, 0u, Case::SKIPPED, true },
+		{ "new", STATIC | DYNAMIC | VSM::ENTRY_SCROLLED, 0u, Case::PARTIAL, false },
+		{ "scrolled", STATIC | DYNAMIC | VSM::ENTRY_SCROLLED, 0u, Case::PARTIAL, false },
+		{ "uncached", STATIC | DYNAMIC | VSM::ENTRY_UNCACHED, VSM::ENTRY_UNCACHED, Case::PARTIAL, false },
+		{ "coarse", STATIC | VSM::ENTRY_COARSE, 0u, Case::PARTIAL, true },
+		{ "moving casters shown before", STATIC | DYNAMIC | VSM::RECORD_DYNAMIC_SHOWN, 0u, Case::PARTIAL, true },
+		{ "moving casters shown before, over still ones", DYNAMIC | VSM::RECORD_DYNAMIC_SHOWN, 0u, Case::PARTIAL, true },
+		{ "moving casters shown before, past the slice", DYNAMIC | VSM::RECORD_DYNAMIC_SHOWN, 0u, Case::SKIPPED, true },
+	};
+	constexpr uint32_t PAGES = sizeof(cases) / sizeof(cases[0]);
+	constexpr uint32_t GRID_WIDTH = 4u;
+	constexpr uint32_t PAGE_TEXELS = VSM::PAGE_SIZE * VSM::PAGE_SIZE;
+	const auto old_depth = [](uint32_t p_page, uint32_t p_layer, uint32_t p_texel) {
+		return VSM::depth_pack(2.0f + float(p_page * 3u + p_layer) + float(p_texel % 251u) * 0.01f);
+	};
+	const uint32_t new_depth = VSM::depth_pack(1.0f);
+	LocalVector<uint32_t> pool; // Page, layer, texel.
+	pool.resize(PAGES * VSM::POOL_LAYERS * PAGE_TEXELS);
+	LocalVector<uint32_t> saved; // Record, layer, texel.
+	saved.resize_initialized(PAGES * VSM::POOL_LAYERS * PAGE_TEXELS);
+	LocalVector<uint32_t> table;
+	table.resize_initialized(VSM::ENTRIES_PER_MAP);
+	const uint32_t root = VSM::MIP_COUNT - 1u;
+	table[VSM::entry_index(0u, root, 0u, 0u)] = VSM::entry_pack(3u, 3u, ALLOCATED);
+	for (uint32_t i = 0u; i < PAGES; i++) {
+		table[VSM::entry_index(0u, 0u, i, 0u)] = VSM::entry_pack(i % GRID_WIDTH, i / GRID_WIDTH, ALLOCATED | cases[i].entry_flags);
+		for (uint32_t layer = 0u; layer < VSM::POOL_LAYERS; layer++) {
+			for (uint32_t texel = 0u; texel < PAGE_TEXELS; texel++) {
+				pool[(i * VSM::POOL_LAYERS + layer) * PAGE_TEXELS + texel] = old_depth(i, layer, texel);
+			}
+		}
+	}
+	const auto layer_dirty = [&](uint32_t p_record, uint32_t p_layer) {
+		return (cases[p_record].record_flags & (p_layer == 0u ? STATIC : DYNAMIC)) != 0u;
+	};
+	// The dynamic layer keeps what the view drew once its old depth was shown.
+	const auto layer_saved = [&](uint32_t p_record, uint32_t p_layer) {
+		return p_layer == 0u ? VSM::dirty_record_saved(p_record, cases[p_record].record_flags) : VSM::dirty_record_whole(p_record, cases[p_record].record_flags);
+	};
+	const auto own_mip = [&](uint32_t p_page) {
+		const VSM::LookupResult result = VSM::lookup(table.ptr(), 1u, 0u, Vector2((float(p_page) + 0.5f) / float(VSM::PAGES_PER_SIDE), 0.5f / float(VSM::PAGES_PER_SIDE)), 0u);
+		return result.valid && result.mip == 0u;
+	};
+	for (uint32_t i = 0u; i < PAGES; i++) {
+		for (uint32_t layer = 0u; layer < VSM::POOL_LAYERS; layer++) {
+			if (!layer_dirty(i, layer)) {
+				continue;
+			}
+			uint32_t *page = pool.ptr() + (i * VSM::POOL_LAYERS + layer) * PAGE_TEXELS;
+			if (layer_saved(i, layer)) {
+				memcpy(saved.ptr() + (i * VSM::POOL_LAYERS + layer) * PAGE_TEXELS, page, PAGE_TEXELS * sizeof(uint32_t));
+			}
+			memset(page, 0, PAGE_TEXELS * sizeof(uint32_t));
+			const uint32_t drawn = cases[i].raster == Case::FINISHED ? PAGE_TEXELS : (cases[i].raster == Case::PARTIAL ? PAGE_TEXELS / 4u : 0u);
+			for (uint32_t texel = 0u; texel < drawn; texel++) {
+				page[texel] = new_depth;
+			}
+		}
+		uint32_t &entry = table[VSM::entry_index(0u, 0u, i, 0u)];
+		if (cases[i].raster == Case::PARTIAL) {
+			VSM::entry_mark_partial(entry);
+		} else if (cases[i].raster == Case::SKIPPED) {
+			entry = VSM::entry_mark_scrolled(entry);
+		}
+		// Until now, a lookup of an unfinished page took a coarser one.
+		CHECK_MESSAGE(own_mip(i) == (cases[i].raster == Case::FINISHED), cases[i].name);
+	}
+	for (uint32_t i = 0u; i < PAGES; i++) {
+		uint32_t &entry = table[VSM::entry_index(0u, 0u, i, 0u)];
+		constexpr uint32_t unfinished = ALLOCATED | VSM::ENTRY_SCROLLED;
+		const bool restore = VSM::dirty_record_saved(i, cases[i].record_flags) && (entry & unfinished) == unfinished;
+		CHECK_MESSAGE(restore == cases[i].restored, cases[i].name);
+		if (!restore) {
+			continue;
+		}
+		for (uint32_t layer = 0u; layer < VSM::POOL_LAYERS; layer++) {
+			if (layer_dirty(i, layer) && layer_saved(i, layer)) {
+				const uint32_t offset = (i * VSM::POOL_LAYERS + layer) * PAGE_TEXELS;
+				memcpy(pool.ptr() + offset, saved.ptr() + offset, PAGE_TEXELS * sizeof(uint32_t));
+			}
+		}
+		entry = VSM::entry_restore(entry, cases[i].record_flags);
+	}
+	for (uint32_t i = 0u; i < PAGES; i++) {
+		INFO(cases[i].name);
+		const uint32_t entry = table[VSM::entry_index(0u, 0u, i, 0u)];
+		CHECK_EQ(VSM::entry_page_y(entry) * GRID_WIDTH + VSM::entry_page_x(entry), i);
+		if (!cases[i].restored) {
+			CHECK_EQ(own_mip(i), cases[i].raster == Case::FINISHED);
+			continue;
+		}
+		CHECK_FALSE(VSM::entry_is_partial(entry));
+		CHECK(own_mip(i));
+		// Still dirty: the layers it lost, and a static refresh that was waiting already.
+		CHECK_EQ(entry & VSM::ENTRY_DIRTY_MASK, (cases[i].record_flags | cases[i].entry_flags) & VSM::ENTRY_DIRTY_MASK);
+		uint32_t wrong = 0u;
+		for (uint32_t layer = 0u; layer < VSM::POOL_LAYERS; layer++) {
+			for (uint32_t texel = 0u; texel < PAGE_TEXELS; texel++) {
+				const uint32_t drawn = texel < (cases[i].raster == Case::PARTIAL ? PAGE_TEXELS / 4u : 0u) ? new_depth : 0u;
+				wrong += pool[(i * VSM::POOL_LAYERS + layer) * PAGE_TEXELS + texel] != (layer_saved(i, layer) ? old_depth(i, layer, texel) : drawn) ? 1u : 0u;
+			}
+		}
+		CHECK_EQ(wrong, 0u);
+	}
+
+	// The pass on the GPU: the last allocation mode in both lists, without the indirect buffer it is dispatched from, and
+	// before the Hi-Z build (even one that gives up) or, without one, after the NextGeo raster.
+	const String alloc_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/vsm_allocate_pages.glsl");
+	const String inc_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/vsm_page_table_inc.glsl");
+	const String storage_header = FileAccess::get_file_as_string("servers/rendering/renderer_rd/storage_rd/virtual_shadow_map_storage.h");
+	const String storage_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/storage_rd/virtual_shadow_map_storage.cpp");
+	const String cut_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/forward_clustered/nextgeo_cut.cpp");
+	const String forward_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/forward_clustered/render_forward_clustered.cpp");
+	REQUIRE_FALSE(alloc_src.is_empty());
+	REQUIRE_FALSE(inc_src.is_empty());
+	REQUIRE_FALSE(storage_header.is_empty());
+	REQUIRE_FALSE(storage_src.is_empty());
+	REQUIRE_FALSE(cut_src.is_empty());
+	REQUIRE_FALSE(forward_src.is_empty());
+	CHECK(inc_src.contains("return record < VSM_SAVED_PAGES && (flags & (VSM_ENTRY_SCROLLED | VSM_ENTRY_UNCACHED)) == 0u;"));
+	CHECK(inc_src.contains("return vsm_dirty_record_saved(record, flags) && (flags & VSM_RECORD_DYNAMIC_SHOWN) == 0u;"));
+	// The static layer follows dirty_record_saved(), the dynamic one dirty_record_whole(), both when saved and when restored.
+	CHECK_EQ(alloc_src.count("bool save = vsm_dirty_record_saved(record, page.w);"), 1);
+	CHECK_EQ(alloc_src.count("bool save_dynamic = vsm_dirty_record_whole(record, page.w);"), 1);
+	CHECK_EQ(alloc_src.count("if (save) {\n\t\t\t\t\tsaved_pages.texels[vsm_saved_texel(record, 0u, x, y)] = imageLoad(pool, ivec3(texel, 0)).r;"), 1);
+	CHECK_EQ(alloc_src.count("if (save_dynamic) {\n\t\t\t\t\tsaved_pages.texels[vsm_saved_texel(record, 1u, x, y)] = imageLoad(pool, ivec3(texel, 1)).r;"), 1);
+	CHECK_EQ(alloc_src.count("if (!vsm_dirty_record_saved(record, page.w)) {\n\t\treturn;"), 1);
+	CHECK_EQ(alloc_src.count("bool old_dynamic = dynamic_layer && vsm_dirty_record_whole(record, page.w);"), 1);
+	CHECK_EQ(alloc_src.count("if (static_layer) {\n\t\t\t\timageStore(pool, ivec3(texel, 0), uvec4(saved_pages.texels[vsm_saved_texel(record, 0u, x, y)]));"), 1);
+	CHECK_EQ(alloc_src.count("if (old_dynamic) {\n\t\t\t\timageStore(pool, ivec3(texel, 1), uvec4(saved_pages.texels[vsm_saved_texel(record, 1u, x, y)]));"), 1);
+	CHECK_EQ(alloc_src.count("if (old_dynamic) {\n\t\t\t\tuint prev_mask = atomicOr(dynamic_mask.words[p >> 5u], 1u << (p & 31u));"), 1);
+	const int restore_enum = storage_header.find("\t\tALLOCATE_MODE_RESTORE,");
+	REQUIRE_GE(restore_enum, 0);
+	CHECK_EQ(storage_header.find("\t\tALLOCATE_MODE_", restore_enum + 1), storage_header.find("\t\tALLOCATE_MODE_MAX,"));
+	const int restore_mode = storage_src.find("allocate_modes.push_back(\"\\n#define MODE_RESTORE\\n\");");
+	REQUIRE_GE(restore_mode, 0);
+	CHECK_EQ(storage_src.rfind("allocate_modes.push_back("), restore_mode);
+	CHECK_EQ(alloc_src.count("binding = 8,"), 1);
+	const int indirect_guard = alloc_src.rfind("#if", alloc_src.find("binding = 8,"));
+	REQUIRE_GE(indirect_guard, 0);
+	const String indirect_modes = alloc_src.substr(indirect_guard, alloc_src.find("\n", indirect_guard) - indirect_guard);
+	CHECK(indirect_modes.contains("MODE_MAPS"));
+	CHECK_FALSE(indirect_modes.contains("MODE_RESTORE"));
+	CHECK_FALSE(indirect_modes.contains("MODE_CLEAR"));
+	const int hiz_build = cut_src.find("void NextGeoCut::_dispatch_vsm_hiz_build(");
+	REQUIRE_GE(hiz_build, 0);
+	const int hiz_restore = cut_src.find("vsm->restore_unfinished_pages();", hiz_build);
+	CHECK_GT(hiz_restore, hiz_build);
+	CHECK_LT(hiz_restore, cut_src.find("rd == nullptr", hiz_build));
+	CHECK_EQ(cut_src.count("restore_unfinished_pages();"), 1);
+	const int raster = forward_src.find("\t\t_vsm_raster_nanite(p_render_data);\n");
+	REQUIRE_GE(raster, 0);
+	const int raster_restore = forward_src.find("vsm_storage->restore_unfinished_pages();");
+	CHECK_GT(raster_restore, raster);
+	CHECK_LT(raster_restore, forward_src.find("RENDER_TIMESTAMP(\"Post VSM\");"));
+	CHECK_EQ(forward_src.count("restore_unfinished_pages();"), 1);
+}
+
+TEST_CASE("[VSM][NextGeo] Under a lasting overflow, depth that no longer fits the view comes back for one view only") {
+	using namespace RendererRD;
+	constexpr uint32_t CAPACITY = NEXTGEO_VSM_CLUSTER_CAPACITY;
+	constexpr uint32_t PAGE_CLUSTERS = 11000u;
+	constexpr uint32_t ROUNDS = 2u;
+	constexpr uint32_t GRID_WIDTH = 64u;
+	constexpr uint32_t BURST_VIEWS = 12u;
+	enum Load {
+		MOVING_CASTERS, // Dynamic layers only, as with wind.
+		MOVING_LIGHT, // A spot light: every kept static page.
+		CHANGED_CASTERS, // Static pages under a still light.
+		BURST, // Casters that count as moving for BURST_VIEWS, too many for any page to finish, then a light load.
+	};
+	struct Result {
+		uint32_t longest_old = 0; // Views in a row in which a page showed the depth of an earlier view.
+		uint32_t longest_missed = 0; // Views in a row in which a lookup read a page with an unfinished dynamic layer.
+		uint32_t last_unfinished = 0; // The last view that left a page unfinished, counted from 1.
+		uint32_t restored = 0;
+		uint32_t as_drawn = 0; // Unfinished pages whose moving casters are those the view drew, over the old static depth.
+		uint32_t coarser = 0; // Unfinished pages without old depth: a lookup takes a coarser level.
+	};
+	// Every view makes all pages dirty again, more than the cluster list holds. A round that overflows finishes no page.
+	const auto run = [&](Load p_load, uint32_t p_count, bool p_note_restores) {
+		Result result;
+		LocalVector<uint32_t> table;
+		table.resize_initialized(VSM::ENTRIES_PER_MAP);
+		LocalVector<VSM::PageRecord> pages;
+		pages.resize(p_count);
+		LocalVector<VSM::DirtyPageRecord> dirty;
+		dirty.resize(p_count);
+		LocalVector<uint32_t> page_of; // Per dirty record.
+		page_of.resize(p_count);
+		LocalVector<uint32_t> old_views;
+		old_views.resize_initialized(p_count);
+		LocalVector<uint32_t> missed_views;
+		missed_views.resize_initialized(p_count);
+		const auto entry_of = [&](uint32_t p_page) -> uint32_t & {
+			return table[VSM::entry_index(0u, 0u, p_page % 64u, p_page / 64u)];
+		};
+		for (uint32_t i = 0u; i < p_count; i++) {
+			entry_of(i) = VSM::entry_pack(i % GRID_WIDTH, i / GRID_WIDTH, VSM::ENTRY_ALLOCATED);
+		}
+		const uint32_t dirty_maps[1] = { 0u };
+		const uint32_t dirty_offsets[1] = { 0u };
+		uint32_t slice = NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX;
+		for (uint32_t view = 0u; view < 120u; view++) {
+			const uint32_t page_clusters = p_load != BURST ? PAGE_CLUSTERS : (view < BURST_VIEWS ? CAPACITY + 1u : 1u);
+			if (p_load == MOVING_LIGHT) {
+				VSM::invalidate_map_model(table.ptr(), 1u, 0u, VSM::ENTRY_DIRTY_STATIC, pages.ptr(), p_count, GRID_WIDTH, true);
+			}
+			uint32_t dirty_count = 0u;
+			for (uint32_t i = 0u; i < p_count; i++) {
+				uint32_t &entry = entry_of(i);
+				if (p_load == CHANGED_CASTERS) {
+					entry |= VSM::ENTRY_DIRTY_STATIC;
+				} else if (p_load == MOVING_CASTERS || (p_load == BURST && view < BURST_VIEWS)) {
+					entry |= VSM::ENTRY_DIRTY_DYNAMIC;
+				}
+				if ((entry & VSM::ENTRY_SCROLLED) != 0u) { // MODE_ASSIGN draws both layers of such a page.
+					entry |= VSM::ENTRY_DIRTY_MASK;
+				}
+				if ((entry & VSM::ENTRY_DIRTY_MASK) == 0u) { // Drawn since the burst.
+					old_views[i] = 0u;
+					missed_views[i] = 0u;
+					continue;
+				}
+				const uint32_t emit_flags = entry & VSM::ENTRY_FLAGS_MASK;
+				page_of[dirty_count] = i;
+				VSM::DirtyPageRecord &record = dirty[dirty_count];
+				record.packed_page = ((i % 64u) << 8u) | ((i / 64u) << 16u);
+				record.phys_entry = entry & ~uint32_t(VSM::ENTRY_FLAGS_MASK);
+				record.flags = VSM::dirty_record_flags(emit_flags, p_note_restores ? pages[i].pad : 0u, PAGE_CLUSTERS, false);
+				pages[i].pad = VSM::page_flags_emitted(pages[i].pad, emit_flags);
+				entry = VSM::entry_after_emit(entry);
+				dirty_count++;
+			}
+			if (dirty_count == 0u) {
+				break;
+			}
+
+			NextGeoVSMRetryBlock blocks[ROUNDS + 1u] = {};
+			const uint32_t active_pages = MIN(slice, dirty_count);
+			blocks[0].counters.dirty_pages = dirty_count;
+			blocks[0].counters.dirty_page_slice = slice;
+			blocks[0].retry[NEXTGEO_VSM_RETRY_HDR_ACTIVE] = 1u;
+			blocks[0].retry[NEXTGEO_VSM_RETRY_HDR_SLICE] = active_pages;
+			for (uint32_t i = active_pages; i < dirty_count; i++) {
+				entry_of(page_of[i]) = VSM::entry_mark_scrolled(entry_of(page_of[i])); // VSM_DEFER.
+			}
+			for (uint32_t r = 0u; r <= ROUNDS; r++) {
+				if (r > 0u && !nextgeo_vsm_retry_setup(r, blocks[r - 1u], blocks[r], dirty.ptr(), dirty_maps, dirty_offsets, 1u, 0u, 1u, CAPACITY, CAPACITY, CAPACITY, 0u)) {
+					continue;
+				}
+				const auto drawn = [&](uint32_t p_page) {
+					return r == 0u || (blocks[r].retry[NEXTGEO_VSM_RETRY_S_BASE + (p_page >> 5u)] & (1u << (p_page & 31u))) != 0u;
+				};
+				uint32_t clusters = 0u;
+				for (uint32_t i = 0u; i < active_pages; i++) {
+					clusters += drawn(i) ? page_clusters : 0u;
+				}
+				blocks[r].counters.cluster_count = clusters;
+				for (uint32_t i = 0u; i < active_pages && clusters > CAPACITY; i++) {
+					if (drawn(i)) {
+						nextgeo_vsm_retry_note_overflow(blocks[r], ROUNDS, dirty[i], i, 1u, table.ptr());
+					}
+				}
+			}
+			const uint32_t residual = nextgeo_vsm_retry_commit(blocks[ROUNDS], blocks[0], dirty.ptr(), 1u, table.ptr());
+			slice = nextgeo_vsm_next_dirty_page_slice(slice, dirty_count, blocks[0].counters.overflow, blocks[0].counters.cluster_count <= CAPACITY / 4u, 0u, false, residual);
+
+			for (uint32_t i = 0u; i < dirty_count; i++) {
+				const uint32_t page = page_of[i];
+				uint32_t &entry = entry_of(page);
+				if ((entry & VSM::ENTRY_SCROLLED) == 0u) {
+					old_views[page] = 0u;
+					missed_views[page] = 0u;
+					continue;
+				}
+				result.last_unfinished = view + 1u;
+				if (VSM::dirty_record_saved(i, dirty[i].flags)) {
+					entry = VSM::entry_restore(entry, dirty[i].flags);
+					pages[page].pad = VSM::page_flags_restored(pages[page].pad, dirty[i].flags);
+					missed_views[page] += (dirty[i].flags & VSM::ENTRY_DIRTY_DYNAMIC) != 0u ? 1u : 0u;
+					result.longest_missed = MAX(result.longest_missed, missed_views[page]);
+					if (VSM::dirty_record_whole(i, dirty[i].flags)) {
+						old_views[page]++;
+						result.longest_old = MAX(result.longest_old, old_views[page]);
+						result.restored++;
+					} else {
+						old_views[page] = 0u;
+						result.as_drawn++;
+					}
+				} else {
+					old_views[page] = 0u;
+					missed_views[page] = 0u;
+					result.coarser++;
+				}
+			}
+		}
+		return result;
+	};
+	for (Load load : { MOVING_CASTERS, MOVING_LIGHT }) {
+		for (uint32_t count : { 250u, 400u }) {
+			CAPTURE(int(load));
+			CAPTURE(count);
+			const Result result = run(load, count, true);
+			CHECK_GT(result.restored, 0u);
+			CHECK_EQ(result.longest_old, 1u);
+			// About 128 pages finish per view: up to twice as many take turns. Past that, moving casters lose their shadow in
+			// some pages, but the still ones there keep theirs. The slice never reaches those pages, so after a while a
+			// coarser level has to show the moving casters. An old light's depth is wrong throughout: a coarser level at once.
+			CHECK_EQ(result.as_drawn == 0u, load == MOVING_LIGHT || count == 250u);
+			CHECK_EQ(result.coarser == 0u, count == 250u);
+			CHECK_EQ(result.longest_missed, load == MOVING_LIGHT ? 0u : (count == 250u ? 1u : VSM::PAGE_MISSED_VIEWS));
+			// Without the note, the last pages of the list would keep the depth of the first view.
+			CHECK_GT(run(load, count, false).longest_old, 100u);
+		}
+	}
+	// Under a still light the old static depth stays right but for what changed: it comes back as often as needed.
+	const Result still = run(CHANGED_CASTERS, 250u, true);
+	CHECK_GT(still.restored, 0u);
+	CHECK_EQ(still.as_drawn, 0u);
+	CHECK_EQ(still.coarser, 0u);
+	CHECK_EQ(still.longest_missed, 0u);
+	// After a burst the slice reaches every page that can be saved before that limit: none ever takes a coarser level.
+	const Result burst = run(BURST, VSM::SAVED_PAGES, true);
+	CHECK_GT(burst.as_drawn, 0u);
+	CHECK_EQ(burst.coarser, 0u);
+	CHECK_GT(burst.last_unfinished, BURST_VIEWS);
+	CHECK_LT(burst.last_unfinished, VSM::PAGE_MISSED_VIEWS);
+	CHECK_EQ(burst.longest_missed, burst.last_unfinished);
+
+	// The layers count on their own: only drawing a restored layer again takes its copy away.
+	constexpr uint32_t STATIC = VSM::ENTRY_DIRTY_STATIC;
+	constexpr uint32_t DYNAMIC = VSM::ENTRY_DIRTY_DYNAMIC;
+	const uint32_t dynamic_back = VSM::page_flags_restored(0u, VSM::dirty_record_flags(DYNAMIC, 0u, 0u, false));
+	CHECK_EQ(dynamic_back, VSM::PAGE_FLAG_RESTORED_DYNAMIC);
+	CHECK(VSM::dirty_record_whole(0u, VSM::dirty_record_flags(STATIC, dynamic_back, 0u, false)));
+	CHECK_FALSE(VSM::dirty_record_whole(0u, VSM::dirty_record_flags(DYNAMIC, dynamic_back, 0u, false)));
+	CHECK_EQ(VSM::page_flags_emitted(dynamic_back, STATIC), dynamic_back);
+	// Still casters keep their shadow while moving ones fail in the same page, for PAGE_MISSED_VIEWS views in a row. The
+	// limit also ends the missing or second shadow of a caster that changed its layer. A finished draw starts it again.
+	const auto usable_views = [](uint32_t p_page_flags) {
+		uint32_t flags = p_page_flags;
+		for (uint32_t views = 0u; views < 100u; views++) {
+			const uint32_t record = VSM::dirty_record_flags(STATIC | DYNAMIC, flags, 0u, false);
+			if (!VSM::dirty_record_saved(0u, record)) {
+				return views;
+			}
+			flags = VSM::page_flags_restored(VSM::page_flags_emitted(flags, STATIC | DYNAMIC), record);
+		}
+		return 100u;
+	};
+	CHECK_EQ(usable_views(0u), VSM::PAGE_MISSED_VIEWS);
+	CHECK_EQ(usable_views(VSM::PAGE_MISSED_MASK), VSM::PAGE_MISSED_VIEWS);
+	CHECK_EQ(usable_views(VSM::PAGE_FLAG_RESTORED_DYNAMIC | VSM::PAGE_MISSED_MASK), 0u);
+	CHECK_EQ(VSM::page_flags_emitted(VSM::PAGE_MISSED_MASK, DYNAMIC), 0u);
+	// Only the dynamic layer counts, and the neighboring flags stay.
+	CHECK(VSM::dirty_record_saved(0u, VSM::dirty_record_flags(STATIC, VSM::PAGE_FLAG_RESTORED_DYNAMIC | VSM::PAGE_MISSED_MASK, 0u, false)));
+	constexpr uint32_t OTHER_FLAGS = ~(VSM::PAGE_FLAG_RESTORED_DYNAMIC | VSM::PAGE_MISSED_MASK);
+	CHECK_EQ(VSM::page_flags_emitted(0xFFFFFFFFu, DYNAMIC), OTHER_FLAGS | VSM::PAGE_MISSED_MASK);
+	const uint32_t old_light = VSM::dirty_record_flags(STATIC, VSM::PAGE_FLAG_LIGHT_CHANGED, 0u, false);
+	CHECK(VSM::dirty_record_saved(0u, old_light));
+	CHECK_EQ(VSM::page_flags_emitted(VSM::PAGE_FLAG_LIGHT_CHANGED, DYNAMIC), VSM::PAGE_FLAG_LIGHT_CHANGED); // The static refresh waits.
+	const uint32_t static_back = VSM::page_flags_restored(VSM::page_flags_emitted(VSM::PAGE_FLAG_LIGHT_CHANGED, STATIC), old_light);
+	CHECK_EQ(static_back, VSM::PAGE_FLAG_RESTORED_STATIC);
+	CHECK_FALSE(VSM::dirty_record_saved(0u, VSM::dirty_record_flags(STATIC, static_back, 0u, false)));
+	CHECK_EQ(VSM::page_flags_restored(0u, VSM::dirty_record_flags(STATIC, 0u, 0u, false)), 0u);
+	CHECK_FALSE(VSM::dirty_record_saved(0u, VSM::dirty_record_flags(STATIC | DYNAMIC, 0u, 0u, true)));
+
+	// The shaders' copies.
+	const String alloc_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/vsm_allocate_pages.glsl");
+	const String invalidate_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/vsm_invalidate.glsl");
+	REQUIRE_FALSE(alloc_src.is_empty());
+	REQUIRE_FALSE(invalidate_src.is_empty());
+	CHECK_EQ(invalidate_src.count("vsm_sink(atomicOr(pages.data[p].w, VSM_PAGE_FLAG_LIGHT_CHANGED));"), 1);
+	CHECK_EQ(alloc_src.count("const uint missed_too_long = VSM_PAGE_FLAG_RESTORED_DYNAMIC | VSM_PAGE_MISSED_MASK;"), 1);
+	CHECK_EQ(alloc_src.count("bool outdated = (draws_static && (page_flags & VSM_PAGE_FLAG_RESTORED_STATIC) != 0u) || (draws_dynamic && (page_flags & missed_too_long) == missed_too_long);"), 1);
+	CHECK_EQ(alloc_src.count("uint flags = emit_flags | (new_page || outdated ? VSM_ENTRY_SCROLLED : 0u);"), 1);
+	CHECK_EQ(alloc_src.count("uint missed = (flags & VSM_PAGE_FLAG_RESTORED_DYNAMIC) != 0u ? min((flags & VSM_PAGE_MISSED_MASK) + (1u << VSM_PAGE_MISSED_SHIFT), VSM_PAGE_MISSED_MASK) : 0u;"), 1);
+	CHECK_EQ(alloc_src.count("(page.w & (VSM_PAGE_ERROR_MASK | VSM_PAGE_FLAG_RESTORED_DYNAMIC | VSM_PAGE_MISSED_MASK)) | VSM_PAGE_FLAG_HAS_DYNAMIC_PREV"), 1);
+	CHECK_EQ(alloc_src.count("flags |= draws_dynamic && (page_flags & VSM_PAGE_FLAG_RESTORED_DYNAMIC) != 0u ? VSM_RECORD_DYNAMIC_SHOWN : 0u;"), 1);
+	CHECK_EQ(alloc_src.count("flags |= min(cost, VSM_RECORD_COST_MASK) | ((page_flags & VSM_PAGE_FLAG_LIGHT_CHANGED) != 0u ? VSM_RECORD_LIGHT_CHANGED : 0u);"), 1);
+	CHECK_EQ(alloc_src.count("(flags & ~(VSM_PAGE_FLAG_HAS_DYNAMIC_PREV | VSM_PAGE_FLAG_HAS_DYNAMIC_CURR | VSM_PAGE_FLAG_RESTORED_DYNAMIC | VSM_PAGE_MISSED_MASK)) | prev | missed;"), 1);
+	CHECK_EQ(alloc_src.count("flags & ~(VSM_PAGE_ERROR_MASK | VSM_PAGE_FLAG_LIGHT_CHANGED | VSM_PAGE_FLAG_RESTORED_STATIC)"), 1);
+	CHECK_EQ(alloc_src.count("pages.data[p].w |= ((page.w & VSM_RECORD_LIGHT_CHANGED) != 0u ? VSM_PAGE_FLAG_RESTORED_STATIC : 0u) | (dynamic_layer ? VSM_PAGE_FLAG_RESTORED_DYNAMIC : 0u);"), 1);
 }
 
 TEST_CASE("[VSM][NextGeo] Extra retries drain a dense shadow burst without redrawing successful pages") {
@@ -5948,6 +7323,8 @@ TEST_CASE("[VSM][NextGeo] GPU overflow retry rounds absorb bursts and prioritize
 		};
 		uint32_t total_overflow_seeds = 0u;
 		uint32_t total_absorbed_seeds = 0u;
+		uint32_t total_saved = 0u;
+		uint32_t total_unsaved = 0u;
 		LocalVector<uint32_t> page_table;
 		page_table.resize_initialized(VSM::ENTRIES_PER_MAP);
 		const uint32_t dirty_maps[1] = { 0u };
@@ -5969,7 +7346,8 @@ TEST_CASE("[VSM][NextGeo] GPU overflow retry rounds absorb bursts and prioritize
 				const uint32_t sy = i >> 6u;
 				dirty[i].map = 0u;
 				dirty[i].packed_page = (sx << 8u) | (sy << 16u);
-				dirty[i].flags = VSM::ENTRY_DIRTY_STATIC | ((i < 4u) ? VSM::ENTRY_COARSE : 0u);
+				// Every fifth page does not get all of its old depth back: it is new or scrolled, or its moving casters' was shown.
+				dirty[i].flags = VSM::ENTRY_DIRTY_STATIC | ((i < 4u) ? VSM::ENTRY_COARSE : 0u) | ((i % 10u) == 4u ? VSM::ENTRY_SCROLLED : 0u) | ((i % 10u) == 9u ? VSM::ENTRY_DIRTY_DYNAMIC | VSM::RECORD_DYNAMIC_SHOWN : 0u);
 				page_table[VSM::entry_index(0u, 0u, sx, sy)] = VSM::entry_pack(i, 0u, VSM::ENTRY_ALLOCATED | VSM::ENTRY_DIRTY_STATIC);
 				// Mix light and heavy pages; keep per-page cost well within cap so single pages fit.
 				page_cost[i] = 1u + (next_u32() % MAX(cap / 20u, 2u));
@@ -6023,10 +7401,11 @@ TEST_CASE("[VSM][NextGeo] GPU overflow retry rounds absorb bursts and prioritize
 				run_round_sim(r2, true);
 			}
 			const uint32_t residual = nextgeo_vsm_retry_commit(r2, r0, dirty.ptr(), 1u, page_table.ptr());
-			CHECK_EQ(r0.counters.partial_pages, residual);
-			if (r0.counters.overflow > 0u && residual == 0u) {
+			if (r0.counters.overflow > 0u && r0.counters.partial_pages == 0u) {
 				total_absorbed_seeds++;
 			}
+			uint32_t unfinished = 0u;
+			uint32_t unsaved = 0u;
 			// Invariant: EVERY page not marked partial in COMMIT MUST have exact reference depth!
 			for (uint32_t i = 0u; i < page_count; i++) {
 				const uint32_t sx = i & 63u;
@@ -6034,11 +7413,90 @@ TEST_CASE("[VSM][NextGeo] GPU overflow retry rounds absorb bursts and prioritize
 				const uint32_t entry = page_table[VSM::entry_index(0u, 0u, sx, sy)];
 				if (!VSM::entry_is_partial(entry)) {
 					CHECK_EQ(sim_depth[i], ref_depth[i]);
+				} else {
+					unfinished++;
+					unsaved += VSM::dirty_record_whole(i, dirty[i].flags) ? 0u : 1u;
 				}
 			}
+			// Every unfinished page is marked and counted; only the ones without all of their old depth hold the next slice back.
+			CHECK_EQ(r0.counters.partial_pages, unfinished);
+			CHECK_EQ(residual, unsaved);
+			total_unsaved += unsaved;
+			total_saved += unfinished - unsaved;
 		}
 		CHECK_GT(total_overflow_seeds, 200u);
 		CHECK_GT(total_absorbed_seeds, 50u);
+		// New pages take the retry rounds first, so they are a smaller share of what is left than of the pages (1 in 5).
+		CHECK_GT(total_saved, total_unsaved * 5u);
+	}
+
+	// 6. Pages that would not get all of their old depth back take the first retry round, before COARSE pages that would,
+	// and only they count as residual, which halves the next view's slice: page 6 has shown its moving casters' old depth
+	// before, page 7 has no old depth.
+	{
+		constexpr uint32_t N = 8u;
+		constexpr uint32_t cap = 1000u;
+		VSM::DirtyPageRecord dirty[N] = {};
+		LocalVector<uint32_t> page_table;
+		page_table.resize_initialized(VSM::ENTRIES_PER_MAP);
+		for (uint32_t i = 0u; i < N; i++) {
+			dirty[i].packed_page = i << 8u;
+			dirty[i].flags = VSM::ENTRY_DIRTY_STATIC | (i < 2u ? VSM::ENTRY_COARSE : 0u) | (i == 6u ? VSM::ENTRY_DIRTY_DYNAMIC | VSM::RECORD_DYNAMIC_SHOWN : 0u) | (i == 7u ? VSM::ENTRY_SCROLLED : 0u);
+			page_table[VSM::entry_index(0u, 0u, i, 0u)] = VSM::entry_pack(i, 0u, VSM::ENTRY_ALLOCATED);
+		}
+		const uint32_t dirty_maps[1] = { 0u };
+		const uint32_t dirty_offsets[1] = { 0u };
+		NextGeoVSMRetryBlock r0 = {};
+		r0.counters.dirty_pages = N;
+		r0.counters.dirty_page_slice = NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX;
+		r0.counters.cluster_count = cap * 2u; // A quota of (8 * 128) >> 9 = 2 pages.
+		r0.retry[NEXTGEO_VSM_RETRY_HDR_ACTIVE] = 1u;
+		r0.retry[NEXTGEO_VSM_RETRY_HDR_SLICE] = N;
+		for (uint32_t i = 0u; i < N; i++) {
+			nextgeo_vsm_retry_note_overflow(r0, 2u, dirty[i], i, 1u, page_table.ptr());
+		}
+		NextGeoVSMRetryBlock r1 = {};
+		REQUIRE(nextgeo_vsm_retry_setup(1u, r0, r1, dirty, dirty_maps, dirty_offsets, 1u, 0u, 1u, cap, cap, cap, 0u));
+		CHECK_EQ(r1.retry[NEXTGEO_VSM_RETRY_HDR_K], 2u);
+		CHECK_EQ(r1.retry[NEXTGEO_VSM_RETRY_S_BASE], 0xC0u); // Pages 6 and 7.
+		// Without the records, dirty-index order alone.
+		NextGeoVSMRetryBlock unordered = {};
+		REQUIRE(nextgeo_vsm_retry_setup(1u, r0, unordered, nullptr, dirty_maps, dirty_offsets, 1u, 0u, 1u, cap, cap, cap, 0u));
+		CHECK_EQ(unordered.retry[NEXTGEO_VSM_RETRY_S_BASE], 0x3u);
+
+		// The second round has room for three: the COARSE pages, then the first fine one. Three cached pages stay over.
+		r1.counters.cluster_count = cap / 2u;
+		NextGeoVSMRetryBlock r2 = {};
+		REQUIRE(nextgeo_vsm_retry_setup(2u, r1, r2, dirty, dirty_maps, dirty_offsets, 1u, 0u, 1u, cap, cap, cap, 0u));
+		CHECK_EQ(r2.retry[NEXTGEO_VSM_RETRY_S_BASE], 0x7u);
+		NextGeoVSMRetryBlock main = r0;
+		LocalVector<uint32_t> committed(page_table);
+		uint32_t residual = nextgeo_vsm_retry_commit(r2, main, dirty, 1u, committed.ptr());
+		CHECK_EQ(main.counters.partial_pages, 3u);
+		CHECK_EQ(residual, 0u);
+		CHECK_EQ(main.retry[NEXTGEO_VSM_RETRY_HDR_RESIDUAL_PAGES], 0u);
+		CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX, N, main.counters.overflow, false, 0u, false, residual), NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX);
+
+		// One retry round in which page 6 or 7 fails again: it alone is residual among seven unfinished pages.
+		for (uint32_t failed : { 6u, 7u }) {
+			CAPTURE(failed);
+			NextGeoVSMRetryBlock again = r1;
+			nextgeo_vsm_retry_note_overflow(again, 1u, dirty[failed], failed, 1u, page_table.ptr());
+			main = r0;
+			committed = page_table;
+			residual = nextgeo_vsm_retry_commit(again, main, dirty, 1u, committed.ptr());
+			CHECK_EQ(main.counters.partial_pages, 7u);
+			CHECK_EQ(residual, 1u);
+			CHECK_EQ(nextgeo_vsm_next_dirty_page_slice(NEXTGEO_VSM_DIRTY_PAGE_SLICE_MAX, N, main.counters.overflow, false, 0u, false, residual), N / 2u);
+			// Without the records every unfinished page is residual.
+			main = r0;
+			CHECK_EQ(nextgeo_vsm_retry_commit(again, main, nullptr, 1u, committed.ptr()), 7u);
+		}
+
+		const String cluster_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/nextgeo/cluster_cull.glsl");
+		REQUIRE_FALSE(cluster_src.is_empty());
+		CHECK_EQ(cluster_src.count("uint rank = (vsm_dirty_record_whole(d_begin + i, flags) ? 2u : 0u) + ((flags & VSM_ENTRY_COARSE) != 0u ? 0u : 1u);"), 1);
+		CHECK_EQ(cluster_src.count("residual += vsm_dirty_record_whole(dirty_idx, rem_rec.w) ? 0u : 1u;"), 1);
 	}
 }
 
@@ -6270,6 +7728,137 @@ TEST_CASE("[VSM][NextGeo] Per-page AABB overlap culling across directional wrap 
 	CHECK(nextgeo_vsm_local_aabb_page_bounds(box_rows, Vector3(-0.2f, -0.5f, -0.2f), Vector3(0.2f, 0.5f, 0.2f), spot, VSM::MIP_COUNT - 1, root_slot, px_min, px_max, min_depth, straddles_near));
 	CHECK_FALSE(straddles_near);
 	CHECK(min_depth == doctest::Approx(4.0f).epsilon(1e-4f));
+}
+
+TEST_CASE("[VSM][NextGeo] A cluster's sphere bounds lie inside its box bounds and hold the whole sphere") {
+	using namespace RendererRD;
+
+	RandomPCG rng(0x5E3A);
+	uint32_t outside_box = 0u;
+	uint32_t surface_lost = 0u;
+	uint32_t surface_nearer = 0u;
+	uint32_t page_missed = 0u;
+	uint32_t pages_hit = 0u;
+	double sphere_width = 0.0;
+	double box_width = 0.0;
+	for (uint32_t i = 0u; i < 4000u; i++) {
+		const Basis sun = Basis::from_euler(Vector3(rng.random(-1.5f, 1.5f), rng.random(-3.1f, 3.1f), rng.random(-3.1f, 3.1f)));
+		const uint32_t level = rng.rand() % 8u;
+		const uint32_t mip = rng.rand() % VSM::MIP_COUNT;
+		const float level_scale = float(1u << level);
+		const Vector3 center(rng.random(-40.0f, 40.0f), rng.random(-40.0f, 40.0f), rng.random(-40.0f, 40.0f));
+		const Vector3 camera = center + Vector3(rng.random(-1.0f, 1.0f), rng.random(-1.0f, 1.0f), rng.random(-1.0f, 1.0f)) * level_scale;
+		const Vector2 camera_light(sun.get_column(0).dot(camera), sun.get_column(1).dot(camera));
+		const VSM::MapData md = VSM::map_data_clipmap(sun, level, VSM::clipmap_level_origin(camera_light, level), 100.0f);
+		const float radius = std::ldexp(1.0f, int(rng.rand() % 8u) - 7) * level_scale;
+		// The sphere's own page or a neighbor: some of the tests must reject.
+		const uint32_t mask = (VSM::PAGES_PER_SIDE >> mip) - 1u;
+		const Vector2i page = VSM::clipmap_page(VSM::clipmap_texel0(md, center), mip);
+		const Vector2i slot(int32_t((uint32_t(page.x) + rng.rand() % 3u - 1u) & mask), int32_t((uint32_t(page.y) + rng.rand() % 3u - 1u) & mask));
+
+		Vector2 s_min, s_max, b_min, b_max;
+		float s_depth = 0.0f;
+		float b_depth = 0.0f;
+		bool s_near = true;
+		bool b_near = true;
+		const bool sphere_hit = nextgeo_vsm_sphere_page_bounds(center, radius, md, mip, slot, s_min, s_max, s_depth, s_near);
+		const Vector3 extent(radius, radius, radius);
+		nextgeo_vsm_aabb_page_bounds(center - extent, center + extent, md, mip, slot, b_min, b_max, b_depth, b_near);
+		CHECK_FALSE(s_near);
+		CHECK_FALSE(b_near);
+		// One texel of level 0 for rounding, and the radius' 0.01%.
+		const float radius_texels = radius * 1024.0f / level_scale;
+		const float slack = (1.1f + radius_texels * 2.0e-4f) / float(1u << mip);
+		outside_box += s_min.x < b_min.x - slack || s_min.y < b_min.y - slack || s_max.x > b_max.x + slack || s_max.y > b_max.y + slack || s_depth < b_depth - 2.0e-4f - radius * 2.0e-4f ? 1u : 0u;
+		sphere_width += (s_max.x - s_min.x) * float(1u << mip) / radius_texels;
+		box_width += (b_max.x - b_min.x) * float(1u << mip) / radius_texels;
+		pages_hit += sphere_hit ? 1u : 0u;
+
+		for (uint32_t s = 0u; s < 64u; s++) {
+			const Vector3 direction = Vector3(rng.randfn(0.0, 1.0), rng.randfn(0.0, 1.0), rng.randfn(0.0, 1.0)).normalized();
+			const Vector3 point = center + direction * radius;
+			const float tx = VSM::row_dot(md.rows[0], point);
+			const float ty = VSM::row_dot(md.rows[1], point);
+			const float depth = VSM::row_dot(md.rows[2], point);
+			Vector2 p_min, p_max;
+			float point_depth = 0.0f;
+			const bool point_hit = nextgeo_vsm_dir_projected_page_bounds(tx, tx, ty, ty, depth, md, mip, slot, p_min, p_max, point_depth);
+			surface_lost += p_min.x < s_min.x || p_min.y < s_min.y || p_max.x > s_max.x || p_max.y > s_max.y ? 1u : 0u;
+			surface_nearer += depth < s_depth - 2.0e-5f ? 1u : 0u;
+			page_missed += point_hit && !sphere_hit ? 1u : 0u;
+		}
+	}
+	CHECK_EQ(outside_box, 0u);
+	CHECK_EQ(surface_lost, 0u);
+	CHECK_EQ(surface_nearer, 0u);
+	CHECK_EQ(page_missed, 0u);
+	CHECK_GT(pages_hit, 1000u);
+	CHECK_LT(pages_hit, 4000u);
+	CHECK_LT(sphere_width, box_width);
+
+	// A local face keeps the box test.
+	const VSM::MapData spot = VSM::map_data_face(VSM::MAP_KIND_SPOT, 0u, Transform3D(Basis::from_euler(Vector3(Math::deg_to_rad(-90.0f), 0.0f, 0.0f)), Vector3(0.0f, 6.0f, 0.0f)), 12.0f, 30.0f);
+	const Vector3 center(0.3f, 1.5f, -0.2f);
+	const Vector3 extent(0.4f, 0.4f, 0.4f);
+	Vector2 s_min, s_max, b_min, b_max;
+	float s_depth = 0.0f;
+	float b_depth = 0.0f;
+	bool s_near = true;
+	bool b_near = true;
+	CHECK_EQ(nextgeo_vsm_sphere_page_bounds(center, 0.4f, spot, VSM::MIP_COUNT - 1u, Vector2i(), s_min, s_max, s_depth, s_near), nextgeo_vsm_aabb_page_bounds(center - extent, center + extent, spot, VSM::MIP_COUNT - 1u, Vector2i(), b_min, b_max, b_depth, b_near));
+	CHECK(s_min == b_min);
+	CHECK(s_max == b_max);
+	CHECK_EQ(s_depth, b_depth);
+
+	const String cluster_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/nextgeo/cluster_cull.glsl");
+	REQUIRE_FALSE(cluster_src.is_empty());
+	CHECK_EQ(cluster_src.count("if (!vsm_sphere_page_bounds(c_w, r_w, md, mip, slot, px_min, px_max, min_depth, straddles_near)) {"), 1);
+}
+
+TEST_CASE("[VSM][NextGeo] A cluster's sphere bounds hold its vertices kilometers from the world's origin") {
+	using namespace RendererRD;
+
+	RandomPCG rng(0x5E3B);
+	for (float distance : { 2000.0f, 8000.0f, 16000.0f }) {
+		CAPTURE(distance);
+		uint32_t outside = 0u;
+		uint32_t nearer = 0u;
+		float rounding = 0.0f; // The most a vertex lies past the exact sphere, in texels of level 0.
+		for (uint32_t i = 0u; i < 20000u; i++) {
+			const Basis sun = Basis::from_euler(Vector3(rng.random(-1.5f, 1.5f), rng.random(-3.1f, 3.1f), rng.random(-3.1f, 3.1f)));
+			const Vector3 center(rng.random(-1.0f, 1.0f) < 0.0f ? -distance : distance, rng.random(-100.0f, 100.0f), rng.random(-distance, distance));
+			const Vector2 center_light(sun.get_column(0).dot(center), sun.get_column(1).dot(center));
+			const VSM::MapData md = VSM::map_data_clipmap(sun, 0u, VSM::clipmap_level_origin(center_light, 0u), 100.0f);
+			const float radius = std::ldexp(1.0f, int(rng.rand() % 6u) - 6);
+			const Vector2i slot = VSM::clipmap_page(VSM::clipmap_texel0(md, center), 0u);
+			Vector2 s_min, s_max;
+			float s_depth = 0.0f;
+			bool s_near = false;
+			nextgeo_vsm_sphere_page_bounds(center, radius, md, 0u, slot, s_min, s_max, s_depth, s_near);
+			// The vertices that touch the bounds: along the light's axes.
+			const int axis = int(i % 3u);
+			const Vector3 point = center + sun.get_column(axis) * ((i & 1u) != 0u ? radius : -radius);
+			const float tx = VSM::row_dot(md.rows[0], point);
+			const float ty = VSM::row_dot(md.rows[1], point);
+			const float depth = VSM::row_dot(md.rows[2], point);
+			Vector2 p_min, p_max;
+			float point_depth = 0.0f;
+			nextgeo_vsm_dir_projected_page_bounds(tx, tx, ty, ty, depth, md, 0u, slot, p_min, p_max, point_depth);
+			outside += p_min.x < s_min.x || p_min.y < s_min.y || p_max.x > s_max.x || p_max.y > s_max.y ? 1u : 0u;
+			nearer += depth < s_depth ? 1u : 0u;
+			if (axis < 2) {
+				rounding = MAX(rounding, Math::abs((axis == 0 ? tx : ty) - VSM::row_dot(md.rows[axis], center)) - radius * 1024.0f);
+			}
+		}
+		CHECK_EQ(outside, 0u);
+		CHECK_EQ(nearer, 0u);
+		// One texel alone covers it only near the origin.
+		CHECK_EQ(rounding > 1.0f, distance > 4000.0f);
+	}
+	const String cluster_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/nextgeo/cluster_cull.glsl");
+	REQUIRE_FALSE(cluster_src.is_empty());
+	CHECK_EQ(cluster_src.count("vec3 reach = vec3(dot(abs(md.row0.xyz), abs(center)), dot(abs(md.row1.xyz), abs(center)), dot(abs(md.row2.xyz), abs(center)));"), 1);
+	CHECK_EQ(cluster_src.count(" + reach * 5.0e-7 + vec3(1.0, 1.0, 0.0);"), 1);
 }
 
 TEST_CASE("[VSM][NextGeo] Footprint mask-walk seed matches brute-force per-page AABB culling across directional wrap and local faces (#317)") {
@@ -6896,6 +8485,7 @@ TEST_CASE("[VSM] Map invalidation marks every allocated page; dynamic_if_used ad
 	VSM::PageRecord pages[4];
 	pages[1].pad = VSM::PAGE_FLAG_HAS_DYNAMIC_PREV;
 	pages[2].pad = VSM::PAGE_FLAG_HAS_DYNAMIC_CURR;
+	constexpr uint32_t LIGHT_CHANGED = VSM::PAGE_FLAG_LIGHT_CHANGED;
 
 	LocalVector<uint32_t> plain(table);
 	VSM::InvalidationCounts counts = VSM::invalidate_map_model(plain.ptr(), 2, 0, VSM::ENTRY_DIRTY_STATIC, pages, 4, 2, false);
@@ -6911,10 +8501,11 @@ TEST_CASE("[VSM] Map invalidation marks every allocated page; dynamic_if_used ad
 	CHECK((used[7] & VSM::ENTRY_DIRTY_DYNAMIC) != 0);
 	CHECK((used[14] & VSM::ENTRY_DIRTY_DYNAMIC) != 0);
 	CHECK((used[21] & VSM::ENTRY_DIRTY_DYNAMIC) == 0);
-	// dynamic_if_used reads the page flags; it does not add to them.
-	CHECK(pages[0].pad == 0u);
-	CHECK(pages[1].pad == VSM::PAGE_FLAG_HAS_DYNAMIC_PREV);
-	CHECK(pages[3].pad == 0u);
+	// dynamic_if_used reads the pages' dynamic flags and does not add to them. It comes with a changed light, whose old
+	// projection the static depth still has.
+	CHECK(pages[0].pad == LIGHT_CHANGED);
+	CHECK(pages[1].pad == (VSM::PAGE_FLAG_HAS_DYNAMIC_PREV | LIGHT_CHANGED));
+	CHECK(pages[3].pad == LIGHT_CHANGED);
 
 	// A dynamic map invalidation records layer-1 use on every page; a map past the table does nothing.
 	LocalVector<uint32_t> dynamic(table);
@@ -7011,6 +8602,32 @@ TEST_CASE("[VSM] Deferred invalidation budget: 0 renders every dirty static page
 		counts = run.frame(5, 2);
 		CHECK(counts.dirty == 0u);
 		CHECK(counts.deferred_static == 0u);
+	}
+
+	// A page whose dynamic layer stayed unfinished does not wait when both layers are dirty: a caster that changed its
+	// layer has its shadow in neither of them, or in both. It uses the budget first, and keeps its old depth (not forced).
+	{
+		Run run;
+		run.frame(1, 2);
+		run.invalidate();
+		run.pages[run.page_of(2)].pad |= VSM::PAGE_FLAG_RESTORED_DYNAMIC;
+		run.pages[run.page_of(1)].pad |= VSM::PAGE_FLAG_RESTORED_DYNAMIC; // Only its static layer is dirty: no caster left it.
+		const VSM::AllocationCounts counts = run.frame(2, 2);
+		CHECK(counts.forced == 0u);
+		CHECK(counts.dirty_static == 2u); // Entry 2, then entry 5 (the most coverage).
+		CHECK(counts.deferred_static == 4u);
+		CHECK(counts.dirty_dynamic == 1u);
+		for (uint32_t i = 0; i < 6; i++) {
+			CHECK_MESSAGE(((run.table[i] & VSM::ENTRY_DIRTY_STATIC) == 0) == (i == 2 || i == 5), "entry ", i);
+		}
+		CHECK_FALSE(VSM::defer_exempt(VSM::ENTRY_DIRTY_MASK, 0u));
+		CHECK_FALSE(VSM::defer_exempt(VSM::ENTRY_DIRTY_DYNAMIC, VSM::PAGE_FLAG_RESTORED_DYNAMIC));
+		CHECK_FALSE(VSM::defer_exempt(VSM::ENTRY_DIRTY_MASK, VSM::PAGE_FLAG_RESTORED_DYNAMIC | VSM::PAGE_FLAG_ERROR_REFRESH));
+		const String alloc_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/vsm_allocate_pages.glsl");
+		REQUIRE_FALSE(alloc_src.is_empty());
+		CHECK_EQ(alloc_src.count("return (entry & VSM_ENTRY_DIRTY_MASK) == VSM_ENTRY_DIRTY_MASK && (page_flags & (VSM_PAGE_FLAG_RESTORED_DYNAMIC | VSM_PAGE_FLAG_ERROR_REFRESH)) == VSM_PAGE_FLAG_RESTORED_DYNAMIC;"), 1);
+		CHECK_EQ(alloc_src.count("if (p < params.pool_pages && vsm_defer_exempt(entry, pages.data[p].w)) {\n\t\t\t\tvsm_count(VSM_STATE_DEFER_EXEMPT);\n\t\t\t} else if (p < params.pool_pages) {"), 1);
+		CHECK_EQ(alloc_src.count("uint mandatory = state.data[VSM_STATE_NEW] + state.data[VSM_STATE_FORCED] + state.data[VSM_STATE_DEFER_EXEMPT];"), 1);
 	}
 
 	// A streaming mesh can invalidate all its instances every view. Even a small
@@ -7169,6 +8786,215 @@ TEST_CASE("[VSM] Deferred invalidation budget: new and forced pages use the budg
 	}
 }
 
+TEST_CASE("[VSM] Deferral weights: the page budget and the NextGeo cluster list share one budget") {
+	constexpr uint32_t CAPACITY = 1966080u;
+
+	// Without a cluster list the budget counts pages.
+	for (uint32_t clusters : { 0u, 1u, 11000u, 0xFFFFFFFFu }) {
+		CHECK_EQ(VSM::defer_weight(clusters, 81u, 0u), 1u);
+	}
+	// A fine page costs less than its even share of 81 pages, a coarse one more.
+	CHECK_EQ(VSM::defer_weight(0u, 81u, CAPACITY), 38u);
+	CHECK_EQ(VSM::defer_weight(11000u, 81u, CAPACITY), 38u);
+	CHECK_EQ(VSM::defer_weight(72000u, 81u, CAPACITY), 150u);
+	CHECK_EQ(VSM::defer_weight(CAPACITY, 81u, CAPACITY), VSM::DEFER_COST_BUDGET);
+
+	// One bucket through MODE_DEFER_SCAN and MODE_DEFER_APPLY: a page is granted while the weights before it stay below
+	// what the bucket may take.
+	const auto granted = [](uint32_t p_pages, uint32_t p_weight) {
+		const uint32_t allow = MIN(p_pages * p_weight, VSM::DEFER_COST_BUDGET);
+		uint32_t count = 0u;
+		for (uint32_t i = 0u; i < p_pages; i++) {
+			count += i * p_weight < allow ? 1u : 0u;
+		}
+		return count;
+	};
+	uint32_t wrong_budgets = 0u;
+	for (uint32_t budget = 1u; budget <= 4096u; budget++) {
+		const uint32_t count = granted(4097u, VSM::defer_weight(0u, budget, CAPACITY));
+		wrong_budgets += count >= 1u && count <= budget ? 0u : 1u;
+	}
+	CHECK_EQ(wrong_budgets, 0u);
+	// A page that costs more than the whole budget is still drawn when it is first in line: no page waits forever.
+	CHECK_EQ(granted(8u, VSM::defer_weight(CAPACITY * 2u, 81u, CAPACITY)), 1u);
+
+	// A failed draw counts only part of a page, or nothing when the page never reached the cluster cull (past the slice). Its
+	// known cost travels in the dirty record: a page that comes back keeps its weight.
+	const uint32_t resident_record = VSM::dirty_record_flags(VSM::ENTRY_ALLOCATED | VSM::ENTRY_DIRTY_STATIC, VSM::PAGE_FLAG_LIGHT_CHANGED, 72000u, false);
+	CHECK_EQ(resident_record & VSM::ENTRY_FLAGS_MASK, VSM::ENTRY_ALLOCATED | VSM::ENTRY_DIRTY_STATIC);
+	CHECK(VSM::dirty_record_saved(0u, resident_record));
+	CHECK_EQ(VSM::restored_cost(resident_record, 0u), 72000u);
+	CHECK_EQ(VSM::defer_weight(VSM::restored_cost(resident_record, 0u), 81u, CAPACITY), 150u);
+	CHECK_EQ(VSM::restored_cost(resident_record, 30000u), 72000u);
+	CHECK_EQ(VSM::restored_cost(resident_record, 50000u), 100000u);
+	CHECK_EQ(VSM::restored_cost(resident_record, 0xFFFFFFFFu), 0x7FFFFFFEu);
+	CHECK_EQ(VSM::restored_cost(VSM::dirty_record_flags(VSM::ENTRY_DIRTY_STATIC, 0u, 0xFFFFFFFFu, false), 0u), VSM::RECORD_COST_MASK);
+	CHECK_EQ(VSM::dirty_record_flags(VSM::ENTRY_DIRTY_DYNAMIC, VSM::PAGE_FLAG_LIGHT_CHANGED, 72000u, false), uint32_t(VSM::ENTRY_DIRTY_DYNAMIC));
+	// The cost fits: more clusters than the budget holds weigh the same.
+	CHECK_GT(VSM::RECORD_COST_MASK, CAPACITY);
+
+	// The page costs sit past the dynamic-layer bits in the same buffer (vsm_page_cost_word(), which counts from words[0]).
+	for (uint32_t pages : { 0u, 1u, 33u, 8192u }) {
+		CHECK_EQ(VSM::dynamic_mask_buffer_words(pages), VSM::dynamic_mask_words(pages) + MAX(pages, 1u));
+	}
+	const String inc_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/vsm_page_table_inc.glsl");
+	const String alloc_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/vsm_allocate_pages.glsl");
+	const String cluster_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/nextgeo/cluster_cull.glsl");
+	REQUIRE_FALSE(inc_src.is_empty());
+	REQUIRE_FALSE(alloc_src.is_empty());
+	REQUIRE_FALSE(cluster_src.is_empty());
+	CHECK(inc_src.contains("return (max(pool_pages, 1u) + 31u) / 32u + page;"));
+	// The shader's copy of defer_weight(): the same even split as the least a page weighs.
+	CHECK_EQ(alloc_src.count("uint per_page = (VSM_DEFER_COST_BUDGET + params.deferred_budget - 1u) / max(params.deferred_budget, 1u);"), 1);
+	CHECK_EQ(alloc_src.count("return clamp((clusters + unit - 1u) / unit, per_page, VSM_DEFER_COST_BUDGET);"), 1);
+	// Both deferral passes weigh a page by the same word, and only the cluster cull adds to it.
+	CHECK_EQ(alloc_src.count("vsm_defer_weight(dynamic_mask.words[vsm_page_cost_word(params.pool_pages, p)])"), 2);
+	CHECK_EQ(cluster_src.count("atomicAdd(vsm_dynamic_mask.words[vsm_page_cost_word(vsm_params.pool_pages, p)], p_clusters)"), 1);
+	// MODE_EMIT reads the cost before MODE_CLEAR resets it, and MODE_RESTORE puts it back.
+	CHECK_EQ(alloc_src.count("in_pool ? dynamic_mask.words[vsm_page_cost_word(params.pool_pages, p)] : 0u, new_page);"), 1);
+	CHECK_EQ(alloc_src.count("dynamic_mask.words[word] = max(page.w & VSM_RECORD_COST_MASK, min(dynamic_mask.words[word], 0x3FFFFFFFu) * 2u);"), 1);
+}
+
+TEST_CASE("[VSM] Deferral weights keep a burst of costly pages inside the NextGeo cluster list") {
+	// The always-resident pages of a sun (72,000 clusters each) become due together, on top of fine pages (11,000), and a
+	// moving camera makes every page due again as soon as it is drawn.
+	constexpr uint32_t CAPACITY = 1966080u;
+	constexpr uint32_t PAGE_BUDGET = 81u;
+	constexpr uint32_t RESIDENT = 252u;
+	constexpr uint32_t FINE = 300u;
+	constexpr uint32_t RESIDENT_CLUSTERS = 72000u;
+	constexpr uint32_t FINE_CLUSTERS = 11000u;
+	struct Scene {
+		uint32_t cluster_capacity = CAPACITY;
+		uint32_t page_budget = PAGE_BUDGET;
+		uint32_t resident_clusters = RESIDENT_CLUSTERS;
+		uint32_t fine_clusters = FINE_CLUSTERS;
+		uint32_t mandatory = 0; // New and scrolled pages in every view.
+		bool once = false; // A page is done when it was drawn, instead of due again at once.
+	};
+	struct Result {
+		uint64_t first_load = 0;
+		uint64_t peak_load = 0;
+		uint32_t fewest_granted = UINT32_MAX;
+		uint32_t longest_wait = 0;
+		uint32_t undrawn = 0;
+	};
+	const auto run = [&](const Scene &p_scene) {
+		Result result;
+		uint32_t waits[RESIDENT + FINE] = {};
+		uint32_t last_drawn[RESIDENT + FINE] = {}; // The view plus one.
+		const auto weight_of = [&](uint32_t p_page) {
+			return VSM::defer_weight(p_page < RESIDENT ? p_scene.resident_clusters : p_scene.fine_clusters, p_scene.page_budget, p_scene.cluster_capacity);
+		};
+		for (uint32_t view = 0u; view < 200u; view++) {
+			uint64_t load = 0u;
+			uint32_t granted = 0u;
+			uint32_t waiting_weight = 0u;
+			uint32_t waiting_pages = 0u;
+			for (uint32_t i = 0u; i < RESIDENT + FINE; i++) {
+				if (!p_scene.once || last_drawn[i] == 0u) {
+					waiting_weight += weight_of(i);
+					waiting_pages++;
+				}
+			}
+			if (waiting_pages == 0u) {
+				break;
+			}
+			uint32_t remaining = VSM::defer_remaining(waiting_weight, waiting_pages, p_scene.mandatory, p_scene.page_budget, p_scene.cluster_capacity);
+			// The highest bucket first: coverage plus views waited, as MODE_ASSIGN sorts them. One bucket takes the weight
+			// that is left before the ones below it see any (MODE_DEFER_SCAN).
+			uint32_t next_waits[RESIDENT + FINE];
+			for (uint32_t i = 0u; i < RESIDENT + FINE; i++) {
+				next_waits[i] = MIN(waits[i] + 1u, uint32_t(VSM::DEFER_BUCKET_COUNT) - 1u);
+			}
+			for (int32_t b = int32_t(VSM::DEFER_BUCKET_COUNT) - 1; b >= 0; b--) {
+				uint32_t used = 0u;
+				for (uint32_t i = 0u; i < RESIDENT + FINE; i++) {
+					const uint32_t clusters = i < RESIDENT ? p_scene.resident_clusters : p_scene.fine_clusters;
+					const uint32_t coverage = i < RESIDENT ? 4096u : 512u;
+					if ((p_scene.once && last_drawn[i] != 0u) || MIN(VSM::coverage_bucket(coverage) + waits[i], uint32_t(VSM::DEFER_BUCKET_COUNT) - 1u) != uint32_t(b)) {
+						continue;
+					}
+					const uint32_t rank = used;
+					used += weight_of(i);
+					if (rank < remaining) {
+						load += clusters;
+						granted++;
+						result.longest_wait = MAX(result.longest_wait, view - last_drawn[i]);
+						next_waits[i] = 0u;
+						last_drawn[i] = view + 1u;
+					}
+				}
+				remaining -= MIN(used, remaining);
+			}
+			memcpy(waits, next_waits, sizeof(waits));
+			result.first_load = view == 0u ? load : result.first_load;
+			result.peak_load = MAX(result.peak_load, load);
+			result.fewest_granted = MIN(result.fewest_granted, granted);
+		}
+		for (uint32_t page_drawn : last_drawn) {
+			result.undrawn += page_drawn == 0u ? 1u : 0u;
+		}
+		return result;
+	};
+	const Result weighted = run(Scene());
+	const uint64_t budget_clusters = uint64_t(CAPACITY) / VSM::DEFER_COST_UNITS * VSM::DEFER_COST_BUDGET;
+	CHECK_LE(weighted.peak_load, budget_clusters + RESIDENT_CLUSTERS); // At most one page past the budget.
+	CHECK_LT(weighted.peak_load, uint64_t(CAPACITY));
+	CHECK_EQ(weighted.undrawn, 0u);
+	// 252 pages of 150 units and 300 of 38 take 16 views; the wait stays near that.
+	CHECK_LE(weighted.longest_wait, 32u);
+	// Counting pages alone, the first burst already asks for more than the list holds.
+	Scene by_pages;
+	by_pages.cluster_capacity = 0u;
+	CHECK_GT(run(by_pages).first_load, uint64_t(CAPACITY));
+
+	// A moving camera adds new pages in every view. Priced at DEFER_NEW_PAGE_CLUSTERS each, 48 of them would use the whole
+	// budget of the default list, whatever page budget the light scene had learned.
+	constexpr uint32_t DEFAULT_CAPACITY = 1u << 20;
+	for (uint32_t page_budget : { 192u, 384u, 1536u }) {
+		CAPTURE(page_budget);
+		Scene moving;
+		moving.cluster_capacity = DEFAULT_CAPACITY;
+		moving.page_budget = page_budget;
+		moving.resident_clusters = 4000u;
+		moving.fine_clusters = 1000u;
+		moving.mandatory = 48u;
+		CHECK_GE(48u * VSM::defer_weight(VSM::DEFER_NEW_PAGE_CLUSTERS, page_budget, DEFAULT_CAPACITY), VSM::DEFER_COST_BUDGET);
+		const Result result = run(moving);
+		CHECK_EQ(result.undrawn, 0u);
+		CHECK_GE(result.fewest_granted, 100u);
+		CHECK_LE(result.longest_wait, 12u); // All pages take about four views, but the ones that cover more go first.
+	}
+	// 450 light pages fit, 88 of them new: about as many refreshes as counting pages allows (450 - 88).
+	constexpr uint32_t LIGHT_PAGES = 1000u;
+	const uint32_t light_weight = VSM::defer_weight(1000u, 450u, CAPACITY);
+	CHECK_GE(VSM::defer_remaining(LIGHT_PAGES * light_weight, LIGHT_PAGES, 88u, 450u, CAPACITY) / light_weight, 340u);
+	// 88 costly new pages leave a quarter of the budget: refreshes go on, and the list still holds both.
+	Scene heavy;
+	heavy.mandatory = 88u;
+	heavy.once = true;
+	const Result floor = run(heavy);
+	CHECK_EQ(floor.undrawn, 0u);
+	CHECK_LE(floor.longest_wait, 80u);
+	CHECK_LT(floor.peak_load + uint64_t(heavy.mandatory) * VSM::DEFER_NEW_PAGE_CLUSTERS, uint64_t(CAPACITY));
+	// While the list recovers (a page budget of 1), one page is still drawn.
+	const uint32_t whole = VSM::defer_weight(0u, 1u, CAPACITY);
+	const uint32_t recovering = VSM::defer_remaining(8u * whole, 8u, 88u, 1u, CAPACITY);
+	CHECK_GT(recovering, 0u);
+	CHECK_LE(recovering, whole);
+	// Without a cluster list new pages count as pages, and may use the whole budget (vsm_scroll_budget).
+	CHECK_EQ(VSM::defer_remaining(100u, 100u, 30u, 81u, 0u), 51u);
+	CHECK_EQ(VSM::defer_remaining(100u, 100u, 90u, 81u, 0u), 0u);
+
+	const String alloc_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/vsm_allocate_pages.glsl");
+	REQUIRE_FALSE(alloc_src.is_empty());
+	CHECK_EQ(alloc_src.count("uint price = min((waiting_weight + waiting - 1u) / waiting, vsm_defer_weight(VSM_DEFER_NEW_PAGE_CLUSTERS));"), 1);
+	CHECK_EQ(alloc_src.count("return VSM_DEFER_COST_BUDGET - min(mandatory * price, VSM_DEFER_COST_BUDGET / 4u * 3u);"), 1);
+	CHECK_EQ(alloc_src.count("uint remaining = vsm_defer_remaining(waiting_weight, mandatory);"), 1);
+	CHECK_EQ(alloc_src.count("vsm_count(VSM_STATE_DEFER_WAITING);"), 1);
+}
+
 TEST_CASE("[VSM] Unrequested pages: dirty static ones are evicted, ones with only dirty dynamic stay cached (#212)") {
 	using namespace TestVSMCaching;
 	LocalVector<uint32_t> table;
@@ -7185,22 +9011,23 @@ TEST_CASE("[VSM] Unrequested pages: dirty static ones are evicted, ones with onl
 	table[5] = VSM::entry_pack(1, 0, VSM::ENTRY_ALLOCATED | VSM::ENTRY_DIRTY_STATIC | VSM::ENTRY_REQUESTED);
 	CHECK(VSM::page_update(page, 1, 4, table.ptr(), table.size(), 11, 30, bucket) == VSM::PAGE_UPDATE_KEPT);
 
-	// In the allocation model: a cached page's "dynamic this frame" becomes "dynamic last frame"; an evicted
-	// page loses both.
+	// In the allocation model: a cached page's "dynamic this frame" becomes "dynamic last frame", and it keeps the count
+	// of its unfinished views (another camera's page may wait like this in every frame); an evicted page loses all.
+	constexpr uint32_t UNFINISHED = VSM::PAGE_FLAG_RESTORED_DYNAMIC | (3u << VSM::PAGE_MISSED_SHIFT);
 	LocalVector<VSM::PageRecord> pages;
 	pages.resize(4);
 	table[5] = VSM::entry_pack(1, 0, VSM::ENTRY_ALLOCATED | VSM::ENTRY_DIRTY_DYNAMIC);
 	table[9] = VSM::entry_pack(2, 0, VSM::ENTRY_ALLOCATED | VSM::ENTRY_DIRTY_STATIC);
 	pages[1].owner = 6;
 	pages[1].last_used = 10;
-	pages[1].pad = VSM::PAGE_FLAG_HAS_DYNAMIC_CURR;
+	pages[1].pad = VSM::PAGE_FLAG_HAS_DYNAMIC_CURR | UNFINISHED;
 	pages[2].owner = 10;
 	pages[2].last_used = 10;
-	pages[2].pad = VSM::PAGE_FLAG_HAS_DYNAMIC_CURR;
+	pages[2].pad = VSM::PAGE_FLAG_HAS_DYNAMIC_CURR | UNFINISHED;
 	const VSM::AllocationCounts counts = VSM::allocate_model(table.ptr(), table.size(), pages.ptr(), pages.size(), 4, nullptr, 0, 11, 30);
 	CHECK(counts.cached == 1u);
 	CHECK(counts.evicted == 1u);
-	CHECK(pages[1].pad == VSM::PAGE_FLAG_HAS_DYNAMIC_PREV);
+	CHECK(pages[1].pad == (VSM::PAGE_FLAG_HAS_DYNAMIC_PREV | UNFINISHED));
 	CHECK(pages[2].owner == 0u);
 	CHECK(pages[2].pad == 0u);
 	CHECK(table[9] == 0u);

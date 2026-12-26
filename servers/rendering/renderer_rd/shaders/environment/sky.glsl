@@ -306,6 +306,11 @@ void main() {
 	// For both mobile and clustered, we also bake in the exposure value for the environment and camera.
 	frag_color.rgb = frag_color.rgb * params.luminance_multiplier;
 
+#ifdef USE_CUBEMAP_PASS
+	// GodotNext: One texel that is not finite would spread over the reflection mipmaps and all light that is read from them.
+	frag_color.rgb = clamp(mix(frag_color.rgb, vec3(0.0), isnan(frag_color.rgb)), vec3(-65504.0), vec3(65504.0));
+#endif
+
 	// Blending is disabled for Sky, so alpha doesn't blend.
 	// Alpha is used for subsurface scattering so make sure it doesn't get applied to Sky.
 	if (!AT_CUBEMAP_PASS && !AT_HALF_RES_PASS && !AT_QUARTER_RES_PASS) {

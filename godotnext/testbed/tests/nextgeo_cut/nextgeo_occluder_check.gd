@@ -4,7 +4,8 @@ extends Node3D
 ## frames. Phase 1 tests the previous frame's Hi-Z, phase 2 re-tests the
 ## occluded instance against the Hi-Z built from the current depth, so on the
 ## frames the occluder moves away the building is disoccluded in the same
-## frame and the cut matches the CPU reference.
+## frame and the cut matches the CPU reference. Once it is visible the building
+## also hides its own back, so later frames may only draw less than the reference.
 ##
 ## Requires the generated Dense City kit and
 ## rendering/nextgeo/debug_stats=true, rendering/nextgeo/occlusion=true.
@@ -26,8 +27,8 @@ func _ready() -> void:
 	ProjectSettings.set_setting("rendering/nextgeo/debug_stats_interval", 1)
 	ProjectSettings.set_setting("rendering/nextgeo/occlusion", true)
 	if not ResourceLoader.exists(KIT):
-		print("NEXTGEO_OCCLUDER skip: %s is missing." % KIT)
-		get_tree().quit(0)
+		print("NEXTGEO_OCCLUDER FAIL: %s is missing." % KIT)
+		get_tree().quit(1)
 		return
 	var scene: PackedScene = load(KIT)
 	var building: Node3D = scene.instantiate()
@@ -89,7 +90,9 @@ func _finish() -> void:
 		var stats: Dictionary = _ticks[tick]
 		var phase2 := int(stats.get("phase2_instances", 0))
 		var clusters := int(stats.get("clusters", 0))
-		var matched := bool(stats.get("cut_match", false))
+		# The CPU reference has no Hi-Z. On a reveal frame everything comes from phase 2 with nothing in front of it, so the
+		# cut must be equal; on later frames the building hides its own back, so the reference is an upper bound.
+		var matched := bool(stats.get("cut_match", false)) if phase2 > 0 else clusters <= int(stats.get("cpu_clusters", -1))
 		if phase2 > 0 and clusters == 0:
 			occluded_ticks += 1
 		if clusters > 0:

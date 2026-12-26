@@ -415,6 +415,8 @@ public:
 	static constexpr uint32_t INITIAL_RECORD_CAPACITY = 4096;
 	static constexpr uint32_t INVALID_PAGE_SLOT = 0xFFFFFFFFu;
 	static constexpr uint32_t DEFAULT_GEOMETRY_CACHE_MB = 512;
+	// Shaders and RenderingDevice address the page arena with 32-bit byte offsets.
+	static constexpr uint64_t PAGE_ARENA_MAX_BYTES = 0xFFFF0000ull;
 	static constexpr uint32_t DEFAULT_PAGE_UPLOAD_KIB_PER_FRAME = 4096;
 	static constexpr uint64_t DEFAULT_IO_DELAY_SEED = 0x6E676D3738ULL;
 
@@ -616,6 +618,9 @@ public:
 		LocalVector<LocalVector<uint32_t>> page_children;
 		LocalVector<uint32_t> page_topo_depth;
 		LocalVector<uint32_t> resident_child_count;
+		// The last ancestor walk that passed each page, and the largest error it carried (_touch_page_and_ancestors()).
+		LocalVector<uint64_t> page_walk;
+		LocalVector<float> page_walk_error;
 		LocalVector<ClusterRefineInfo> cluster_refine;
 		uint32_t residency_refine_word_offset = 0;
 		uint32_t residency_page_table_word_offset = 0;
@@ -717,6 +722,23 @@ public:
 	}
 	static _FORCE_INLINE_ float get_record_vertex_offset_bound(const Record &p_record) {
 		return unpack_vertex_offset_bound_half(p_record.gi_flags);
+	}
+	// Mirrors nextgeo_record_vertex_offset_growth() in nextgeo_records_inc.glsl.
+	static _FORCE_INLINE_ Vector3 get_record_vertex_offset_growth(const Record &p_record) {
+		const float bound = get_record_vertex_offset_bound(p_record);
+		const Vector3 even(bound, bound, bound);
+		if (bound <= 0.0f || (p_record.flags & RECORD_NON_UNIFORM_SCALE) == 0u) {
+			return even;
+		}
+		const Vector3 x(p_record.transform[0][0], p_record.transform[1][0], p_record.transform[2][0]);
+		const Vector3 y(p_record.transform[0][1], p_record.transform[1][1], p_record.transform[2][1]);
+		const Vector3 z(p_record.transform[0][2], p_record.transform[1][2], p_record.transform[2][2]);
+		const real_t volume = Math::abs(x.dot(y.cross(z)));
+		if (volume < 1e-20) {
+			return even;
+		}
+		const Vector3 reach = Vector3(y.cross(z).length(), z.cross(x).length(), x.cross(y).length()) / volume;
+		return (reach * Math::abs(p_record.world_aabb_min[3])).max(Vector3(1, 1, 1)) * bound;
 	}
 	static _FORCE_INLINE_ float get_record_vertex_offset_disable_distance(const Record &p_record) {
 		float dist = 0.0f;
@@ -880,8 +902,9 @@ public:
 
 	// Submit page requests (only p_is_main_view == true schedules loads; non-main views are rejected and counted).
 	void submit_page_requests(const PageRequest *p_requests, uint32_t p_count, bool p_is_main_view);
-	// Mark resident page slots reported as drawn by the main-view GPU cluster cull.
-	void touch_used_page_slots(const uint32_t *p_used_words, uint32_t p_word_count);
+	// Main-view GPU report: per page slot, the largest projected error of a group reached in it (0 = not reached).
+	// p_report_frame is get_frame() when the GPU was given the page table; slots filled in that frame or later may hold another page than the GPU saw and are left out.
+	void touch_used_page_slots(const float *p_px_errors, uint32_t p_slot_count, uint32_t p_report_frame = UINT32_MAX);
 	// Wait for all currently in-flight worker IO tasks (p_cancel=true aborts sleeps/reads on shutdown).
 	void wait_for_streaming_tasks(bool p_cancel = false);
 
@@ -912,12 +935,29 @@ public:
 	uint64_t get_total_page_uploads() const { return total_page_uploads; }
 	bool has_pending_page_work() const { return !pending_requests.is_empty() || !active_batches.is_empty() || !staged_pages.is_empty(); }
 	uint64_t get_total_page_evictions() const { return total_page_evictions; }
-	uint64_t get_total_page_replacements() const { return total_page_replacements; }
+	uint64_t get_total_page_replacements() const { return total_page_replacements; } // The evictions of pages still drawn.
 	// GodotNext: a resident page's replacement priority halves every this many frames between raises.
 	static constexpr uint32_t PAGE_PRIORITY_HALF_LIFE_FRAMES = 240;
+	// A page is unused only when it was last touched more than this many frames before the newest GPU report. This is longer
+	// than the jitter cycle of TAA (16) and of 2x upscaling (32): a group at the edge of the view or of an occluder shows in
+	// only some of those frames, and a shorter wait evicts and reloads its page once per cycle for good.
+	static constexpr uint32_t PAGE_UNUSED_GRACE_FRAMES = 40;
+	// What an unused page is worth in a replacement also halves for every this many reported frames since its last use.
+	static constexpr uint32_t PAGE_UNSEEN_HALF_LIFE_FRAMES = 20;
+	// A page the view has not asked for in this many reported frames is out of the view: no jitter cycle hides one for longer
+	// (TSR's has 128 phases at its smallest scale), with some frames for the reports' delay. A waiting page is then dropped,
+	// and a resident one is free, or a view after a turn would stay coarse for as long as the old one's errors were large.
+	static constexpr uint32_t PAGE_OUT_OF_VIEW_FRAMES = 136;
+	// After this many frames without a GPU report, the view was not drawn: such a pause ages no page.
+	static constexpr uint32_t PAGE_REPORT_PAUSE_FRAMES = 8;
+	// Pages that wait for a slot, read or being read: 128 MiB of 64 KiB pages, or two frames' uploads if that is more. Pages
+	// that could take a slot at once are read on top of it, at most 8 batches of 256.
+	static constexpr uint32_t MAX_STAGED_PAGES = 2048;
+	void set_max_staged_pages_override(uint32_t p_pages) { max_staged_pages_override = p_pages; } // For tests; 0 = none.
 	uint64_t get_total_page_upload_bytes() const { return total_page_upload_bytes; }
 	uint32_t get_last_frame_upload_bytes() const { return last_frame_upload_bytes; }
 	uint32_t get_resident_page_count() const { return occupied_slot_count; }
+	uint32_t get_staged_page_count() const { return staged_pages.size(); }
 	uint32_t get_pinned_page_count() const { return pinned_slot_count; }
 	uint32_t get_page_slot_count() const { return uint32_t(page_slots.size()); }
 	uint32_t get_page_slot_size_bytes() const { return slot_page_size; }
@@ -1065,9 +1105,10 @@ protected:
 		RID mesh;
 		uint32_t page_id = UINT32_MAX;
 		uint64_t last_used_frame = 0;
+		uint64_t installed_frame = 0;
 		// Projected pixel error the page fixes: the error of the coarser cluster drawn in its place if it is
-		// evicted. Set from the request that loaded it and raised by the requests that touch it; between
-		// raises it halves every PAGE_PRIORITY_HALF_LIFE_FRAMES (_page_slot_priority()), so a page whose
+		// evicted. Set from the request that loaded it and raised by the requests and the GPU reports that touch it;
+		// between raises it halves every PAGE_PRIORITY_HALF_LIFE_FRAMES the GPU reported (_page_slot_priority()), so a page whose
 		// error peaked as the camera passed cannot hold its slot for the rest of the shot.
 		float priority = 0.0f;
 		uint64_t priority_frame = 0;
@@ -1102,6 +1143,7 @@ protected:
 		bool visible = true;
 		float distance = 0.0f;
 		float px_error = 0.0f;
+		uint64_t request_frame = 0; // Of the newest request, which the three fields above come from.
 	};
 
 	struct StagedPage {
@@ -1112,6 +1154,7 @@ protected:
 		bool visible = true;
 		float distance = 0.0f;
 		float px_error = 0.0f;
+		uint64_t request_frame = 0; // As in PrioritizedPageRequest, but at least the frame the page was read in.
 		Vector<uint8_t> raw;
 	};
 
@@ -1172,29 +1215,41 @@ protected:
 	// Residency internal helpers (#78).
 	uint64_t _desired_page_arena_bytes() const;
 	uint64_t _desired_page_upload_budget_bytes() const;
+	uint32_t _staged_page_cap() const;
+	bool _publish_root_clusters(MeshInfo &r_info, uint32_t p_pinned_pages);
 	bool _ensure_page_arena();
 	void _lru_unlink(uint32_t p_slot);
 	void _lru_push_back(uint32_t p_slot);
 	void _touch_page_slot(uint32_t p_slot);
+	void _touch_page_and_ancestors(const RID &p_mesh, uint32_t p_page_id, float p_px_error);
 	uint32_t _allocate_page_slot(bool p_pinned);
-	// GodotNext: a full arena replaces the lowest-priority leaf page with a visible page whose projected
-	// error is more than 1 / PAGE_REPLACEMENT_PRIORITY_RATIO times larger, even if that leaf was drawn.
+	// GodotNext: a full arena replaces the leaf page worth least, seen or not, with a visible page whose projected
+	// error is more than 1 / PAGE_REPLACEMENT_PRIORITY_RATIO times larger.
 	struct PageReplacementCandidate {
-		float priority = 0.0f;
+		float value = 0.0f;
 		uint32_t slot = UINT32_MAX;
+		uint64_t last_used_frame = 0;
 		RID mesh;
 		uint32_t page_id = UINT32_MAX;
-		bool operator<(const PageReplacementCandidate &p_other) const {
-			return priority < p_other.priority || (priority == p_other.priority && slot < p_other.slot);
+	};
+	// Heap order: the top is the page worth least, and of equal ones the page unused for longest.
+	struct PageReplacementCandidateComparator {
+		_FORCE_INLINE_ bool operator()(const PageReplacementCandidate &p_a, const PageReplacementCandidate &p_b) const {
+			if (p_a.value != p_b.value) {
+				return p_a.value > p_b.value;
+			}
+			return p_a.last_used_frame != p_b.last_used_frame ? p_a.last_used_frame > p_b.last_used_frame : p_a.slot > p_b.slot;
 		}
 	};
 	struct PageReplacementQueue {
-		LocalVector<PageReplacementCandidate> candidates;
-		uint32_t cursor = 0;
+		LocalVector<PageReplacementCandidate> candidates; // A heap: a frame takes a few of up to 65,520 pages.
 		bool built = false;
 	};
 	static constexpr float PAGE_REPLACEMENT_PRIORITY_RATIO = 0.5f;
 	float _page_slot_priority(const PageSlot &p_slot) const;
+	bool _page_slot_unused(const PageSlot &p_slot) const;
+	float _page_slot_replace_value(const PageSlot &p_slot) const;
+	void _skip_unreported_frames(uint64_t p_frames);
 	void _raise_page_slot_priority(uint32_t p_slot, float p_px_error);
 	uint32_t _replace_page_slot_by_priority(const MeshInfo &p_info, uint32_t p_page_id, float p_px_error, PageReplacementQueue &r_queue);
 	void _free_mesh_page_slots(MeshInfo &r_info);
@@ -1208,6 +1263,8 @@ protected:
 	bool _publish_residency_changes();
 	void _rebuild_residency_gpu_table();
 	void _sync_residency_gpu_mesh(const MeshInfo &p_info);
+	void _submit_page_request(const PageRequest &p_request, uint64_t p_request_frame);
+	void _drop_expired_page_requests();
 	void _process_streaming_frame();
 	void _poll_worker_batches();
 	void _dispatch_worker_batches();
@@ -1330,7 +1387,15 @@ protected:
 	uint64_t page_upload_override_bytes = 0;
 	LocalVector<PageSlot> page_slots;
 	LocalVector<uint32_t> free_page_slots;
-	LocalVector<uint32_t> pending_used_slots;
+	struct UsedPageSlot {
+		uint32_t slot = UINT32_MAX;
+		float px_error = 0.0f;
+	};
+	LocalVector<UsedPageSlot> pending_used_slots;
+	bool used_report_pending = false;
+	uint64_t last_used_report_frame = 0; // 0 = no GPU report yet.
+	uint64_t page_walk = 0;
+	LocalVector<uint32_t> page_walk_stack;
 	uint32_t lru_head = UINT32_MAX;
 	uint32_t lru_tail = UINT32_MAX;
 	uint32_t occupied_slot_count = 0;
@@ -1343,7 +1408,10 @@ protected:
 
 	HashMap<QueuedPageKey, PrioritizedPageRequest, QueuedPageKeyHasher> pending_requests;
 	HashSet<QueuedPageKey, QueuedPageKeyHasher> in_flight_pages;
-	LocalVector<StagedPage> staged_pages;
+	HashMap<QueuedPageKey, StagedPage, QueuedPageKeyHasher> staged_pages;
+	uint32_t max_staged_pages_override = 0;
+	// With the staging full, only a visible page with a larger error than this is read: it could take a slot at once.
+	float staged_read_error = 0.0f;
 	LocalVector<IOWorkerBatch *> active_batches;
 	SafeFlag shutting_down;
 

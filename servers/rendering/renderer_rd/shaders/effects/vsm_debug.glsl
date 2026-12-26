@@ -151,7 +151,12 @@ uint sample_directional(DebugLight light, vec3 world, float view_depth, float fo
 		if (map >= table_maps) {
 			break;
 		}
-		if (vsm_clipmap_in_window(vsm_maps.data[map].origin, texel0 >> int(level), 0u)) {
+		ivec2 level_texel = texel0 >> int(level);
+		if (!vsm_clipmap_in_window(vsm_maps.data[map].origin, level_texel, 0u)) {
+			continue;
+		}
+		// The band before a level's border is drawn as the level that more than half of its samples take.
+		if (level + 1u == count || level_mip > int(level) || vsm_clipmap_level_share(vsm_maps.data[map].origin, vsm_maps.data[map].row3.xy, level_texel, 0u) > 0.5) {
 			start_level = level;
 			break;
 		}

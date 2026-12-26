@@ -531,6 +531,17 @@ TEST_CASE("[NextGeo][VSM] Page arena layout obeys maxStorageBufferRange (#306)")
 	CHECK_EQ(desktop.arena_bytes, uint32_t(512u * 1024u * 1024u));
 	CHECK_EQ(desktop.slot_count, uint32_t(8192u));
 
+	// The largest cache stays below 4 GiB, for 32-bit byte offsets.
+	const RendererVirtualMeshStorage::PageArenaLayout largest = RendererVirtualMeshStorage::compute_page_arena_layout(4095ull * MIB, SLOT, 1u, 184320ull * MIB);
+	CHECK(largest.valid);
+	CHECK_FALSE(largest.clamped_to_device_limit);
+	CHECK_EQ(largest.arena_bytes, uint32_t(4095u * 1024u * 1024u));
+	CHECK_EQ(largest.slot_count, uint32_t(65520u));
+	const RendererVirtualMeshStorage::PageArenaLayout capped = RendererVirtualMeshStorage::compute_page_arena_layout(8192ull * MIB, SLOT, 1u, 184320ull * MIB);
+	CHECK(capped.valid);
+	CHECK_EQ(uint64_t(capped.arena_bytes), RendererVirtualMeshStorage::PAGE_ARENA_MAX_BYTES);
+	CHECK_EQ(capped.slot_count, uint32_t(65535u));
+
 	// Required pinned slots exceeding the device limit are refused rather than exceeding maxStorageBufferRange.
 	const RendererVirtualMeshStorage::PageArenaLayout refused = RendererVirtualMeshStorage::compute_page_arena_layout(512ull * MIB, SLOT, 2049u, 128ull * MIB);
 	CHECK_FALSE(refused.valid);

@@ -102,6 +102,8 @@ public:
 		virtual RID get_rt_vertex_offset_shader() { return RID(); }
 		// GodotNext: path_tracer (#167). The cull mode the path tracer applies to its camera and bounce rays.
 		virtual RSE::CullMode get_cull_mode() const { return RSE::CULL_MODE_BACK; }
+		// GodotNext: path_tracer. Diffuse light follows Burley, not Lambert.
+		virtual bool uses_diffuse_burley() const { return false; }
 		// GodotNext: vsm_caching (#212). RendererVirtualShadowMapStorage::CacheDynamicReason bits.
 		virtual uint32_t get_vsm_dynamic_flags() const { return 0; }
 
@@ -591,6 +593,9 @@ public:
 
 	virtual void material_set_param(RID p_material, const StringName &p_param, const Variant &p_value) override;
 	virtual Variant material_get_param(RID p_material, const StringName &p_param) const override;
+	// GodotNext: whether the material's shader has this parameter. A material keeps the values of parameters it does
+	// not use, such as a StandardMaterial3D's emission color while its emission is off.
+	bool material_uses_param(RID p_material, const StringName &p_param) const;
 	// GodotNext: nextgi_alpha_policy (#61).
 	ShaderData::NextGIRTClass material_get_nextgi_rt_class(RID p_material);
 	// GodotNext: path_tracer (#167). The serial of a material's last change (parameters, textures, its shader; 0 for

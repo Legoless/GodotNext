@@ -586,8 +586,9 @@ void VirtualShadowMapStorage::update_light(RID p_light_instance, const LightUpda
 	// GodotNext: vsm_page_marking (#219). Where world positions land in each map.
 	if (range->kind == MAP_KIND_DIRECTIONAL) {
 		if (p_light.move_clipmaps) {
+			const Vector2 center = get_clipmap_center(p_light_instance);
 			for (uint32_t level = 0; level < range->count; level++) {
-				MapData data = map_data_clipmap(p_light.transform.basis, level, get_clipmap_origin(p_light_instance, level), p_light.max_distance);
+				MapData data = map_data_clipmap(p_light.transform.basis, level, get_clipmap_origin(p_light_instance, level), p_light.max_distance, &center);
 				data.lod_bias = moving_bias;
 				_set_map_data(first + level, data);
 			}
@@ -928,6 +929,7 @@ Dictionary VirtualShadowMapStorage::get_debug_info() const {
 			pages["total_deferred_static"] = int64_t(state[STATE_TOTAL_DEFERRED_STATIC]);
 			pages["total_invalidated_static"] = int64_t(state[STATE_TOTAL_INVALIDATED_STATIC]);
 			pages["total_invalidated_dynamic"] = int64_t(state[STATE_TOTAL_INVALIDATED_DYNAMIC]);
+			pages["total_restored"] = int64_t(state[STATE_TOTAL_RESTORED]);
 			info["pages"] = pages;
 		}
 	}
@@ -1591,6 +1593,7 @@ bool VirtualShadowMapStorage::_ensure_marking_shaders() {
 	// GodotNext: vsm_caching (#212).
 	allocate_modes.push_back("\n#define MODE_DEFER_SCAN\n");
 	allocate_modes.push_back("\n#define MODE_DEFER_APPLY\n");
+	allocate_modes.push_back("\n#define MODE_RESTORE\n");
 	// GodotNext: d3d12_dispatch_rows (#330). MODE_MAPS writes the dirty-page arguments as rows.
 	allocate_shader.initialize(allocate_modes, defines + RendererRD::DispatchRows::glsl_define());
 	allocate_version = allocate_shader.version_create();
@@ -1766,7 +1769,7 @@ void VirtualShadowMapStorage::_reset_dynamic_mask_buffer(uint32_t p_page_count) 
 	if (rd == nullptr || dynamic_mask_buffer.is_null()) {
 		return;
 	}
-	const uint32_t words = dynamic_mask_words(p_page_count);
+	const uint32_t words = dynamic_mask_buffer_words(p_page_count);
 	const uint32_t grid_width = p_page_count > 0u ? uint32_t(pool_page_grid(p_page_count).x) : 0u;
 	rd->buffer_clear(dynamic_mask_buffer, 0, words * uint32_t(sizeof(uint32_t)));
 	rd->buffer_update(dynamic_mask_buffer, 0, uint32_t(sizeof(uint32_t)), &grid_width);
@@ -1799,7 +1802,7 @@ void VirtualShadowMapStorage::_ensure_page_buffers() {
 		rd->set_resource_name(invalidation_map_buffer, "VSM Invalidation Maps");
 	}
 	if (page_buffers_pages != page_count) {
-		for (RID *buffer : { &pages_buffer, &free_list_buffer, &dirty_buffer, &dirty_index_buffer, &dynamic_mask_buffer, &request_buffer, &page_coverage_buffer }) {
+		for (RID *buffer : { &pages_buffer, &free_list_buffer, &dirty_buffer, &dirty_index_buffer, &dynamic_mask_buffer, &saved_pages_buffer, &request_buffer, &page_coverage_buffer }) {
 			if (buffer->is_valid()) {
 				rd->free_rid(*buffer);
 			}
@@ -1817,9 +1820,11 @@ void VirtualShadowMapStorage::_ensure_page_buffers() {
 		dirty_index_buffer = rd->storage_buffer_create(MAX(page_count, 1u) * uint32_t(sizeof(uint32_t)));
 		rd->set_resource_name(dirty_index_buffer, "VSM Dirty Page Index");
 		rd->buffer_clear(dirty_index_buffer, 0, MAX(page_count, 1u) * uint32_t(sizeof(uint32_t)));
-		dynamic_mask_buffer = rd->storage_buffer_create(dynamic_mask_words(page_count) * uint32_t(sizeof(uint32_t)));
+		dynamic_mask_buffer = rd->storage_buffer_create(dynamic_mask_buffer_words(page_count) * uint32_t(sizeof(uint32_t)));
 		rd->set_resource_name(dynamic_mask_buffer, "VSM Dynamic Page Mask");
 		_reset_dynamic_mask_buffer(page_count);
+		saved_pages_buffer = rd->storage_buffer_create(SAVED_PAGES * uint32_t(POOL_PAGE_BYTES));
+		rd->set_resource_name(saved_pages_buffer, "VSM Saved Pages");
 		request_buffer = rd->storage_buffer_create(request_buffer_capacity * uint32_t(sizeof(uint32_t)));
 		rd->set_resource_name(request_buffer, "VSM Requests");
 		page_coverage_buffer = rd->storage_buffer_create(MAX(page_count, 1u) * uint32_t(sizeof(uint32_t)));
@@ -1834,7 +1839,7 @@ void VirtualShadowMapStorage::_free_marking_resources() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *buffer : { &pages_buffer, &free_list_buffer, &dirty_buffer, &dirty_index_buffer, &dynamic_mask_buffer, &request_buffer, &page_coverage_buffer, &state_buffer, &view_buffer, &indirect_buffer, &box_buffer, &coarse_miss_buffer, &invalidation_box_buffer, &invalidation_map_buffer, &capture_depth_buffer }) {
+	for (RID *buffer : { &pages_buffer, &free_list_buffer, &dirty_buffer, &dirty_index_buffer, &dynamic_mask_buffer, &saved_pages_buffer, &request_buffer, &page_coverage_buffer, &state_buffer, &view_buffer, &indirect_buffer, &box_buffer, &coarse_miss_buffer, &invalidation_box_buffer, &invalidation_map_buffer, &capture_depth_buffer }) {
 		if (buffer->is_valid()) {
 			rd->free_rid(*buffer);
 		}
@@ -1846,6 +1851,8 @@ void VirtualShadowMapStorage::_free_marking_resources() {
 	invalidation_box_capacity = 0;
 	invalidation_map_capacity = 0;
 	pending_map_invalidations.clear();
+	allocate_uniforms.clear();
+	restore_pending = false;
 }
 
 void VirtualShadowMapStorage::_free_check_buffers() {
@@ -1853,7 +1860,7 @@ void VirtualShadowMapStorage::_free_check_buffers() {
 	if (rd == nullptr) {
 		return;
 	}
-	for (RID *buffer : { &check.cluster, &check.lights[0], &check.lights[1], &check.lights[2], &check.bias_before, &check.table_marked, &check.pages_before, &check.state_marked, &check.requests, &check.map_state_marked, &check.table_after, &check.pages_after, &check.state_after, &check.map_state_after, &check.dirty, &check.dirty_mask, &check.dirty_index, &check.indirect, &check.page_coverage, &check.table_before_invalidation, &check.pages_before_invalidation, &check.table_after_invalidation, &check.pages_after_invalidation, &check.pool_saved, &check.pool_cleared }) {
+	for (RID *buffer : { &check.cluster, &check.lights[0], &check.lights[1], &check.lights[2], &check.bias_before, &check.table_marked, &check.pages_before, &check.state_marked, &check.requests, &check.map_state_marked, &check.table_after, &check.pages_after, &check.state_after, &check.map_state_after, &check.dirty, &check.dirty_mask, &check.dirty_index, &check.indirect, &check.page_coverage, &check.page_costs, &check.table_before_invalidation, &check.pages_before_invalidation, &check.table_after_invalidation, &check.pages_after_invalidation, &check.pool_saved, &check.pool_cleared }) {
 		if (buffer->is_valid()) {
 			rd->free_rid(*buffer);
 		}
@@ -1936,6 +1943,7 @@ Dictionary VirtualShadowMapStorage::get_raster_check_result() {
 void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 	RenderingDevice *rd = RD::get_singleton();
 	ERR_FAIL_NULL(rd);
+	restore_pending = false; // An earlier view that never rasterized its pages has nothing to restore here.
 	if (!is_marking_enabled() || p_input.depth_texture.is_null() || p_input.cluster_buffer.is_null() || p_input.size.x <= 0 || p_input.size.y <= 0) {
 		return;
 	}
@@ -2067,6 +2075,7 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 		check.frame = view_frame;
 		check.cache_frames = active_cache_frames;
 		check.deferred_budget = defer_budget;
+		check.cluster_capacity = p_input.nanite_static_defer_budget > 0u ? p_input.nanite_cluster_capacity : 0u;
 		check.error_level = page_error_level(p_input.max_texel_error);
 		check.omni_count = p_input.omni_count;
 		check.spot_count = p_input.spot_count;
@@ -2249,6 +2258,7 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 		check.map_state_marked = _snapshot(map_state_buffer, 0, table_maps * MAP_STATE_REGIONS * uint32_t(sizeof(uint32_t)), "Map State Marked");
 		if (defer_budget > 0u) {
 			check.page_coverage = _snapshot(page_coverage_buffer, 0, page_count * uint32_t(sizeof(uint32_t)), "Page Coverage");
+			check.page_costs = _snapshot(dynamic_mask_buffer, dynamic_mask_words(page_count) * uint32_t(sizeof(uint32_t)), page_count * uint32_t(sizeof(uint32_t)), "Page Costs");
 		}
 	}
 
@@ -2262,7 +2272,7 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 	}
 
 	// Allocation.
-	LocalVector<RD::Uniform> allocate_uniforms;
+	allocate_uniforms.clear();
 	allocate_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 0, table_buffer));
 	allocate_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, map_data_buffer));
 	allocate_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, map_state_buffer));
@@ -2277,7 +2287,9 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 	allocate_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, dirty_mask_buffer));
 	allocate_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, dirty_index_buffer));
 	allocate_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, dynamic_mask_buffer));
-	AllocatePushConstant push;
+	allocate_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, saved_pages_buffer));
+	AllocatePushConstant &push = allocate_push;
+	push = AllocatePushConstant();
 	push.frame = view_frame;
 	push.cache_frames = active_cache_frames;
 	push.table_maps = table_maps;
@@ -2285,6 +2297,7 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 	push.grid_width = uint32_t(grid.x);
 	push.request_capacity = request_buffer_capacity;
 	push.deferred_budget = defer_budget;
+	push.cluster_capacity = p_input.nanite_static_defer_budget > 0u ? p_input.nanite_cluster_capacity : 0u;
 	push.error_level = page_error_level(p_input.max_texel_error);
 	auto bind = [&](RD::ComputeListID p_list, AllocateMode p_mode) {
 		const RID shader_rid = allocate_shader.version_get_shader(allocate_version, p_mode);
@@ -2372,9 +2385,26 @@ void VirtualShadowMapStorage::mark_and_allocate(const MarkInput &p_input) {
 		check.armed = false;
 		check.captured = true;
 	}
+	restore_pending = true;
 	marked_views++;
 	// GodotNext: vsm_settings_debug (#221). The view's counters for RENDERING_INFO_VSM_PAGES_*.
 	_record_frame_stats(RSG::rasterizer != nullptr ? RSG::rasterizer->get_frame_number() : 0, true);
+}
+
+void VirtualShadowMapStorage::restore_unfinished_pages() {
+	RenderingDevice *rd = RD::get_singleton();
+	if (!restore_pending || rd == nullptr) {
+		return;
+	}
+	restore_pending = false;
+	RENDER_TIMESTAMP_DETAIL("VSM Restore Unfinished Pages");
+	const RID shader_rid = allocate_shader.version_get_shader(allocate_version, ALLOCATE_MODE_RESTORE);
+	RD::ComputeListID list = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(list, allocate_pipelines[ALLOCATE_MODE_RESTORE]);
+	rd->compute_list_bind_uniform_set(list, UniformSetCacheRD::get_singleton()->get_cache_vec(shader_rid, 0, allocate_uniforms), 0);
+	rd->compute_list_set_push_constant(list, &allocate_push, sizeof(AllocatePushConstant));
+	rd->compute_list_dispatch_indirect(list, indirect_buffer, INDIRECT_ALL * uint32_t(sizeof(uint32_t)));
+	rd->compute_list_end();
 }
 
 namespace {
@@ -2458,6 +2488,7 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 	const LocalVector<uint32_t> dirty_index = _read_words(check.dirty_index);
 	const LocalVector<uint32_t> indirect = _read_words(check.indirect);
 	const LocalVector<uint32_t> page_coverage = _read_words(check.page_coverage);
+	const LocalVector<uint32_t> page_costs = _read_words(check.page_costs);
 	// GodotNext: vsm_caching (#212).
 	const LocalVector<uint32_t> table_before_invalidation = _read_words(check.table_before_invalidation);
 	const LocalVector<uint32_t> pages_before_invalidation = _read_words(check.pages_before_invalidation);
@@ -2928,7 +2959,11 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 		model_pages[p].pad = pages_before[p * 4 + 3];
 	}
 	const uint32_t *coverage_ptr = (check.deferred_budget > 0u && page_coverage.size() >= check.pool_pages) ? page_coverage.ptr() : nullptr;
-	const AllocationCounts model = allocate_model(model_table.ptr(), table_entries, model_pages.ptr(), check.pool_pages, check.grid_width, request_list.ptr(), MIN(listed, request_list.size()), check.frame, check.cache_frames, resident_listed, check.deferred_budget, coverage_ptr, check.error_level);
+	// With cluster weights, the GPU's order inside one bucket decides how many pages fit: the model takes that count
+	// (new, forced, exempt and granted pages), and the weights are checked on their own below.
+	const bool weighted = check.deferred_budget > 0u && check.cluster_capacity > 0u;
+	const uint32_t model_budget = weighted ? MAX(state_after[STATE_DIRTY_STATIC], 1u) : check.deferred_budget;
+	const AllocationCounts model = allocate_model(model_table.ptr(), table_entries, model_pages.ptr(), check.pool_pages, check.grid_width, request_list.ptr(), MIN(listed, request_list.size()), check.frame, check.cache_frames, resident_listed, model_budget, coverage_ptr, check.error_level);
 	Dictionary counts;
 	const struct {
 		const char *name;
@@ -3055,6 +3090,11 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 	};
 	uint32_t lowest_refreshed = DEFER_BUCKET_COUNT;
 	uint32_t highest_deferred = 0;
+	uint32_t held_back = 0;
+	uint64_t granted_weight = 0;
+	uint64_t waiting_weight = 0; // Of the granted and the held back pages.
+	uint32_t waiting_pages = 0;
+	uint32_t largest_weight = 0; // In the lowest refreshed bucket: only its last page may pass the budget.
 	for (uint64_t i = 0; i < table_entries; i++) {
 		const uint32_t entry = table_after[i];
 		const uint32_t before = table_marked[i];
@@ -3117,11 +3157,22 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 			const uint32_t error_before = error_level_before(before);
 			const uint32_t error_after = (pages_after[p * 4 + 3] & PAGE_ERROR_MASK) >> PAGE_ERROR_SHIFT;
 			error_mismatches += error_after != (drawn ? check.error_level : error_before) ? 1 : 0;
-			if (coverage_ptr != nullptr && (refresh || (before & (ENTRY_ALLOCATED | ENTRY_DIRTY_STATIC | ENTRY_SCROLLED | ENTRY_UNCACHED)) == (ENTRY_ALLOCATED | ENTRY_DIRTY_STATIC))) {
+			const bool waits = refresh || ((before & (ENTRY_ALLOCATED | ENTRY_DIRTY_STATIC | ENTRY_SCROLLED | ENTRY_UNCACHED)) == (ENTRY_ALLOCATED | ENTRY_DIRTY_STATIC) && !defer_exempt(before, pages_before[p * 4 + 3]));
+			if (coverage_ptr != nullptr && waits) {
 				const uint32_t priority = MIN(coverage_bucket(coverage_ptr[p]) + previous, DEFER_BUCKET_COUNT - 1u);
+				const uint32_t weight = defer_weight(p < page_costs.size() ? page_costs[p] : 0u, check.deferred_budget, check.cluster_capacity);
+				waiting_weight += weight;
+				waiting_pages++;
 				if (deferred) {
 					highest_deferred = MAX(highest_deferred, priority);
+					held_back++;
 				} else {
+					granted_weight += weight;
+					if (priority < lowest_refreshed) {
+						largest_weight = weight;
+					} else if (priority == lowest_refreshed) {
+						largest_weight = MAX(largest_weight, weight);
+					}
 					lowest_refreshed = MIN(lowest_refreshed, priority);
 				}
 			}
@@ -3168,6 +3219,20 @@ Dictionary VirtualShadowMapStorage::get_check_result() {
 	}
 	if (highest_deferred > lowest_refreshed) {
 		failures.push_back(vformat("allocation: deferred priority %d while refreshing lower priority %d", highest_deferred, lowest_refreshed));
+	}
+	if (weighted && coverage_ptr != nullptr) {
+		if (waiting_pages != state_after[STATE_DEFER_WAITING]) {
+			failures.push_back(vformat("allocation: %d static pages waited for the deferral budget, the counter says %d", waiting_pages, state_after[STATE_DEFER_WAITING]));
+		}
+		const uint64_t remaining = defer_remaining(uint32_t(waiting_weight), waiting_pages, state_after[STATE_NEW] + state_after[STATE_FORCED] + state_after[STATE_DEFER_EXEMPT], check.deferred_budget, check.cluster_capacity);
+		counts["deferral_weight"] = int64_t(granted_weight);
+		counts["deferral_weight_budget"] = int64_t(remaining);
+		if (held_back > 0u && granted_weight < remaining) {
+			failures.push_back(vformat("allocation: %d pages were held back with %d of %d deferral units used", held_back, granted_weight, remaining));
+		}
+		if (granted_weight > 0u && granted_weight >= remaining + largest_weight) {
+			failures.push_back(vformat("allocation: %d deferral units granted of %d, more than one page past the budget", granted_weight, remaining));
+		}
 	}
 	if (resident_overflowed != state_after[STATE_RESIDENT_OVERFLOW]) {
 		failures.push_back(vformat("allocation: %d resident entries have no page, the counter says %d", resident_overflowed, state_after[STATE_RESIDENT_OVERFLOW]));

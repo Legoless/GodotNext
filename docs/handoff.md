@@ -2,6 +2,138 @@
 
 The current state of the build and what to do next. It is written for any agent: Claude, Gemini or another. Update this file whenever work stops and after each landing, in the same change set as the landing or the tracker refresh. Machine-specific details (exact local paths, VM names and zones, private library folders, saved lane results) are in the git-ignored companion `local/handoff-private.md`.
 
+## 2026-12-26 · Sun shadow edges, map hand-over and finer rock (landed)
+
+**The lead approved it on 2026-12-26 and it is on master, in one commit** ("VSM, NextGeo & NextGI: steady shadows in motion, …"). It holds the changes of this section and the next one, without the distant rock prototype and without packed geometry pages. All 2,618 doctests pass. On Metal with API validation the 10 `vsm` checks, `facets`, the lighting, MegaLights, path tracer and TSR checks pass; `swrt_trace` fails only its 5 µs sanity limit in some runs: 2 of 10 with the candidate, 3 of 10 with the build of the day before (values from 1 to 1,384 µs), so it is noise on a busy machine. 13 of the 14 NextGeo checks pass; the 14th, the tessellation-off comparison, fails the same way without these changes. The changes of this section replace the next section's notes on finer geometry, toothed shadow edges and shadow jumps in the Drone. Pre-PQ comparisons against black-box UE 5.9; **UE 5.9 parity unverified**.
+
+- **Built, unit-tested and reviewed:**
+  - **Smooth hand-over between shadow map levels.** The visible steps of the old Drone flight at frames 41, 52, 62 and 72 are gone.
+  - **Clean shadow edges on coarse triangles.** Where a shadow texel is larger than a pixel, the start of the shadow ray keeps its jitter, its normal offset is halved, and it takes the triangle normal of a random nearby pixel. The light also fades out as the triangle turns away from the sun. A depth-derived normal is used only where the depth buffer gives a reliable one. New Metal check `tests/vsm/facets.tscn`; it fails without the change.
+  - **A finer level's overflow no longer borrows the coarser level's bias.** Each level's lookup uses the bias it was marked with.
+  - **Hidden parts of a mesh no longer load geometry pages.** Tree nodes and groups are tested against the depth pyramid in both phases, only visible groups ask for pages, and each page reports the error it is needed for. The page pool may grow to 4,095 MiB (65,520 pages); the old maximum was 2,047 MiB. New Metal check with 15 cases.
+- **Measured with the 4,095 MiB pool:** Drone rock is drawn at about 2 px of error, Overlook at about 1 px (6.9 px in the Drone before). Agreement of the finest rock detail with UE rises from 0.467 to 0.565 (correlation, sunlit rock).
+
+  | Sun-only edge error against UE's sun-only capture | 2,047 MiB | 4,095 MiB |
+  |---|---|---|
+  | Drone | 0.162 | **0.139** |
+  | Overlook | 0.149 | **0.144** |
+
+  | Flight, 180 frames | MAE before | MAE now | FLIP now |
+  |---|---|---|---|
+  | Overlook | 6.49 | **6.34** | 0.145 |
+  | Drone | 8.75 | **8.61** | 0.179 |
+
+- **Finished look, moving-camera frame 47 (4,095 MiB pool, 70% sun bounce in both):** Drone MAE 8.64 to **8.50**, FLIP 0.180 to **0.178**; Overlook 6.28 to **6.17**, 0.143 to **0.141**.
+- **Fixed: Drone shadows jumped for 1 to 2 frames** near 1.5, 2.9 and 5.7 s. The cluster lists of the shadow cull overflowed when many shadow pages were redrawn at once, and the unfinished pages were replaced by a coarser level for a frame or two. Now (`docs/godotnext/source-log/vsm.md` has the rules):
+  - A page that could not be finished gets its old depth back. The layer of still casters comes back every time; the layer of moving casters once, then it holds what the view drew, and after 32 such views the page falls back to a coarser level until it is drawn.
+  - Pages are priced by what their last draw put into the lists, and waiting pages go through a budget.
+  - Rock pages leave the pool by last use and by the detail that is lost, not after a fixed 40 frames.
+  - New Metal check `tests/vsm/unfinished_pages.tscn` with a still, a moving and a lasting overflow. The build without the fix loses up to 123,016 pixels of still shadow, the fixed build 0.
+
+  | Flight, 180 frames, 4,095 MiB pool | Sudden jumps | Pixels that flicker only in ours, per 10,000 | Only in UE | MAE / FLIP |
+  |---|---|---|---|---|
+  | Drone before | 1,741 | 3.3 | 0.2 | 8.61 / 0.179 |
+  | Drone now | **3** | **0.3** | 0.2 | 8.60 / 0.178 |
+  | Drone, as landed (no distant rock) | **3** | **0.3** | 0.2 | 8.48 / 0.180 |
+  | Overlook before and now | 0 | 0.0 | 0.1 | 6.34 / 0.144 |
+  | Overlook, as landed | 0 | 0.0 | 0.1 | 6.35 / 0.145 |
+
+  Static shadow pages are redrawn about 55% more often per frame than before. The GPU time of the depth copy is not measured.
+- **Built, not merged: packed geometry pages.** The lead declined them on 2026-12-26; the code and its source log stay as a saved patch in the git-ignored studio folder. 16-byte vertices on a shared grid and chains of 20 KiB slots: about 2.5 times more rock in the same memory over all pages, 1.7 to 2.2 times for the pages a view needs most. Built and reviewed, all 2,659 doctests pass. On Metal, 142 check images are bit-identical to the landed build in both raw modes. Packed, 162 of 73.6 million pixels differ by more than 8 of 255 steps, all single pixels on edges. The 10 `vsm` checks, `nextgeo_nextgi` and 13 of 14 NextGeo checks pass (the 14th is the tessellation-off comparison again).
+
+  | Flight, 180 frames | Rock pages and cache | Pages held at the end | Evictions per frame | `page_upload_ms`, mean | MAE / FLIP |
+  |---|---|---|---|---|---|
+  | Drone | as landed, 4,095 MiB | 65,520 (full) | 63 | 31.6 | 8.48 / 0.180 |
+  | Drone | packed, 4,095 MiB | 102,358 (66% of the slots) | 0 | 8.3 | 8.48 / 0.180 |
+  | Drone | **packed, 2,047 MiB** | 76,484 (full) | 164 | 27.2 | 8.48 / 0.180 |
+  | Drone at 1 px | packed, 4,095 MiB | about 160,000 (full) | 193 | 27.7 | 8.67 / 0.183 |
+  | Overlook | as landed, 4,095 MiB | 65,520 (full) | 105 | 22.0 | 6.35 / 0.145 |
+  | Overlook | packed, 4,095 MiB | 100,134 (62% of the slots) | 0 | 8.5 | 6.34 / 0.145 |
+  | Overlook | **packed, 2,047 MiB** | 80,279 (full) | 139 | 11.8 | 6.34 / 0.145 |
+
+  **Packing gives the same picture in half the memory**, but it is not on master, so the canyon scenes keep `geometry_cache_mb = 4095`. Flicker is unchanged in every flight. At 1 px our sunlit gravel shows more small stones and gets darker than UE's: the finest detail agrees slightly better (0.689 to 0.701), but the frame does not, so 2 px stays for the Drone. Not measured: the GPU cost of decoding.
+- **Tested and dropped: shadow views asking for geometry pages** (plan §7 rules it out). In the Drone it loads about 10,000 more pages and lowers the edge error from 0.1385 to 0.1372. In the Overlook the test did nothing, because the cached shadow pages were not redrawn. Not worth a plan change.
+- **Bounced light, both cameras (stills, frame 47): scaling all of it to 65 to 70% matches UE's shade better than scaling only the sun's share.** Now = 70% for the sun's bounce, 100% for the sky's.
+
+  | Shadowed rock | Light against UE (red / green / blue), now | All at 70% | Error now | Error at 70% |
+  |---|---|---|---|---|
+  | Overlook | 1.38 / 1.10 / 1.05 | **1.07 / 1.01 / 1.01** | 3.40 | **2.57** |
+  | Drone | 1.10 / 0.95 / 0.95 | 0.98 / 0.90 / 0.92 | 5.34 | **5.01** |
+
+  **Whole flights, landed build against the same build with all bounced light at 70%:** Overlook MAE 6.35 to **6.16**, FLIP 0.145 to **0.139**; Drone 8.48 to **8.28**, 0.180 to **0.174**; no new jumps or flicker. In frame 47 the red excess in the shade (levels 25 to 45 of 255) falls from +9.1 to +1.9 in the Overlook and from +9.7 to +6.8 in the Drone. Left over in both: sunlit rock is 3 to 7 levels too dark, most in blue. There is no engine setting for it yet; the runs used a test build. The path tracer says 100% is physically closer, so this would be a look setting for the comparison scenes.
+- **Explained: small dark gaps between sunlit rocks in the Drone** (20 to 30% darker than UE in finished frames, 7 to 15% in linear light). Most of it is texture detail that UE does not show:
+  - Shadow, bounced light, tone curve and rock shape agree. Surface direction at 1080p has 1.00 to 1.08 times UE's fine contrast on nearly every rock.
+  - UE shows some rocks with blurred colour textures. Four materials (rock 023, 045, 046, sandstone 014; 9% of the Drone) have 1.4 to 2.2 times UE's fine colour contrast in ours, and blurring our image makes them agree better with UE's. The same rocks are soft in the reference video.
+  - In the finished 4K stills UE blurs about 17% (Drone) and 20% (Overlook) of the shaded rock blocks, but only 2 to 4% of the sunlit ones, where shape dominates.
+  - Likely cause, not proven: the sample's virtual texture pools are small (36 MB for BC1 colour, 8 to 71 MB for the others). A capture with larger pools needs UE's derived data cache of about 120 GB on the render machine, more than the checkout limit leaves.
+- **Rare fault, cause unknown:** in 1 of about 100 logged runs with ray-traced bounce light, every bounce ray missed the scene (`wrc_hits` 0) for the rest of the session, although the top-level structure was rebuilt each frame. The still came out too bright in the shade; a rerun with the same settings was fine. Check `wrc_hits` before using a run. Best explanation, not proven: one bottom-level structure was damaged while the scene was filling, and nothing rebuilds or checks it afterwards. A read-only review ruled out the level fences, the compacted-size readback, residency and stale bindings. It found a blind spot worth closing on its own: the Metal driver checks only the last command buffer of a frame for errors, and the ray tracing work is in an earlier one (`fence_wait()` and `_execute_and_present_barriers()` in `rendering_device_driver_metal3.cpp`). The system log shows no GPU restart during that run. Note: `source-log/rhi-metal.md` says no source states what a fence wait covers when several encoders update it; Apple's article "Synchronizing passes with a fence" does (all of them).
+- **Decided by the lead on 2026-12-26:** commit the shadow and light fixes (yes), packed pages (no), a bounce strength setting with a default of 100% and 70% in the UE comparison scenes (yes, next to be built).
+- **Waiting on the lead, besides the next section's list:** whether the UE reference is recorded again with larger virtual texture pools or stays as the sample ships.
+
+## 2026-12-25 · Sky light in crevices, path tracer, TSR sharpness and vignette (landed 2026-12-26)
+
+**Landed with the section above, in the same commit.** Comparisons are pre-PQ stills against black-box UE 5.9; **UE 5.9 parity unverified**.
+
+- **What changed:**
+  - **Less sky light leaking into narrow gaps.** Screen rays march through the depth buffer hierarchically (`nextgi_screen_march_inc.glsl`), a hit behind a thin foreground object no longer counts as open sky, probe rays and the world radiance cache read the sky's mean over their own width (`nextgi_sky_mean_inc.glsl`), and the firefly clamp keeps the sky light of partly covered probes while it still cuts a lone lamp (`nextgi_probe_inc.glsl`).
+  - **Ray-traced hits shade with the material's own specular** (`nextgi_hit_brdf_inc.glsl`), and the sky map replaces NaN and out-of-range texels.
+  - Against the path-traced sky light of the Overlook, the mean log error on shadowed rock fell from 0.259 (an earlier build of the same day) to 0.201, and shadowed rock holds 89% of the exact light (UE 69%).
+  - **Path tracer:** right diffuse model per material, sun, sky, fog and culled faces fixed. The committed build fails 11 to 12 parts of the extended `path_tracer` check that this build passes.
+  - **TSR** keeps more fine detail (`tsr_filter_inc.glsl`).
+  - **Vignette:** it now darkens the light before white balance and grading, and its falloff is round on the screen (`tonemap.glsl`). Before, it followed the frame's shape and darkened the graded colour. New check `post_process/vignette_shape.gd`: the build without the fix is off by 34 to 42 levels, the build with it by 1.
+  - **Path tracer motion blur:** an instance that moved once and then left the view stayed "moving" and kept its blur for good. `GeometryInstanceForwardClustered::has_prev_transform()` now also asks whether the transform changed since the last draw. `path_tracer_parity_check.gd` covers it, and also an unseen object that keeps moving while the scene frees others; it fails on the builds without the fix.
+  - **Checks:** new `gap_light` GPU check. `wrc/sky_lookup.gd` compares against the exact mean over a texel and a ray, and was proven to fail on four deliberate mistakes. The `path_tracer` deformation part expects the history to continue only while the mesh is out of the TLAS (it failed on the committed build as well). `hit_lighting_check` waits for the materials it is about to compare.
+  - **Review of the whole change:** ten read-only agents, 8 findings, all confirmed and fixed. The path tracer now restarts when `fog_aerial_perspective` or `fog_sun_scatter` changes under a sky (the sky's map holds that fog; it kept a mix of old and new, 0.75 for an expected 1.0). Beyond about 8 km from the world's origin, screen rays that pass behind the camera no longer skip geometry (new doctest, 341 failed assertions without the fix). A probe ray whose origin was pulled a few centimeters clear of the ray tracing mesh no longer resumes inside it. The rest were a test that could not fail and outdated wording.
+- **Verification:** all `2,597` doctests pass. On Metal with API validation, `gap_light`, `screen_pullback`, `swrt_trace`, hit groups, hit lighting (reflections and GI), `path_tracer` (inline and hit groups), path tracer parity, `vignette_shape`, `nextgi_clamp`, `wrc` (sky lookup, volume history, fog on both tiers), reflections, translucency, quality, world cache, TSR debug views and TSR async all pass with 0 errors.
+- **Measured, Overlook frame 47:** full look MAE `9.10 → 9.19`, FLIP `0.1890 → 0.1914`. About half of that comes from the sharper image, the rest from tone: the scene presets were tuned on the earlier lighting and need a new pass once the lighting is settled.
+- **Measured, Drone frame 47:** the vignette fix with `vignette_intensity = 0.703` (UE's measured falloff) takes the full look from MAE `10.85` to `10.31`, FLIP `0.2206` to `0.2109`. The scene presets still hold the value fitted with the old vignette. Overlook with the same change, in a moving-camera frame: MAE `9.19` to `8.41`, FLIP `0.1914` to `0.1780`.
+- **The `200 m` ray tracing radius leaves distant rock without occluders.** Measured within one build, all lights, light on shadowed rock:
+  - Drone (high camera, much of the view is beyond 200 m): `rt_scene_radius = 1000` lowers it by 10.5%, from 1.18 to 1.06 times UE's brightness (mean log error 0.262 to 0.184), with the normal `100,000`-part limit.
+  - Overlook: 1.4% with all lights, 4.2% with sky light alone.
+  - Lifting the part limit adds 0.3% to 0.6%, so it can stay. The cost of the larger radius is acceleration structure memory: 8.0 to 9.1 GB in the Drone. The engine's default budget is 1 GiB (`NEXTGI_RT_AS_BUDGET_BYTES`), the comparison scenes normally run with 6 GiB, and these runs had 24 GiB.
+- **Prototype: distant rock without more memory (off by default, not merged, kept as a saved patch).** A new setting `nextgi/rt_scene_far_parts` lets the largest static instances between `rt_scene_radius` and `far_field_distance` into the same acceleration structure, only with geometry that the near scene has already built. With 5,000 parts and the same number of bytes it does nearly all that the 1000 m radius does: Drone, light on shadowed rock 1.18 to 1.07 times UE (1.06 with the radius), mean log error 0.262 to 0.189 (0.183); Overlook 1.35 to 1.33, 0.390 to 0.372 (0.373). A new `far_ring` GPU check compares six small scenes with the path tracer: 0.95 to 1.04 of the exact light with the far instances, against 1.15 to 1.31 (sky) and 0.00 (sunlit wall) without. Its limits: the ring switches itself off above 90% of the memory budget and stays off until #334 rebuilds evicted meshes, and in the surface cache lighting mode far instances without a page reflect nothing. Merging it changes the plan's 200 m scene limit, so it waits for the lead.
+- **Final look, moving-camera frame 47 (UE 5.9 parity unverified).** All runs settled, 0 validation errors, 6 GiB acceleration structure budget. "Look fixes" are the vignette value, a measured sky, one shared fog and a small sky tint; from that row on the runs also use the distant rock prototype and 70% sun bounce (`light_indirect_energy = 0.7`).
+
+  | Step | Overlook MAE / FLIP / shadow | Drone MAE / FLIP / shadow |
+  |---|---|---|
+  | Before the look fixes | 9.19 / 0.191 / 5.90 | 10.85 / 0.221 / 8.13 |
+  | Look fixes, old rock tint | 7.16 / 0.156 / 4.17 | 9.23 / 0.191 / 5.65 |
+  | Rock bands as measured, with brighter rock at grazing view | 6.31 / 0.143 / 4.47 | 8.65 / 0.180 / 5.34 |
+  | Same, one rock's texture placement and one normal map fixed | **6.28 / 0.143 / 4.46** | **8.64 / 0.180 / 5.33** |
+  | Rock bands row with the full sun bounce (100%) | 6.62 / 0.151 / 5.48 | 8.98 / 0.190 / 6.30 |
+
+  - **A later frame, not used for tuning (frame 150)** confirms the gain. Before the look fixes against the last row without the 100% bounce:
+
+    | Frame 150 | Overlook MAE / FLIP / shadow | Drone MAE / FLIP / shadow |
+    |---|---|---|
+    | Before the look fixes | 9.04 / 0.192 / 6.52 | 9.58 / 0.196 / 6.72 |
+    | Now | **6.39 / 0.145 / 4.79** | **8.02 / 0.165 / 4.55** |
+
+  - **Whole flights (180 frames at 4K, same camera path as UE, all settled, 0 validation errors):**
+
+    | Flight | MAE average (range) | FLIP average (range) | Flashing pixels / jumping 8 × 8 blocks beyond UE's |
+    |---|---|---|---|
+    | Overlook | 6.49 (6.38 to 6.72) | 0.146 (0.143 to 0.149) | 16 / 0 |
+    | Drone | 8.76 (8.15 to 11.99) | 0.180 (0.170 to 0.213) | 45 / 5 |
+
+    The Drone's worst frames are the first ones, with the near rocks on the left. These flights were recorded before the shadow edge fix below. The side-by-side videos stay in the git-ignored studio folder.
+  - The rock colour is scene data: its measured formula and table stay in the git-ignored studio folder and nothing in the engine depends on them. In the Overlook the new rock colour makes the shadow error slightly worse (4.17 to 4.46) while the frame improves.
+  - Finer geometry in the Drone (`nextgeo/max_pixel_error` 2.2 to 1.0) changes nothing (8.64 to 8.65), because the NextGeo page pool is already full at its 2,047 MiB maximum. **Cause:** occlusion culling only tests whole instances, so the hidden parts of large rocks are still cut finely and ask for pages (7.5 M clusters in the Drone, 1.3 M of them needed), and pages in use can be evicted and loaded again in a still view. **Changed since (see the section above):** hidden tree nodes and groups are tested against the depth pyramid in both phases, only visible groups request pages, and each page reports the screen error it is needed for. A model of the change predicts that the pool holds the Drone at a 4.4 px error instead of 6.9 px.
+  - **Toothed sun shadow edges in the Drone. Cause (measured with diagnostic builds):** the teeth sit where a rock's triangles turn parallel to the sun while its smooth shading normal still says lit (N.L of the triangles along these edges: median -0.16 to 0.01). There the ray start jitter is switched off (`sub_scale` and the receiver slope are 0), so bare shadow map texels show. Spreading the start only across the slope (the first fix) does nothing there and is superseded. **Second fault:** the half-texel normal offset lights about 12% too much along shadow edges next to UE 5.9's sun-only capture. **Drone still, edge error against that capture:** now 0.178 (+0.119 light); jitter kept on, 2 texels wide 0.168 (+0.107); the same without the offset 0.161 (+0.071). A map with half the texel size also lowers the error (0.167). Shifted map windows are untested: the one render of them ran with the shift switched off. Taking the triangle normal from a random pixel up to 6 pixels away as well hides the triangles (0.154, +0.057). **The fix is on master** (`vsm_smrt_dir_facet()`, `mask_nearby_normal()`; rows "Triangles at the shadow edge" and the three after it in `source-log/vsm.md`), reviewed, with CPU tests and a new Metal check (`tests/vsm/facets.tscn`) that fails without it. It acts only where a shadow texel is larger than a pixel. Its preview build in the Drone: edge error 0.179 to 0.160, tooth roughness at the four worst places 1.96 / 1.80 / 2.50 / 1.48 to 1.66 / 1.27 / 1.34 / 1.30. Renders and flights of it are in the section above. UE 5.9 parity unverified.
+  - **Where the sun shadows stand (stills, frame 47, UE 5.9 parity unverified):** ours and UE's light and shadow agree on 99.3% (Overlook) and 98.3% (Drone) of the rock pixels, and 95% / 88% of the rest lies within 6 pixels of an edge. Inside shadows the brightness matches (median ratio 1.03 and 1.00), but ours are about 10% redder (red over green 1.90 against 1.74, and 2.31 against 2.08).
+  - **A shadow map with a quarter of the texel size (16K prototype) does not help the Overlook:** edge error 0.152 to 0.158. Close shadow edges get cleaner, but shadows of distant rocks turn blurry and patchy, because the rays take too few steps for such small texels.
+  - **Shadows jump in the Drone flight** at frames 41, 52, 62 and 72: the toothed rocks change shadow map level in one frame, because the finest level's window moves in whole pages (4 m there) and the long lens always wants a finer level than the window reaches. UE shows no such jump. The leftover change per frame, with the camera's motion removed, is 0.62 against UE's 0.46 (Overlook 0.42 against 0.31). A smooth hand-over between levels is being designed.
+  - About 28% (Overlook) and 59% (Drone) of the error on sunlit rock remains with all of UE's own light and colour buffers swapped in, mostly because those are stills and the scored frame is moving. The largest causes left are the surface direction (normals and geometry detail) and the rest of the base colour.
+- **Light on shadowed rock as a share of the path-traced light:** UE 55% (Overlook) and 69% (Drone); GodotNext 74% and 81%; with distant rock 72% and 73%.
+- **Waiting on the lead:**
+  1. Merge the distant rock prototype? It needs a plan revision (the 200 m scene limit), and #334 for scenes near the memory budget.
+  2. The default acceleration structure budget (1 GiB; the canyon needs about 6 GiB).
+  3. Adopt the look fixes and the rock colour in the canyon presets.
+- **Found in the code, not fixed (no issue filed yet):** with `nextgi/far_field` on, the reflection pass's near ray traces the far acceleration structure. `nextgi_trace_opaque()` in `nextgi_rt_inc.glsl` is compiled with `NEXTGI_TLAS` set to `far_tlas`, and redefining the macro afterwards doesn't change it. Off by default, so no default scene is affected; the `far_field` check doesn't catch it. Not confirmed on a GPU.
+- **Also found, not fixed:** a World Radiance Cache texel covers a wide angle, so the light of a low, distant, sunlit wall comes out 1.47 times too bright near the camera, and the cache needs hundreds of frames to forget a sky that changed. With a plain background colour instead of a sky, NextGI gets almost no sky light (0.6% of the path tracer's in a small test).
+- **Measuring trap:** the sweep steps of the comparison harness (`env_*.png`) are taken with a standing camera and have no motion blur, UE's frames have it. Compare steps with each other, or add their smoothed difference to a moving-camera frame.
+- **Trap:** the style hook sorts the `#include` lines of `volumetric_fog_process.glsl` and breaks the shader. Run the doctests after the hooks.
+
 ## 2026-12-24 · VSM interval SMRT sun ray march and NextGI occlusion/probe fixes
 
 **Committed to `master` (`6b71eee7`), covering the multi-day shadow/NextGI worktree pass (`m1`–`m5`).** Pre-PQ results against black-box UE 5.9; **UE 5.9 parity unverified** (formal PQ gates remain open).
@@ -15,7 +147,7 @@ The current state of the build and what to do next. It is written for any agent:
   - **CPU doctests:** `799/799` `*VSM*,*NextGI*,*NextGeo*` passed (`75,953,689` assertions, `0` failed) on the exact landed sources. Note: run source-string tests from the checkout root that owns the sources.
   - **Metal GPU checks:** `14/14` VSM and MegaLights Metal checks passed with `MTL_DEBUG_LAYER=1` (`0` Metal validation errors, `0` leaks).
   - **Path-traced sun-shadow bench (`m5` vs prior `master` `4b51ee55` MAE, 5 synthetic views):** all 5 improved — `reft` `3.33 → 2.61`, `reftg` `7.56 → 5.43`, `ref` `1.76 → 1.16`, `refw` `1.06 → 0.79`, `refg` `7.13 → 4.59`.
-  - **Pre-PQ 4K frame-47 stills vs black-box UE 5.9 (UE 5.9 parity unverified):** Overlook full (`ov-final-all`) MAE `9.10`, FLIP `0.1890` (vs `4b51ee55` `12.39` / `0.2314`); Drone full (`vd-final-all`) MAE `10.55`, FLIP `0.2167` (vs earlier `f09e7a4de7` baseline `15.40` / `0.2859`); Drone linear full (`vd-lin-all`) mean RGB ratio `[1.023, 1.014, 0.997]`. Full-scene still runs recorded `0` Metal API/shader validation errors, **but logged 2 shutdown-only `ERROR:` lines for 4 unfreed `SceneForwardClusteredShaderRD` shaders / 4 leaked shader RIDs at exit** — investigate this exit-only shader cleanup before PQ.
+  - **Pre-PQ 4K frame-47 stills vs black-box UE 5.9 (UE 5.9 parity unverified):** Overlook full (`ov-final-all`) MAE `9.10`, FLIP `0.1890` (vs `4b51ee55` `12.39` / `0.2314`); Drone full (`vd-final-all`) MAE `10.55`, FLIP `0.2167` (vs earlier `f09e7a4de7` baseline `15.40` / `0.2859`); Drone linear full (`vd-lin-all`) mean RGB ratio `[1.023, 1.014, 0.997]`. Full-scene still runs recorded `0` Metal API/shader validation errors, plus 2 shutdown-only `ERROR:` lines for 4 unfreed `SceneForwardClusteredShaderRD` shaders. Those 4 come from the comparison harness, which creates 4 tinted material shaders with `RenderingServer.shader_create()` and never frees them; it is not an engine leak.
 - **Still queued / next steps:**
   - `vd-val-all` (4K Drone full Metal API + shader validation, `editor-shadows22-m5`) has not completed a full settled run yet: earlier reached `100,000` RT instances with `0` Metal validation errors before external memory pressure stopped it. An automated quiet-window waiter is finishing `vd-val-all` and then the 180-frame 4K side-by-side UE 5.9 vs `m5` flight captures for Overlook and Drone once other projects' Unreal jobs stop and boot-volume headroom clears the memory guard.
   - Open follow-ups from the reviews: scene-level bent-rock normal mismatch (`SM_NatureRock_062` asset normals, not renderer) and `ModularButte_05` bake normals; three pre-existing GPU check failures were confirmed identical on committed `HEAD`.
@@ -83,7 +215,7 @@ The lead raised the Studio checkout limit to **500 GB**. This supersedes older s
 
 **The lead asked on 2026-12-17 for frame-by-frame shadow work until GodotNext matches UE 5.9, aiming for pixel-perfect results.** The earlier agent session stopped after its first diagnostic pass. It made no engine change. A read-only review then checked that pass against the recorded `f09e7a4de7e8` takes, and Metal A/B probes followed the same day.
 
-- **Retired diagnostics.** The pass's symmetric ±32 shadow-boundary error and its "umbra +10 / sunlit −8" figures are artefacts of how pixels were selected and thresholded. Registration, sun direction and sun angular size match the UE capture records. Use symmetric masks and local-shift against local-gain triage from now on.
+- **Retired diagnostics.** The pass's symmetric ±32 shadow-boundary error and its "umbra +10 / sunlit −8" figures are artifacts of how pixels were selected and thresholded. Registration, sun direction and sun angular size match the UE capture records. Use symmetric masks and local-shift against local-gain triage from now on.
 - **Confirmed in the selected take.** On the Overlook right cliff, UE is in shadow with small sun specks while GodotNext shows a large sunlit patch with a clean diagonal shadow edge. At frame 47 the region mean is 68.6 against 36.6 in UE. GodotNext is more than 15 levels brighter there in 122 of 180 frames (0–160), so this is a static difference, not the known 47–58 transient. A later check ruled out a missing caster: the exported full-resolution geometry lights that patch, GodotNext agrees with it on 97.7% of sampled points, and ray-traced shadows leave it lit as well. UE's darkening there is fine-grained (5–10 cm), fixed to the surface and strongest at low sun incidence, so its cause is still open (normal-mapped shading or UE's finer shadow detail).
 - **Afternoon findings (2026-12-17).**
   - HEAD reproduces the `f09e7a4de7e8` shadow probe exactly (Overlook frame 47 MAE 12.4057, repeat spread 0.0007).

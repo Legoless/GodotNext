@@ -146,3 +146,43 @@ layout(set = 0, binding = 6, std430) buffer restrict Nodes {
 nodes;
 
 layout(set = 0, binding = 7) uniform sampler2D hiz_prev;
+
+#ifndef SHADOW_VIEW
+// Mesh-space box, placed by p_transform, against hiz_prev as seen by p_view_proj, the view that Hi-Z was
+// drawn with. True only when the part of the box inside that view lies behind the farthest stored depth.
+// The part outside the view is not on screen there, so it says nothing against hiding the rest.
+bool nextgeo_local_aabb_hiz_occluded(vec4 p_transform[3], vec3 p_lmin, vec3 p_lmax, mat4 p_view_proj) {
+	if ((cull.cull.w & 1u) == 0u || any(greaterThan(p_lmin, p_lmax))) {
+		return false; // Occlusion off (the CPU parity reference), or an empty box.
+	}
+	vec2 uv_min = vec2(1e20);
+	vec2 uv_max = vec2(-1e20);
+	float nearest_depth = 0.0;
+	for (int c = 0; c < 8; c++) {
+		vec4 lp = vec4((c & 1) != 0 ? p_lmax.x : p_lmin.x, (c & 2) != 0 ? p_lmax.y : p_lmin.y, (c & 4) != 0 ? p_lmax.z : p_lmin.z, 1.0);
+		vec4 clip = p_view_proj * vec4(dot(p_transform[0], lp), dot(p_transform[1], lp), dot(p_transform[2], lp), 1.0);
+		if (clip.w <= 0.0 || clip.z >= clip.w) {
+			return false; // The box reaches the eye or near plane, so its projection is not bounded by its corners.
+		}
+		vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+		uv_min = min(uv_min, uv);
+		uv_max = max(uv_max, uv);
+		nearest_depth = max(nearest_depth, clip.z / clip.w);
+	}
+	if (any(lessThanEqual(uv_max, vec2(0.0))) || any(greaterThanEqual(uv_min, vec2(1.0)))) {
+		return false; // Fully outside that view: nothing stored covers it.
+	}
+	uv_min = max(uv_min, vec2(0.0));
+	uv_max = min(uv_max, vec2(1.0));
+	// Level 0 is half the internal resolution. At ceil(log2) the box spans at most one texel, so the four corner
+	// taps read every texel it overlaps.
+	vec2 sz = (uv_max - uv_min) * cull.view.xy * 0.5;
+	float mip = ceil(log2(max(max(sz.x, sz.y), 1.0)));
+	float occ = 1.0;
+	for (int tap = 0; tap < 4; tap++) {
+		vec2 uv = vec2((tap & 1) != 0 ? uv_max.x : uv_min.x, (tap & 2) != 0 ? uv_max.y : uv_min.y);
+		occ = min(occ, textureLod(hiz_prev, uv, mip).r);
+	}
+	return nearest_depth * (1.0 + 1e-5) < occ; // A surface on the box's own face must not hide the box through rounding.
+}
+#endif

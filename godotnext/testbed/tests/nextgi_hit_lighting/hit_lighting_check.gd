@@ -218,10 +218,12 @@ func _wait_frames(n: int) -> void:
 		await get_tree().process_frame
 
 
-func _wait_for_materials(phase: String) -> void:
+func _wait_for_materials(phase: String, more_than_geometries: int = 0) -> void:
 	# Dispatches can already be active while the asynchronous material
 	# compiler still supplies fallback hit groups. Start the denoiser's
-	# settling window once the real materials are available.
+	# settling window once the real materials are available. A mesh that was
+	# just shown is not in these counters for the first frames, so its caller
+	# passes the number of geometries from before.
 	var deadline := Time.get_ticks_msec() + 60000
 	var frames := 0
 	var observed := {}
@@ -236,7 +238,7 @@ func _wait_for_materials(phase: String) -> void:
 		observed = {"frames": frames, "linked": linked, "pending": pending, "geometry": geometry, "fallback": fallback}
 		if frames == 35:
 			_summary[phase + "_at_35"] = observed
-		if linked > 0 and pending == 0 and geometry > 0 and fallback == 0:
+		if linked > 0 and pending == 0 and geometry > more_than_geometries and fallback == 0:
 			_summary[phase] = observed
 			return
 	_failures.append("%s timed out waiting for material hit groups: %s" % [phase, observed])
@@ -458,7 +460,7 @@ func _run() -> void:
 	# Phase D: Translucent tinted glass ahead of white/cyan reflector accumulates red tint.
 	var right_clear := _capture_region_avg(img_hl_b2, Rect2(0.58, 0.40, 0.06, 0.20))
 	_glass_pane.visible = true
-	await _wait_for_materials("phase_d_materials")
+	await _wait_for_materials("phase_d_materials", int(counters_b2.get("hit_geometries", 0)))
 	await _wait_frames(25)
 	await RenderingServer.frame_post_draw
 	var img_hl_glass := get_viewport().get_texture().get_image()
@@ -473,6 +475,9 @@ func _run() -> void:
 	_summary["phase_d_translucent"] = {
 		"translucent_instances": counters_glass.get("hit_lighting_translucent_instances", 0),
 		"translucent_skips": counters_glass.get("hit_lighting_translucent_skips", 0),
+		"geometries": counters_glass.get("hit_geometries", 0),
+		"fallback_geometries": counters_glass.get("hit_fallback_geometries", -1),
+		"pending_materials": counters_glass.get("hit_groups_pending", -1),
 		"right_clear": [right_clear.r, right_clear.g, right_clear.b],
 		"right_glass": [right_glass.r, right_glass.g, right_glass.b],
 	}

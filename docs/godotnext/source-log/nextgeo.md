@@ -267,6 +267,44 @@ consistent per-frame NextGeo stats (`sw_clusters`, `hw_clusters`, per-phase coun
 implementation built directly on GodotNext's #74, #79, #80, #151, #152, #154, #155, #156, #158, #160,
 #162, #163, #164, and #165 infrastructure. Copied files: none.
 
+## Occlusion inside a mesh and drawn-page reports
+
+No outside input beyond the two-phase Hi-Z test of #76. The tree walk asks the last
+frame's depth pyramid about every node and leaf group; what it hides goes on the second phase's list
+and is asked again with this frame's depth (`nextgeo_local_aabb_hiz_occluded()`, `hiz_skip_child()`,
+`instance_cull.glsl`). A finer group requests its page only when the same test would draw it
+(`refined_group_shows()`). Skinned and spline meshes, and all meshes while voxels are on, are only
+tested as whole instances, so they still request pages for hidden parts. The GPU reports the largest projected error per page slot instead of one
+bit, and the CPU keeps a drawn page by that error, with a 40-frame wait before a page counts as
+unused (`PAGE_UNUSED_GRACE_FRAMES`, longer than the jitter cycle of TAA and of TSR down to a scale of 0.45). Boxes grow per axis for a
+world-space vertex offset on a stretched instance (`nextgeo_record_vertex_offset_growth()`). The
+design and the numbers come from GodotNext's own measurements. The geometry cache may be up to
+4095 MiB instead of 2047 (`PAGE_ARENA_MAX_BYTES`): shaders and `RenderingDevice` use unsigned 32-bit
+byte offsets, and the used report has a word for each of its 65,520 slots. The default stays 512 MiB.
+Copied files: none.
+
+## Page streaming under pool pressure
+
+No outside input. A full geometry cache gives up the page worth least, seen or not, instead of the oldest
+unseen one (`_page_slot_replace_value()`): the value is the page's projected error, and once the page counts as
+unused it halves for every 20 frames since its last use (`PAGE_UNSEEN_HALF_LIFE_FRAMES`). An incoming
+page must have over twice that error, as before. The candidates are a heap, because a frame takes a few of up to
+65,520.
+
+A page counts as out of the view 136 frames after the view last asked for it (`PAGE_OUT_OF_VIEW_FRAMES`):
+a resident one is then free for any request, and a waiting one is dropped, read or not
+(`_drop_expired_page_requests()`). This is longer than TSR's longest jitter cycle, 128 frames at a scale of 0.25. A
+group at the edge of the view may show in only one frame of the cycle, and a shorter limit would read its page again
+in every cycle. Gaps of up to 8 frames without a report count as frames. After a longer one, for example a paused view, all stamps
+move by the gap (`_skip_unreported_frames()`). A newer request replaces a waiting page's error
+(`_merge_page_request()`).
+
+At most 2048 pages, or two frames' uploads, are read ahead of their slot (`MAX_STAGED_PAGES`). Past that, only a
+page that could take a slot at once is read (`staged_read_error`), at most 8 batches of 256 on top. Comparing with the last waiting page instead would read and drop the same
+pages for good in a still view, because request errors vary between frames. The design and the numbers come from
+GodotNext's own logs, a CPU model and doctests. Two 180-frame flights ran with it at a 4,095 MiB pool, together with the
+shadow page fix; its own effect on page loads and evictions has not been measured. Copied files: none.
+
 ## Forbidden inputs
 
 No Unreal Engine source or shaders, UE plugin source, NvRTX, DLSS sample or Donut

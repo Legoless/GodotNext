@@ -105,8 +105,9 @@ public:
 	// casters that fit rasterized into it, the rest did not. ENTRY_ALLOCATED | ENTRY_SCROLLED | ENTRY_OVERFLOW marks it
 	// (ENTRY_OVERFLOW is otherwise only left on entries without a page). The overflow sites are its only writers, through
 	// vsm_entry_mark_partial() in vsm_page_table_inc.glsl; every writer of plain ENTRY_SCROLLED clears it
-	// (entry_mark_scrolled()), and the emit pass clears both bits of a requested entry (entry_after_emit()). No lookup
-	// reads it yet: a partial page is skipped as a plain scrolled one.
+	// (entry_mark_scrolled()), and the emit pass clears both bits of a requested entry (entry_after_emit()), as
+	// MODE_RESTORE does once a page has its old depth back (entry_restore()). No lookup reads it yet: a partial page is
+	// skipped as a plain scrolled one.
 	static constexpr uint32_t ENTRY_PARTIAL_FLAGS = uint32_t(ENTRY_SCROLLED) | uint32_t(ENTRY_OVERFLOW);
 	static constexpr bool entry_is_partial(uint32_t p_entry) {
 		return (p_entry & (uint32_t(ENTRY_ALLOCATED) | ENTRY_PARTIAL_FLAGS)) == (uint32_t(ENTRY_ALLOCATED) | ENTRY_PARTIAL_FLAGS);
@@ -152,6 +153,11 @@ public:
 	// words 1.. hold one bit per physical page, set when dynamic geometry is emitted to layer 1.
 	static constexpr uint32_t dynamic_mask_words(uint32_t p_pool_pages) {
 		return 1u + ((p_pool_pages > 0u ? p_pool_pages : 1u) + 31u) / 32u;
+	}
+	// Past the dynamic-layer bits, the same buffer holds one word per physical page: the static NextGeo clusters its
+	// last draw emitted (vsm_page_cost_word() in vsm_page_table_inc.glsl).
+	static constexpr uint32_t dynamic_mask_buffer_words(uint32_t p_pool_pages) {
+		return dynamic_mask_words(p_pool_pages) + (p_pool_pages > 0u ? p_pool_pages : 1u);
 	}
 	// CPU model of vsm_pool_depth() in vsm_coarse_inc.glsl with the per-page dynamic-layer bitmask.
 	static float pool_depth_with_dynamic_mask(uint32_t p_static_depth, uint32_t p_dynamic_depth, uint32_t p_texel_x, uint32_t p_texel_y, const uint32_t *p_dynamic_mask, uint32_t p_mask_words, bool *r_read_dynamic = nullptr);
@@ -244,6 +250,11 @@ public:
 	// The absolute mip 0 page of the low corner of the level's window around p_center (light-plane
 	// coordinates in meters).
 	static Vector2i clipmap_level_origin(const Vector2 &p_center, uint32_t p_level);
+	// The windows move by whole pages, so a border at a window's edge moves a strip a page wide to another level in one
+	// frame. Where pixels ask for finer texels than a level has, its border is therefore a square around the exact camera
+	// (clipmap_level_share()), as far out as the window reaches wherever the camera is in its page. Over the last
+	// CLIPMAP_BAND_PAGES pages before the border, the level and the next one share the pixels.
+	static constexpr uint32_t CLIPMAP_BAND_PAGES = 2;
 	// The absolute page at p_mip where the level's window starts: floor(p_origin / 2^p_mip).
 	static Vector2i clipmap_mip_origin(const Vector2i &p_origin, uint32_t p_mip);
 
@@ -316,9 +327,11 @@ public:
 	// per frame however many views overflow, and only a frame's first marked view moves the decay.
 	static constexpr uint32_t OVERFLOW_MAX_BIAS = 3;
 	static constexpr uint32_t OVERFLOW_DECAY_FRAMES = 30;
-	// The overflow bias state of a map: bits 0-7 the bias, 8-15 frames without overflow, and this bit
-	// once the bias rose in the frame of the last update.
+	// The overflow bias state of a map: bits 0-7 the bias, 8-15 frames without overflow, this bit once the bias
+	// rose in the frame of the last update, and from OVERFLOW_BIAS_MARKED_SHIFT on the bias before that update: the
+	// one the last view marked its pages with.
 	static constexpr uint32_t OVERFLOW_BIAS_RAISED = 1u << 16;
+	static constexpr uint32_t OVERFLOW_BIAS_MARKED_SHIFT = 24;
 	// A page that no view requested for cache_frames() frames is dropped. Provisional values (until PQ):
 	// a quarter, half, one and two seconds at 60 frames per second.
 	static constexpr uint32_t MAX_CACHE_FRAMES = 120;
@@ -348,7 +361,8 @@ public:
 	// world position lands in the map. Rows are (x, y, z, constant) coefficients of the world position.
 	// - Directional clipmap level: row 0 and 1 give the absolute mip 0 virtual texel of the level
 	//   (the light plane's X and Y in meters times VIRTUAL_SIZE / the level's extent, a power of two),
-	//   row 2 the depth along the light, row 3 is (0, 0, 0, 1). origin is the level's window origin.
+	//   row 2 the depth along the light, row 3 is (x, y, 0, 1): the camera in the level's window, in the
+	//   level's texels from the window's corner. origin is the level's window origin.
 	// - Spot, omni and area face: rows 0 to 3 are a perspective clip transform; the map's uv is
 	//   (x / w, y / w) * 0.5 + 0.5, with no Y flip, and a point is in the face when w > near_w and
 	//   |x| <= w and |y| <= w. texel_scale * w is the face's mip 0 texel in meters at the point.
@@ -367,7 +381,9 @@ public:
 		bool operator==(const MapData &p_other) const;
 		bool operator!=(const MapData &p_other) const { return !(*this == p_other); }
 	};
-	static MapData map_data_clipmap(const Basis &p_light_basis, uint32_t p_level, const Vector2i &p_origin, float p_max_distance);
+	// p_center is the camera in the light's plane, in meters, as directional_update() centered the windows with
+	// (get_clipmap_center()). Without it, the camera is taken to be in the middle of the window's center page.
+	static MapData map_data_clipmap(const Basis &p_light_basis, uint32_t p_level, const Vector2i &p_origin, float p_max_distance, const Vector2 *p_center = nullptr);
 	// The face's camera: spot face 0 looks along the light's -Z; omni faces 0-5 along the light's +X,
 	// -X, +Y, -Y, +Z, -Z; area faces 0-4 along +X, -X, +Y, -Y and -Z (the front hemisphere).
 	static Transform3D face_camera(MapKind p_kind, uint32_t p_face, const Transform3D &p_light_transform);
@@ -429,6 +445,8 @@ public:
 		STATE_DIRTY_MAPS_LOCAL, // Local maps with DIRTY_COUNT > 0.
 		// GodotNext: vsm_scroll_budget. Kept requested entries forced dirty (scrolled or uncached).
 		STATE_FORCED,
+		STATE_DEFER_WAITING, // Kept DIRTY_STATIC pages that compete for the deferral budget.
+		STATE_DEFER_EXEMPT, // Kept DIRTY_STATIC pages that do not wait for it (defer_exempt()).
 		STATE_VIEW_END = 32,
 		STATE_TOTAL_OVERFLOW = STATE_VIEW_END, // Requests left without a page since start.
 		STATE_OVERFLOW_VIEWS, // Views with overflow since start.
@@ -442,6 +460,7 @@ public:
 		STATE_TOTAL_DEFERRED_STATIC,
 		STATE_TOTAL_INVALIDATED_STATIC,
 		STATE_TOTAL_INVALIDATED_DYNAMIC,
+		STATE_TOTAL_RESTORED, // Pages whose old depth came back after a cull overflow, since start.
 		STATE_BUCKETS = 64,
 		STATE_BUCKET_OFFSETS = STATE_BUCKETS + BUCKET_COUNT,
 		STATE_BUCKET_CURSORS = STATE_BUCKET_OFFSETS + BUCKET_COUNT,
@@ -455,6 +474,10 @@ public:
 	// GodotNext: vsm_caching (#212). Sentinel in PageRecord::bucket marking a deferred static page,
 	// and PageRecord::pad bits tracking whether a page has dynamic layer-1 content.
 	static constexpr uint32_t DEFER_SKIPPED = 0xFFFFFFFEu;
+	// PageRecord::bucket of a page allocated in this view, until MODE_EMIT: the page has no old depth to save.
+	static constexpr uint32_t PAGE_NEW = 0xFFFFFFFDu;
+	// Dirty records whose old depth MODE_CLEAR keeps until the view's raster is done (32 KiB each).
+	static constexpr uint32_t SAVED_PAGES = 512;
 	static constexpr uint32_t PAGE_FLAG_HAS_DYNAMIC_PREV = 1u << 0;
 	static constexpr uint32_t PAGE_FLAG_HAS_DYNAMIC_CURR = 1u << 1;
 	// Six bits above the layer flags count consecutive deferrals of a requested static page.
@@ -471,6 +494,21 @@ public:
 	// A view refreshes every PAGE_REFRESH_FRAMES-th page, so the error's return does not redraw them all in one frame.
 	static constexpr uint32_t PAGE_REFRESH_FRAMES = 8;
 	static bool page_refresh_due(uint32_t p_page, uint32_t p_frame) { return (p_page + p_frame) % PAGE_REFRESH_FRAMES == 0u; }
+	// Old depth that no longer fits the view is shown for one draw only: MODE_RESTORE notes the unfinished layers (the
+	// static one only when the light's projection changed under it), and their next draw does not bring it back.
+	static constexpr uint32_t PAGE_FLAG_LIGHT_CHANGED = 1u << 11; // Since the static layer was drawn.
+	static constexpr uint32_t PAGE_FLAG_RESTORED_STATIC = 1u << 12;
+	static constexpr uint32_t PAGE_FLAG_RESTORED_DYNAMIC = 1u << 13;
+	// Five bits count the views in a row that left the dynamic layer unfinished, past the first one. Such a page may lack
+	// moving casters, so after PAGE_MISSED_VIEWS a lookup takes a coarser level until the page is drawn. In the model, the
+	// slice reaches the last of SAVED_PAGES in view 26 when the first 12 views overflow: a burst must not get that far.
+	static constexpr uint32_t PAGE_MISSED_VIEWS = 32;
+	static constexpr uint32_t PAGE_MISSED_SHIFT = 14;
+	static constexpr uint32_t PAGE_MISSED_MASK = (PAGE_MISSED_VIEWS - 1u) << PAGE_MISSED_SHIFT;
+	// The low bits of a dirty record's flags, below the ENTRY_* flags.
+	static constexpr uint32_t RECORD_COST_MASK = (1u << 22) - 1u; // The clusters of the static layer's last draw.
+	static constexpr uint32_t RECORD_DYNAMIC_SHOWN = 1u << 22; // The dynamic layer's old depth was already shown once.
+	static constexpr uint32_t RECORD_LIGHT_CHANGED = 1u << 23;
 	static uint32_t page_error_level(float p_max_texel_error) { return p_max_texel_error >= 4.0f ? 2u : (p_max_texel_error >= 2.0f ? 1u : 0u); }
 	// The per-map state buffer: MAP_STATE_REGIONS regions of the page table's map count (uints).
 	enum MapStateRegion : uint32_t {
@@ -547,7 +585,8 @@ public:
 	static void mark_local_point(const MapData *p_maps, uint32_t p_table_maps, const uint32_t *p_map_bias, const MarkLight &p_light, const Vector3 &p_world, float p_footprint, int32_t p_lod_bias, bool p_coarse, bool p_all_faces, LocalVector<uint64_t> &r_requests, SampleCheck *r_sample = nullptr);
 	// The same for a directional light whose levels start at p_map_base. A request in the last level
 	// outside its resident mips' window also requests its page at the coarsest mip whose window holds
-	// the point, as a coarse request.
+	// the point, as a coarse request. In a level's band (clipmap_level_share() between 0 and 1) the point requests
+	// its page in the level, then its page in the next one: the projection reads either.
 	static void mark_directional_point(const MapData *p_maps, uint32_t p_table_maps, const uint32_t *p_map_bias, uint32_t p_map_base, uint32_t p_light_flags, const Vector3 &p_world, float p_footprint, int32_t p_lod_bias, bool p_coarse, LocalVector<uint64_t> &r_requests, SampleCheck *r_sample = nullptr);
 	// The always-resident requests of a light (coarse keys): the root page of each face of a spot, omni
 	// or area light, or every page of mips CLIPMAP_RESIDENT_MIP and coarser of each clipmap level.
@@ -639,6 +678,31 @@ public:
 	static uint32_t classify_shadow_cache_dynamic(const CacheClassificationInput &p_input);
 	// Monotonic mapping from screen pixel count to [0, DEFER_BUCKET_COUNT) (highest coverage first).
 	static uint32_t coverage_bucket(uint32_t p_pixels);
+	// The deferral budget in units of 1 / DEFER_COST_UNITS of the NextGeo shadow cluster list: three quarters of it.
+	static constexpr uint32_t DEFER_COST_UNITS = 4096;
+	static constexpr uint32_t DEFER_COST_BUDGET = 3072;
+	static constexpr uint32_t DEFER_NEW_PAGE_CLUSTERS = 16384; // Unmeasured: about 1.5 modeled fine pages.
+	// A page's share of the budget. The even split enforces the learned page budget, the clusters of the page's last draw
+	// the list's room. p_cluster_capacity 0: every page weighs 1 and the budget counts pages.
+	static constexpr uint32_t defer_weight(uint32_t p_clusters, uint32_t p_page_budget, uint32_t p_cluster_capacity) {
+		if (p_cluster_capacity == 0u) {
+			return 1u;
+		}
+		const uint32_t unit = MAX(p_cluster_capacity / DEFER_COST_UNITS, 1u);
+		const uint32_t pages = MAX(p_page_budget, 1u);
+		return CLAMP((p_clusters + unit - 1u) / unit, (DEFER_COST_BUDGET + pages - 1u) / pages, DEFER_COST_BUDGET);
+	}
+	// What new and forced pages, which always render, leave of the budget for the waiting static pages. Their cost is not
+	// known yet: they are priced like an average waiting page, at most like DEFER_NEW_PAGE_CLUSTERS. A quarter always
+	// stays, or a moving camera would keep every changed static shadow at its old depth.
+	static constexpr uint32_t defer_remaining(uint32_t p_waiting_weight, uint32_t p_waiting_pages, uint32_t p_mandatory_pages, uint32_t p_page_budget, uint32_t p_cluster_capacity) {
+		if (p_cluster_capacity == 0u) {
+			return p_page_budget - MIN(p_page_budget, p_mandatory_pages);
+		}
+		const uint32_t waiting = MAX(p_waiting_pages, 1u);
+		const uint32_t price = MIN((p_waiting_weight + waiting - 1u) / waiting, defer_weight(DEFER_NEW_PAGE_CLUSTERS, p_page_budget, p_cluster_capacity));
+		return DEFER_COST_BUDGET - MIN(p_mandatory_pages * price, DEFER_COST_BUDGET / 4u * 3u);
+	}
 	// std430 layout of VSMInvalidationBox in vsm_invalidate.glsl (48 bytes).
 	struct InvalidationBox {
 		float min_pos[3] = {};
@@ -721,11 +785,62 @@ public:
 	static constexpr uint32_t entry_after_emit(uint32_t p_entry) {
 		return p_entry & ~(ENTRY_REQUESTED | ENTRY_COARSE | ENTRY_DIRTY_STATIC | ENTRY_DIRTY_DYNAMIC | ENTRY_SCROLLED | ((p_entry & ENTRY_ALLOCATED) ? ENTRY_OVERFLOW : 0u));
 	}
+	// Whether a kept page draws its dirty static layer now instead of waiting for the deferral budget (vsm_defer_exempt()).
+	// Its dynamic layer was unfinished and both are dirty: a caster may have changed its layer, and until both are drawn
+	// its shadow is in neither of them, or in both. A mere error refresh (PAGE_FLAG_ERROR_REFRESH) can wait.
+	static constexpr bool defer_exempt(uint32_t p_entry, uint32_t p_page_flags) {
+		return (p_entry & ENTRY_DIRTY_MASK) == ENTRY_DIRTY_MASK && (p_page_flags & (PAGE_FLAG_RESTORED_DYNAMIC | PAGE_FLAG_ERROR_REFRESH)) == PAGE_FLAG_RESTORED_DYNAMIC;
+	}
+	// Whether MODE_CLEAR saved the old depth of a dirty record (vsm_dirty_record_saved()):
+	// scrolled, uncached and new pages have none that is valid, and outdated depth is shown for a limited time only.
+	static constexpr bool dirty_record_saved(uint32_t p_record, uint32_t p_flags) {
+		return p_record < SAVED_PAGES && (p_flags & (uint32_t(ENTRY_SCROLLED) | uint32_t(ENTRY_UNCACHED))) == 0u;
+	}
+	// Whether all of that depth comes back when the page stays unfinished (vsm_dirty_record_whole()). Otherwise the page
+	// goes first in the retry rounds and holds the next slice back. With RECORD_DYNAMIC_SHOWN its static layer comes
+	// back, and the dynamic one keeps what the view drew: old depth would leave shadows behind the moving casters.
+	static constexpr bool dirty_record_whole(uint32_t p_record, uint32_t p_flags) {
+		return dirty_record_saved(p_record, p_flags) && (p_flags & RECORD_DYNAMIC_SHOWN) == 0u;
+	}
+	// A dirty record's flags (MODE_EMIT). A new page, one whose static depth of an old light was already shown once, or one
+	// without its moving casters for PAGE_MISSED_VIEWS is marked scrolled: it saves no copy and falls back to a coarser
+	// level if it fails.
+	static constexpr uint32_t dirty_record_flags(uint32_t p_emit_flags, uint32_t p_page_flags, uint32_t p_cost, bool p_new_page) {
+		const bool draws_static = (p_emit_flags & uint32_t(ENTRY_DIRTY_STATIC)) != 0u;
+		const bool draws_dynamic = (p_emit_flags & uint32_t(ENTRY_DIRTY_DYNAMIC)) != 0u;
+		constexpr uint32_t missed_too_long = PAGE_FLAG_RESTORED_DYNAMIC | PAGE_MISSED_MASK;
+		const bool outdated = (draws_static && (p_page_flags & PAGE_FLAG_RESTORED_STATIC) != 0u) || (draws_dynamic && (p_page_flags & missed_too_long) == missed_too_long);
+		return p_emit_flags | (p_new_page || outdated ? uint32_t(ENTRY_SCROLLED) : 0u) |
+				(draws_dynamic && (p_page_flags & PAGE_FLAG_RESTORED_DYNAMIC) != 0u ? RECORD_DYNAMIC_SHOWN : 0u) |
+				(draws_static ? MIN(p_cost, RECORD_COST_MASK) | ((p_page_flags & PAGE_FLAG_LIGHT_CHANGED) != 0u ? RECORD_LIGHT_CHANGED : 0u) : 0u);
+	}
+	// The page's flags after MODE_EMIT handed its layers to the raster, and after MODE_RESTORE found them unfinished.
+	static constexpr uint32_t page_flags_emitted(uint32_t p_page_flags, uint32_t p_emit_flags) {
+		uint32_t flags = p_page_flags;
+		if ((p_emit_flags & uint32_t(ENTRY_DIRTY_DYNAMIC)) != 0u) {
+			const uint32_t missed = (flags & PAGE_FLAG_RESTORED_DYNAMIC) != 0u ? MIN((flags & PAGE_MISSED_MASK) + (1u << PAGE_MISSED_SHIFT), PAGE_MISSED_MASK) : 0u;
+			flags = (flags & ~(PAGE_FLAG_RESTORED_DYNAMIC | PAGE_MISSED_MASK)) | missed;
+		}
+		return flags & ~((p_emit_flags & uint32_t(ENTRY_DIRTY_STATIC)) != 0u ? PAGE_FLAG_LIGHT_CHANGED | PAGE_FLAG_RESTORED_STATIC : 0u);
+	}
+	static constexpr uint32_t page_flags_restored(uint32_t p_page_flags, uint32_t p_record_flags) {
+		return p_page_flags | ((p_record_flags & RECORD_LIGHT_CHANGED) != 0u ? PAGE_FLAG_RESTORED_STATIC : 0u) | ((p_record_flags & uint32_t(ENTRY_DIRTY_DYNAMIC)) != 0u ? PAGE_FLAG_RESTORED_DYNAMIC : 0u);
+	}
+	// A failed draw counted only part of the page's clusters, or none when it never reached the cluster cull.
+	static constexpr uint32_t restored_cost(uint32_t p_record_flags, uint32_t p_counted) {
+		return MAX(p_record_flags & RECORD_COST_MASK, MIN(p_counted, 0x3FFFFFFFu) * 2u);
+	}
+	// The entry of an unfinished page after MODE_RESTORE: lookups read it again, and it stays dirty.
+	static constexpr uint32_t entry_restore(uint32_t p_entry, uint32_t p_record_flags) {
+		return (p_entry & ~ENTRY_PARTIAL_FLAGS) | (p_record_flags & uint32_t(ENTRY_DIRTY_MASK));
+	}
 	// The overflow bias state of a map (OVERFLOW_BIAS_RAISED) after a view with p_overflow requests
 	// left without a page; p_max_requests is the largest map's request count; p_new_frame is set for
 	// the first marked view of a frame.
 	static uint32_t overflow_bias_update(uint32_t p_state, uint32_t p_requests, uint32_t p_max_requests, uint32_t p_overflow, bool p_new_frame);
 	static uint32_t overflow_bias(uint32_t p_state) { return p_state & 0xFFu; }
+	// The projection's: allocation may have raised the bias since the view marked its pages, and drew the old mips.
+	static uint32_t overflow_bias_marked(uint32_t p_state) { return p_state >> OVERFLOW_BIAS_MARKED_SHIFT; }
 
 	struct MapRange {
 		uint32_t first = MAP_NONE;
@@ -1071,6 +1186,39 @@ public:
 	// The steepest receiver plane followed, in depth per distance across the directional map (89 degrees). The smart bias
 	// applies down to an N.L of 0.02, where the slope is 50.
 	static constexpr float SMRT_DIRECTIONAL_MAX_SLOPE = 50.0f;
+	// The shadow mask pass knows the real triangle and gives a sun's rays a wider start jitter (in texels) and a smaller
+	// normal offset (a share of SMRT_DIRECTIONAL_NORMAL_BIAS_TEXELS) on triangles that face the sun at a low angle or face
+	// away from it. Both end at SMRT_FACET_NDL_MAX. Not zero offset: ground under a sun at 1 degree would shadow itself.
+	static constexpr float SMRT_FACET_JITTER_TEXELS = 2.0f;
+	static constexpr float SMRT_FACET_NORMAL_BIAS_SCALE = 0.5f;
+	static constexpr float SMRT_FACET_NDL_MIN = 0.3f;
+	static constexpr float SMRT_FACET_NDL_MAX = 0.6f;
+	// A triangle that faces away gets no sun at all from this N.L on, and part of it before. The map lets light through on
+	// it, in the pattern of its texels, more the further it turns. Usually the smooth normal faces away there too and the
+	// pixel is dark without a ray, but not on a rock or a leaf card whose normals are bent toward the sun. This is only for
+	// a surface the map holds: an object that casts no shadow stays lit. A triangle that faces the sun by the LIT N.L or
+	// more keeps its light beside one that does not. Where texels are no larger than pixels, it comes the FINE N.L later.
+	static constexpr float SMRT_FACET_DARK_NDL = -0.4f;
+	static constexpr float SMRT_FACET_LIT_NDL = 0.15f;
+	static constexpr float SMRT_FACET_FINE_NDL = 0.2f;
+	static constexpr float SMRT_FACET_INWARD_TEXELS = 1.5f;
+	// The mask pass trusts a normal from the depth buffer if the next two pixels foretell where its pixel lies, to this share
+	// of the step between them, or if it faces the camera by the FACING cosine.
+	static constexpr float SMRT_FACET_LINE_MISS = 0.1f;
+	static constexpr float SMRT_FACET_FACING_COS = 0.3f;
+	// The jitter, the offset and the nearby normal start where a texel is larger than a pixel and are whole from two
+	// pixels on.
+	static float smrt_facet_texel_share(float p_texel, float p_footprint);
+	// It takes the triangle normal of a random pixel within this many shadow texels, and at most this many pixels, unless
+	// that triangle is another surface or lies around an edge of 60 degrees or more.
+	static constexpr float SMRT_FACET_NORMAL_TEXELS = 1.2f;
+	static constexpr float SMRT_FACET_NORMAL_MAX_PIXELS = 8.0f;
+	static constexpr float SMRT_FACET_EDGE_COS = 0.5f;
+	// CPU model of mask_nearby_normal(): how far away the pixel can be, which one it is (relative to the receiver's), and
+	// the normal used, for a pixel p_delta meters away with the triangle normal p_nearby.
+	static float smrt_facet_normal_radius(float p_share, float p_texel, float p_footprint);
+	static Vector2i smrt_facet_normal_pixel(const Vector2 &p_noise, float p_radius);
+	static Vector3 smrt_facet_nearby_normal(const Vector3 &p_delta, const Vector3 &p_normal, const Vector3 &p_nearby, float p_radius, float p_footprint);
 	// Local lights: no step goes further than this share of the way from the receiver to the light, and
 	// the march ends once the ray sweeps this tangent angle (tan 5 deg) across the light face so penumbras
 	// stay resolution-independent across mips and cache-coherent for near-light casters.
@@ -1125,11 +1273,20 @@ public:
 	static float screen_space_receiver_reach(float p_footprint, uint32_t p_screen_height, float p_view_depth) { return MIN(p_footprint * float(p_screen_height) / SCREEN_TRACE_VIEW_HEIGHT, p_view_depth); }
 	static bool screen_space_receiver_sample_occluded(float p_ray_lin_z, float p_buf_lin_z, float p_footprint, float p_reach, float p_n_dot_v, float p_n_dot_l);
 	static float screen_space_smart_bias_advance(float p_clear_dist, float p_footprint, float &r_bias_scale);
-	// The level and mip the projection reads for a receiver: the marking pass's fine request
-	// (mark_directional_point()), so the sample finds the page the view asked for.
-	static bool clipmap_projection_select(const MapData *p_maps, uint32_t p_table_maps, const uint32_t *p_map_bias, uint32_t p_first, uint32_t p_count, const Vector2i &p_texel0, float p_footprint, int32_t p_lod_bias, uint32_t &r_level, uint32_t &r_mip, uint32_t p_light_flags = 0);
+	// The share of the samples at p_level_texel that take this level, at p_mip, over the next one: 1 up to the band, 0
+	// from the border on (CLIPMAP_BAND_PAGES). The point is in the level's window wherever the share is above 0. It
+	// follows the camera without a jump when the window moves by a page. Only for a level whose own texels are as
+	// large as the point asks for or larger: a coarser mip has the next level's texels, and no border shows.
+	static float clipmap_level_share(const MapData &p_map, const Vector2i &p_level_texel, uint32_t p_mip);
+	// The level and mip the projection reads for a receiver: one of the marking pass's fine requests
+	// (mark_directional_point()), so the sample finds the page the view asked for. In a level's band p_level_noise,
+	// 0 to 1, picks between the level and the next one.
+	static bool clipmap_projection_select(const MapData *p_maps, uint32_t p_table_maps, const uint32_t *p_map_bias, uint32_t p_first, uint32_t p_count, const Vector2i &p_texel0, float p_footprint, int32_t p_lod_bias, uint32_t &r_level, uint32_t &r_mip, uint32_t p_light_flags = 0, float p_level_noise = 0.0f);
 	// clipmap_sample() that also gives the level it found the page in.
 	static LookupResult clipmap_sample_level(const uint32_t *p_table, uint32_t p_table_maps, const MapData *p_maps, uint32_t p_first, uint32_t p_count, const Vector2i &p_texel0, uint32_t p_level, uint32_t p_mip, uint32_t &r_level);
+	// The page a receiver reads for the level and mip clipmap_projection_select() picked with the same arguments, or an
+	// invalid one. Where that page is missing in a level's band, the other level's before a coarse one.
+	static LookupResult clipmap_receiver_page(const uint32_t *p_table, uint32_t p_table_maps, const MapData *p_maps, const uint32_t *p_map_bias, uint32_t p_first, uint32_t p_count, const Vector2i &p_texel0, float p_footprint, int32_t p_lod_bias, uint32_t p_light_flags, uint32_t p_level, uint32_t p_mip, uint32_t &r_level);
 	// The face of a spot, omni or area light that holds p_world (the one with the largest w where faces
 	// overlap), or MAP_NONE; r_w is the face's w at the point.
 	static uint32_t face_projection_select(const MapData *p_maps, uint32_t p_table_maps, uint32_t p_map_base, uint32_t p_light_flags, const Vector3 &p_world, float &r_w);
@@ -1171,12 +1328,16 @@ public:
 		uint32_t rays = 0;
 		uint32_t steps = 1;
 		Vector2 noise;
+		float level_noise = 0.0f; // Directional: picks the level in a level's band, see clipmap_projection_select().
 		bool prefiltered_distant = false;
 		// GodotNext: #319 Steps 3-4. Adaptive 2-ray probe (tile-classified mask pass), penumbra-tile full refinement,
 		// and N.L <= 0 skip. Default adaptive_rays = false for untiled single-pixel callers so penumbra tails stay unbiased.
 		bool adaptive_rays = false;
 		bool penumbra_tile = false;
 		bool skip_backface = true;
+		const Vector3 *facet_normal = nullptr; // Directional: the mask pass's triangle normal, see vsm_smrt_dir_facet().
+		float facet_share = 1.0f; // How much of its rule applies: smrt_facet_texel_share().
+		float facet_own_n_dot_l = -1.0f; // The pixel's own triangle's, where facet_normal is a nearby one's.
 		float bias_scale = 1.0f; // Directional: screen_space_smart_bias_advance()'s, where the screen trace found the way clear.
 		uint32_t *out_rays_traced = nullptr;
 	};
@@ -1337,6 +1498,7 @@ private:
 		Vector3 axis_x;
 		Vector3 axis_y;
 		Vector2i origins[CLIPMAP_MAX_LEVELS];
+		Vector2 center; // The camera in the light plane, in meters, that origins were taken from.
 		bool origins_valid = false;
 		// GodotNext: vsm_settings_debug (#221). Moving lights.
 		Transform3D motion_transform;
@@ -1417,6 +1579,7 @@ public:
 	// ENTRY_SCROLLED; else ENTRY_SCROLLED).
 	uint32_t directional_update(RID p_light_instance, const Basis &p_light_basis, const Vector3 &p_camera_position, float p_max_distance, bool p_invalidate_on_turn = false);
 	Vector2i get_clipmap_origin(RID p_light_instance, uint32_t p_level) const;
+	Vector2 get_clipmap_center(RID p_light_instance) const;
 
 	void free_all();
 

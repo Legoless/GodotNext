@@ -97,6 +97,7 @@ void vsm_invalidate_entry(uint index, uint dirty_flags, bool dynamic_if_used) {
 	uint p = xy.y * params.grid_width + xy.x;
 	uint flags = dirty_flags;
 	if (dynamic_if_used && p < params.pool_pages) {
+		vsm_sink(atomicOr(pages.data[p].w, VSM_PAGE_FLAG_LIGHT_CHANGED)); // Only a changed light asks for dynamic_if_used.
 		if ((pages.data[p].w & (VSM_PAGE_FLAG_HAS_DYNAMIC_PREV | VSM_PAGE_FLAG_HAS_DYNAMIC_CURR)) != 0u) {
 			flags |= VSM_ENTRY_DIRTY_DYNAMIC;
 		}

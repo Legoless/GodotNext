@@ -190,6 +190,9 @@ inline float abs(double p_x) {
 inline float sqrt(double p_x) {
 	return Math::sqrt(p_x);
 }
+inline float pow(double p_x, double p_exponent) {
+	return Math::pow(p_x, p_exponent);
+}
 inline float exp(double p_x) {
 	return Math::exp(p_x);
 }
@@ -205,6 +208,9 @@ inline float atan(double p_y, double p_x) {
 inline float min(double p_x, double p_y) {
 	return MIN(p_x, p_y);
 }
+inline float sign(double p_x) {
+	return float((p_x > 0.0) - (p_x < 0.0));
+}
 inline float max(double p_x, double p_y) {
 	return MAX(p_x, p_y);
 }
@@ -214,8 +220,14 @@ inline float clamp(double p_x, double p_min, double p_max) {
 inline float mix(double p_x, double p_y, double p_weight) {
 	return p_x * (1.0 - p_weight) + p_y * p_weight;
 }
+inline int min(int p_x, int p_y) {
+	return MIN(p_x, p_y);
+}
 inline uint min(uint p_x, uint p_y) {
 	return MIN(p_x, p_y);
+}
+inline int max(int p_x, int p_y) {
+	return MAX(p_x, p_y);
 }
 inline uint max(uint p_x, uint p_y) {
 	return MAX(p_x, p_y);
@@ -253,6 +265,9 @@ inline float length(const vec2 &p_v) {
 inline vec2 mix(const vec2 &p_a, const vec2 &p_b, double p_weight) {
 	return p_a * (1.0 - p_weight) + p_b * p_weight;
 }
+inline vec2 floor(const vec2 &p_v) {
+	return vec2(Math::floor(p_v.x), Math::floor(p_v.y));
+}
 inline vec2 fract(const vec2 &p_v) {
 	return vec2(p_v.x - Math::floor(p_v.x), p_v.y - Math::floor(p_v.y));
 }
@@ -261,6 +276,12 @@ inline vec2 round(const vec2 &p_v) {
 }
 inline vec2 max(const vec2 &p_v, double p_value) {
 	return vec2(max(p_v.x, p_value), max(p_v.y, p_value));
+}
+inline vec2 max(const vec2 &p_a, const vec2 &p_b) {
+	return vec2(max(p_a.x, p_b.x), max(p_a.y, p_b.y));
+}
+inline vec2 clamp(const vec2 &p_v, const vec2 &p_min, const vec2 &p_max) {
+	return vec2(clamp(p_v.x, p_min.x, p_max.x), clamp(p_v.y, p_min.y, p_max.y));
 }
 inline vec2 clamp(const vec2 &p_v, double p_min, double p_max) {
 	return vec2(clamp(p_v.x, p_min, p_max), clamp(p_v.y, p_min, p_max));

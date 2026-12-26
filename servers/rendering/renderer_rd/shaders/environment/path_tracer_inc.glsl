@@ -125,9 +125,11 @@ bool path_tracer_hit_surface(NextGIHit p_hit, vec3 p_origin, float p_tmin, vec3 
 
 // The closest hit the cull rule keeps. A culled hit lets the ray go on past it: the same ray, its tmin just past
 // the hit. r_unrecorded is true when the closest hit has no records (a GPU-written instance): the path ends there.
-// Without culling this is the D16 reference's single nextgi_trace().
-bool path_tracer_trace(vec3 p_origin, vec3 p_dir, float p_tmax, uint p_ray_mask, out PathTracerHit r_hit, out bool r_unrecorded) {
+// Without culling this is the D16 reference's single nextgi_trace(). r_blocked_t is where a shadow ray along the same way
+// ends: the first hit of any kind, culled or without records (p_tmax without one).
+bool path_tracer_trace(vec3 p_origin, vec3 p_dir, float p_tmax, uint p_ray_mask, out PathTracerHit r_hit, out bool r_unrecorded, out float r_blocked_t) {
 	r_unrecorded = false;
+	r_blocked_t = p_tmax;
 	float tmin = 0.0;
 	bool cull = (ref_params.product.y & PATH_TRACER_FLAG_CULL) != 0u;
 	for (uint i = 0u; i <= PATH_TRACER_MAX_CULL_SKIPS; i++) {
@@ -135,6 +137,7 @@ bool path_tracer_trace(vec3 p_origin, vec3 p_dir, float p_tmax, uint p_ray_mask,
 		if (!hit.hit) {
 			return false;
 		}
+		r_blocked_t = min(r_blocked_t, hit.t);
 		if (!path_tracer_hit_surface(hit, p_origin, tmin, p_dir, r_hit)) {
 			r_unrecorded = true;
 			return false;
@@ -171,6 +174,7 @@ void path_tracer_prepare_hit(PathTracerHit p_hit, vec3 p_dir, uint p_ray_mask, i
 	vec4 albedo = unpackUnorm4x8(payload.shading.x);
 	path_tracer_material.albedo_metal = vec4(albedo.rgb, float((payload.shading.z >> 8u) & 0xFFu) / 255.0);
 	path_tracer_material.emission_roughness = vec4(nextgi_hit_payload_emission(payload.shading), float(payload.shading.z & 0xFFu) / 255.0);
+	path_tracer_material.specular_mode.x = nextgi_hit_payload_specular(payload.hit);
 	vec3 shading = nextgi_hit_oct_decode(unpackSnorm2x16(payload.shading.y));
 	if (dot(shading, r_normal) < 0.0) {
 		shading = -shading;
@@ -223,10 +227,12 @@ vec3 pt_bsdf_eval_nl(uint p_material, vec3 p_normal, vec3 p_view, vec3 p_light_d
 	return diff + spec;
 }
 
-// Mixture-PDF BSDF sampling so BSDF bounce PDF matches pt_bsdf_pdf() identically for MIS.
-vec3 pt_bsdf_sample_mis(uint p_material, vec3 p_normal, vec3 p_view, inout uint r_rng, out vec3 r_direction, out float r_pdf) {
+// Mixture-PDF BSDF sampling so BSDF bounce PDF matches pt_bsdf_pdf() identically for MIS. r_specular_share is the
+// specular lobe's part of the returned weight.
+vec3 pt_bsdf_sample_mis(uint p_material, vec3 p_normal, vec3 p_view, inout uint r_rng, out vec3 r_direction, out float r_pdf, out vec3 r_specular_share) {
 	r_direction = p_normal;
 	r_pdf = 0.0;
+	r_specular_share = vec3(0.0);
 	float p_spec = pt_bsdf_spec_prob(p_material);
 	vec2 random_uv = vec2(nextgi_pt_rnd(r_rng), nextgi_pt_rnd(r_rng));
 	float lobe = nextgi_pt_rnd(r_rng);
@@ -245,7 +251,10 @@ vec3 pt_bsdf_sample_mis(uint p_material, vec3 p_normal, vec3 p_view, inout uint 
 	if (r_pdf <= 1e-8) {
 		return vec3(0.0);
 	}
-	return pt_bsdf_eval_nl(p_material, p_normal, p_view, r_direction, n_dot_l, 1.0) / r_pdf;
+	vec3 diffuse = pt_bsdf_eval_nl(p_material, p_normal, p_view, r_direction, n_dot_l, 0.0);
+	vec3 both = pt_bsdf_eval_nl(p_material, p_normal, p_view, r_direction, n_dot_l, 1.0);
+	r_specular_share = clamp(1.0 - diffuse / max(both, vec3(1e-20)), vec3(0.0), vec3(1.0));
+	return both / r_pdf;
 }
 
 vec3 pt_sample_cone(vec3 p_axis, float p_cos_max, vec2 p_u) {
@@ -661,6 +670,12 @@ vec3 pt_sample_area_texture(vec4 p_rect, vec2 p_pos_xy, vec2 p_half_size) {
 	return tex.rgb * tex.a;
 }
 
+// Whether a light's sample shares the light with the ray that leaves the surface (MIS). Only that ray can be stopped by
+// geometry, so a light that ignores geometry, or passes some of its light through it, is left to its own sample.
+bool pt_light_shares_with_bsdf(uint p_flags, float p_shadow_opacity) {
+	return (p_flags & PT_LIGHT_FLAG_CAST_SHADOW) != 0u && p_shadow_opacity >= 1.0;
+}
+
 // Evaluates NEE over all scenario lights + sky CDF at either a surface vertex (p_is_volume == false)
 // or a volumetric scatter event (p_is_volume == true, using Henyey-Greenstein phase).
 vec3 pt_next_event_product(vec3 p_origin, vec3 p_normal, vec3 p_view, uint p_material, bool p_is_volume, float p_phase_g, uint p_ray_mask, inout uint r_rng) {
@@ -847,7 +862,7 @@ vec3 pt_next_event_product(vec3 p_origin, vec3 p_normal, vec3 p_view, uint p_mat
 		if (vis <= 1e-6) {
 			continue;
 		}
-		float mis_w = is_delta ? 1.0 : pt_mis_weight(pdf_light, pdf_scatter);
+		float mis_w = is_delta || !pt_light_shares_with_bsdf(lflags, shadow_opacity) ? 1.0 : pt_mis_weight(pdf_light, pdf_scatter);
 		lit += radiance_weight * scatter_eval * (vis * mis_w);
 	}
 
@@ -885,8 +900,10 @@ vec3 pt_next_event_product(vec3 p_origin, vec3 p_normal, vec3 p_view, uint p_mat
 }
 
 // MIS contribution when a BSDF or volume bounce ray (bounce >= 1) hits an extended light
-// (directional sun disk on miss, omni/spot sphere radius, or AreaLight3D quad before p_tmax).
-vec3 pt_eval_bsdf_light_hits(vec3 p_origin, vec3 p_dir, float p_tmax, bool p_hit_geom, float p_prev_pdf) {
+// (directional sun disk on miss, omni/spot sphere radius, or AreaLight3D quad before p_tmax, by the margin the shadow
+// rays of pt_next_event_product() keep to a light). p_specular_share is the specular lobe's part of the bounce: a light's
+// light_specular scales that part, as in pt_next_event_product().
+vec3 pt_eval_bsdf_light_hits(vec3 p_origin, vec3 p_dir, float p_tmax, bool p_sky_blocked, float p_prev_pdf, vec3 p_specular_share) {
 	if (p_prev_pdf <= 1e-8) {
 		return vec3(0.0);
 	}
@@ -908,10 +925,13 @@ vec3 pt_eval_bsdf_light_hits(vec3 p_origin, vec3 p_dir, float p_tmax, bool p_hit
 		uint lflags = u7.y;
 		uint ies_layer = u7.z;
 		float inv_range = v7.w;
-		float sign_mul = (lflags & PT_LIGHT_FLAG_NEGATIVE) != 0u ? -1.0 : 1.0;
+		if (!pt_light_shares_with_bsdf(lflags, v8.x)) {
+			continue;
+		}
+		vec3 sign_mul = mix(vec3(1.0), vec3(v1.w), p_specular_share) * ((lflags & PT_LIGHT_FLAG_NEGATIVE) != 0u ? -1.0 : 1.0);
 
 		if (ltype == PT_LIGHT_DIRECTIONAL) {
-			if (!p_hit_geom && v3.w > 1e-4 && dot(p_dir, v0.xyz) >= v0.w) {
+			if (!p_sky_blocked && v3.w > 1e-4 && dot(p_dir, v0.xyz) >= v0.w) {
 				float omega = max(2.0 * NEXTGI_PT_PI * (1.0 - v0.w), 1e-8);
 				float pdf_light = 1.0 / omega;
 				float mis_w = pt_mis_weight(p_prev_pdf, pdf_light);
@@ -937,7 +957,7 @@ vec3 pt_eval_bsdf_light_hits(vec3 p_origin, vec3 p_dir, float p_tmax, bool p_hit
 				continue;
 			}
 			float t_hit = b - sqrt(disc);
-			if (t_hit <= 1e-4 || (p_hit_geom && t_hit >= p_tmax)) {
+			if (t_hit <= 1e-4 || t_hit - NEXTGI_PT_ORIGIN_OFFSET >= p_tmax) {
 				continue;
 			}
 			float atten = nextgi_pt_omni(dist_center, inv_range, v2.w);
@@ -977,7 +997,7 @@ vec3 pt_eval_bsdf_light_hits(vec3 p_origin, vec3 p_dir, float p_tmax, bool p_hit
 			}
 			float denom = dot(p_dir, v2.xyz);
 			float t_hit = dot(v0.xyz - p_origin, v2.xyz) / denom;
-			if (t_hit <= 1e-4 || (p_hit_geom && t_hit >= p_tmax)) {
+			if (t_hit <= 1e-4 || t_hit - NEXTGI_PT_ORIGIN_OFFSET >= p_tmax) {
 				continue;
 			}
 			vec2 half_size = vec2(v3.w, v4.w);
@@ -1027,7 +1047,8 @@ vec3 path_tracer_radiance_reference(vec3 p_origin, vec3 p_dir, inout uint rng, o
 	r_hit = 0.0;
 	PathTracerHit hit;
 	bool unrecorded;
-	if (!path_tracer_trace(p_origin, p_dir, 1.0e6, NEXTGI_RT_MASK_GI, hit, unrecorded)) {
+	float blocked_t;
+	if (!path_tracer_trace(p_origin, p_dir, 1.0e6, NEXTGI_RT_MASK_GI, hit, unrecorded, blocked_t)) {
 		return ref_params.sky_color.rgb;
 	}
 	vec3 normal = hit.normal;
@@ -1064,7 +1085,7 @@ vec3 path_tracer_radiance_reference(vec3 p_origin, vec3 p_dir, inout uint rng, o
 		}
 		throughput *= weight;
 		vec3 origin = position + normal * NEXTGI_PT_ORIGIN_OFFSET;
-		if (!path_tracer_trace(origin, direction, 1.0e6, NEXTGI_RT_MASK_GI, hit, unrecorded)) {
+		if (!path_tracer_trace(origin, direction, 1.0e6, NEXTGI_RT_MASK_GI, hit, unrecorded, blocked_t)) {
 			if (!unrecorded) {
 				accumulated += throughput * ref_params.sky_color.rgb;
 			}
@@ -1093,11 +1114,15 @@ vec3 path_tracer_radiance_product(vec3 p_origin, vec3 p_dir, uint p_ray_mask, in
 	vec3 throughput = vec3(1.0);
 	vec3 accumulated = vec3(0.0);
 	float prev_pdf = 0.0;
+	vec3 prev_specular = vec3(0.0);
 	uint max_bounces = ref_params.product.x;
 	uint fog_mode = uint(ref_params.vfog_emission.w + 0.5);
 	float phase_g = ref_params.vfog_params0.y;
 
-	for (uint bounce = 0u; bounce <= max_bounces; bounce++) {
+	// The ray after the last bounce only looks for the lights and the sky. Next-event estimation at the last bounce leaves
+	// this ray its MIS share of their light: without it that share would be missing (half of the sky with 0 bounces).
+	for (uint bounce = 0u; bounce <= max_bounces + 1u; bounce++) {
+		bool lights_only = bounce > max_bounces;
 		if (bounce >= NEXTGI_PT_ROULETTE_FROM) {
 			float survival = min(max(throughput.r, max(throughput.g, throughput.b)), 0.95);
 			if (survival <= 0.0 || nextgi_pt_rnd(rng) > survival) {
@@ -1108,50 +1133,64 @@ vec3 path_tracer_radiance_product(vec3 p_origin, vec3 p_dir, uint p_ray_mask, in
 
 		PathTracerHit hit;
 		bool unrecorded;
-		bool hit_geom = path_tracer_trace(origin, direction, 1.0e6, p_ray_mask, hit, unrecorded);
-		float seg_tmax = hit_geom ? hit.t : 1.0e6;
+		float blocked_t;
+		bool hit_geom = path_tracer_trace(origin, direction, 1.0e6, p_ray_mask, hit, unrecorded, blocked_t);
+		bool hit_any = hit_geom || unrecorded;
+		float seg_tmax = hit_any ? hit.t : 1.0e6;
+		// The lights and the sampled sky follow the shadow rays, which stop at culled faces too: the two share that light.
+		bool blocked = blocked_t < 1.0e6;
 
 		// Volumetric fog / FogVolume unbiased Woodcock delta tracking along [0, seg_tmax].
 		bool scattered_in_volume = false;
+		float lights_t = blocked_t;
 		if (fog_mode == 1u) {
 			float t0;
 			float t1;
-			float max_vol_dist = hit_geom ? seg_tmax : ref_params.vfog_params0.z * 2.0;
+			float max_vol_dist = hit_any ? seg_tmax : ref_params.vfog_params0.z * 2.0;
 			float maj = pt_medium_majorant(origin, direction, max_vol_dist, t0, t1);
 			if (maj > 1e-6 && t1 > t0) {
-				// On sky miss, respect volumetric_fog_sky_affect by skipping world fog with probability (1 - sky_affect).
-				bool track_vol = hit_geom || ref_params.product.w > 0u || (nextgi_pt_rnd(rng) < ref_params.vfog_params0.w);
-				if (track_vol) {
-					float t = t0;
-					for (uint step = 0u; step < PT_MAX_DELTA_STEPS; step++) {
-						float dt = -log(max(1.0 - nextgi_pt_rnd(rng), 1e-7)) / maj;
-						t += dt;
-						if (t >= t1) {
-							break;
-						}
-						float sigma_t;
-						vec3 vol_albedo;
-						vec3 vol_emit;
-						vec3 p_vol = origin + direction * t;
-						pt_eval_medium(p_vol, sigma_t, vol_albedo, vol_emit);
-						// Unbiased null-collision emission estimator along free-flight steps.
+				// volumetric_fog_sky_affect is the share of the fog that covers the sky: the other rays that meet nothing see
+				// the sky without fog. The fog still stops them on the way to a light, as it does its shadow ray.
+				bool sky_skips_fog = !hit_any && nextgi_pt_rnd(rng) >= ref_params.vfog_params0.w;
+				float t = t0;
+				for (uint step = 0u; step < PT_MAX_DELTA_STEPS; step++) {
+					float dt = -log(max(1.0 - nextgi_pt_rnd(rng), 1e-7)) / maj;
+					t += dt;
+					if (t >= t1) {
+						break;
+					}
+					float sigma_t;
+					vec3 vol_albedo;
+					vec3 vol_emit;
+					vec3 p_vol = origin + direction * t;
+					pt_eval_medium(p_vol, sigma_t, vol_albedo, vol_emit);
+					// Unbiased null-collision emission estimator along free-flight steps.
+					if (!lights_only && !sky_skips_fog) {
 						accumulated += throughput * (vol_emit / maj);
-						if (nextgi_pt_rnd(rng) * maj < sigma_t) {
-							// Real scattering interaction in medium.
-							if (bounce > 0u) {
-								accumulated += throughput * pt_eval_bsdf_light_hits(origin, direction, t, true, prev_pdf);
-							}
-							throughput *= vol_albedo;
-							if (max(throughput.r, max(throughput.g, throughput.b)) <= 1e-6) {
-								return accumulated;
-							}
-							accumulated += throughput * pt_next_event_product(p_vol, vec3(0.0, 1.0, 0.0), -direction, 0u, true, phase_g, p_ray_mask, rng);
-							vec3 new_dir = pt_sample_hg(direction, phase_g, vec2(nextgi_pt_rnd(rng), nextgi_pt_rnd(rng)), prev_pdf);
-							origin = p_vol;
-							direction = new_dir;
-							scattered_in_volume = true;
+					}
+					if (nextgi_pt_rnd(rng) * maj < sigma_t) {
+						// Real scattering interaction in medium.
+						if (sky_skips_fog) {
+							lights_t = min(t, blocked_t);
 							break;
 						}
+						if (bounce > 0u) {
+							accumulated += throughput * pt_eval_bsdf_light_hits(origin, direction, min(t, blocked_t), true, prev_pdf, prev_specular);
+						}
+						if (lights_only) {
+							return accumulated;
+						}
+						throughput *= vol_albedo;
+						if (max(throughput.r, max(throughput.g, throughput.b)) <= 1e-6) {
+							return accumulated;
+						}
+						accumulated += throughput * pt_next_event_product(p_vol, vec3(0.0, 1.0, 0.0), -direction, 0u, true, phase_g, p_ray_mask, rng);
+						vec3 new_dir = pt_sample_hg(direction, phase_g, vec2(nextgi_pt_rnd(rng), nextgi_pt_rnd(rng)), prev_pdf);
+						prev_specular = vec3(0.0);
+						origin = p_vol;
+						direction = new_dir;
+						scattered_in_volume = true;
+						break;
 					}
 				}
 			}
@@ -1163,22 +1202,33 @@ vec3 path_tracer_radiance_product(vec3 p_origin, vec3 p_dir, uint p_ray_mask, in
 
 		// Account for MIS hits on extended lights before geometry (or sun disk on miss) for bounce >= 1.
 		if (bounce > 0u) {
-			accumulated += throughput * pt_eval_bsdf_light_hits(origin, direction, seg_tmax, hit_geom, prev_pdf);
+			accumulated += throughput * pt_eval_bsdf_light_hits(origin, direction, lights_t, blocked, prev_pdf, prev_specular);
 		}
 
 		if (!hit_geom) {
-			if (!unrecorded) {
+			if (unrecorded) {
+				// The instance itself stays black, the legacy fog in front of it does not.
+				if (!lights_only) {
+					vec4 lfog = pt_eval_legacy_fog(origin, direction, hit.t, false);
+					accumulated += throughput * lfog.rgb * lfog.a;
+				}
+			} else {
 				vec3 sky_rad = pt_eval_sky(direction);
 				float sky_mis = 1.0;
 				if (bounce > 0u && ref_params.sky_orient_row0.w > 0.5 && ref_params.motion_params.z != 0u) {
-					sky_mis = pt_mis_weight(prev_pdf, pt_sky_pdf(direction));
+					sky_mis = blocked ? 0.0 : pt_mis_weight(prev_pdf, pt_sky_pdf(direction));
 				}
-				if (fog_mode == 2u) {
+				// A sky's map already holds the legacy fog (sky.glsl), a plain background does not.
+				if (fog_mode == 2u && ref_params.sky_orient_row0.w < 0.5) {
 					vec4 lfog = pt_eval_legacy_fog(origin, direction, 1.0e4, true);
 					sky_rad = mix(sky_rad, lfog.rgb, lfog.a);
 				}
 				accumulated += throughput * sky_rad * sky_mis;
 			}
+			break;
+		}
+
+		if (lights_only) {
 			break;
 		}
 
@@ -1210,17 +1260,16 @@ vec3 path_tracer_radiance_product(vec3 p_origin, vec3 p_dir, uint p_ray_mask, in
 		accumulated += throughput * NEXTGI_PT_MATERIAL(material).emission_roughness.rgb;
 		accumulated += throughput * pt_next_event_product(position, normal, view, material, false, 0.0, p_ray_mask, rng);
 
-		if (bounce == max_bounces) {
-			break;
-		}
 		vec3 next_dir;
 		float pdf = 0.0;
-		vec3 weight = pt_bsdf_sample_mis(material, normal, view, rng, next_dir, pdf);
+		vec3 specular_share;
+		vec3 weight = pt_bsdf_sample_mis(material, normal, view, rng, next_dir, pdf, specular_share);
 		if (pdf <= 1e-8 || !path_tracer_vec3_is_finite(weight)) {
 			break;
 		}
 		throughput *= weight;
 		prev_pdf = pdf;
+		prev_specular = specular_share;
 		origin = position + normal * NEXTGI_PT_ORIGIN_OFFSET;
 		direction = next_dir;
 	}

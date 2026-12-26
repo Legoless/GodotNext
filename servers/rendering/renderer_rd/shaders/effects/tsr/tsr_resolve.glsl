@@ -4,6 +4,7 @@
 
 #VERSION_DEFINES
 
+#include "tsr_filter_inc.glsl"
 #include "tsr_inc.glsl"
 
 layout(local_size_x = TSR_GROUP_SIZE, local_size_y = TSR_GROUP_SIZE, local_size_z = 1) in;
@@ -30,20 +31,30 @@ void main() {
 	}
 
 	if (params.history_size == params.output_size * 2) {
-		// Exact 200% history -> 100% output Karis-weighted 2x2 downsample.
-		ivec2 base_h = opx * 2;
-		vec3 c00 = sanitize_hdr(texelFetch(resolved_history_tex, base_h + ivec2(0, 0), 0).rgb);
-		vec3 c10 = sanitize_hdr(texelFetch(resolved_history_tex, base_h + ivec2(1, 0), 0).rgb);
-		vec3 c01 = sanitize_hdr(texelFetch(resolved_history_tex, base_h + ivec2(0, 1), 0).rgb);
-		vec3 c11 = sanitize_hdr(texelFetch(resolved_history_tex, base_h + ivec2(1, 1), 0).rgb);
+		// Exact 200% history -> 100% output, 4x4 texels. Filtering tone-mapped colors is the same as weighting each
+		// texel by 1 / (1 + luma), which keeps a bright texel from taking over the pixel. The first clamp stops the
+		// negative weights from ringing past the texels' own range, the second the mix of one texel's luma with another's
+		// chroma, where three colors meet.
+		ivec2 base_h = opx * 2 - ivec2(1);
+		ivec2 max_h = params.history_size - ivec2(1);
+		vec3 sum = vec3(0.0);
+		vec3 lo = vec3(1e9);
+		vec3 hi = vec3(-1e9);
+		vec3 lo_rgb = vec3(1e9);
+		vec3 hi_rgb = vec3(-1e9);
+		for (int y = 0; y < 4; y++) {
+			for (int x = 0; x < 4; x++) {
+				vec3 rgb = sanitize_hdr(texelFetch(resolved_history_tex, clamp(base_h + ivec2(x, y), ivec2(0), max_h), 0).rgb);
+				vec3 c = rgb_to_perceptual_ycocg(rgb);
+				sum += c * (tsr_resolve_weight(x) * tsr_resolve_weight(y));
+				lo = min(lo, c);
+				hi = max(hi, c);
+				lo_rgb = min(lo_rgb, rgb);
+				hi_rgb = max(hi_rgb, rgb);
+			}
+		}
 
-		float w00 = 1.0 / (1.0 + hdr_luma(c00));
-		float w10 = 1.0 / (1.0 + hdr_luma(c10));
-		float w01 = 1.0 / (1.0 + hdr_luma(c01));
-		float w11 = 1.0 / (1.0 + hdr_luma(c11));
-
-		vec3 col = sanitize_hdr((c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11) / max(w00 + w10 + w01 + w11, 1e-5));
-		imageStore(upscaled_out, opx, vec4(col, 1.0));
+		imageStore(upscaled_out, opx, vec4(clamp(perceptual_ycocg_to_rgb(clamp(sum, lo, hi)), lo_rgb, hi_rgb), 1.0));
 		return;
 	}
 

@@ -953,7 +953,7 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 			const RID radiance = sky_rd->sky_get_radiance_texture_2d(sky);
 			if (radiance.is_valid()) {
 				sky_tex = radiance;
-				sky_enabled = 1;
+				sky_enabled = sky_rd->sky_radiance_mipmaps_are_means() ? 2 : 1; // NEXTGI_SKY_WITH_MEANS.
 				// sky_get_radiance_texture_2d already bakes bg_energy_multiplier * baked_exposure.
 				sky_energy = 1.0f / MAX(sky_rd->sky_get_baked_exposure(sky), 1e-4f);
 			}
@@ -964,6 +964,7 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 	// GodotNext: nextgi_view_math. The depth texture holds the corrected projection's
 	// clip z (reverse Z, flip_y), so every reconstruction and reprojection uses it.
 	const ViewMatrices view = view_matrices(*scene_data);
+	last_view_proj = view.view_proj;
 	last_inv_view_proj = view.inv_view_proj;
 	GatherParamsGPU params;
 	_store_projection(view.inv_view_proj, params.inv_view_proj);
@@ -1583,7 +1584,8 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 		ep.screen_size = Size2i(int(last_screen_w), int(last_screen_h));
 		ep.trace_size = last_trace_size;
 		ep.inv_view_proj = last_inv_view_proj;
-		ep.view_proj = last_prev_view_proj;
+		ep.view_proj = last_view_proj;
+		ep.prev_view_proj = last_prev_view_proj;
 		ep.view_to_world = last_view_to_world;
 		ep.camera_pos = last_camera_pos;
 		ep.rt_radius = last_rt_radius;
@@ -1755,7 +1757,7 @@ void NextGIGather::gather(RenderDataRD *p_render_data, bool p_diffuse) {
 	}
 	// GodotNext: nextgi_hit_lighting_gi (#128). When GI hit lighting is active, mark reflections into
 	// the same hit-record buffer, run the single 16-bit counting sort (disjoint key ranges), shade
-	// diffuse GI hits back into probe_image, and THEN run MODE_CLAMP (3-sigma firefly clamp +
+	// diffuse GI hits back into probe_image, and THEN run MODE_CLAMP (firefly clamp +
 	// probe_dist / confidence reduction) over all probe rays before spatial/temporal filtering.
 	bool gi_hl_shaded = false;
 	if (ran_gi_hit_lighting && hl != nullptr) {

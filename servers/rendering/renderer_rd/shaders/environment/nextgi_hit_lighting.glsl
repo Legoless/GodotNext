@@ -511,8 +511,9 @@ vec3 hl_sky_bounce(vec3 p_origin, vec3 p_normal, ivec2 p_pixel, uint p_seed) {
 	}
 	float metallic = float((payload.shading.z >> 8u) & 0xFFu) / 255.0;
 	float ao = float((payload.shading.z >> 16u) & 0xFFu) / 255.0;
-	float hit_eps = payload.hit.w < hit_params.record_count ? hit_records.data[payload.hit.w].origin_offset : 0.005;
-	return hl_blocker_radiance(pos, normal, unpackUnorm4x8(payload.shading.x).rgb * (1.0 - metallic), ao, payload.hit.yzw, hit_eps, p_pixel, p_seed);
+	uint hit_custom = nextgi_hit_payload_instance(payload.hit);
+	float hit_eps = hit_custom < hit_params.record_count ? hit_records.data[hit_custom].origin_offset : 0.005;
+	return hl_blocker_radiance(pos, normal, unpackUnorm4x8(payload.shading.x).rgb * (1.0 - metallic), ao, uvec3(payload.hit.yz, hit_custom), hit_eps, p_pixel, p_seed);
 }
 
 // Shades a hit payload (direct lighting from 64^3 world light grid + up to p_max_shadowed_lights area
@@ -524,6 +525,7 @@ vec3 hl_shade_surface(
 		vec3 p_normal,
 		float p_roughness,
 		float p_metallic,
+		float p_specular,
 		float p_ao,
 		vec3 p_emission,
 		vec3 p_backlight,
@@ -623,7 +625,7 @@ vec3 hl_shade_surface(
 					if (vis > 0.0) {
 						vec3 brdf = backlit
 								? (diffuse_color * p_backlight * (1.0 / NEXTGI_HL_PI))
-								: nextgi_hl_eval_brdf(p_albedo, p_metallic, eval_roughness, p_normal, p_view_dir, to_light);
+								: nextgi_hl_eval_brdf(p_albedo, p_metallic, p_specular, eval_roughness, p_normal, p_view_dir, to_light);
 						direct += brdf * (light.color_energy.rgb * light.color_energy.a * atten * eff_ndotl * vis);
 					}
 				} else {
@@ -645,7 +647,7 @@ vec3 hl_shade_surface(
 			} else {
 				vec3 brdf = backlit
 						? (diffuse_color * p_backlight * (1.0 / NEXTGI_HL_PI))
-						: nextgi_hl_eval_brdf(p_albedo, p_metallic, eval_roughness, p_normal, p_view_dir, to_light);
+						: nextgi_hl_eval_brdf(p_albedo, p_metallic, p_specular, eval_roughness, p_normal, p_view_dir, to_light);
 				direct += brdf * (light.color_energy.rgb * light.color_energy.a * atten * eff_ndotl);
 			}
 		}
@@ -662,7 +664,7 @@ vec3 hl_shade_surface(
 			if (vis > 0.0) {
 				vec3 brdf = ris_backlit
 						? (diffuse_color * p_backlight * (1.0 / NEXTGI_HL_PI))
-						: nextgi_hl_eval_brdf(p_albedo, p_metallic, eval_roughness, p_normal, p_view_dir, ris_to_light);
+						: nextgi_hl_eval_brdf(p_albedo, p_metallic, p_specular, eval_roughness, p_normal, p_view_dir, ris_to_light);
 				float ris_scale = ris_w_sum / max(ris_picked_w, 1e-6);
 				direct += brdf * (light.color_energy.rgb * light.color_energy.a * ris_atten * ris_ndotl * vis * ris_scale);
 			}
@@ -728,9 +730,7 @@ vec3 hl_shade_surface(
 		if (!spec_ok) {
 			env_spec = hl_visible_sky(front_origin, refl);
 		}
-		vec3 f0 = mix(vec3(0.04), p_albedo, p_metallic);
-		float n_dot_v = max(dot(p_normal, p_view_dir), 1e-4);
-		vec3 fresnel = f0 + (1.0 - f0) * pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 5.0);
+		vec3 fresnel = nextgi_hl_fresnel(nextgi_hl_f0(p_albedo, p_metallic, p_specular), p_metallic, max(dot(p_normal, p_view_dir), 1e-4));
 		indirect += fresnel * env_spec * (1.0 - p_roughness) * p_ao;
 	}
 
@@ -792,7 +792,7 @@ void main() {
 			gi_radiance = hl_miss_radiance(cur_origin + ray_dir * mark_t, ray_dir);
 		} else {
 			float hit_t = uintBitsToFloat(payload.hit.x);
-			uint hit_custom = payload.hit.w;
+			uint hit_custom = nextgi_hit_payload_instance(payload.hit);
 			vec3 hit_pos = cur_origin + ray_dir * hit_t;
 			float hit_eps = hit_custom < hit_params.record_count ? hit_records.data[hit_custom].origin_offset : 0.005;
 
@@ -804,6 +804,7 @@ void main() {
 			}
 			float roughness = float(payload.shading.z & 0xFFu) / 255.0;
 			float metallic = float((payload.shading.z >> 8u) & 0xFFu) / 255.0;
+			float specular = nextgi_hit_payload_specular(payload.hit);
 			float ao = float((payload.shading.z >> 16u) & 0xFFu) / 255.0;
 			bool has_backlight = (pflags & NEXTGI_HIT_PAYLOAD_BACKLIGHT) != 0u;
 			vec3 packed_w = nextgi_hit_unpack_r11g11b10(payload.shading.w);
@@ -829,10 +830,11 @@ void main() {
 					normal,
 					roughness,
 					metallic,
+					specular,
 					ao,
 					emission,
 					hit_backlight,
-					payload.hit.yzw,
+					uvec3(payload.hit.yz, hit_custom),
 					hit_eps,
 					pixel,
 					0u,
@@ -846,8 +848,8 @@ void main() {
 		}
 		// Cache texels keep this cap too, below the 64 of SRC radiance: one light sample per hit is noisier than a card.
 		gi_radiance = clamp(gi_radiance, vec3(0.0), vec3(16.0));
-		// Store full confidence (1.0) in .a so MODE_CLAMP (run after GI hit lighting) applies the
-		// 3-sigma firefly clamp over all probe rays before replacing .a with probe_dist.
+		// Store full confidence (1.0) in .a so MODE_CLAMP (run after GI hit lighting) counts it among the rays that hit
+		// something, before replacing .a with probe_dist. A retrace that finds nothing (rare) stores the sky the same way.
 		// A cache texel stores its blend weight there (packed_geom.w), above 0 for a lit hit.
 		imageStore(hit_light_reflection_out, pixel, vec4(gi_radiance, wrc_texel ? resume_dist : 1.0));
 		uint gi_prev = atomicAdd(hit_light_counters.data.gi_shaded_hits, 1u);
@@ -894,7 +896,7 @@ void main() {
 			}
 
 			float hit_t = uintBitsToFloat(payload.hit.x);
-			uint hit_custom = payload.hit.w;
+			uint hit_custom = nextgi_hit_payload_instance(payload.hit);
 			vec3 hit_pos = cur_origin + ray_dir * hit_t;
 			float hit_eps = hit_custom < hit_params.record_count ? hit_records.data[hit_custom].origin_offset : 0.005;
 
@@ -907,6 +909,7 @@ void main() {
 			}
 			float roughness = float(payload.shading.z & 0xFFu) / 255.0;
 			float metallic = float((payload.shading.z >> 8u) & 0xFFu) / 255.0;
+			float specular = nextgi_hit_payload_specular(payload.hit);
 			float ao = float((payload.shading.z >> 16u) & 0xFFu) / 255.0;
 			bool has_backlight = (pflags & NEXTGI_HIT_PAYLOAD_BACKLIGHT) != 0u;
 			vec3 packed_w = nextgi_hit_unpack_r11g11b10(payload.shading.w);
@@ -917,7 +920,7 @@ void main() {
 					(hit_records.data[hit_custom].rt_flags & NEXTGI_HL_RT_FLAG_TRANSLUCENT) != 0u;
 
 			if (hit_is_translucent && translucent_skips < NEXTGI_HL_MAX_TRANSLUCENT_SKIPS) {
-				vec3 layer_rad = hl_shade_surface(hit_pos, -ray_dir, albedo, normal, roughness, metallic, ao, emission, hit_backlight, payload.hit.yzw, hit_eps, pixel, bounce, false, NEXTGI_HL_MAX_SHADOWED_LIGHTS, false, false);
+				vec3 layer_rad = hl_shade_surface(hit_pos, -ray_dir, albedo, normal, roughness, metallic, specular, ao, emission, hit_backlight, uvec3(payload.hit.yz, hit_custom), hit_eps, pixel, bounce, false, NEXTGI_HL_MAX_SHADOWED_LIGHTS, false, false);
 				accum_radiance += throughput * layer_rad * clamp(opacity, 0.0, 1.0);
 				throughput *= nextgi_hl_translucent_transmittance(albedo, opacity);
 				translucent_skips++;
@@ -955,14 +958,11 @@ void main() {
 			}
 
 			bool will_bounce = (bounce + 1u < max_bounces) && (roughness < NEXTGI_HL_MIRROR_ROUGHNESS);
-			vec3 surf_rad = hl_shade_surface(hit_pos, -ray_dir, albedo, normal, roughness, metallic, ao, emission, hit_backlight, payload.hit.yzw, hit_eps, pixel, bounce, !will_bounce && roughness < 0.25, NEXTGI_HL_MAX_SHADOWED_LIGHTS, false, false);
+			vec3 surf_rad = hl_shade_surface(hit_pos, -ray_dir, albedo, normal, roughness, metallic, specular, ao, emission, hit_backlight, uvec3(payload.hit.yz, hit_custom), hit_eps, pixel, bounce, !will_bounce && roughness < 0.25, NEXTGI_HL_MAX_SHADOWED_LIGHTS, false, false);
 			accum_radiance += throughput * surf_rad;
 
 			if (will_bounce) {
-				vec3 f0 = mix(vec3(0.04), albedo, metallic);
-				float n_dot_v = max(dot(normal, -ray_dir), 1e-4);
-				vec3 fresnel = f0 + (1.0 - f0) * pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 5.0);
-				throughput *= fresnel;
+				throughput *= nextgi_hl_fresnel(nextgi_hl_f0(albedo, metallic, specular), metallic, max(dot(normal, -ray_dir), 1e-4));
 				if (max(throughput.r, max(throughput.g, throughput.b)) >= 1e-3) {
 					next_dir = reflect(ray_dir, normal);
 					next_origin = hit_pos + normal * max(hit_eps, 0.01);

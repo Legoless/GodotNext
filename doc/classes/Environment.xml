@@ -600,7 +600,7 @@
 			[b]Note:[/b] [member tonemap_white] is ignored when using [constant TONE_MAPPER_LINEAR] and will be dynamically adjusted at runtime to never be less than the parent window's [method Window.get_output_max_linear_value] when using [constant TONE_MAPPER_REINHARDT] with [member Viewport.use_hdr_2d].
 		</member>
 		<member name="vignette_intensity" type="float" setter="set_vignette_intensity" getter="get_vignette_intensity" default="0.0">
-			Strength of optical [code]cos^4[/code] lens vignetting toward the frame corners. Set to [code]0.0[/code] to disable.
+			Strength of optical [code]cos^4[/code] lens vignetting toward the edges of the frame. The falloff is circular, so in a wide frame the left and right edges get darker than the top and bottom. It is applied to the light before white balance and color grading. Set to [code]0.0[/code] to disable.
 		</member>
 		<member name="volumetric_fog_albedo" type="Color" setter="set_volumetric_fog_albedo" getter="get_volumetric_fog_albedo" default="Color(1, 1, 1, 1)">
 			The [Color] of the volumetric fog when interacting with lights. Mist and fog have an albedo close to [code]Color(1, 1, 1, 1)[/code] while smoke has a darker albedo.

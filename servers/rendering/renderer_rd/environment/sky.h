@@ -338,6 +338,8 @@ public:
 	RID sky_get_radiance_texture_rd(RID p_sky) const;
 	// 2D view. Array radiance (the default) exposes the first roughness layer; a single octmap is returned as-is.
 	RID sky_get_radiance_texture_2d(RID p_sky) const;
+	// GodotNext: whether that texture's mipmaps are plain means, or filtered for a roughness each.
+	bool sky_radiance_mipmaps_are_means() const { return sky_use_octmap_array; }
 	float sky_get_baked_exposure(RID p_sky) const;
 
 	RID allocate_sky_rid();

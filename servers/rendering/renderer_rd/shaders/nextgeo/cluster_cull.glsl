@@ -486,6 +486,15 @@ void vsm_ng_sink(uint value) {
 }
 
 #ifdef CLUSTER_CULL
+// What drawing the page's static layer cost the cluster list: the next deferral prices the page by it.
+void vsm_add_page_cost(uint p_phys_packed, uint p_clusters) {
+	uvec2 phys = vsm_entry_page(p_phys_packed);
+	uint p = phys.y * vsm_params.grid_width + phys.x;
+	if (p < vsm_params.pool_pages) {
+		vsm_ng_sink(atomicAdd(vsm_dynamic_mask.words[vsm_page_cost_word(vsm_params.pool_pages, p)], p_clusters));
+	}
+}
+
 // GodotNext: vsm_dynamic_layer_skip (#319). Record that physical page has layer-1 geometry.
 void vsm_mark_page_dynamic(uint p_phys_packed) {
 	uvec2 phys = vsm_entry_page(p_phys_packed);
@@ -759,6 +768,33 @@ bool vsm_world_aabb_page_bounds(vec3 bmin, vec3 bmax, VSMMapData md, uint mip, u
 		corners[c] = vec3((c & 1) != 0 ? bmax.x : bmin.x, (c & 2) != 0 ? bmax.y : bmin.y, (c & 4) != 0 ? bmax.z : bmin.z);
 	}
 	return vsm_corners_page_bounds(corners, md, mip, slot, r_px_min, r_px_max, r_min_depth, r_straddles_near);
+}
+
+// Page bounds in a directional map from extents already in its texels (level 0) and depth.
+bool vsm_dir_projected_page_bounds(float min_tx, float max_tx, float min_ty, float max_ty, float min_d, VSMMapData md, uint mip, uvec2 slot, out vec2 r_px_min, out vec2 r_px_max, out float r_min_depth) {
+	uint mask = (VSM_PAGES_PER_SIDE >> mip) - 1u;
+	ivec2 mip_origin = md.origin >> int(mip);
+	ivec2 abs_p = mip_origin + ivec2((slot - uvec2(mip_origin)) & uvec2(mask));
+	float page_texels = float(VSM_PAGE_SIZE << mip);
+	float inv_mip_scale = 1.0 / float(1u << mip);
+	vec2 pmin = vec2(abs_p) * page_texels;
+	r_px_min = (vec2(min_tx, min_ty) - pmin) * inv_mip_scale;
+	r_px_max = (vec2(max_tx, max_ty) - pmin) * inv_mip_scale;
+	r_min_depth = min_d;
+	return r_px_max.x >= 0.0 && r_px_min.x <= float(VSM_PAGE_SIZE) && r_px_max.y >= 0.0 && r_px_min.y <= float(VSM_PAGE_SIZE);
+}
+
+// A sphere's own page bounds in a directional map (its box is up to sqrt(3) wider). One texel covers rounding near the
+// world's origin; 32-bit positions lose about a texel of level 0 per 2 km from it.
+bool vsm_sphere_page_bounds(vec3 center, float radius, VSMMapData md, uint mip, uvec2 slot, out vec2 r_px_min, out vec2 r_px_max, out float r_min_depth, out bool r_straddles_near) {
+	if (md.kind != VSM_MAP_KIND_DIRECTIONAL || mip >= VSM_MIP_COUNT || !(radius >= 0.0)) {
+		return vsm_world_aabb_page_bounds(center - vec3(radius), center + vec3(radius), md, mip, slot, r_px_min, r_px_max, r_min_depth, r_straddles_near);
+	}
+	r_straddles_near = false;
+	vec3 c = vec3(vsm_row(md.row0, center), vsm_row(md.row1, center), vsm_row(md.row2, center));
+	vec3 reach = vec3(dot(abs(md.row0.xyz), abs(center)), dot(abs(md.row1.xyz), abs(center)), dot(abs(md.row2.xyz), abs(center)));
+	vec3 e = radius * 1.0001 * vec3(length(md.row0.xyz), length(md.row1.xyz), length(md.row2.xyz)) + reach * 5.0e-7 + vec3(1.0, 1.0, 0.0);
+	return vsm_dir_projected_page_bounds(c.x - e.x, c.x + e.x, c.y - e.y, c.y + e.y, c.z - e.z, md, mip, slot, r_px_min, r_px_max, r_min_depth);
 }
 
 bool vsm_local_aabb_page_bounds(NextGeoInstanceRecord p_record, vec3 lmin, vec3 lmax, VSMMapData md, uint mip, uvec2 slot, out vec2 r_px_min, out vec2 r_px_max, out float r_min_depth, out bool r_straddles_near) {
@@ -1058,7 +1094,8 @@ void main() {
 
 	if (vsm_push.round <= vsm_params.retry_rounds) {
 		// GodotNext: vsm_overflow_retry (#336). RETRY_SETUP(r): select up to K_r failed/pending pages
-		// (VSM_ENTRY_COARSE fallback pages first, then coarsest clipmap levels) for retry round r.
+		// for retry round r: pages without a whole copy first, then the ones MODE_RESTORE can give their old
+		// depth back; in each half VSM_ENTRY_COARSE fallback pages first, then coarsest clipmap levels.
 		uint prev_active = vsm_prev_counters.retry[NEXTGEO_VSM_RETRY_HDR_ACTIVE];
 		uint prev_rounds_active = (vsm_push.round == 1u) ? 0u : vsm_prev_counters.retry[NEXTGEO_VSM_RETRY_HDR_ROUNDS_ACTIVE];
 		uint prev_pages_accum = (vsm_push.round == 1u) ? 0u : vsm_prev_counters.retry[NEXTGEO_VSM_RETRY_HDR_RETRY_PAGES_ACCUM];
@@ -1139,32 +1176,23 @@ void main() {
 					}
 					selected = pending_count;
 				} else {
-					// Pass 1: COARSE fallback pages first (directional resident mips 4-6 and local roots).
-					for (uint w = 0u; w < word_count && selected < k; w++) {
-						uint bits = vsm_counters.retry[NEXTGEO_VSM_RETRY_P_BASE + w];
-						while (bits != 0u && selected < k) {
-							uint b = uint(findLSB(bits));
-							bits &= bits - 1u;
-							uint i = (w << 5u) + b;
-							if ((vsm_dirty.data[d_begin + i].w & VSM_ENTRY_COARSE) != 0u) {
-								vsm_counters.retry[NEXTGEO_VSM_RETRY_S_BASE + w] |= (1u << b);
-								first_i = min(first_i, i);
-								last_i = max(last_i, i);
-								selected++;
+					// Pages without a whole copy first: a failure leaves them without some or all of their shadow.
+					for (uint pick = 0u; pick < 4u && selected < k; pick++) {
+						for (uint w = 0u; w < word_count && selected < k; w++) {
+							uint bits = vsm_counters.retry[NEXTGEO_VSM_RETRY_P_BASE + w] & ~vsm_counters.retry[NEXTGEO_VSM_RETRY_S_BASE + w];
+							while (bits != 0u && selected < k) {
+								uint b = uint(findLSB(bits));
+								bits &= bits - 1u;
+								uint i = (w << 5u) + b;
+								uint flags = vsm_dirty.data[d_begin + i].w;
+								uint rank = (vsm_dirty_record_whole(d_begin + i, flags) ? 2u : 0u) + ((flags & VSM_ENTRY_COARSE) != 0u ? 0u : 1u);
+								if (rank == pick) {
+									vsm_counters.retry[NEXTGEO_VSM_RETRY_S_BASE + w] |= (1u << b);
+									first_i = min(first_i, i);
+									last_i = max(last_i, i);
+									selected++;
+								}
 							}
-						}
-					}
-					// Pass 2: remaining pending pages in dirty-index order (coarsest clipmap levels first).
-					for (uint w = 0u; w < word_count && selected < k; w++) {
-						uint bits = vsm_counters.retry[NEXTGEO_VSM_RETRY_P_BASE + w] & ~vsm_counters.retry[NEXTGEO_VSM_RETRY_S_BASE + w];
-						while (bits != 0u && selected < k) {
-							uint b = uint(findLSB(bits));
-							bits &= bits - 1u;
-							uint i = (w << 5u) + b;
-							vsm_counters.retry[NEXTGEO_VSM_RETRY_S_BASE + w] |= (1u << b);
-							first_i = min(first_i, i);
-							last_i = max(last_i, i);
-							selected++;
 						}
 					}
 				}
@@ -1221,6 +1249,8 @@ void main() {
 
 	// GodotNext: vsm_overflow_retry (#336). COMMIT (push.round == retry_rounds + 1): mark pages still
 	// incomplete after the last retry round in the page table, store residual count, and publish retry stats.
+	// A page that gets all of its old depth back is not residual: it must not shrink the next view's slice. One with a
+	// layer whose old depth was already shown once is: under a lasting overflow the slice still has to adapt.
 	uint last_active = vsm_prev_counters.retry[NEXTGEO_VSM_RETRY_HDR_ACTIVE];
 	vsm_counters.retry_rounds_active = vsm_prev_counters.retry[NEXTGEO_VSM_RETRY_HDR_ROUNDS_ACTIVE];
 	vsm_counters.retry_pages = vsm_prev_counters.retry[NEXTGEO_VSM_RETRY_HDR_RETRY_PAGES_ACCUM];
@@ -1243,8 +1273,9 @@ void main() {
 			uint b = uint(findLSB(rem));
 			rem &= rem - 1u;
 			uint dirty_idx = d_begin + (w << 5u) + b;
-			residual++;
-			vsm_ng_mark_partial_entry(vsm_dirty.data[dirty_idx]);
+			uvec4 rem_rec = vsm_dirty.data[dirty_idx];
+			residual += vsm_dirty_record_whole(dirty_idx, rem_rec.w) ? 0u : 1u;
+			vsm_ng_mark_partial_entry(rem_rec);
 		}
 	}
 	vsm_counters.retry[NEXTGEO_VSM_RETRY_HDR_RESIDUAL_PAGES] = residual;
@@ -1286,19 +1317,6 @@ void main() {
 #elif defined(VSM_SEED)
 // GodotNext: vsm_footprint_culling (#317). Exact page-bounds helpers from pre-projected AABB corners
 // (bit-identical to vsm_corners_page_bounds() without re-projecting the 8 corners per dirty page).
-bool vsm_dir_projected_page_bounds(float min_tx, float max_tx, float min_ty, float max_ty, float min_d, VSMMapData md, uint mip, uvec2 slot, out vec2 r_px_min, out vec2 r_px_max, out float r_min_depth) {
-	uint mask = (VSM_PAGES_PER_SIDE >> mip) - 1u;
-	ivec2 mip_origin = md.origin >> int(mip);
-	ivec2 abs_p = mip_origin + ivec2((slot - uvec2(mip_origin)) & uvec2(mask));
-	float page_texels = float(VSM_PAGE_SIZE << mip);
-	float inv_mip_scale = 1.0 / float(1u << mip);
-	vec2 pmin = vec2(abs_p) * page_texels;
-	r_px_min = (vec2(min_tx, min_ty) - pmin) * inv_mip_scale;
-	r_px_max = (vec2(max_tx, max_ty) - pmin) * inv_mip_scale;
-	r_min_depth = min_d;
-	return r_px_max.x >= 0.0 && r_px_min.x <= float(VSM_PAGE_SIZE) && r_px_max.y >= 0.0 && r_px_min.y <= float(VSM_PAGE_SIZE);
-}
-
 bool vsm_local_projected_page_bounds(float p_lx[8], float p_ly[8], float p_lw[8], float p_min_w, VSMMapData md, uint mip, uvec2 slot, out vec2 r_px_min, out vec2 r_px_max, out float r_min_depth, out bool r_straddles_near) {
 	r_straddles_near = false;
 	float n = float(VSM_PAGES_PER_SIDE >> mip);
@@ -2176,6 +2194,7 @@ void main() {
 		}
 	}
 
+	uint static_clusters = 0u; // The cluster that did not fit counts too.
 	for (uint cluster = 0u; cluster < cluster_count; cluster++) {
 		uint global_cluster = cluster_offset + cluster;
 		if (global_cluster < mesh.cluster_offset) {
@@ -2291,7 +2310,7 @@ void main() {
 			} else if (!is_skinned) {
 				vec3 c_w = vsm_instance_point(record, bounds.xyz);
 				float r_w = (bounds.w + expand) * route_scale;
-				if (!vsm_world_aabb_page_bounds(c_w - vec3(r_w), c_w + vec3(r_w), md, mip, slot, px_min, px_max, min_depth, straddles_near)) {
+				if (!vsm_sphere_page_bounds(c_w, r_w, md, mip, slot, px_min, px_max, min_depth, straddles_near)) {
 					continue;
 				}
 				if (!has_wpo && vsm_hiz_occluded(rec, map, mip, slot, px_min, px_max, min_depth, straddles_near)) {
@@ -2313,6 +2332,7 @@ void main() {
 			software = true;
 		}
 
+		static_clusters += layer == 0u ? 1u : 0u;
 		uint cslot = atomicAdd(vsm_counters.cluster_count, 1u);
 		if (cslot >= vsm_params.cluster_capacity) {
 			vsm_ng_mark_overflow(rec, dirty_idx);
@@ -2369,6 +2389,9 @@ void main() {
 				vsm_ng_mark_overflow(rec, dirty_idx);
 			}
 		}
+	}
+	if (static_clusters > 0u) {
+		vsm_add_page_cost(rec.z, static_clusters);
 	}
 }
 #else
@@ -2606,8 +2629,8 @@ layout(set = 0, binding = 14, std430) buffer restrict readonly Pages {
 pages;
 #endif
 // Word layout:
-//   [0] = request_count, [1] = request_capacity, [2] = overflow, [3] = used_slot_words
-//   [4 .. 4 + used_slot_words) = active resident slot bitset
+//   [0] = request_count, [1] = request_capacity, [2] = overflow, [3] = used_slot_words (one per page slot)
+//   [4 .. 4 + used_slot_words) = largest projected error of a reached group per page slot, as float bits (0 = not reached)
 //   [4 + used_slot_words + req * 4 + 0..3] = ((visible<<31)|mesh_idx, page_id, dist_bits, err_bits)
 layout(set = 0, binding = 15, std430) buffer restrict PageRequests {
 	uint data[];
@@ -2774,9 +2797,9 @@ bool local_aabb_visible_planes(NextGeoInstanceRecord p_record, vec3 p_lmin, vec3
 	if (p_lmin.x > p_lmax.x || p_lmin.y > p_lmax.y || p_lmin.z > p_lmax.z) {
 		return true;
 	}
-	float expand = max(p_record.prev_world_aabb_max.w, 0.0) + nextgeo_record_vertex_offset_bound(p_record) + nextgeo_wind_mesh_max_sway(p_record.virtual_mesh);
-	vec3 lmin = p_lmin - vec3(expand);
-	vec3 lmax = p_lmax + vec3(expand);
+	vec3 expand = vec3(max(p_record.prev_world_aabb_max.w, 0.0) + nextgeo_wind_mesh_max_sway(p_record.virtual_mesh)) + nextgeo_record_vertex_offset_growth(p_record);
+	vec3 lmin = p_lmin - expand;
+	vec3 lmax = p_lmax + expand;
 	vec3 center = 0.5 * (lmin + lmax);
 	vec3 extent = 0.5 * (lmax - lmin);
 	vec3 wc = instance_point(p_record, center);
@@ -2812,13 +2835,27 @@ bool cluster_sphere_visible_planes(NextGeoInstanceRecord p_record, vec4 p_bounds
 	return true;
 }
 
+#ifndef SHADOW_VIEW
+// Phase 1 asks the last frame's Hi-Z about the box's last place; phase 2 asks this frame's depth about its place now.
+bool local_aabb_hiz_occluded(NextGeoInstanceRecord p_record, vec3 p_lmin, vec3 p_lmax) {
+	if ((cull.cull.w & (1u << 8u)) != 0u) {
+		return false; // Voxel splats reach several pixels past their group's box, and phase 2 holds only a fifth of the bricks (#165).
+	}
+	vec3 expand = vec3(max(p_record.prev_world_aabb_max.w, 0.0) + nextgeo_wind_mesh_max_sway(p_record.virtual_mesh)) + nextgeo_record_vertex_offset_growth(p_record);
+	if (params.phase == 0u) {
+		return nextgeo_local_aabb_hiz_occluded(p_record.prev_transform, p_lmin - expand, p_lmax + expand, cull.prev_view_proj);
+	}
+	return nextgeo_local_aabb_hiz_occluded(p_record.transform, p_lmin - expand, p_lmax + expand, cull.view_proj);
+}
+#endif
+
 #ifdef CLUSTER_CULL
 // GodotNext: nextgeo_skinned_runtime (#160). Frustum and Phase-2 Hi-Z culling of skinned
 // cluster bone-bound union AABBs transformed to world space.
 bool skin_aabb_visible_planes(NextGeoInstanceRecord p_record, vec3 p_lmin, vec3 p_lmax, vec4 p_frustum[6]) {
-	float disp_bound = max(p_record.prev_world_aabb_max.w, 0.0) + nextgeo_wind_mesh_max_sway(p_record.virtual_mesh);
-	vec3 lmin = p_lmin - vec3(disp_bound);
-	vec3 lmax = p_lmax + vec3(disp_bound);
+	vec3 expand = vec3(max(p_record.prev_world_aabb_max.w, 0.0) + nextgeo_wind_mesh_max_sway(p_record.virtual_mesh)) + nextgeo_record_vertex_offset_growth(p_record);
+	vec3 lmin = p_lmin - expand;
+	vec3 lmax = p_lmax + expand;
 	vec3 corners[8];
 	for (int c = 0; c < 8; c++) {
 		vec3 lp = vec3((c & 1) != 0 ? lmax.x : lmin.x, (c & 2) != 0 ? lmax.y : lmin.y, (c & 4) != 0 ? lmax.z : lmin.z);
@@ -2844,9 +2881,9 @@ bool skin_aabb_hiz_occluded(NextGeoInstanceRecord p_record, vec3 p_lmin, vec3 p_
 	if (params.phase == 0u || (cull.cull.w & 1u) == 0u) {
 		return false;
 	}
-	float disp_bound = max(p_record.prev_world_aabb_max.w, 0.0) + nextgeo_wind_mesh_max_sway(p_record.virtual_mesh);
-	vec3 lmin = p_lmin - vec3(disp_bound);
-	vec3 lmax = p_lmax + vec3(disp_bound);
+	vec3 expand = vec3(max(p_record.prev_world_aabb_max.w, 0.0) + nextgeo_wind_mesh_max_sway(p_record.virtual_mesh)) + nextgeo_record_vertex_offset_growth(p_record);
+	vec3 lmin = p_lmin - expand;
+	vec3 lmax = p_lmax + expand;
 	vec2 uv_min = vec2(2.0);
 	vec2 uv_max = vec2(-1.0);
 	float nearest_depth = 0.0;
@@ -3084,6 +3121,15 @@ void main() {
 	}
 }
 #else
+// A finer group is worth a page only if the tree walk would draw it once it is resident: the same box and tests as
+// there, or the page would load, draw nothing, be evicted as unused and be requested again.
+bool refined_group_shows(NextGeoInstanceRecord p_record, NextGeoMeshRecord p_mesh, uint p_group) {
+	uint box = p_mesh.group_offset + p_group * 60u + 36u;
+	vec3 lmin = vec3(dag_float(box), dag_float(box + 4u), dag_float(box + 8u));
+	vec3 lmax = vec3(dag_float(box + 12u), dag_float(box + 16u), dag_float(box + 20u));
+	return local_aabb_visible_planes(p_record, lmin, lmax, cull.frustum) && !local_aabb_hiz_occluded(p_record, lmin, lmax);
+}
+
 void main() {
 	uint index = gl_GlobalInvocationID.x;
 	uint input_count = min(params.phase == 0u ? counters.group_count : counters.phase2_group_count, cull.cull.z);
@@ -3112,7 +3158,8 @@ void main() {
 	float parent_error = dag_float(base + 32u);
 	bool is_skinned = (record.flags & NEXTGEO_RECORD_SKINNED_PALETTE) != 0u;
 	float inst_bone_scale = is_skinned ? nextgeo_skin_instance_max_scale(entry.x) : 1.0;
-	if (projected_error_skinned(record, parent_lod, parent_error, inst_bone_scale, is_skinned) <= cull.camera.w) {
+	float group_px_err = projected_error_skinned(record, parent_lod, parent_error, inst_bone_scale, is_skinned);
+	if (group_px_err <= cull.camera.w) {
 		return;
 	}
 
@@ -3129,8 +3176,15 @@ void main() {
 		}
 	}
 	uint page_cluster_hdr = (page_slot != 0xFFFFFFFFu && slot_page_size >= 96u) ? pages.data[(page_slot * slot_page_size) >> 2u] : 0u;
+	// Report the page as used as soon as its group is reached, with the error its eviction would bring back. Positive
+	// floats order like their bits, so atomicMax keeps the largest error over all instances. The tree walk reaches a group
+	// by the same frustum and Hi-Z tests that refined_group_shows() asks before a request; keep the two alike, or a page
+	// is requested, loaded, never reported and evicted again.
+	if ((cull.cull.w & 2u) != 0u && page_slot != 0xFFFFFFFFu && page_slot < page_requests.data[3]) {
+		atomicMax(page_requests.data[4u + page_slot], floatBitsToUint(group_px_err));
+	}
 	uint last_requested_page = 0xFFFFFFFFu;
-	bool emitted_any = false;
+	uint last_hidden_group = 0xFFFFFFFFu;
 	bool hybrid_raster = (cull.cull.w & NEXTGEO_CULL_FLAG_HYBRID_RASTER) != 0u;
 	float route_scale = hybrid_raster ? sw_raster_instance_scale(record) : 0.0;
 
@@ -3221,7 +3275,6 @@ void main() {
 										uint last_slot = vbase + brick_count - 1u;
 										atomicMax(voxel_raster_args.data[arg_base + 0u], min(last_slot + 1u, NEXTGEO_SW_DISPATCH_WIDTH));
 										atomicMax(voxel_raster_args.data[arg_base + 1u], last_slot / NEXTGEO_SW_DISPATCH_WIDTH + 1u);
-										emitted_any = true;
 										// During the transition the triangles supply depth and material
 										// wherever the splats leave a pixel uncovered.
 										voxels_swapped = triangle_fade == 0u;
@@ -3295,9 +3348,12 @@ void main() {
 						if (mesh_group_refine_ok(mesh_idx, child_g)) {
 							continue;
 						}
-						if ((cull.cull.w & 2u) != 0u) {
+						if ((cull.cull.w & 2u) != 0u && child_g != last_hidden_group) {
 							uint missing_page = dag_uint(mesh.group_offset + child_g * 60u + 8u);
-							if (missing_page != last_requested_page) {
+							if (missing_page != last_requested_page && !is_skinned && (record.flags & NEXTGEO_RECORD_HAS_SPLINE) == 0u &&
+									!refined_group_shows(record, mesh, child_g)) {
+								last_hidden_group = child_g; // The coarse cluster still draws below; only the page request is dropped.
+							} else if (missing_page != last_requested_page) {
 								last_requested_page = missing_page;
 								float scale = abs(record.world_aabb_min.w);
 								vec4 req_lod = has_skin_bounds ? skin_sphere : own_lod;
@@ -3345,7 +3401,6 @@ void main() {
 			atomicAdd(counters.overflow, 1u);
 			break;
 		}
-		emitted_any = true;
 		atomicAdd(counters.cluster_count, 1u);
 		atomicAdd(draw_args.data[params.phase].y, 1u);
 		clusters_out.data[params.list_base + slot] = uvec2(entry.x, global_cluster);
@@ -3419,13 +3474,6 @@ void main() {
 				}
 				raster_bin_route(params.list_base + slot, bin, software);
 			}
-		}
-	}
-
-	if (emitted_any && (cull.cull.w & 2u) != 0u && page_slot != 0xFFFFFFFFu) {
-		uint word_idx = page_slot >> 5u;
-		if (word_idx < page_requests.data[3]) {
-			atomicOr(page_requests.data[4u + word_idx], 1u << (page_slot & 31u));
 		}
 	}
 }
@@ -3515,6 +3563,23 @@ void main() {
 	}
 }
 #else
+// True when the child (a BVH node index, or a leaf group with NEXTGEO_BVH_LEAF_BIT) is not traversed in this phase.
+// Phase 1 puts it on the phase-2 list, bound to nodes here; with that list full the child is drawn instead of lost.
+bool hiz_skip_child(uint p_record_idx, uint p_child, NextGeoInstanceRecord p_record, vec3 p_lmin, vec3 p_lmax) {
+	if (!local_aabb_hiz_occluded(p_record, p_lmin, p_lmax)) {
+		return false;
+	}
+	if (params.phase != 0u) {
+		return true;
+	}
+	uint slot = atomicAdd(counters.phase2_count, 1u);
+	if (slot >= cull.cull.z) {
+		return false;
+	}
+	nodes.data[slot] = uvec2(p_record_idx, p_child);
+	return true;
+}
+
 void main() {
 	uint index = gl_GlobalInvocationID.x;
 	uint input_count = 0u;
@@ -3566,6 +3631,9 @@ void main() {
 				if (!local_aabb_visible_planes(record, g_min, g_max, cull.frustum)) {
 					continue;
 				}
+				if (hiz_skip_child(entry.x, value, record, g_min, g_max)) {
+					continue;
+				}
 			}
 			uint slot = 0u;
 			if (params.phase == 0u) {
@@ -3590,6 +3658,9 @@ void main() {
 				vec3 c_min = vec3(dag_float(cbase + 20u), dag_float(cbase + 24u), dag_float(cbase + 28u));
 				vec3 c_max = vec3(dag_float(cbase + 32u), dag_float(cbase + 36u), dag_float(cbase + 40u));
 				if (!local_aabb_visible_planes(record, c_min, c_max, cull.frustum)) {
+					continue;
+				}
+				if (hiz_skip_child(entry.x, value, record, c_min, c_max)) {
 					continue;
 				}
 			}

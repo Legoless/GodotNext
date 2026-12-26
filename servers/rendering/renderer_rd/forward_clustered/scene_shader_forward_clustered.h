@@ -531,6 +531,7 @@ public:
 		bool uses_vertex = false;
 		bool uses_position = false;
 		bool uses_sss = false;
+		bool uses_burley = false; // GodotNext: path_tracer.
 		bool uses_transmittance = false;
 		bool uses_screen_texture = false;
 		bool uses_depth_texture = false;
@@ -651,6 +652,7 @@ public:
 		virtual RID get_rt_vertex_offset_shader() override;
 		// GodotNext: path_tracer (#167).
 		virtual RSE::CullMode get_cull_mode() const override { return cull_mode; }
+		virtual bool uses_diffuse_burley() const override { return uses_burley; }
 		// GodotNext: vsm_caching (#212, plan §21.3 contract S5).
 		virtual uint32_t get_vsm_dynamic_flags() const override;
 		// GodotNext: nextgeo_raster_bins (#155). True when a programmable raster bin can take the material on

@@ -22,13 +22,13 @@ decompile was opened.
   technical-details page
   (https://dev.epicgames.com/documentation/unreal-engine/lumen-technical-details-in-unreal-engine?application_version=5.8)
   says screen traces hand over "if no hit is found, or the ray passes behind a
-  surface"; the march here stops at the first sample that is off screen or
-  behind the depth buffer (beyond the hit thickness). No shader or source was
+  surface"; the march here stops where the ray leaves the screen or is behind
+  the depth buffer (beyond the hit thickness). No shader or source was
   opened. The rest is this project's own: the bias is taken back from the last
-  sample before the stop, which the march saw in front of the depth buffer;
-  each sample is the point of the ray that projects to the sampled pixel
+  point before the stop, which the march saw in front of the depth buffer;
+  each point is the point of the ray that projects to the pixel
   (perspective division, textbook); on the software tier the bias grows to one
-  voxel of the SDF level at that sample, a resume point within that voxel of
+  voxel of the SDF level at that point, a resume point within that voxel of
   the origin starts at the origin, a resumed ray has no start-of-ray escape
   rule, and Detail mode's 2 m range still ends 2 m from the surface the ray
   left.
@@ -44,6 +44,34 @@ decompile was opened.
   instance that was hit (the detail march's instance, else the two-sided
   instance whose mesh SDF is nearest the hit); any other two-sided mesh keeps
   the SDF gradient normal and has no back face. No shader or source was opened.
+
+## The screen march through the depth pyramid (2026-12-25)
+
+`nextgi_screen_march_inc.glsl` replaced 24 even samples per ray, which stepped
+over ledges and posts. It walks the cells of the existing Hi-Z pyramid
+(`screen_space_reflection_hiz.glsl`): it skips a cell when the ray stays in front
+of the nearest depth in it and looks one level finer otherwise, down to single
+pixels, for at most 64 cells. That is the common hierarchical-Z traversal; the
+reference was this repository's own `screen_space_reflection.glsl` (Godot, MIT),
+which names the articles it follows. The rest is this project's own: the slope of
+the depth inside a pixel with a minmod limiter (a textbook slope limiter), the
+10% hit thickness kept from the sampled march, the rule that goes coarser only in
+a new parent cell, and the returned end of a miss. A ray that stays free to its
+end is traced from its origin, because the ray tracing scene also holds what the
+camera does not draw. On the hardware tier the gather's march starts at the
+visible surface, while its world trace starts at the origin that is pulled clear
+of the coarser ray tracing mesh. Checked in `test_nextgi.cpp` ("The screen march
+...") and by `tests/screen_pullback`.
+
+A diffuse ray can also meet a surface from behind: a ray from the ground to the
+near wall of a gap passes behind the wall's top edge on screen. The color there is
+that of the sunlit top, not of the dark side the ray met, and gaps seen from above
+got up to 1.4 times their bounced light. When the normal at the hit pixel points
+along the ray, the world trace now looks for a surface up to the hit thickness
+behind that point and its shading is used. When that place is beyond the world
+trace's end, the ray reads the world radiance cache there, as any other ray does.
+The screen's color stays only when the trace covered the place and found nothing. Reflections do not have this test yet.
+Checked by `tests/gap_light`.
 
 Global hits shade through `nextgi_voxel_lighting_inc.glsl`. That include's
 R11G11B10 layout is already logged in

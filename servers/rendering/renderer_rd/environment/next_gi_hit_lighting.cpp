@@ -521,6 +521,7 @@ struct NextGIHitLighting::ShaderState {
 struct NextGIHitMarkParamsGPU {
 	float inv_view_proj[16] = {};
 	float view_proj[16] = {};
+	float prev_view_proj[16] = {};
 	float camera_pos_radius[4] = {};
 	float screen_size_origin[4] = {};
 	float ambient_color_sky[4] = {};
@@ -531,7 +532,7 @@ struct NextGIHitMarkParamsGPU {
 	uint32_t counts0[4] = {};
 	uint32_t counts1[4] = {};
 };
-static_assert(sizeof(NextGIHitMarkParamsGPU) == 304, "NextGIHitMarkParamsGPU must match nextgi_reflect.glsl.");
+static_assert(sizeof(NextGIHitMarkParamsGPU) == 368, "NextGIHitMarkParamsGPU must match nextgi_reflect.glsl.");
 
 struct NextGIHitLightParamsGPU {
 	float camera_pos_radius[4] = {};
@@ -970,6 +971,7 @@ bool NextGIHitLighting::_dispatch_mark(const ExecuteParams &p_params, uint32_t p
 	NextGIHitMarkParamsGPU mp;
 	_store_projection_hl(p_params.inv_view_proj, mp.inv_view_proj);
 	_store_projection_hl(p_params.view_proj, mp.view_proj);
+	_store_projection_hl(p_params.prev_view_proj, mp.prev_view_proj);
 	mp.camera_pos_radius[0] = p_params.camera_pos.x;
 	mp.camera_pos_radius[1] = p_params.camera_pos.y;
 	mp.camera_pos_radius[2] = p_params.camera_pos.z;

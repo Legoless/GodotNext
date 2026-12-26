@@ -360,13 +360,15 @@ String RendererVirtualShadowMapStorage::get_glsl_defines() {
 	defines += "#define VSM_OVERFLOW_MAX_BIAS " + itos(OVERFLOW_MAX_BIAS) + "u\n";
 	defines += "#define VSM_OVERFLOW_DECAY_FRAMES " + itos(OVERFLOW_DECAY_FRAMES) + "u\n";
 	defines += "#define VSM_OVERFLOW_BIAS_RAISED " + itos(OVERFLOW_BIAS_RAISED) + "u\n";
+	defines += "#define VSM_OVERFLOW_BIAS_MARKED_SHIFT " + itos(OVERFLOW_BIAS_MARKED_SHIFT) + "u\n";
 	defines += "#define VSM_BUCKET_COUNT " + itos(BUCKET_COUNT) + "u\n";
 	defines += "#define VSM_BUCKET_NONE " + itos(BUCKET_NONE) + "u\n";
 	defines += "#define VSM_MAX_DIRECTIONAL_LIGHTS " + itos(MAX_DIRECTIONAL_LIGHTS) + "u\n";
 	defines += "#define VSM_CLIPMAP_TEXEL0_EXPONENT (" + itos(CLIPMAP_TEXEL0_EXPONENT) + ")\n";
 	defines += "#define VSM_CLIPMAP_RESIDENT_MIP " + itos(CLIPMAP_RESIDENT_MIP) + "u\n";
-	const char *state_names[] = { "REQUESTS", "REQUESTS_DROPPED", "AVAILABLE", "CURSOR", "OVERFLOW", "NEW", "KEPT", "EVICTED", "ORPHANED", "STOLEN", "DIRTY", "DIRTY_DIRECTIONAL", "COARSE", "CACHED", "MAX_MAP_REQUESTS", "BIASED_MAPS", "RESIDENT", "RESIDENT_OVERFLOW", "SINK", "DIRTY_STATIC", "DIRTY_DYNAMIC", "DEFERRED_STATIC", "INVALIDATED_STATIC", "INVALIDATED_DYNAMIC", "DIRTY_MAPS_DIRECTIONAL", "DIRTY_MAPS_LOCAL", "FORCED" };
-	static_assert(sizeof(state_names) / sizeof(state_names[0]) == STATE_FORCED + 1, "One name per per-view counter.");
+	defines += "#define VSM_CLIPMAP_BAND_PAGES " + itos(CLIPMAP_BAND_PAGES) + "u\n";
+	const char *state_names[] = { "REQUESTS", "REQUESTS_DROPPED", "AVAILABLE", "CURSOR", "OVERFLOW", "NEW", "KEPT", "EVICTED", "ORPHANED", "STOLEN", "DIRTY", "DIRTY_DIRECTIONAL", "COARSE", "CACHED", "MAX_MAP_REQUESTS", "BIASED_MAPS", "RESIDENT", "RESIDENT_OVERFLOW", "SINK", "DIRTY_STATIC", "DIRTY_DYNAMIC", "DEFERRED_STATIC", "INVALIDATED_STATIC", "INVALIDATED_DYNAMIC", "DIRTY_MAPS_DIRECTIONAL", "DIRTY_MAPS_LOCAL", "FORCED", "DEFER_WAITING", "DEFER_EXEMPT" };
+	static_assert(sizeof(state_names) / sizeof(state_names[0]) == STATE_DEFER_EXEMPT + 1, "One name per per-view counter.");
 	for (uint32_t i = 0; i < sizeof(state_names) / sizeof(state_names[0]); i++) {
 		defines += "#define VSM_STATE_" + String(state_names[i]) + " " + itos(i) + "u\n";
 	}
@@ -382,11 +384,18 @@ String RendererVirtualShadowMapStorage::get_glsl_defines() {
 	defines += "#define VSM_STATE_TOTAL_DEFERRED_STATIC " + itos(STATE_TOTAL_DEFERRED_STATIC) + "u\n";
 	defines += "#define VSM_STATE_TOTAL_INVALIDATED_STATIC " + itos(STATE_TOTAL_INVALIDATED_STATIC) + "u\n";
 	defines += "#define VSM_STATE_TOTAL_INVALIDATED_DYNAMIC " + itos(STATE_TOTAL_INVALIDATED_DYNAMIC) + "u\n";
+	defines += "#define VSM_STATE_TOTAL_RESTORED " + itos(STATE_TOTAL_RESTORED) + "u\n";
 	defines += "#define VSM_STATE_BUCKETS " + itos(STATE_BUCKETS) + "u\n";
 	defines += "#define VSM_STATE_BUCKET_OFFSETS " + itos(STATE_BUCKET_OFFSETS) + "u\n";
 	defines += "#define VSM_STATE_BUCKET_CURSORS " + itos(STATE_BUCKET_CURSORS) + "u\n";
 	defines += "#define VSM_DEFER_BUCKET_COUNT " + itos(DEFER_BUCKET_COUNT) + "u\n";
 	defines += "#define VSM_DEFER_SKIPPED " + itos(DEFER_SKIPPED) + "u\n";
+	defines += "#define VSM_DEFER_COST_UNITS " + itos(DEFER_COST_UNITS) + "u\n";
+	defines += "#define VSM_DEFER_COST_BUDGET " + itos(DEFER_COST_BUDGET) + "u\n";
+	defines += "#define VSM_DEFER_NEW_PAGE_CLUSTERS " + itos(DEFER_NEW_PAGE_CLUSTERS) + "u\n";
+	defines += "#define VSM_PAGE_NEW " + itos(PAGE_NEW) + "u\n";
+	defines += "#define VSM_SAVED_PAGES " + itos(SAVED_PAGES) + "u\n";
+	defines += "#define VSM_POOL_LAYERS " + itos(POOL_LAYERS) + "u\n";
 	defines += "#define VSM_PAGE_FLAG_HAS_DYNAMIC_PREV " + itos(PAGE_FLAG_HAS_DYNAMIC_PREV) + "u\n";
 	defines += "#define VSM_PAGE_FLAG_HAS_DYNAMIC_CURR " + itos(PAGE_FLAG_HAS_DYNAMIC_CURR) + "u\n";
 	defines += "#define VSM_PAGE_DEFER_SHIFT " + itos(PAGE_DEFER_SHIFT) + "u\n";
@@ -395,6 +404,14 @@ String RendererVirtualShadowMapStorage::get_glsl_defines() {
 	defines += "#define VSM_PAGE_ERROR_MASK " + itos(PAGE_ERROR_MASK) + "u\n";
 	defines += "#define VSM_PAGE_FLAG_ERROR_REFRESH " + itos(PAGE_FLAG_ERROR_REFRESH) + "u\n";
 	defines += "#define VSM_PAGE_REFRESH_FRAMES " + itos(PAGE_REFRESH_FRAMES) + "u\n";
+	defines += "#define VSM_PAGE_FLAG_LIGHT_CHANGED " + itos(PAGE_FLAG_LIGHT_CHANGED) + "u\n";
+	defines += "#define VSM_PAGE_FLAG_RESTORED_STATIC " + itos(PAGE_FLAG_RESTORED_STATIC) + "u\n";
+	defines += "#define VSM_PAGE_FLAG_RESTORED_DYNAMIC " + itos(PAGE_FLAG_RESTORED_DYNAMIC) + "u\n";
+	defines += "#define VSM_PAGE_MISSED_SHIFT " + itos(PAGE_MISSED_SHIFT) + "u\n";
+	defines += "#define VSM_PAGE_MISSED_MASK " + itos(PAGE_MISSED_MASK) + "u\n";
+	defines += "#define VSM_RECORD_COST_MASK " + itos(RECORD_COST_MASK) + "u\n";
+	defines += "#define VSM_RECORD_DYNAMIC_SHOWN " + itos(RECORD_DYNAMIC_SHOWN) + "u\n";
+	defines += "#define VSM_RECORD_LIGHT_CHANGED " + itos(RECORD_LIGHT_CHANGED) + "u\n";
 	defines += "#define VSM_STATE_DEFER_BUCKETS " + itos(STATE_DEFER_BUCKETS) + "u\n";
 	defines += "#define VSM_STATE_DEFER_ALLOW " + itos(STATE_DEFER_ALLOW) + "u\n";
 	defines += "#define VSM_STATE_DEFER_USED " + itos(STATE_DEFER_USED) + "u\n";
@@ -430,6 +447,19 @@ String RendererVirtualShadowMapStorage::get_glsl_defines() {
 	defines += "#define VSM_SMRT_DIRECTIONAL_NORMAL_BIAS_TEXELS " + vformat("%.6f", SMRT_DIRECTIONAL_NORMAL_BIAS_TEXELS) + "\n";
 	defines += "#define VSM_SMRT_DEPTH_BIAS_TEXELS " + vformat("%.6f", SMRT_DEPTH_BIAS_TEXELS) + "\n";
 	defines += "#define VSM_SMRT_DIRECTIONAL_MAX_SLOPE " + vformat("%.6f", SMRT_DIRECTIONAL_MAX_SLOPE) + "\n";
+	defines += "#define VSM_SMRT_FACET_JITTER_TEXELS " + vformat("%.6f", SMRT_FACET_JITTER_TEXELS) + "\n";
+	defines += "#define VSM_SMRT_FACET_NORMAL_BIAS_SCALE " + vformat("%.6f", SMRT_FACET_NORMAL_BIAS_SCALE) + "\n";
+	defines += "#define VSM_SMRT_FACET_NDL_MIN " + vformat("%.6f", SMRT_FACET_NDL_MIN) + "\n";
+	defines += "#define VSM_SMRT_FACET_NDL_MAX " + vformat("%.6f", SMRT_FACET_NDL_MAX) + "\n";
+	defines += "#define VSM_SMRT_FACET_DARK_NDL " + vformat("%.6f", SMRT_FACET_DARK_NDL) + "\n";
+	defines += "#define VSM_SMRT_FACET_LIT_NDL " + vformat("%.6f", SMRT_FACET_LIT_NDL) + "\n";
+	defines += "#define VSM_SMRT_FACET_FINE_NDL " + vformat("%.6f", SMRT_FACET_FINE_NDL) + "\n";
+	defines += "#define VSM_SMRT_FACET_INWARD_TEXELS " + vformat("%.6f", SMRT_FACET_INWARD_TEXELS) + "\n";
+	defines += "#define VSM_SMRT_FACET_LINE_MISS " + vformat("%.6f", SMRT_FACET_LINE_MISS) + "\n";
+	defines += "#define VSM_SMRT_FACET_FACING_COS " + vformat("%.6f", SMRT_FACET_FACING_COS) + "\n";
+	defines += "#define VSM_SMRT_FACET_EDGE_COS " + vformat("%.6f", SMRT_FACET_EDGE_COS) + "\n";
+	defines += "#define VSM_SMRT_FACET_NORMAL_TEXELS " + vformat("%.6f", SMRT_FACET_NORMAL_TEXELS) + "\n";
+	defines += "#define VSM_SMRT_FACET_NORMAL_MAX_PIXELS " + vformat("%.6f", SMRT_FACET_NORMAL_MAX_PIXELS) + "\n";
 	defines += "#define VSM_SCREEN_TRACE_VIEW_HEIGHT " + vformat("%.6f", SCREEN_TRACE_VIEW_HEIGHT) + "\n";
 	defines += "#define VSM_SMRT_LOCAL_MAX_REACH " + vformat("%.6f", SMRT_LOCAL_MAX_REACH) + "\n";
 	defines += "#define VSM_SMRT_LOCAL_MAX_TAN_ANGLE " + vformat("%.6f", SMRT_LOCAL_MAX_TAN_ANGLE) + "\n";
@@ -751,6 +781,7 @@ uint32_t RendererVirtualShadowMapStorage::directional_update(RID p_light_instanc
 		}
 		maps->origins[level] = origin;
 	}
+	maps->center = center;
 	maps->axis_x = axis_x;
 	maps->axis_y = axis_y;
 	maps->origins_valid = true;
@@ -763,6 +794,13 @@ Vector2i RendererVirtualShadowMapStorage::get_clipmap_origin(RID p_light_instanc
 	ERR_FAIL_COND_V(maps->range.kind != MAP_KIND_DIRECTIONAL, Vector2i());
 	ERR_FAIL_UNSIGNED_INDEX_V(p_level, maps->range.count, Vector2i());
 	return maps->origins[p_level];
+}
+
+Vector2 RendererVirtualShadowMapStorage::get_clipmap_center(RID p_light_instance) const {
+	const LightMaps *maps = light_maps.getptr(p_light_instance);
+	ERR_FAIL_NULL_V(maps, Vector2());
+	ERR_FAIL_COND_V(maps->range.kind != MAP_KIND_DIRECTIONAL, Vector2());
+	return maps->center;
 }
 
 void RendererVirtualShadowMapStorage::free_all() {
@@ -783,19 +821,24 @@ static_assert(RendererVirtualShadowMapStorage::CLIPMAP_TEXEL0_EXPONENT == -10, "
 static_assert(RendererVirtualShadowMapStorage::cache_frames(RendererVirtualShadowMapStorage::POOL_QUALITY_EPIC) <= RendererVirtualShadowMapStorage::MAX_CACHE_FRAMES, "Every quality's cache frames fit the buckets.");
 static_assert(RendererVirtualShadowMapStorage::MAX_CACHE_FRAMES < RendererVirtualShadowMapStorage::BUCKET_COUNT, "Bucket 0 and one bucket per cached age.");
 static_assert(RendererVirtualShadowMapStorage::STATE_DIRTY_MAPS_LOCAL < RendererVirtualShadowMapStorage::STATE_VIEW_END, "Per-view counters fit their region.");
-static_assert(RendererVirtualShadowMapStorage::STATE_TOTAL_INVALIDATED_DYNAMIC < RendererVirtualShadowMapStorage::STATE_BUCKETS, "Totals fit their region.");
+static_assert(RendererVirtualShadowMapStorage::STATE_TOTAL_RESTORED < RendererVirtualShadowMapStorage::STATE_BUCKETS, "Totals fit their region.");
 static_assert(sizeof(RendererVirtualShadowMapStorage::InvalidationBox) == 48, "InvalidationBox matches VSMInvalidationBox in vsm_invalidate.glsl.");
 // A level's window lies within pages [16, 48] of the next level's; the next level's window at the
 // resident mip holds pages [0, 64 - (origin mod 2^mip)), so 2^mip - 1 must stay below 16.
 static_assert(RendererVirtualShadowMapStorage::CLIPMAP_RESIDENT_MIP < RendererVirtualShadowMapStorage::MIP_COUNT && (1u << RendererVirtualShadowMapStorage::CLIPMAP_RESIDENT_MIP) <= RendererVirtualShadowMapStorage::PAGES_PER_SIDE / 4, "The next level's resident mips always hold the whole finer level.");
+// A level's border is at most PAGES_PER_SIDE / 2 - 1 pages from the camera, half as many of the next level's. The next
+// level's band starts beyond that at every overflow bias, so a point is in one band at most: two requests, not three.
+static_assert(2 * (RendererVirtualShadowMapStorage::PAGES_PER_SIDE / 2 - (1u << RendererVirtualShadowMapStorage::OVERFLOW_MAX_BIAS) - RendererVirtualShadowMapStorage::CLIPMAP_BAND_PAGES) > RendererVirtualShadowMapStorage::PAGES_PER_SIDE / 2 - 1, "A level's band lies before the next level's.");
+static_assert((RendererVirtualShadowMapStorage::CLIPMAP_BAND_PAGES & (RendererVirtualShadowMapStorage::CLIPMAP_BAND_PAGES - 1)) == 0 && RendererVirtualShadowMapStorage::CLIPMAP_BAND_PAGES > 0, "Dividing by the band's width is exact, so that the GPU and the CPU model agree.");
 static_assert(RendererVirtualShadowMapStorage::OVERFLOW_DECAY_FRAMES < 256 && RendererVirtualShadowMapStorage::OVERFLOW_MAX_BIAS < 256, "The bias state packs both in 8 bits.");
 static_assert(RendererVirtualShadowMapStorage::OVERFLOW_BIAS_RAISED == (1u << 16), "The raised bit follows the bias and the decay.");
+static_assert(RendererVirtualShadowMapStorage::OVERFLOW_BIAS_RAISED < (1u << RendererVirtualShadowMapStorage::OVERFLOW_BIAS_MARKED_SHIFT), "The marked bias follows the raised bit.");
 
 bool RendererVirtualShadowMapStorage::MapData::operator==(const MapData &p_other) const {
 	return memcmp(this, &p_other, sizeof(MapData)) == 0;
 }
 
-RendererVirtualShadowMapStorage::MapData RendererVirtualShadowMapStorage::map_data_clipmap(const Basis &p_light_basis, uint32_t p_level, const Vector2i &p_origin, float p_max_distance) {
+RendererVirtualShadowMapStorage::MapData RendererVirtualShadowMapStorage::map_data_clipmap(const Basis &p_light_basis, uint32_t p_level, const Vector2i &p_origin, float p_max_distance, const Vector2 *p_center) {
 	MapData data;
 	// The axes directional_update() centers the levels with.
 	const Vector3 axis_x = p_light_basis.get_column(0).normalized();
@@ -810,6 +853,11 @@ RendererVirtualShadowMapStorage::MapData RendererVirtualShadowMapStorage::map_da
 		data.rows[row][1] = float(axes[row].y);
 		data.rows[row][2] = float(axes[row].z);
 		data.rows[row][3] = 0.0f;
+	}
+	// The camera in the window (clipmap_level_share()). In doubles: far from the world's origin, the camera's own texel
+	// has too many digits for the fraction to fit a float.
+	for (int axis = 0; axis < 2; axis++) {
+		data.rows[3][axis] = p_center != nullptr ? float(double((*p_center)[axis]) * scale - double(p_origin[axis]) * PAGE_SIZE) : float(VIRTUAL_SIZE / 2 + PAGE_SIZE / 2);
 	}
 	data.rows[3][3] = 1.0f;
 	data.origin[0] = p_origin.x;
@@ -1242,7 +1290,8 @@ void RendererVirtualShadowMapStorage::mark_directional_point(const MapData *p_ma
 		return;
 	}
 	// The finest level that holds the point; level + mip as the footprint asks, then the map's overflow
-	// bias. A page outside that mip's window goes to the next level.
+	// bias. A page outside that mip's window goes to the next level. So does a point past the level's border, and one in
+	// the band before it requests the page of both levels (clipmap_level_share()).
 	// GodotNext: vsm_settings_debug (#221) / vsm_local_lights (#216). Plus the light's moving bias (held by
 	// level 0) and per-light resolution bias.
 	int32_t res_int_bias = 0;
@@ -1270,6 +1319,10 @@ void RendererVirtualShadowMapStorage::mark_directional_point(const MapData *p_ma
 		} else if (!clipmap_in_window(origin, level_texel, mip)) {
 			continue;
 		}
+		const float share = level + 1 < count && level_mip <= int32_t(level) ? clipmap_level_share(p_maps[map], level_texel, mip) : 1.0f;
+		if (!(share > 0.0f)) {
+			continue;
+		}
 		const Vector2i page = clipmap_page(level_texel, mip);
 		const uint32_t index = entry_index(map, mip, uint32_t(page.x), uint32_t(page.y));
 		// The last level's far edge: outside its resident mips' window, and no coarser level holds it.
@@ -1290,7 +1343,9 @@ void RendererVirtualShadowMapStorage::mark_directional_point(const MapData *p_ma
 		if (r_sample != nullptr && r_sample->table != nullptr && _sample_confirmed(r_sample, index)) {
 			_sample_record(r_sample, index, clipmap_sample(r_sample->table, p_table_maps, p_maps, first, count, texel0, level, mip));
 		}
-		return;
+		if (share >= 1.0f) {
+			return;
+		}
 	}
 }
 
@@ -1507,7 +1562,7 @@ RendererVirtualShadowMapStorage::AllocationCounts RendererVirtualShadowMapStorag
 			case PAGE_UPDATE_CACHED:
 				counts.cached++;
 				if ((page.pad & PAGE_FLAG_HAS_DYNAMIC_CURR) != 0u) {
-					page.pad = (page.pad & PAGE_ERROR_MASK) | PAGE_FLAG_HAS_DYNAMIC_PREV;
+					page.pad = (page.pad & (PAGE_ERROR_MASK | PAGE_FLAG_RESTORED_DYNAMIC | PAGE_MISSED_MASK)) | PAGE_FLAG_HAS_DYNAMIC_PREV;
 				}
 				break;
 			case PAGE_UPDATE_EVICTED:
@@ -1551,6 +1606,7 @@ RendererVirtualShadowMapStorage::AllocationCounts RendererVirtualShadowMapStorag
 	LocalVector<DeferCandidate> defer_candidates;
 	const uint32_t error_bits = p_error_level << PAGE_ERROR_SHIFT;
 	uint32_t defer_bucket_counts[DEFER_BUCKET_COUNT] = {};
+	uint32_t exempt = 0;
 	uint32_t cursor = 0;
 	for (uint32_t phase = 0; phase < 3; phase++) {
 		for (uint32_t i = 0; i < p_request_count; i++) {
@@ -1576,7 +1632,9 @@ RendererVirtualShadowMapStorage::AllocationCounts RendererVirtualShadowMapStorag
 					if (p < p_pool_pages) {
 						const uint32_t wait = (r_pages[p].pad & PAGE_DEFER_MASK) >> PAGE_DEFER_SHIFT;
 						r_pages[p].pad &= ~PAGE_DEFER_MASK;
-						if (p_deferred_budget > 0u && !forced_dirty) {
+						if (p_deferred_budget > 0u && !forced_dirty && defer_exempt(entry, r_pages[p].pad)) {
+							exempt++;
+						} else if (p_deferred_budget > 0u && !forced_dirty) {
 							const uint32_t coverage = coverage_bucket(p_page_coverage != nullptr ? p_page_coverage[p] : 0u);
 							const uint32_t b = MIN(coverage + wait, DEFER_BUCKET_COUNT - 1u);
 							r_pages[p].bucket = b;
@@ -1626,11 +1684,11 @@ RendererVirtualShadowMapStorage::AllocationCounts RendererVirtualShadowMapStorag
 	if (p_deferred_budget > 0u && !defer_candidates.is_empty()) {
 		uint32_t allow[DEFER_BUCKET_COUNT] = {};
 		uint32_t used[DEFER_BUCKET_COUNT] = {};
-		// GodotNext: vsm_scroll_budget. New and forced pages always render, so they use the budget first and
+		// GodotNext: vsm_scroll_budget. New, forced and exempt pages always render, so they use the budget first and
 		// only what they leave goes to kept static pages. A clipmap scroll's burst of new pages then defers
 		// the static refreshes (they keep their cached depth) instead of overflowing the NextGeo shadow cull,
 		// whose overflow leaves pages partly drawn that shade lit for a frame (MODE_DEFER_SCAN on the GPU).
-		uint32_t remaining = p_deferred_budget - MIN(p_deferred_budget, counts.new_pages + counts.forced);
+		uint32_t remaining = p_deferred_budget - MIN(p_deferred_budget, counts.new_pages + counts.forced + exempt);
 		for (int32_t b = int32_t(DEFER_BUCKET_COUNT) - 1; b >= 0; b--) {
 			const uint32_t c = defer_bucket_counts[b];
 			const uint32_t take = MIN(c, remaining);
@@ -1725,6 +1783,7 @@ static void _invalidate_entry_cpu(uint32_t *r_table, uint32_t p_index, uint32_t 
 	const uint32_t p = p_grid_width > 0 ? (VSM::entry_page_y(entry) * p_grid_width + VSM::entry_page_x(entry)) : UINT32_MAX;
 	uint32_t flags = p_dirty_flags & VSM::ENTRY_DIRTY_MASK;
 	if (p_dynamic_if_used && r_pages != nullptr && p < p_pool_pages) {
+		r_pages[p].pad |= VSM::PAGE_FLAG_LIGHT_CHANGED; // Only a changed light asks for dynamic_if_used.
 		if ((r_pages[p].pad & (VSM::PAGE_FLAG_HAS_DYNAMIC_PREV | VSM::PAGE_FLAG_HAS_DYNAMIC_CURR)) != 0u) {
 			flags |= VSM::ENTRY_DIRTY_DYNAMIC;
 		}
@@ -1943,7 +2002,7 @@ uint32_t RendererVirtualShadowMapStorage::overflow_bias_update(uint32_t p_state,
 			decay = 0;
 		}
 	}
-	return bias | (decay << 8) | (raised ? OVERFLOW_BIAS_RAISED : 0u);
+	return bias | (decay << 8) | (raised ? OVERFLOW_BIAS_RAISED : 0u) | ((p_state & 0xFFu) << OVERFLOW_BIAS_MARKED_SHIFT);
 }
 
 /* NON-NANITE PAGE CULLING AND RASTER (#218) */
@@ -3524,8 +3583,18 @@ float RendererVirtualShadowMapStorage::screen_space_smart_bias_advance(float p_c
 	return MIN(p_clear_dist * 0.50f, p_footprint * 2.0f);
 }
 
-bool RendererVirtualShadowMapStorage::clipmap_projection_select(const MapData *p_maps, uint32_t p_table_maps, const uint32_t *p_map_bias, uint32_t p_first, uint32_t p_count, const Vector2i &p_texel0, float p_footprint, int32_t p_lod_bias, uint32_t &r_level, uint32_t &r_mip, uint32_t p_light_flags) {
-	// The same choice as mark_directional_point()'s fine request, with the light's moving bias (#221) held by
+float RendererVirtualShadowMapStorage::clipmap_level_share(const MapData &p_map, const Vector2i &p_level_texel, uint32_t p_mip) {
+	// From the camera to the texel's center. Every step here is exact in 32-bit floats for a point in the window, so the
+	// GPU's copy gives the same share.
+	const float x = std::fabs(float(p_level_texel.x - p_map.origin[0] * int32_t(PAGE_SIZE)) + 0.5f - p_map.rows[3][0]);
+	const float y = std::fabs(float(p_level_texel.y - p_map.origin[1] * int32_t(PAGE_SIZE)) + 0.5f - p_map.rows[3][1]);
+	// The camera is in the page after the window's middle, and the window at p_mip may end 2^p_mip - 1 pages early.
+	const float border = float(PAGE_SIZE) * (float(PAGES_PER_SIDE / 2) - float(1u << p_mip));
+	return CLAMP((border - MAX(x, y)) / float(CLIPMAP_BAND_PAGES * PAGE_SIZE), 0.0f, 1.0f);
+}
+
+bool RendererVirtualShadowMapStorage::clipmap_projection_select(const MapData *p_maps, uint32_t p_table_maps, const uint32_t *p_map_bias, uint32_t p_first, uint32_t p_count, const Vector2i &p_texel0, float p_footprint, int32_t p_lod_bias, uint32_t &r_level, uint32_t &r_mip, uint32_t p_light_flags, float p_level_noise) {
+	// The same choice as mark_directional_point()'s fine requests, with the light's moving bias (#221) held by
 	// level 0 and per-light resolution bias (#216).
 	int32_t res_int_bias = 0;
 	float res_scale = 1.0f;
@@ -3543,13 +3612,17 @@ bool RendererVirtualShadowMapStorage::clipmap_projection_select(const MapData *p
 		}
 		uint32_t mip = biased_mip(level_mip - int32_t(level), 0);
 		if (p_map_bias != nullptr) {
-			mip = MIN(mip + overflow_bias(p_map_bias[map]), MIP_COUNT - 1);
+			mip = MIN(mip + overflow_bias_marked(p_map_bias[map]), MIP_COUNT - 1);
 		}
 		if (level + 1 == p_count) {
 			while (mip > 0 && !clipmap_in_window(origin, level_texel, mip)) {
 				mip--;
 			}
 		} else if (!clipmap_in_window(origin, level_texel, mip)) {
+			continue;
+		}
+		const float share = level + 1 < p_count && level_mip <= int32_t(level) ? clipmap_level_share(p_maps[map], level_texel, mip) : 1.0f;
+		if (share < 1.0f && !(p_level_noise < share)) {
 			continue;
 		}
 		r_level = level;
@@ -3574,6 +3647,29 @@ RendererVirtualShadowMapStorage::LookupResult RendererVirtualShadowMapStorage::c
 		}
 	}
 	return LookupResult();
+}
+
+RendererVirtualShadowMapStorage::LookupResult RendererVirtualShadowMapStorage::clipmap_receiver_page(const uint32_t *p_table, uint32_t p_table_maps, const MapData *p_maps, const uint32_t *p_map_bias, uint32_t p_first, uint32_t p_count, const Vector2i &p_texel0, float p_footprint, int32_t p_lod_bias, uint32_t p_light_flags, uint32_t p_level, uint32_t p_mip, uint32_t &r_level) {
+	r_level = p_level;
+	LookupResult result = clipmap_sample_level(p_table, p_table_maps, p_maps, p_first, p_count, p_texel0, p_level, p_mip, r_level);
+	if (!result.valid || r_level + result.mip > p_level + p_mip) {
+		// The picked page is missing (overflow, or a deferred draw). In a level's band the marking pass requested the
+		// other level's page too: noise 0 and 1 give both levels there, and the picked one twice elsewhere.
+		for (uint32_t pick = 0; pick < 2; pick++) {
+			uint32_t level = 0;
+			uint32_t mip = 0;
+			if (!clipmap_projection_select(p_maps, p_table_maps, p_map_bias, p_first, p_count, p_texel0, p_footprint, p_lod_bias, level, mip, p_light_flags, float(pick)) || level == p_level) {
+				continue;
+			}
+			const MapData &map = p_maps[p_first + level];
+			const LookupResult other = lookup_clipmap(p_table, p_table_maps, p_first + level, Vector2i(map.origin[0], map.origin[1]), clipmap_level_texel(p_texel0, level), mip, true);
+			if (other.valid && (!result.valid || level + other.mip < r_level + result.mip)) {
+				result = other;
+				r_level = level;
+			}
+		}
+	}
+	return result;
 }
 
 uint32_t RendererVirtualShadowMapStorage::face_projection_select(const MapData *p_maps, uint32_t p_table_maps, uint32_t p_map_base, uint32_t p_light_flags, const Vector3 &p_world, float &r_w) {
@@ -3625,6 +3721,23 @@ static bool _smrt_clipmap_depth(const RendererVirtualShadowMapStorage::Projectio
 			}
 		}
 	}
+	// A ray can also leave this level past its border, where the pixels request the next level only. Prefer that page
+	// over a coarse mip of this level.
+	const uint32_t next_mip = p_mip > 0 ? p_mip - 1 : 0;
+	if (result.valid && p_level + 1 < p_count && level + result.mip > p_level + 1 + next_mip && p_first + p_level + 1 < p_in.table_maps) {
+		const uint32_t map = p_first + p_level + 1;
+		if (VSM::clipmap_level_share(p_in.maps[map - 1], VSM::clipmap_level_texel(texel0, p_level), p_mip) < 1.0f) {
+			const Vector2i origin(p_in.maps[map].origin[0], p_in.maps[map].origin[1]);
+			// Its page is at a finer mip if fewer of its pages overflowed, but no finer than its own bias. A page below
+			// that is left from an earlier frame.
+			const uint32_t marked_bias = p_in.map_bias != nullptr ? VSM::overflow_bias_marked(p_in.map_bias[map]) : 0;
+			const VSM::LookupResult neighbor = VSM::lookup_clipmap(p_in.table, p_in.table_maps, map, origin, VSM::clipmap_level_texel(texel0, p_level + 1), marked_bias, true);
+			if (neighbor.valid && p_level + 1 + neighbor.mip < level + result.mip) {
+				result = neighbor;
+				level = p_level + 1;
+			}
+		}
+	}
 	if (!result.valid) {
 		return false;
 	}
@@ -3644,6 +3757,23 @@ static void _smrt_texel_span(const Vector2 &p_slope, const Vector2 &p_to_center,
 	r_leave = MIN((center_x + 0.5f) * inv_x, (center_y + 0.5f) * inv_y);
 }
 
+float RendererVirtualShadowMapStorage::smrt_facet_texel_share(float p_texel, float p_footprint) {
+	return CLAMP(p_texel / MAX(p_footprint, 1.0e-6f) - 1.0f, 0.0f, 1.0f);
+}
+
+float RendererVirtualShadowMapStorage::smrt_facet_normal_radius(float p_share, float p_texel, float p_footprint) {
+	return p_share * MIN(SMRT_FACET_NORMAL_TEXELS * p_texel / MAX(p_footprint, 1.0e-6f), SMRT_FACET_NORMAL_MAX_PIXELS);
+}
+
+Vector2i RendererVirtualShadowMapStorage::smrt_facet_normal_pixel(const Vector2 &p_noise, float p_radius) {
+	return Vector2i(int32_t(std::round((float(p_noise.x) * 2.0f - 1.0f) * p_radius)), int32_t(std::round((float(p_noise.y) * 2.0f - 1.0f) * p_radius)));
+}
+
+Vector3 RendererVirtualShadowMapStorage::smrt_facet_nearby_normal(const Vector3 &p_delta, const Vector3 &p_normal, const Vector3 &p_nearby, float p_radius, float p_footprint) {
+	const bool same_surface = Math::abs(float(p_delta.dot(p_normal))) <= MAX(p_radius, 1.0f) * p_footprint;
+	return same_surface && float(p_nearby.dot(p_normal)) > SMRT_FACET_EDGE_COS ? p_nearby : p_normal;
+}
+
 float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput &p_in, uint32_t p_map_base, uint32_t p_light_flags, const Vector3 &p_world, const Vector3 &p_normal, float p_tan_half_angle) {
 	if (p_in.out_rays_traced != nullptr) {
 		*p_in.out_rays_traced = 0;
@@ -3660,7 +3790,7 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 	const Vector2i initial_texel0 = clipmap_texel0(level0, p_world);
 	uint32_t level = 0;
 	uint32_t mip = 0;
-	if (!clipmap_projection_select(p_in.maps, p_in.table_maps, p_in.map_bias, first, count, initial_texel0, p_in.footprint, p_in.lod_bias, level, mip, p_light_flags)) {
+	if (!clipmap_projection_select(p_in.maps, p_in.table_maps, p_in.map_bias, first, count, initial_texel0, p_in.footprint, p_in.lod_bias, level, mip, p_light_flags, p_in.level_noise)) {
 		return 1.0f;
 	}
 	// GodotNext: #319 Step 4. Skip SMRT where N.L + A <= 0 (exempting backlight/transmittance/SSS via
@@ -3671,7 +3801,7 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 	// GodotNext: vsm_fog_translucency (#215). Resolve the resident page first so normal bias, PCF spacing
 	// and SMRT reach scale to the actual resident mip (e.g. coarse pages under translucent SMRT or overflow).
 	uint32_t resident_level = level;
-	const LookupResult probe = clipmap_sample_level(p_in.table, p_in.table_maps, p_in.maps, first, count, initial_texel0, level, mip, resident_level);
+	const LookupResult probe = clipmap_receiver_page(p_in.table, p_in.table_maps, p_in.maps, p_in.map_bias, first, count, initial_texel0, p_in.footprint, p_in.lod_bias, p_light_flags, level, mip, resident_level);
 	if (!probe.valid) {
 		return 1.0f;
 	}
@@ -3681,8 +3811,8 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 	const float bias_scale = CLAMP(p_in.bias_scale, 0.25f, 1.0f);
 	const float offset = texel * SMRT_DIRECTIONAL_NORMAL_BIAS_TEXELS * bias_scale * std::sqrt(MAX(1.0f - n_dot_l * n_dot_l, 0.0f));
 	const Vector3 receiver = p_world + p_normal * offset;
-	const Vector2 t(row_dot(level0.rows[0], receiver), row_dot(level0.rows[1], receiver));
-	const float depth = row_dot(level0.rows[2], receiver);
+	Vector2 t(row_dot(level0.rows[0], receiver), row_dot(level0.rows[1], receiver));
+	float depth = row_dot(level0.rows[2], receiver);
 	// Level 0 texels per meter across the light.
 	const float texels_per_meter = std::ldexp(1.0f, -CLIPMAP_TEXEL0_EXPONENT);
 	const float scale = std::ldexp(1.0f, int32_t(level + mip));
@@ -3690,7 +3820,7 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 	const Vector3 lx(level0.rows[0][0] * level0.texel_scale, level0.rows[0][1] * level0.texel_scale, level0.rows[0][2] * level0.texel_scale);
 	const Vector3 ly(level0.rows[1][0] * level0.texel_scale, level0.rows[1][1] * level0.texel_scale, level0.rows[1][2] * level0.texel_scale);
 	const float inv_ndl = n_dot_l > 0.0f ? (1.0f / MAX(n_dot_l, 0.4f / SMRT_DIRECTIONAL_MAX_SLOPE)) : 0.0f;
-	const Vector2 rp_slope(
+	Vector2 rp_slope(
 			CLAMP(float(p_normal.dot(lx)) * inv_ndl, -SMRT_DIRECTIONAL_MAX_SLOPE, SMRT_DIRECTIONAL_MAX_SLOPE),
 			CLAMP(float(p_normal.dot(ly)) * inv_ndl, -SMRT_DIRECTIONAL_MAX_SLOPE, SMRT_DIRECTIONAL_MAX_SLOPE));
 
@@ -3722,7 +3852,48 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 	const float first_height = texel * SMRT_FIRST_STEP_TEXELS * bias_scale;
 	const float depth_bias = SMRT_DEPTH_BIAS_TEXELS * (0.5f + 0.5f * bias_scale);
 	const float level_extent = CLIPMAP_LEVEL0_EXTENT * scale;
-	const float sub_scale = CLAMP((n_dot_l - 0.15f) * 2.5f, 0.0f, 1.0f);
+	float sub_scale = CLAMP((n_dot_l - 0.15f) * 2.5f, 0.0f, 1.0f);
+	float sub_width = 1.0f;
+	float light = 1.0f;
+	if (p_in.facet_normal != nullptr) { // vsm_smrt_dir_facet().
+		const Vector3 &facet_normal = *p_in.facet_normal;
+		const float facet_ndl = CLAMP(float(facet_normal.dot(toward)), -1.0f, 1.0f);
+		const float share = p_in.facet_share * (1.0f - CLAMP((facet_ndl - SMRT_FACET_NDL_MIN) / (SMRT_FACET_NDL_MAX - SMRT_FACET_NDL_MIN), 0.0f, 1.0f));
+		const float facet_offset = texel * SMRT_DIRECTIONAL_NORMAL_BIAS_TEXELS * (1.0f + (SMRT_FACET_NORMAL_BIAS_SCALE - 1.0f) * share) * bias_scale * std::sqrt(MAX(1.0f - facet_ndl * facet_ndl, 0.0f));
+		const Vector3 facet_receiver = p_world + facet_normal * facet_offset;
+		t = Vector2(row_dot(level0.rows[0], facet_receiver), row_dot(level0.rows[1], facet_receiver));
+		depth = row_dot(level0.rows[2], facet_receiver);
+		const float facet_inv_ndl = facet_ndl > 0.0f ? (1.0f / MAX(facet_ndl, 0.4f / SMRT_DIRECTIONAL_MAX_SLOPE)) : 0.0f;
+		rp_slope = Vector2(
+				CLAMP(float(facet_normal.dot(lx)) * facet_inv_ndl, -SMRT_DIRECTIONAL_MAX_SLOPE, SMRT_DIRECTIONAL_MAX_SLOPE),
+				CLAMP(float(facet_normal.dot(ly)) * facet_inv_ndl, -SMRT_DIRECTIONAL_MAX_SLOPE, SMRT_DIRECTIONAL_MAX_SLOPE));
+		sub_scale = facet_ndl > 0.0f ? CLAMP((facet_ndl - 0.15f) * 2.5f, 0.0f, 1.0f) : p_in.facet_share;
+		sub_width = 1.0f + (SMRT_FACET_JITTER_TEXELS - 1.0f) * share;
+		const auto in_map = [&]() -> bool { // vsm_smrt_facet_in_map().
+			const Vector2 outward(float(facet_normal.dot(lx)), float(facet_normal.dot(ly)));
+			float stored = 0.0f;
+			float stored_texel = texel;
+			if (_smrt_clipmap_depth(p_in, first, count, t, level, mip, stored, stored_texel)) {
+				const Vector2 cell = t / (stored_texel * texels_per_meter);
+				const Vector2 to_center = (Vector2(0.5f, 0.5f) - (cell - cell.floor())) * stored_texel;
+				const float plane = depth + (float(outward.dot(to_center)) + facet_offset) / MIN(facet_ndl, -0.05f); // Not lifted.
+				if (stored < MAX(depth, plane + stored_texel)) {
+					return true;
+				}
+			}
+			const Vector2 inward = t - outward * (SMRT_FACET_INWARD_TEXELS * scale / MAX(float(outward.length()), 1.0e-6f));
+			return _smrt_clipmap_depth(p_in, first, count, inward, level, mip, stored, stored_texel) && stored < depth;
+		};
+		// vsm_smrt_facet_light().
+		light = CLAMP(1.0f - (facet_ndl + SMRT_FACET_FINE_NDL * (1.0f - p_in.facet_share)) / SMRT_FACET_DARK_NDL, 0.0f, 1.0f);
+		light += (1.0f - light) * CLAMP(p_in.facet_own_n_dot_l / SMRT_FACET_LIT_NDL, 0.0f, 1.0f);
+		if (light < 1.0f && !in_map()) {
+			light = 1.0f;
+		}
+		if (light <= 0.0f) {
+			return 0.0f; // No ray needed.
+		}
+	}
 	const Vector2 sub_noise(
 			float(p_in.noise.x) + 0.381966f - std::floor(float(p_in.noise.x) + 0.381966f),
 			float(p_in.noise.y) + 0.754878f - std::floor(float(p_in.noise.y) + 0.754878f));
@@ -3734,7 +3905,14 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 		// projects behind its own depth buffer surface.
 		const float sub_u = float(p_ray) * 0.7548777f + float(sub_noise.x);
 		const float sub_v = float(p_ray) * 0.618034f + float(sub_noise.y);
-		const Vector2 sub_tx = Vector2(sub_u - std::floor(sub_u) - 0.5f, sub_v - std::floor(sub_v) - 0.5f) * sub_scale;
+		Vector2 sub_tx = Vector2(sub_u - std::floor(sub_u) - 0.5f, sub_v - std::floor(sub_v) - 0.5f) * sub_width;
+		// Full width across the receiver's slope, faded along it at a grazing sun: see vsm_smrt_dir_trace_ray().
+		const float rp_slope_sq = float(rp_slope.length_squared());
+		if (rp_slope_sq > 1.0e-8f) {
+			sub_tx -= rp_slope * (float(rp_slope.dot(sub_tx)) / rp_slope_sq * (1.0f - sub_scale));
+		} else {
+			sub_tx *= sub_scale;
+		}
 		const Vector2 ray_t = t + sub_tx * scale;
 		const float ray_depth = depth + MIN(float(rp_slope.x * sub_tx.x) + float(rp_slope.y * sub_tx.y), 0.0f) * texel;
 		// The ray's slope across the light: a point of the light's disk, in tangent units.
@@ -3848,7 +4026,7 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 			if (p_in.out_rays_traced != nullptr) {
 				*p_in.out_rays_traced = traced;
 			}
-			return p0 ? 1.0f : 0.0f;
+			return p0 ? light : 0.0f;
 		}
 		for (uint32_t ray = 1u; ray + 1u < rays; ray++) {
 			lit += trace_ray(ray) ? 1u : 0u;
@@ -3863,7 +4041,7 @@ float RendererVirtualShadowMapStorage::shadow_directional(const ProjectionInput 
 	if (p_in.out_rays_traced != nullptr) {
 		*p_in.out_rays_traced = traced;
 	}
-	return float(lit) / float(rays);
+	return light * float(lit) / float(rays);
 }
 
 float RendererVirtualShadowMapStorage::prefiltered_distant(const ProjectionInput &p_in, uint32_t p_first, uint32_t p_count, const Vector2 &p_t, float p_depth, uint32_t p_level, uint32_t p_mip) {
@@ -3988,7 +4166,7 @@ float RendererVirtualShadowMapStorage::shadow_local(const ProjectionInput &p_in,
 	int32_t res_int_bias = 0;
 	float res_scale = 1.0f;
 	resolution_bias_parts(p_light_flags, res_int_bias, res_scale);
-	const int32_t bias = p_in.lod_bias + face.lod_bias + res_int_bias + (p_in.map_bias != nullptr ? int32_t(overflow_bias(p_in.map_bias[map])) : 0);
+	const int32_t bias = p_in.lod_bias + face.lod_bias + res_int_bias + (p_in.map_bias != nullptr ? int32_t(overflow_bias_marked(p_in.map_bias[map])) : 0);
 	uint32_t mip = biased_mip(int32_t(face_mip(w * face.texel_scale, p_in.footprint * res_scale)), bias);
 	if ((p_light_flags & LIGHT_FLAGS_DISTANT_COARSE) != 0u && mip < COARSE_FIRST_MIP) {
 		mip = COARSE_FIRST_MIP;
@@ -4170,11 +4348,11 @@ float RendererVirtualShadowMapStorage::transmittance_directional(const Projectio
 	} else {
 		uint32_t level = 0;
 		uint32_t mip = 0;
-		if (!clipmap_projection_select(p_in.maps, p_in.table_maps, p_in.map_bias, first, count, texel0, p_in.footprint, p_in.lod_bias, level, mip, p_light_flags)) {
+		if (!clipmap_projection_select(p_in.maps, p_in.table_maps, p_in.map_bias, first, count, texel0, p_in.footprint, p_in.lod_bias, level, mip, p_light_flags, p_in.level_noise)) {
 			return -1.0f;
 		}
 		uint32_t found_level = level;
-		result = clipmap_sample_level(p_in.table, p_in.table_maps, p_in.maps, first, count, texel0, level, mip, found_level);
+		result = clipmap_receiver_page(p_in.table, p_in.table_maps, p_in.maps, p_in.map_bias, first, count, texel0, p_in.footprint, p_in.lod_bias, p_light_flags, level, mip, found_level);
 	}
 	if (!result.valid) {
 		return -1.0f;
@@ -4198,7 +4376,7 @@ float RendererVirtualShadowMapStorage::transmittance_local(const ProjectionInput
 		int32_t res_int_bias = 0;
 		float res_scale = 1.0f;
 		resolution_bias_parts(p_light_flags, res_int_bias, res_scale);
-		const int32_t bias = p_in.lod_bias + face.lod_bias + res_int_bias + (p_in.map_bias != nullptr ? int32_t(overflow_bias(p_in.map_bias[map])) : 0);
+		const int32_t bias = p_in.lod_bias + face.lod_bias + res_int_bias + (p_in.map_bias != nullptr ? int32_t(overflow_bias_marked(p_in.map_bias[map])) : 0);
 		mip = biased_mip(int32_t(face_mip(w * face.texel_scale, p_in.footprint * res_scale)), bias);
 		if ((p_light_flags & LIGHT_FLAGS_DISTANT_COARSE) != 0u && mip < COARSE_FIRST_MIP) {
 			mip = COARSE_FIRST_MIP;

@@ -138,6 +138,7 @@ private:
 		// GodotNext: vsm_caching (#212).
 		ALLOCATE_MODE_DEFER_SCAN,
 		ALLOCATE_MODE_DEFER_APPLY,
+		ALLOCATE_MODE_RESTORE, // Run by restore_unfinished_pages(), after the raster.
 		ALLOCATE_MODE_MAX,
 	};
 	// GodotNext: vsm_caching (#212).
@@ -180,7 +181,8 @@ private:
 		uint32_t phase = 0;
 		uint32_t deferred_budget = 0; // GodotNext: vsm_caching (#212).
 		uint32_t error_level = 0; // GodotNext: vsm_caching (#212). page_error_level() of the view.
-		uint32_t pad[3] = {};
+		uint32_t cluster_capacity = 0; // The NextGeo shadow cluster list. 0: the budget counts pages only.
+		uint32_t pad[2] = {};
 	};
 	static_assert(sizeof(AllocatePushConstant) % 16 == 0, "Push constants are a multiple of 16 bytes.");
 	// A directional light of the current view (VSMViewParams::directional).
@@ -221,11 +223,16 @@ private:
 	RID free_list_buffer;
 	RID dirty_buffer;
 	RID dirty_index_buffer; // GodotNext: vsm_footprint_culling (#317). Physical page -> dirty-list index (pool_pages uints).
-	RID dynamic_mask_buffer; // GodotNext: vsm_dynamic_layer_skip (#319). Word 0 = grid_width; words 1.. = 1 bit per physical page with layer-1 geometry.
+	RID dynamic_mask_buffer; // GodotNext: vsm_dynamic_layer_skip (#319). Word 0 = grid_width; words 1.. = 1 bit per physical page with layer-1 geometry, then one word per page: the static clusters of its last draw.
 	RID request_buffer;
 	RID page_coverage_buffer; // GodotNext: vsm_caching (#212). Screen pixels per physical page.
+	RID saved_pages_buffer; // The old depth of the first SAVED_PAGES dirty pages, from MODE_CLEAR to MODE_RESTORE.
 	uint32_t page_buffers_pages = 0;
 	uint32_t request_buffer_capacity = 0;
+	// The view's allocation bindings and constants: MODE_RESTORE runs with them after the raster.
+	LocalVector<RD::Uniform> allocate_uniforms;
+	AllocatePushConstant allocate_push;
+	bool restore_pending = false;
 	// Fixed size / dynamically grown.
 	RID state_buffer;
 	RID view_buffer;
@@ -275,6 +282,7 @@ private:
 		uint32_t frame = 0;
 		uint32_t cache_frames = 0;
 		uint32_t deferred_budget = 0; // GodotNext: vsm_caching (#212).
+		uint32_t cluster_capacity = 0;
 		uint32_t error_level = 0;
 		uint32_t omni_count = 0;
 		uint32_t spot_count = 0;
@@ -300,6 +308,7 @@ private:
 		RID dirty_index; // GodotNext: vsm_footprint_culling (#317).
 		RID indirect;
 		RID page_coverage; // GodotNext: vsm_caching (#212).
+		RID page_costs; // Each page's static cluster count before allocation: what the deferral weighed.
 		// GodotNext: vsm_caching (#212). The invalidation pass (vsm_invalidate.glsl): its inputs, and the page
 		// table and page records before and after it, for the CPU models invalidate_map_model() and
 		// invalidate_box_model().
@@ -655,6 +664,8 @@ public:
 		bool has_dynamic_casters = false;
 		// Optional per-view kept DIRTY_STATIC cap from NextGeo VSM adaptive slicing (0 = unlimited).
 		uint32_t nanite_static_defer_budget = 0;
+		// The NextGeo shadow cluster list that budget protects: with it, the budget weighs pages by their clusters.
+		uint32_t nanite_cluster_capacity = 0;
 		// The geometry error, in shadow texels, that the NextGeo shadow cull draws this view's pages with.
 		float max_texel_error = 1.0f;
 	};
@@ -665,6 +676,9 @@ public:
 	// Whether VSM marks pages for views (VSM on, the pool and the marking shaders ready).
 	bool is_marking_enabled();
 	void mark_and_allocate(const MarkInput &p_input);
+	// After the view's shadow raster: gives the pages a cull overflow left unfinished their old depth back. They stay
+	// dirty. A second call in the same view does nothing.
+	void restore_unfinished_pages();
 	// The configurable resolution LOD bias, in mips (#221 wires the settings).
 	void set_lod_bias(int32_t p_directional, int32_t p_local);
 	// The GPU check of RenderingServer.virtual_shadow_maps_request_check(): arms the next marked view's

@@ -138,7 +138,8 @@ struct NextGIWRCParamsGPU {
 	uint32_t page_rect_count = 0;
 	// GodotNext: nextgi_wrc_shift (#254). Bit L: level L's probes take their trace without history.
 	uint32_t fresh_levels = 0;
-	uint32_t pad[2] = {};
+	uint32_t pad = 0;
+	uint32_t sky_enabled = 0; // 2 (NEXTGI_SKY_WITH_MEANS) when the sky map's levels are plain means.
 	float inv_view_proj[16] = {};
 	float volume[4] = {}; // x width, y height, z near, w far.
 	// GodotNext: nextgi_view_math. nextgi_wrc_update.glsl declares this vec4; before it was
@@ -1086,7 +1087,7 @@ void NextGIWRC::update(RenderDataRD *p_render_data) {
 	params.probe_base = cursor;
 	params.probe_count = trace_probes;
 	uint32_t translucency_teleport_mask = 0u;
-	params.pad[0] = nextgi_wrc_pack_translucency_shift(translucency_previous_origin, origin, has_translucency_previous_origin, translucency_teleport_mask);
+	params.pad = nextgi_wrc_pack_translucency_shift(translucency_previous_origin, origin, has_translucency_previous_origin, translucency_teleport_mask);
 	params.fresh_levels = translucency_teleport_mask;
 	previous_origin = origin;
 	has_previous_origin = true;
@@ -1131,6 +1132,7 @@ void NextGIWRC::update(RenderDataRD *p_render_data) {
 	// Environment.nextgi_read_sky_light off keeps the sky out of the cache: misses read the
 	// background color, as they did before the sky term.
 	params.sky[3] = sky_radiance.is_valid() && sky_read ? sky_rad_scale : 0.0f;
+	params.sky_enabled = params.sky[3] > 0.0f ? (scene->get_sky()->sky_radiance_mipmaps_are_means() ? 2 : 1) : 0;
 	const Vector3 forward = -p_render_data->scene_data->cam_transform.basis.get_column(2).normalized();
 	if (!has_previous_camera || camera.distance_to(previous_camera_position) > 16.0f || forward.dot(previous_camera_forward) < 0.5f || previous_sky_read != sky_read) {
 		volume_history_valid = false;

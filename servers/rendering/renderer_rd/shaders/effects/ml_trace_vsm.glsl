@@ -236,9 +236,11 @@ void main() {
 			float tan_half = cos_angle < 1.0 ? sqrt(max(1.0 - cos_angle * cos_angle, 0.0)) / max(cos_angle, 1e-4) : 0.0;
 			// Godot stores angular diameter in size = 1 - cos(diameter); half angle tan is ~0.5 * tan(diameter).
 			tan_half *= 0.5;
-			vis = vsm_shadow_directional(dl.vsm_map_base, dl.vsm_flags, world_pos, world_normal, tan_half, view_depth, noise);
+			// Picks the clipmap level in the band before a level's border, the same one for both.
+			float level_noise = vsm_blue_noise_sample(fpx + uvec2(11u, 23u), float((params.sample_config.z + k * 13u) & 1023u)).x;
+			vis = vsm_shadow_directional(dl.vsm_map_base, dl.vsm_flags, world_pos, world_normal, tan_half, view_depth, noise, level_noise);
 			if (vis < 0.999) {
-				float dist = vsm_transmittance_directional(dl.vsm_map_base, dl.vsm_flags, world_pos, view_depth);
+				float dist = vsm_transmittance_directional(dl.vsm_map_base, dl.vsm_flags, world_pos, view_depth, level_noise);
 				if (dist >= 0.0) {
 					hit_t = min(dist, ML_HIT_DIST_MISS);
 				}

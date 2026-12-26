@@ -156,6 +156,26 @@ float nextgeo_record_vertex_offset_bound(NextGeoInstanceRecord p_record) {
 	return max(unpackHalf2x16(p_record.gi_flags >> 16u).x, 0.0);
 }
 
+// Mesh-space growth per axis that holds every vertex offset the raster clamp allows. A world_vertex_coords shader may move
+// a vertex by the bound times the instance's largest scale, in any world direction; along a less scaled axis that is
+// more than the bound in mesh space.
+vec3 nextgeo_record_vertex_offset_growth(NextGeoInstanceRecord p_record) {
+	float bound = nextgeo_record_vertex_offset_bound(p_record);
+	if (bound <= 0.0 || (p_record.flags & NEXTGEO_RECORD_NON_UNIFORM_SCALE) == 0u) {
+		return vec3(bound);
+	}
+	vec3 x = vec3(p_record.transform[0].x, p_record.transform[1].x, p_record.transform[2].x);
+	vec3 y = vec3(p_record.transform[0].y, p_record.transform[1].y, p_record.transform[2].y);
+	vec3 z = vec3(p_record.transform[0].z, p_record.transform[1].z, p_record.transform[2].z);
+	float volume = abs(dot(x, cross(y, z)));
+	if (volume < 1e-20) {
+		return vec3(bound);
+	}
+	// Lengths of the inverse basis rows: mesh-space reach of a unit world ball.
+	vec3 reach = vec3(length(cross(y, z)), length(cross(z, x)), length(cross(x, y))) / volume;
+	return bound * max(vec3(1.0), abs(p_record.world_aabb_min.w) * reach);
+}
+
 float nextgeo_record_vertex_offset_disable_distance(NextGeoInstanceRecord p_record) {
 	return max(uintBitsToFloat(p_record.page_table_offset), 0.0);
 }

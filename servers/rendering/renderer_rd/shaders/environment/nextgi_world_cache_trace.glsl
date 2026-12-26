@@ -270,7 +270,7 @@ bool wc_trace_hit(vec3 p_origin, vec3 p_dir, float p_tmax, vec2 p_cone, out vec3
 		return false;
 	}
 	float hit_t = uintBitsToFloat(payload.hit.x);
-	uint hit_custom = payload.hit.w;
+	uint hit_custom = nextgi_hit_payload_instance(payload.hit);
 	r_pos = p_origin + p_dir * hit_t;
 	r_eps = hit_custom < hit_params.record_count ? hit_records.data[hit_custom].origin_offset : 0.005;
 	vec3 albedo = unpackUnorm4x8(payload.shading.x).rgb;

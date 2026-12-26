@@ -420,10 +420,10 @@ uint32_t nextgi_hit_pack_r11g11b10(const Color &p_color);
 Color nextgi_hit_unpack_r11g11b10(uint32_t p_packed);
 
 // GodotNext: nextgi_world_cache (#294, #286). Packs simplified surface colour (linear albedo RGBA8,
-// R11G11B10F linear emission, unorm8 roughness & metallic) into NextGIHitSurface's spare words when
+// R11G11B10F linear emission, unorm8 roughness & metallic, specular in steps of 1/254) into NextGIHitSurface's spare words when
 // NEXTGI_HIT_SURFACE_HAS_STREAM is clear (Simplified Material mode / fallback geometries).
-void nextgi_hit_pack_simplified_surface(const Color &p_albedo_linear, const Color &p_emission_linear, float p_roughness, float p_metallic, uint32_t &r_packed_albedo, uint32_t &r_packed_emission, uint32_t &r_flags);
-void nextgi_hit_unpack_simplified_surface(uint32_t p_packed_albedo, uint32_t p_packed_emission, uint32_t p_flags, Color &r_albedo_linear, Color &r_emission_linear, float &r_roughness, float &r_metallic);
+void nextgi_hit_pack_simplified_surface(const Color &p_albedo_linear, const Color &p_emission_linear, float p_roughness, float p_metallic, float p_specular, uint32_t &r_packed_albedo, uint32_t &r_packed_emission, uint32_t &r_flags);
+void nextgi_hit_unpack_simplified_surface(uint32_t p_packed_albedo, uint32_t p_packed_emission, uint32_t p_flags, Color &r_albedo_linear, Color &r_emission_linear, float &r_roughness, float &r_metallic, float &r_specular);
 
 // Why a material shader has no hit group of its own and its hits use the fallback group (plan §7.4's
 // resolve-ineligible rows, read for hits).

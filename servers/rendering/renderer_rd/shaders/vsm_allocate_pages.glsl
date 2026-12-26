@@ -57,7 +57,13 @@
 // MODE_EMIT: one thread per request: the dirty list (map, mip and page, physical page, flags) and
 //   the entry's request and dirty flags cleared.
 // MODE_CLEAR: one workgroup per dirty page (dispatched indirectly): the layers about to be rendered
-//   are cleared to the far plane (0 in reversed Z), so raster only has to add depth.
+//   are cleared to the far plane (0 in reversed Z), so raster only has to add depth. The old depth
+//   of the first VSM_SAVED_PAGES records is saved first.
+// MODE_RESTORE: like MODE_CLEAR, but after every shadow raster of the view: a page a cull overflow
+//   left unfinished gets its old depth back and stays dirty. Depth of moving casters or of the light's old
+//   projection comes back only once in a row: then the dynamic layer keeps what the view drew, and a page
+//   with static depth of the old projection stays unfinished. So does a page whose moving casters were
+//   unfinished for too many views (VSM_PAGE_MISSED_MASK).
 // The CPU model is RendererVirtualShadowMapStorage::allocate_model() and overflow_bias_update().
 
 #if defined(MODE_MAPS)
@@ -73,7 +79,7 @@ vsm_page_table;
 
 #include "vsm_mark_inc.glsl"
 #include "vsm_page_table_inc.glsl"
-// GodotNext: d3d12_dispatch_rows (#330). MODE_MAPS writes the dirty-page arguments as rows, and MODE_CLEAR runs as rows.
+// GodotNext: d3d12_dispatch_rows (#330). MODE_MAPS writes the dirty-page arguments as rows, and MODE_CLEAR and MODE_RESTORE run as rows.
 #include "dispatch_rows_inc.glsl"
 
 layout(set = 0, binding = 1, std430) restrict readonly buffer VSMMaps {
@@ -109,7 +115,7 @@ layout(set = 0, binding = 6, std430) restrict buffer VSMFreeList {
 free_list;
 
 // Per dirty page: map, mip | page x << 8 | page y << 16, the physical page (x | y << 12), the
-// entry's flags. Directional maps' pages first, each map's pages together.
+// entry's flags with the page's VSM_RECORD_* bits below them. Directional maps' pages first, each map's pages together.
 layout(set = 0, binding = 7, std430) restrict buffer VSMDirty {
 	uvec4 data[];
 }
@@ -125,9 +131,21 @@ layout(set = 0, binding = 8, std430) restrict writeonly buffer VSMIndirect {
 indirect;
 #endif
 
-#ifdef MODE_CLEAR
-layout(r32ui, set = 0, binding = 9) uniform restrict writeonly uimage2DArray pool;
-// GodotNext: vsm_dynamic_layer_skip (#319). Per-physical-page bitmask cleared when layer 1 is cleared.
+#if defined(MODE_CLEAR) || defined(MODE_RESTORE)
+layout(r32ui, set = 0, binding = 9) uniform restrict uimage2DArray pool;
+layout(set = 0, binding = 14, std430) restrict buffer VSMSavedPages {
+	uint texels[]; // The old depth of the first VSM_SAVED_PAGES dirty records, VSM_POOL_LAYERS pages each.
+}
+saved_pages;
+
+uint vsm_saved_texel(uint record, uint layer, uint x, uint y) {
+	return ((record * VSM_POOL_LAYERS + layer) * VSM_PAGE_SIZE + y) * VSM_PAGE_SIZE + x;
+}
+#endif
+
+#if defined(MODE_CLEAR) || defined(MODE_RESTORE) || defined(MODE_ASSIGN) || defined(MODE_DEFER_APPLY) || defined(MODE_EMIT)
+// GodotNext: vsm_dynamic_layer_skip (#319). Per-physical-page bitmask cleared when layer 1 is cleared. Past the bits, the
+// static clusters of each page's last draw (vsm_page_cost_word()).
 layout(set = 0, binding = 13, std430) restrict buffer VSMDynamicMask {
 	uint grid_width;
 	uint words[];
@@ -168,7 +186,7 @@ layout(push_constant, std430) uniform Params {
 	uint phase;
 	uint deferred_budget; // GodotNext: vsm_caching (#212). 0 = unlimited.
 	uint error_level; // GodotNext: vsm_caching (#212). PageRecord error level of the pages this view draws.
-	uint pad0;
+	uint cluster_capacity; // The NextGeo shadow cluster list. 0: the budget counts pages only.
 	uint pad1;
 	uint pad2;
 }
@@ -202,6 +220,17 @@ uint vsm_coverage_bucket(uint pixels) {
 	uint msb = uint(findMSB(pixels));
 	uint sub = (pixels >> (msb - 1u)) & 1u;
 	return min(16u + (msb - 4u) * 2u + sub, VSM_DEFER_BUCKET_COUNT - 1u);
+}
+
+// CPU model: RendererVirtualShadowMapStorage::defer_weight(). A page's share of the deferral budget: what its last draw
+// cost the cluster list, but at least an even split of the budget over the learned page count.
+uint vsm_defer_weight(uint clusters) {
+	if (params.cluster_capacity == 0u) {
+		return 1u;
+	}
+	uint unit = max(params.cluster_capacity / VSM_DEFER_COST_UNITS, 1u);
+	uint per_page = (VSM_DEFER_COST_BUDGET + params.deferred_budget - 1u) / max(params.deferred_budget, 1u);
+	return clamp((clusters + unit - 1u) / unit, per_page, VSM_DEFER_COST_BUDGET);
 }
 
 #ifdef MODE_UPDATE
@@ -242,7 +271,7 @@ void main() {
 			} else {
 				vsm_count(VSM_STATE_CACHED);
 				if ((page.w & VSM_PAGE_FLAG_HAS_DYNAMIC_CURR) != 0u) {
-					page.w = (page.w & VSM_PAGE_ERROR_MASK) | VSM_PAGE_FLAG_HAS_DYNAMIC_PREV;
+					page.w = (page.w & (VSM_PAGE_ERROR_MASK | VSM_PAGE_FLAG_RESTORED_DYNAMIC | VSM_PAGE_MISSED_MASK)) | VSM_PAGE_FLAG_HAS_DYNAMIC_PREV;
 				}
 				if (age != 0u) {
 					bucket = params.cache_frames - age;
@@ -304,6 +333,12 @@ void main() {
 
 #ifdef MODE_ASSIGN
 
+// CPU model: RendererVirtualShadowMapStorage::defer_exempt(). A caster of a page with an unfinished dynamic layer may
+// have changed its layer: its shadow is right only once both are drawn.
+bool vsm_defer_exempt(uint entry, uint page_flags) {
+	return (entry & VSM_ENTRY_DIRTY_MASK) == VSM_ENTRY_DIRTY_MASK && (page_flags & (VSM_PAGE_FLAG_RESTORED_DYNAMIC | VSM_PAGE_FLAG_ERROR_REFRESH)) == VSM_PAGE_FLAG_RESTORED_DYNAMIC;
+}
+
 void main() {
 	uint i = gl_GlobalInvocationID.x;
 	if (i >= vsm_request_count()) {
@@ -336,11 +371,14 @@ void main() {
 		if (params.deferred_budget > 0u && !forced_dirty && (entry & VSM_ENTRY_DIRTY_STATIC) != 0u) {
 			uvec2 xy = vsm_entry_page(entry);
 			uint p = xy.y * params.grid_width + xy.x;
-			if (p < params.pool_pages) {
+			if (p < params.pool_pages && vsm_defer_exempt(entry, pages.data[p].w)) {
+				vsm_count(VSM_STATE_DEFER_EXEMPT);
+			} else if (p < params.pool_pages) {
 				uint deferred_count = (pages.data[p].w & VSM_PAGE_DEFER_MASK) >> VSM_PAGE_DEFER_SHIFT;
 				uint b = min(vsm_coverage_bucket(page_coverage.data[p]) + deferred_count, VSM_DEFER_BUCKET_COUNT - 1u);
 				pages.data[p].z = b;
-				vsm_count(VSM_STATE_DEFER_BUCKETS + b);
+				vsm_count(VSM_STATE_DEFER_WAITING);
+				vsm_sink(atomicAdd(state.data[VSM_STATE_DEFER_BUCKETS + b], vsm_defer_weight(dynamic_mask.words[vsm_page_cost_word(params.pool_pages, p)])));
 				return;
 			}
 		}
@@ -372,7 +410,7 @@ void main() {
 	}
 	uvec2 xy = uvec2(p % params.grid_width, p / params.grid_width);
 	vsm_page_table.entries[index] = xy.x | (xy.y << VSM_ENTRY_PAGE_BITS) | VSM_ENTRY_ALLOCATED | VSM_ENTRY_REQUESTED | VSM_ENTRY_DIRTY_MASK | (entry & (VSM_ENTRY_COARSE | VSM_ENTRY_UNCACHED));
-	pages.data[p] = uvec4(index + 1u, params.frame, VSM_BUCKET_NONE, has_dynamic_scene ? VSM_PAGE_FLAG_HAS_DYNAMIC_CURR : 0u);
+	pages.data[p] = uvec4(index + 1u, params.frame, VSM_PAGE_NEW, has_dynamic_scene ? VSM_PAGE_FLAG_HAS_DYNAMIC_CURR : 0u);
 	vsm_count(VSM_STATE_NEW);
 	vsm_count(VSM_STATE_DIRTY_STATIC);
 	vsm_count(VSM_STATE_DIRTY_DYNAMIC);
@@ -383,26 +421,38 @@ void main() {
 
 #ifdef MODE_DEFER_SCAN
 
+// CPU model: RendererVirtualShadowMapStorage::defer_remaining(). What new and forced pages leave of the budget: they are
+// priced like an average waiting page, and a quarter always stays for the waiting ones.
+uint vsm_defer_remaining(uint waiting_weight, uint mandatory) {
+	if (params.cluster_capacity == 0u) {
+		return params.deferred_budget - min(params.deferred_budget, mandatory);
+	}
+	uint waiting = max(state.data[VSM_STATE_DEFER_WAITING], 1u);
+	uint price = min((waiting_weight + waiting - 1u) / waiting, vsm_defer_weight(VSM_DEFER_NEW_PAGE_CLUSTERS));
+	return VSM_DEFER_COST_BUDGET - min(mandatory * price, VSM_DEFER_COST_BUDGET / 4u * 3u);
+}
+
 // GodotNext: vsm_caching (#212). Walk coverage buckets from highest to lowest, granting up to
-// params.deferred_budget DIRTY_STATIC pages per view.
+// params.deferred_budget DIRTY_STATIC pages per view (by weight with a NextGeo cluster list, see vsm_defer_weight()).
 void main() {
 	if (gl_GlobalInvocationID.x != 0u) {
 		return;
 	}
-	// GodotNext: vsm_scroll_budget. New and forced pages always render: they use the budget first, so a clipmap
+	// GodotNext: vsm_scroll_budget. New, forced and exempt pages always render: they use the budget first, so a clipmap
 	// scroll defers the kept static refreshes instead of overflowing the NextGeo shadow cull
 	// (RendererVirtualShadowMapStorage::allocate_model() is the CPU model).
-	uint mandatory = state.data[VSM_STATE_NEW] + state.data[VSM_STATE_FORCED];
-	uint remaining = params.deferred_budget - min(params.deferred_budget, mandatory);
-	uint deferred_total = 0u;
+	uint mandatory = state.data[VSM_STATE_NEW] + state.data[VSM_STATE_FORCED] + state.data[VSM_STATE_DEFER_EXEMPT];
+	uint waiting_weight = 0u;
+	for (uint b = 0u; b < VSM_DEFER_BUCKET_COUNT; b++) {
+		waiting_weight += state.data[VSM_STATE_DEFER_BUCKETS + b];
+	}
+	uint remaining = vsm_defer_remaining(waiting_weight, mandatory);
 	for (int b = int(VSM_DEFER_BUCKET_COUNT) - 1; b >= 0; b--) {
 		uint c = state.data[VSM_STATE_DEFER_BUCKETS + uint(b)];
 		uint take = min(c, remaining);
 		state.data[VSM_STATE_DEFER_ALLOW + uint(b)] = take;
 		remaining -= take;
-		deferred_total += c - take;
 	}
-	state.data[VSM_STATE_DEFERRED_STATIC] = deferred_total;
 }
 
 #endif
@@ -431,7 +481,7 @@ void main() {
 	if (b >= VSM_DEFER_BUCKET_COUNT) {
 		return;
 	}
-	uint rank = atomicAdd(state.data[VSM_STATE_DEFER_USED + b], 1u);
+	uint rank = atomicAdd(state.data[VSM_STATE_DEFER_USED + b], vsm_defer_weight(dynamic_mask.words[vsm_page_cost_word(params.pool_pages, p)]));
 	uint map = index / VSM_ENTRIES_PER_MAP;
 	if (rank < state.data[VSM_STATE_DEFER_ALLOW + b]) {
 		pages.data[p].z = VSM_BUCKET_NONE;
@@ -442,6 +492,7 @@ void main() {
 		vsm_sink(atomicAdd(map_state.data[vsm_map_state(VSM_MAP_STATE_DIRTY_COUNT, map)], 1u));
 	} else {
 		pages.data[p].z = VSM_DEFER_SKIPPED;
+		vsm_count(VSM_STATE_DEFERRED_STATIC);
 		if ((entry & VSM_ENTRY_DIRTY_DYNAMIC) != 0u) {
 			vsm_count(VSM_STATE_DIRTY_DYNAMIC);
 			vsm_sink(atomicAdd(map_state.data[vsm_map_state(VSM_MAP_STATE_DIRTY_COUNT, map)], 1u));
@@ -478,7 +529,7 @@ uint vsm_bias_update(uint bias_state, uint map_requests, uint max_requests, uint
 			decay = 0u;
 		}
 	}
-	return bias | (decay << 8u) | (raised ? VSM_OVERFLOW_BIAS_RAISED : 0u);
+	return bias | (decay << 8u) | (raised ? VSM_OVERFLOW_BIAS_RAISED : 0u) | ((bias_state & 0xFFu) << VSM_OVERFLOW_BIAS_MARKED_SHIFT);
 }
 
 // Inclusive prefix sum of shared_values over the workgroup; returns the thread's exclusive sum.
@@ -619,6 +670,21 @@ void main() {
 
 #ifdef MODE_EMIT
 
+// CPU model: RendererVirtualShadowMapStorage::dirty_record_flags(). VSM_ENTRY_SCROLLED: the page has no old depth to
+// save, its static depth of an old light was already shown once, or it lacked its moving casters for too long.
+uint vsm_dirty_record_flags(uint emit_flags, uint page_flags, uint cost, bool new_page) {
+	bool draws_static = (emit_flags & VSM_ENTRY_DIRTY_STATIC) != 0u;
+	bool draws_dynamic = (emit_flags & VSM_ENTRY_DIRTY_DYNAMIC) != 0u;
+	const uint missed_too_long = VSM_PAGE_FLAG_RESTORED_DYNAMIC | VSM_PAGE_MISSED_MASK;
+	bool outdated = (draws_static && (page_flags & VSM_PAGE_FLAG_RESTORED_STATIC) != 0u) || (draws_dynamic && (page_flags & missed_too_long) == missed_too_long);
+	uint flags = emit_flags | (new_page || outdated ? VSM_ENTRY_SCROLLED : 0u);
+	flags |= draws_dynamic && (page_flags & VSM_PAGE_FLAG_RESTORED_DYNAMIC) != 0u ? VSM_RECORD_DYNAMIC_SHOWN : 0u;
+	if (draws_static) {
+		flags |= min(cost, VSM_RECORD_COST_MASK) | ((page_flags & VSM_PAGE_FLAG_LIGHT_CHANGED) != 0u ? VSM_RECORD_LIGHT_CHANGED : 0u);
+	}
+	return flags;
+}
+
 void main() {
 	uint i = gl_GlobalInvocationID.x;
 	if (i >= vsm_request_count()) {
@@ -628,12 +694,16 @@ void main() {
 	uint entry = vsm_page_table.entries[index];
 	bool allocated = (entry & VSM_ENTRY_ALLOCATED) != 0u;
 	bool deferred_static = false;
+	bool new_page = false;
 	uint p = 0u;
 	if (allocated) {
 		uvec2 xy = vsm_entry_page(entry);
 		p = xy.y * params.grid_width + xy.x;
 		if (p < params.pool_pages && pages.data[p].z == VSM_DEFER_SKIPPED) {
 			deferred_static = true;
+			pages.data[p].z = VSM_BUCKET_NONE;
+		} else if (p < params.pool_pages && pages.data[p].z == VSM_PAGE_NEW) {
+			new_page = true;
 			pages.data[p].z = VSM_BUCKET_NONE;
 		}
 	}
@@ -654,7 +724,9 @@ void main() {
 		uint page_x = in_mip % pages_per_side;
 		uint page_y = in_mip / pages_per_side;
 		if (position < params.pool_pages) {
-			dirty.data[position] = uvec4(map, mip | (page_x << 8u) | (page_y << 16u), entry & ~VSM_ENTRY_FLAGS_MASK, emit_flags);
+			bool in_pool = p < params.pool_pages;
+			uint record_flags = vsm_dirty_record_flags(emit_flags, in_pool ? pages.data[p].w : 0u, in_pool ? dynamic_mask.words[vsm_page_cost_word(params.pool_pages, p)] : 0u, new_page);
+			dirty.data[position] = uvec4(map, mip | (page_x << 8u) | (page_y << 16u), entry & ~VSM_ENTRY_FLAGS_MASK, record_flags);
 			// GodotNext: vsm_footprint_culling (#317). Record the dirty bit and physical-page -> dirty-index mapping.
 			if (p < params.pool_pages) {
 				vsm_sink(atomicOr(dirty_mask.data[map * VSM_DIRTY_MASK_WORDS_PER_MAP + (local >> 5u)], 1u << (local & 31u)));
@@ -670,10 +742,12 @@ void main() {
 		// Layer 1 may be redrawn while the static depth still waits.
 		if ((emit_flags & VSM_ENTRY_DIRTY_DYNAMIC) != 0u) {
 			uint prev = (flags & VSM_PAGE_FLAG_HAS_DYNAMIC_CURR) != 0u ? VSM_PAGE_FLAG_HAS_DYNAMIC_PREV : 0u;
-			flags = (flags & ~(VSM_PAGE_FLAG_HAS_DYNAMIC_PREV | VSM_PAGE_FLAG_HAS_DYNAMIC_CURR)) | prev;
+			// CPU model: RendererVirtualShadowMapStorage::page_flags_emitted(). A finished draw ends the count.
+			uint missed = (flags & VSM_PAGE_FLAG_RESTORED_DYNAMIC) != 0u ? min((flags & VSM_PAGE_MISSED_MASK) + (1u << VSM_PAGE_MISSED_SHIFT), VSM_PAGE_MISSED_MASK) : 0u;
+			flags = (flags & ~(VSM_PAGE_FLAG_HAS_DYNAMIC_PREV | VSM_PAGE_FLAG_HAS_DYNAMIC_CURR | VSM_PAGE_FLAG_RESTORED_DYNAMIC | VSM_PAGE_MISSED_MASK)) | prev | missed;
 		}
 		if ((emit_flags & VSM_ENTRY_DIRTY_STATIC) != 0u) {
-			flags = (flags & ~VSM_PAGE_ERROR_MASK) | (params.error_level << VSM_PAGE_ERROR_SHIFT);
+			flags = (flags & ~(VSM_PAGE_ERROR_MASK | VSM_PAGE_FLAG_LIGHT_CHANGED | VSM_PAGE_FLAG_RESTORED_STATIC)) | (params.error_level << VSM_PAGE_ERROR_SHIFT);
 		}
 		uint deferred_count = (flags & VSM_PAGE_DEFER_MASK) >> VSM_PAGE_DEFER_SHIFT;
 		uint next_count = deferred_static ? min(deferred_count + 1u, VSM_DEFER_BUCKET_COUNT - 1u) : ((emit_flags & VSM_ENTRY_DIRTY_STATIC) != 0u ? 0u : deferred_count);
@@ -703,6 +777,15 @@ void main() {
 	ivec2 base = ivec2(phys * VSM_PAGE_SIZE);
 	bool static_layer = (page.w & VSM_ENTRY_DIRTY_STATIC) != 0u;
 	bool dynamic_layer = (page.w & VSM_ENTRY_DIRTY_DYNAMIC) != 0u;
+	// The last moment the old depth exists: MODE_RESTORE needs it when the cull drops casters of this page.
+	bool save = vsm_dirty_record_saved(record, page.w);
+	bool save_dynamic = vsm_dirty_record_whole(record, page.w);
+	if (static_layer && gl_LocalInvocationID.x == 0u) {
+		uint p = phys.y * params.grid_width + phys.x;
+		if (p < params.pool_pages) {
+			dynamic_mask.words[vsm_page_cost_word(params.pool_pages, p)] = 0u;
+		}
+	}
 	if (dynamic_layer && gl_LocalInvocationID.x == 0u) {
 		uint p = phys.y * params.grid_width + phys.x;
 		if (p < params.pool_pages) {
@@ -717,12 +800,83 @@ void main() {
 		for (uint x = gl_LocalInvocationID.x; x < VSM_PAGE_SIZE; x += 64u) {
 			ivec2 texel = base + ivec2(x, y);
 			if (static_layer) {
+				if (save) {
+					saved_pages.texels[vsm_saved_texel(record, 0u, x, y)] = imageLoad(pool, ivec3(texel, 0)).r;
+				}
 				imageStore(pool, ivec3(texel, 0), uvec4(0u));
 			}
 			if (dynamic_layer) {
+				if (save_dynamic) {
+					saved_pages.texels[vsm_saved_texel(record, 1u, x, y)] = imageLoad(pool, ivec3(texel, 1)).r;
+				}
 				imageStore(pool, ivec3(texel, 1), uvec4(0u));
 			}
 		}
+	}
+}
+
+#endif
+
+#ifdef MODE_RESTORE
+
+// After MODE_EMIT only a cull that ran out of room sets VSM_ENTRY_SCROLLED, so past the raster it means "unfinished".
+shared uint s_entry;
+
+void main() {
+	uint record = dispatch_rows_group();
+	if (record >= min(state.data[VSM_STATE_DIRTY], params.pool_pages)) {
+		return;
+	}
+	uvec4 page = dirty.data[record];
+	if (!vsm_dirty_record_saved(record, page.w)) {
+		return;
+	}
+	uint index = vsm_entry_index(page.x, page.y & 0xFFu, uvec2((page.y >> 8u) & 0xFFu, (page.y >> 16u) & 0xFFu));
+	if (gl_LocalInvocationID.x == 0u) {
+		s_entry = vsm_page_table.entries[index];
+	}
+	memoryBarrierShared();
+	barrier();
+	uint entry = s_entry;
+	const uint unfinished = VSM_ENTRY_ALLOCATED | VSM_ENTRY_SCROLLED;
+	if ((entry & unfinished) != unfinished || (entry & ~VSM_ENTRY_FLAGS_MASK) != page.z) {
+		return;
+	}
+	uvec2 phys = vsm_entry_page(page.z);
+	ivec2 base = ivec2(phys * VSM_PAGE_SIZE);
+	bool static_layer = (page.w & VSM_ENTRY_DIRTY_STATIC) != 0u;
+	bool dynamic_layer = (page.w & VSM_ENTRY_DIRTY_DYNAMIC) != 0u;
+	bool old_dynamic = dynamic_layer && vsm_dirty_record_whole(record, page.w); // Else it keeps what this view drew.
+	for (uint y = 0u; y < VSM_PAGE_SIZE; y++) {
+		for (uint x = gl_LocalInvocationID.x; x < VSM_PAGE_SIZE; x += 64u) {
+			ivec2 texel = base + ivec2(x, y);
+			if (static_layer) {
+				imageStore(pool, ivec3(texel, 0), uvec4(saved_pages.texels[vsm_saved_texel(record, 0u, x, y)]));
+			}
+			if (old_dynamic) {
+				imageStore(pool, ivec3(texel, 1), uvec4(saved_pages.texels[vsm_saved_texel(record, 1u, x, y)]));
+			}
+		}
+	}
+	if (gl_LocalInvocationID.x == 0u) {
+		uint p = phys.y * params.grid_width + phys.x;
+		if (p < params.pool_pages) {
+			if (static_layer) {
+				// The failed draw counted only part of the page, or nothing when it never reached the cluster cull.
+				uint word = vsm_page_cost_word(params.pool_pages, p);
+				dynamic_mask.words[word] = max(page.w & VSM_RECORD_COST_MASK, min(dynamic_mask.words[word], 0x3FFFFFFFu) * 2u);
+			}
+			// Depth of moving casters or of the light's old projection may come back only once in a row.
+			pages.data[p].w |= ((page.w & VSM_RECORD_LIGHT_CHANGED) != 0u ? VSM_PAGE_FLAG_RESTORED_STATIC : 0u) | (dynamic_layer ? VSM_PAGE_FLAG_RESTORED_DYNAMIC : 0u);
+			if (old_dynamic) {
+				uint prev_mask = atomicOr(dynamic_mask.words[p >> 5u], 1u << (p & 31u));
+				if (prev_mask == 0xFFFFFFFFu && params.pool_pages == 0xFFFFFFFFu) {
+					state.data[VSM_STATE_SINK] = prev_mask;
+				}
+			}
+		}
+		vsm_page_table.entries[index] = (entry & ~(VSM_ENTRY_SCROLLED | VSM_ENTRY_OVERFLOW)) | (page.w & VSM_ENTRY_DIRTY_MASK);
+		vsm_count(VSM_STATE_TOTAL_RESTORED);
 	}
 }
 

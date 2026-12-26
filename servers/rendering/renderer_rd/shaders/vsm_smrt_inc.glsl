@@ -41,7 +41,9 @@
 // above the receiver's plane, and the ray must pass it inside the texel, or halfway to the next step at most;
 // the shadow factor is the share of rays that reach the light. R = 0, or a light without size, takes one 2 x 2
 // filtered tap. The receiver reads the page the marking pass requested for it (the same level, face and mip) and
-// falls back to coarser mips and levels; a sample with no page at all is lit, unless a directional ray was behind
+// falls back to coarser mips and levels. In the band before a directional level's border the marking pass requests
+// two levels, and p_level_noise (0 to 1, not the rays' noise) picks one of them per receiver
+// (vsm_clipmap_level_share()). A sample with no page at all is lit, unless a directional ray was behind
 // a surface before it. With Prefiltered Distant on (VSMProjectionParams misc.x), receivers in a directional
 // light's last VSM_PREFILTERED_DISTANT_LEVELS levels take vsm_prefiltered_distant() instead.
 //
@@ -102,12 +104,13 @@ float vsm_smrt_step_local(uint p_step, uint p_steps, float p_jitter, float p_fir
 	return p_first + (p_last - p_first) * (t * t);
 }
 
+// The bias this view marked its pages with. The allocation after it may have raised the map's bias, for the next view.
 uint vsm_projection_overflow_bias(uint p_map) {
-	return vsm_map_state.data[VSM_MAP_STATE_BIAS * vsm_projection.data.counts.x + p_map] & 0xFFu;
+	return vsm_map_state.data[VSM_MAP_STATE_BIAS * vsm_projection.data.counts.x + p_map] >> VSM_OVERFLOW_BIAS_MARKED_SHIFT;
 }
 
-// RendererVirtualShadowMapStorage::clipmap_projection_select(): the marking pass's fine request.
-bool vsm_clipmap_projection_select(uint p_first, uint p_count, uint p_light_flags, ivec2 p_texel0, float p_footprint, out uint r_level, out uint r_mip) {
+// RendererVirtualShadowMapStorage::clipmap_projection_select(): one of the marking pass's fine requests.
+bool vsm_clipmap_projection_select(uint p_first, uint p_count, uint p_light_flags, ivec2 p_texel0, float p_footprint, float p_level_noise, out uint r_level, out uint r_mip) {
 	uint table_maps = vsm_projection.data.counts.x;
 	// GodotNext: vsm_settings_debug (#221) / vsm_local_lights (#216). Plus the light's moving bias (level 0)
 	// and per-light resolution bias, as the marking pass.
@@ -136,6 +139,10 @@ bool vsm_clipmap_projection_select(uint p_first, uint p_count, uint p_light_flag
 		} else if (!vsm_clipmap_in_window(origin, level_texel, mip)) {
 			continue;
 		}
+		float share = level + 1u < p_count && level_mip <= int(level) ? vsm_clipmap_level_share(origin, vsm_maps.data[map].row3.xy, level_texel, mip) : 1.0;
+		if (share < 1.0 && !(p_level_noise < share)) {
+			continue;
+		}
 		r_level = level;
 		r_mip = mip;
 		return true;
@@ -162,7 +169,31 @@ VSMLookup vsm_clipmap_sample_level(uint p_first, uint p_count, ivec2 p_texel0, u
 	return vsm_lookup_miss();
 }
 
+// RendererVirtualShadowMapStorage::clipmap_receiver_page(): the page a receiver reads for the level and mip that
+// vsm_clipmap_projection_select() picked, or an invalid one.
+VSMLookup vsm_clipmap_receiver_page(uint p_first, uint p_count, uint p_light_flags, ivec2 p_texel0, float p_footprint, uint p_level, uint p_mip, out uint r_level) {
+	VSMLookup result = vsm_clipmap_sample_level(p_first, p_count, p_texel0, p_level, p_mip, r_level);
+	if (!result.valid || r_level + result.mip > p_level + p_mip) {
+		// The picked page is missing (overflow, or a deferred draw). In a level's band the marking pass requested the
+		// other level's page too: noise 0 and 1 give both levels there, and the picked one twice elsewhere.
+		for (uint pick = 0u; pick < 2u; pick++) {
+			uint level;
+			uint mip;
+			if (!vsm_clipmap_projection_select(p_first, p_count, p_light_flags, p_texel0, p_footprint, float(pick), level, mip) || level == p_level) {
+				continue;
+			}
+			VSMLookup other = vsm_lookup_clipmap(vsm_projection.data.counts.x, p_first + level, vsm_maps.data[p_first + level].origin, p_texel0 >> int(level), mip);
+			if (other.valid && (!result.valid || level + other.mip < r_level + result.mip)) {
+				result = other;
+				r_level = level;
+			}
+		}
+	}
+	return result;
+}
+
 bool vsm_smrt_clipmap_depth(uint p_first, uint p_count, vec2 p_t, uint p_level, uint p_mip, out float r_stored, out float r_texel) {
+	uint table_maps = vsm_projection.data.counts.x;
 	ivec2 texel0 = ivec2(clamp(floor(p_t), vec2(-1073741824.0), vec2(1073741824.0)));
 	uint level;
 	VSMLookup result = vsm_clipmap_sample_level(p_first, p_count, texel0, p_level, p_mip, level);
@@ -171,12 +202,25 @@ bool vsm_smrt_clipmap_depth(uint p_first, uint p_count, vec2 p_t, uint p_level, 
 	if (p_level > 0u && p_level < p_count && (!result.valid || level + result.mip > p_level + p_mip)) {
 		uint finer = p_level - 1u;
 		uint map = p_first + finer;
-		uint table_maps = vsm_projection.data.counts.x;
 		if (map < table_maps) {
 			VSMLookup neighbor = vsm_lookup_clipmap(table_maps, map, vsm_maps.data[map].origin, texel0 >> int(finer), p_mip);
 			if (neighbor.valid && (!result.valid || finer + neighbor.mip < level + result.mip)) {
 				result = neighbor;
 				level = finer;
+			}
+		}
+	}
+	// Past this level's border the pixels request the next level only: its page before a coarse mip of this level.
+	uint next_mip = p_mip > 0u ? p_mip - 1u : 0u;
+	if (result.valid && p_level + 1u < p_count && level + result.mip > p_level + 1u + next_mip && p_first + p_level + 1u < table_maps) {
+		uint map = p_first + p_level + 1u;
+		if (vsm_clipmap_level_share(vsm_maps.data[map - 1u].origin, vsm_maps.data[map - 1u].row3.xy, texel0 >> int(p_level), p_mip) < 1.0) {
+			// Its page is at a finer mip if fewer of its pages overflowed, but no finer than its own bias. A page below that
+			// is left from an earlier frame.
+			VSMLookup neighbor = vsm_lookup_clipmap(table_maps, map, vsm_maps.data[map].origin, texel0 >> int(p_level + 1u), vsm_projection_overflow_bias(map));
+			if (neighbor.valid && p_level + 1u + neighbor.mip < level + result.mip) {
+				result = neighbor;
+				level = p_level + 1u;
 			}
 		}
 	}
@@ -267,6 +311,9 @@ struct VSMDirSMRTState {
 	float level_extent;
 	float tan_half_angle;
 	float sub_scale;
+	float sub_width; // The start jitter's width in texels.
+	float light; // The share of the rays' light that a triangle facing away from the sun keeps.
+	float facet_offset; // The normal offset of vsm_smrt_dir_facet().
 	vec2 t;
 	vec2 rp_slope;
 	vec2 sub_noise;
@@ -294,7 +341,7 @@ float vsm_local_horizon_offset(float p_radius, float p_distance) {
 // returns false when resolved immediately into r_immediate (unmapped, facing away, prefiltered distant, or 2x2 tap).
 // p_bias_scale tightens normal bias and first-step height when a preceding screen-space receiver trace
 // verified an unoccluded segment away from the receiver (smart shadow bias).
-bool vsm_smrt_dir_prepare_ex(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, float p_tan_half_angle, float p_view_depth, vec2 p_noise, bool p_skip_backface, float p_bias_scale, out VSMDirSMRTState r_state, out float r_immediate) {
+bool vsm_smrt_dir_prepare_ex(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, float p_tan_half_angle, float p_view_depth, vec2 p_noise, float p_level_noise, bool p_skip_backface, float p_bias_scale, out VSMDirSMRTState r_state, out float r_immediate) {
 	r_immediate = 1.0;
 	uint table_maps = vsm_projection.data.counts.x;
 	uint count = (p_light_flags >> VSM_LIGHT_FLAGS_COUNT_SHIFT) & VSM_LIGHT_FLAGS_COUNT_MASK;
@@ -310,7 +357,7 @@ bool vsm_smrt_dir_prepare_ex(uint p_map_base, uint p_light_flags, vec3 p_world, 
 	float footprint = p_view_depth * vsm_projection.data.footprint.x + vsm_projection.data.footprint.y;
 	uint level;
 	uint mip;
-	if (!vsm_clipmap_projection_select(first, count, p_light_flags, initial_texel0, footprint, level, mip)) {
+	if (!vsm_clipmap_projection_select(first, count, p_light_flags, initial_texel0, footprint, p_level_noise, level, mip)) {
 		return false;
 	}
 	if (p_skip_backface && n_dot_l + vsm_dir_horizon_offset(p_tan_half_angle) <= 0.0) {
@@ -320,7 +367,7 @@ bool vsm_smrt_dir_prepare_ex(uint p_map_base, uint p_light_flags, vec3 p_world, 
 	// GodotNext: vsm_fog_translucency (#215). Resolve the resident page first so normal bias, PCF spacing
 	// and SMRT reach scale to the actual resident mip (e.g. coarse pages under translucent SMRT or overflow).
 	uint resident_level;
-	VSMLookup probe = vsm_clipmap_sample_level(first, count, initial_texel0, level, mip, resident_level);
+	VSMLookup probe = vsm_clipmap_receiver_page(first, count, p_light_flags, initial_texel0, footprint, level, mip, resident_level);
 	if (!probe.valid) {
 		return false;
 	}
@@ -381,14 +428,77 @@ bool vsm_smrt_dir_prepare_ex(uint p_map_base, uint p_light_flags, vec3 p_world, 
 	r_state.level_extent = VSM_CLIPMAP_LEVEL0_EXTENT * scale;
 	r_state.tan_half_angle = p_tan_half_angle;
 	r_state.sub_scale = clamp((n_dot_l - 0.15) * 2.5, 0.0, 1.0);
+	r_state.sub_width = 1.0;
+	r_state.light = 1.0;
+	r_state.facet_offset = 0.0;
 	r_state.t = t;
 	r_state.rp_slope = rp_slope;
 	r_state.sub_noise = fract(p_noise + vec2(0.381966, 0.754878));
 	return true;
 }
 
-bool vsm_smrt_dir_prepare(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, float p_tan_half_angle, float p_view_depth, vec2 p_noise, bool p_skip_backface, out VSMDirSMRTState r_state, out float r_immediate) {
-	return vsm_smrt_dir_prepare_ex(p_map_base, p_light_flags, p_world, p_normal, p_tan_half_angle, p_view_depth, p_noise, p_skip_backface, 1.0, r_state, r_immediate);
+// How much of the wide jitter, the smaller offset and the nearby normal applies: none where a texel is no larger than a
+// pixel, all from two pixels on. Finer texels show no teeth, and these would only make the edges between the triangles
+// harder. vsm_smrt_facet_light() applies at every size, only later at a share of 0.
+float vsm_smrt_facet_texel_share(float p_texel, float p_footprint) {
+	return clamp(p_texel / max(p_footprint, 1.0e-6) - 1.0, 0.0, 1.0);
+}
+
+// Moves a prepared state onto the plane of a real triangle (p_normal), for a caller that knows it: the mask pass. A smooth
+// surface made of triangles has some that face away from the sun among others that do not. Those have no receiver plane:
+// the whole start jitter, a wider one, spreads their shadow map texels, and half the normal offset stops them from being
+// lifted over their own shadow. p_share is how much of this applies. At 0, and on a triangle whose N.L is
+// VSM_SMRT_FACET_NDL_MAX or more, only the normal can differ from the prepared one.
+void vsm_smrt_dir_facet(inout VSMDirSMRTState r_state, vec3 p_world, vec3 p_normal, float p_share, float p_bias_scale) {
+	VSMMapData level0 = vsm_maps.data[r_state.first];
+	float n_dot_l = clamp(dot(p_normal, -level0.row2.xyz), -1.0, 1.0);
+	float share = p_share * (1.0 - clamp((n_dot_l - VSM_SMRT_FACET_NDL_MIN) / (VSM_SMRT_FACET_NDL_MAX - VSM_SMRT_FACET_NDL_MIN), 0.0, 1.0));
+	float offset = r_state.texel * VSM_SMRT_DIRECTIONAL_NORMAL_BIAS_TEXELS * mix(1.0, VSM_SMRT_FACET_NORMAL_BIAS_SCALE, share) * clamp(p_bias_scale, 0.25, 1.0) * sqrt(max(1.0 - n_dot_l * n_dot_l, 0.0));
+	vec3 receiver = p_world + p_normal * offset;
+	r_state.t = vec2(vsm_row(level0.row0, receiver), vsm_row(level0.row1, receiver));
+	r_state.depth = vsm_row(level0.row2, receiver);
+	r_state.facet_offset = offset;
+	float inv_ndl = n_dot_l > 0.0 ? (1.0 / max(n_dot_l, 0.4 / VSM_SMRT_DIRECTIONAL_MAX_SLOPE)) : 0.0;
+	r_state.rp_slope = clamp(vec2(dot(p_normal, level0.row0.xyz), dot(p_normal, level0.row1.xyz)) * level0.texel_scale * inv_ndl, vec2(-VSM_SMRT_DIRECTIONAL_MAX_SLOPE), vec2(VSM_SMRT_DIRECTIONAL_MAX_SLOPE));
+	r_state.sub_scale = n_dot_l > 0.0 ? clamp((n_dot_l - 0.15) * 2.5, 0.0, 1.0) : p_share;
+	r_state.sub_width = mix(1.0, VSM_SMRT_FACET_JITTER_TEXELS, share);
+}
+
+// Whether the map holds the surface of a triangle that faces away from the sun, or something above it. Not so for an object
+// that casts no shadow, which must keep its light: what the texel shows then lies more than a texel behind the triangle's
+// plane. At a solid object's outline as the sun sees it, the texel can show what lies behind, so the second look is
+// VSM_SMRT_FACET_INWARD_TEXELS toward the object's middle, where its lit side is above the triangle.
+bool vsm_smrt_facet_in_map(VSMDirSMRTState p_state, vec3 p_normal, float p_n_dot_l) {
+	VSMMapData level0 = vsm_maps.data[p_state.first];
+	vec2 outward = vec2(dot(p_normal, level0.row0.xyz), dot(p_normal, level0.row1.xyz)) * level0.texel_scale;
+	float stored;
+	float stored_texel;
+	if (vsm_smrt_clipmap_depth(p_state.first, p_state.count, p_state.t, p_state.level, p_state.mip, stored, stored_texel)) {
+		vec2 to_center = (vec2(0.5) - fract(p_state.t / (stored_texel * p_state.texels_per_meter))) * stored_texel;
+		float plane = p_state.depth + (dot(outward, to_center) + p_state.facet_offset) / min(p_n_dot_l, -0.05); // Not lifted.
+		if (stored < max(p_state.depth, plane + stored_texel)) {
+			return true;
+		}
+	}
+	vec2 inward = p_state.t - outward * (VSM_SMRT_FACET_INWARD_TEXELS * p_state.scale / max(length(outward), 1.0e-6));
+	return vsm_smrt_clipmap_depth(p_state.first, p_state.count, inward, p_state.level, p_state.mip, stored, stored_texel) && stored < p_state.depth;
+}
+
+// The sun a triangle that faces away from it still gets, after vsm_smrt_dir_facet(): none from an N.L of
+// VSM_SMRT_FACET_DARK_NDL on. The map lets light through there, more the further the triangle turns, and its shading normal
+// need not face away: a leaf card's, or a rock's with normals bent toward the sun. p_normal is a nearby triangle's.
+// p_own_n_dot_l is the pixel's own: a triangle that faces the sun keeps its light beside an edge. Without the wide jitter
+// and the nearby normal (p_share 0) all of it comes VSM_SMRT_FACET_FINE_NDL later, or the edges between the triangles of a
+// smooth surface would show.
+float vsm_smrt_facet_light(VSMDirSMRTState p_state, vec3 p_normal, float p_own_n_dot_l, float p_share) {
+	float n_dot_l = clamp(dot(p_normal, -vsm_maps.data[p_state.first].row2.xyz), -1.0, 1.0);
+	float light = clamp(1.0 - (n_dot_l + VSM_SMRT_FACET_FINE_NDL * (1.0 - p_share)) / VSM_SMRT_FACET_DARK_NDL, 0.0, 1.0);
+	light = mix(light, 1.0, clamp(p_own_n_dot_l / VSM_SMRT_FACET_LIT_NDL, 0.0, 1.0));
+	return light < 1.0 && vsm_smrt_facet_in_map(p_state, p_normal, n_dot_l) ? light : 1.0;
+}
+
+bool vsm_smrt_dir_prepare(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, float p_tan_half_angle, float p_view_depth, vec2 p_noise, float p_level_noise, bool p_skip_backface, out VSMDirSMRTState r_state, out float r_immediate) {
+	return vsm_smrt_dir_prepare_ex(p_map_base, p_light_flags, p_world, p_normal, p_tan_half_angle, p_view_depth, p_noise, p_level_noise, p_skip_backface, 1.0, r_state, r_immediate);
 }
 
 // _smrt_texel_span(): the heights at which a ray enters (x, 0 or less) and leaves (y) the texel it is in, from its current
@@ -404,7 +514,15 @@ vec2 vsm_smrt_texel_span(vec2 p_slope, vec2 p_to_center) {
 // Traces one directional SMRT ray (index p_ray of p_state.rays). Returns true when lit.
 bool vsm_smrt_dir_trace_ray(VSMDirSMRTState p_state, uint p_ray, vec2 p_noise) {
 	// Decorrelate sub-texel origin jitter from smrt_disk's radial stratification so X- and Z-aligned edges match.
-	vec2 sub_tx = (fract(float(p_ray) * vec2(0.7548777, 0.618034) + p_state.sub_noise) - vec2(0.5)) * p_state.sub_scale;
+	vec2 sub_tx = (fract(float(p_ray) * vec2(0.7548777, 0.618034) + p_state.sub_noise) - vec2(0.5)) * p_state.sub_width;
+	// Full width across the receiver's slope at every sun angle: the plane's depth does not change that way, so no ray
+	// starts above a close caster. Along the slope it fades at a grazing sun, as it does on a receiver without a plane.
+	float rp_slope_sq = dot(p_state.rp_slope, p_state.rp_slope);
+	if (rp_slope_sq > 1.0e-8) {
+		sub_tx -= p_state.rp_slope * (dot(p_state.rp_slope, sub_tx) / rp_slope_sq * (1.0 - p_state.sub_scale));
+	} else {
+		sub_tx *= p_state.sub_scale;
+	}
 	vec2 ray_t = p_state.t + sub_tx * p_state.scale;
 	float ray_depth = p_state.depth + min(dot(p_state.rp_slope, sub_tx), 0.0) * p_state.texel;
 	vec2 slope = vsm_smrt_disk(p_ray, p_state.rays, p_noise) * p_state.tan_half_angle;
@@ -500,11 +618,11 @@ bool vsm_smrt_dir_trace_ray(VSMDirSMRTState p_state, uint p_ray, vec2 p_noise) {
 
 // The shadow of a directional light at a receiver (RendererVirtualShadowMapStorage::shadow_directional()):
 // 1 lit, 0 shadowed. Adaptive 2-ray probe + full refinement on disagreement or penumbra tile (#319).
-float vsm_shadow_directional_ex(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, float p_tan_half_angle, float p_view_depth, vec2 p_noise, bool p_skip_backface, bool p_penumbra_tile, out uint r_rays_traced) {
+float vsm_shadow_directional_ex(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, float p_tan_half_angle, float p_view_depth, vec2 p_noise, float p_level_noise, bool p_skip_backface, bool p_penumbra_tile, out uint r_rays_traced) {
 	r_rays_traced = 0u;
 	VSMDirSMRTState state;
 	float immediate;
-	if (!vsm_smrt_dir_prepare(p_map_base, p_light_flags, p_world, p_normal, p_tan_half_angle, p_view_depth, p_noise, p_skip_backface, state, immediate)) {
+	if (!vsm_smrt_dir_prepare(p_map_base, p_light_flags, p_world, p_normal, p_tan_half_angle, p_view_depth, p_noise, p_level_noise, p_skip_backface, state, immediate)) {
 		return immediate;
 	}
 	uint lit = 0u;
@@ -529,9 +647,9 @@ float vsm_shadow_directional_ex(uint p_map_base, uint p_light_flags, vec3 p_worl
 	return float(lit) / float(state.rays);
 }
 
-float vsm_shadow_directional(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, float p_tan_half_angle, float p_view_depth, vec2 p_noise) {
+float vsm_shadow_directional(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p_normal, float p_tan_half_angle, float p_view_depth, vec2 p_noise, float p_level_noise) {
 	uint unused_rays;
-	return vsm_shadow_directional_ex(p_map_base, p_light_flags, p_world, p_normal, p_tan_half_angle, p_view_depth, p_noise, true, true, unused_rays);
+	return vsm_shadow_directional_ex(p_map_base, p_light_flags, p_world, p_normal, p_tan_half_angle, p_view_depth, p_noise, p_level_noise, true, true, unused_rays);
 }
 
 // RendererVirtualShadowMapStorage::face_projection_select(): the face that holds p_world, the one with the
@@ -808,7 +926,7 @@ float vsm_shadow_local(uint p_map_base, uint p_light_flags, vec3 p_world, vec3 p
 
 // The distance from the first occluder toward the light to the receiver along the light, for
 // transmittance, or -1 without a mapped page (the caller keeps its default). Directional lights.
-float vsm_transmittance_directional(uint p_map_base, uint p_light_flags, vec3 p_world, float p_view_depth) {
+float vsm_transmittance_directional(uint p_map_base, uint p_light_flags, vec3 p_world, float p_view_depth, float p_level_noise) {
 	uint table_maps = vsm_projection.data.counts.x;
 	uint count = (p_light_flags >> VSM_LIGHT_FLAGS_COUNT_SHIFT) & VSM_LIGHT_FLAGS_COUNT_MASK;
 	uint first = vsm_light_map(p_map_base, p_light_flags, 0u);
@@ -828,11 +946,12 @@ float vsm_transmittance_directional(uint p_map_base, uint p_light_flags, vec3 p_
 	} else {
 		uint level;
 		uint mip;
-		if (!vsm_clipmap_projection_select(first, count, p_light_flags, texel0, p_view_depth * vsm_projection.data.footprint.x + vsm_projection.data.footprint.y, level, mip)) {
+		float footprint = p_view_depth * vsm_projection.data.footprint.x + vsm_projection.data.footprint.y;
+		if (!vsm_clipmap_projection_select(first, count, p_light_flags, texel0, footprint, p_level_noise, level, mip)) {
 			return -1.0;
 		}
 		uint found_level;
-		result = vsm_clipmap_sample_level(first, count, texel0, level, mip, found_level);
+		result = vsm_clipmap_receiver_page(first, count, p_light_flags, texel0, footprint, level, mip, found_level);
 	}
 	if (!result.valid) {
 		return -1.0;

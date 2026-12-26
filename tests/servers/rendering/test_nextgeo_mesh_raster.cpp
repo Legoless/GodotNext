@@ -131,6 +131,12 @@ TEST_CASE("[NextGeo][MeshRaster][VSM] Large page arenas expand shadow lists with
 	CHECK_LE(NextGeoCut::vsm_voxel_capacity_for_arena(UINT32_MAX), NEXTGEO_VOXEL_BRICK_CAPACITY);
 }
 
+TEST_CASE("[NextGeo] Every slot of the largest page arena has a word in the camera's used report") {
+	const RendererVirtualMeshStorage::PageArenaLayout largest = RendererVirtualMeshStorage::compute_page_arena_layout(UINT64_MAX, 64u * 1024u, 1u, 0u);
+	CHECK(largest.valid);
+	CHECK_LE(largest.slot_count, NextGeoCut::REQUEST_USED_WORDS);
+}
+
 TEST_CASE("[NextGeo][MeshRaster][VSM] Node pressure uses the busiest level or the initial seed count") {
 	NextGeoVSMCounters counters;
 	CHECK_EQ(nextgeo_vsm_peak_nodes(counters), 0u);

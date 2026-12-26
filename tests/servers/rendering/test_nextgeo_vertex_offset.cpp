@@ -39,6 +39,8 @@ TEST_FORCE_LINK(test_nextgeo_vertex_offset)
 // persistence, VirtualMeshStorage::Record packing invariants, and GLSL constant parity.
 
 #include "core/config/project_settings.h"
+#include "core/io/file_access.h"
+#include "core/math/random_pcg.h"
 #include "servers/rendering/renderer_rd/forward_clustered/nextgeo_raster_bins.h"
 #include "servers/rendering/renderer_rd/forward_clustered/nextgeo_vsm.h"
 #include "servers/rendering/renderer_rd/shaders/nextgeo/nextgeo_records_inc.glsl.gen.h"
@@ -321,6 +323,47 @@ TEST_CASE("[NextGeo][VertexOffset] Disable distance cutoff and combined bin demo
 
 	// Displaced bins never demote to FIXED.
 	CHECK_FALSE(nextgeo_raster_bin_demotes_to_fixed(Vector3(50.0f, 0.0f, 0.0f), aabb_min, aabb_max, 1.0f, 1.0f, VMS::RASTER_FEATURE_DISPLACED | VMS::RASTER_FEATURE_VERTEX_OFFSET));
+}
+
+TEST_CASE("[NextGeo][VertexOffset] A culling box grows enough for a world-space offset on a stretched or sheared instance") {
+	RandomPCG rng(164);
+	const Basis bases[] = {
+		Basis(),
+		Basis::from_scale(Vector3(3, 3, 3)),
+		Basis::from_scale(Vector3(4, 1, 4)),
+		Basis(Vector3(0, 1, 0), 0.7) * Basis::from_scale(Vector3(-1.15, 0.8, 1.4)),
+		Basis::from_scale(Vector3(4, 1, 1)) * Basis(Vector3(0, 0, 1), Math::PI * 0.25), // Sheared.
+	};
+	for (const Basis &basis : bases) {
+		CAPTURE(basis);
+		VMS::Record record = {};
+		for (int row = 0; row < 3; row++) {
+			for (int column = 0; column < 3; column++) {
+				record.transform[row][column] = basis[row][column];
+			}
+		}
+		const Vector3 scale = basis.get_scale_abs();
+		const float max_scale = MAX(scale.x, MAX(scale.y, scale.z));
+		record.world_aabb_min[3] = max_scale;
+		record.flags = Math::is_equal_approx(scale.x, scale.y) && Math::is_equal_approx(scale.y, scale.z) ? 0u : uint32_t(VMS::RECORD_NON_UNIFORM_SCALE);
+		record.gi_flags = uint32_t(VMS::pack_vertex_offset_bound_half(0.5f)) << 16u;
+		const Vector3 growth = VMS::get_record_vertex_offset_growth(record);
+		// raster_material_inc.glsl keeps a world_vertex_coords offset within the bound times the largest scale.
+		const Basis to_mesh = basis.inverse();
+		Vector3 reached;
+		for (int i = 0; i < 20000; i++) {
+			const Vector3 direction = Vector3(rng.random(-1.0, 1.0), rng.random(-1.0, 1.0), rng.random(-1.0, 1.0)).normalized();
+			reached = reached.max(to_mesh.xform(direction * 0.5 * max_scale).abs());
+		}
+		for (int axis = 0; axis < 3; axis++) {
+			CHECK_GE(growth[axis], reached[axis] * 0.9999);
+			CHECK_LE(growth[axis], reached[axis] * 1.02); // And not more than it needs.
+			CHECK_GE(growth[axis], 0.4999);
+		}
+	}
+	const String records_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/nextgeo/nextgeo_records_inc.glsl");
+	CHECK(records_src.contains("vec3 reach = vec3(length(cross(y, z)), length(cross(z, x)), length(cross(x, y))) / volume;"));
+	CHECK(records_src.contains("return bound * max(vec3(1.0), abs(p_record.world_aabb_min.w) * reach);"));
 }
 
 TEST_CASE("[NextGeo][VertexOffset] VirtualMeshStorage record persistence and GLSL parity (#164)") {

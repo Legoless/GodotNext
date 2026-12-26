@@ -45,6 +45,7 @@
 #include "servers/rendering/renderer_rd/forward_clustered/nextgeo_visibility.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/virtual_shadow_map_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_globals.h"
@@ -269,6 +270,8 @@ static uint64_t CPU_cut_hash(const RendererVirtualMeshStorage *p_storage, const 
 		}
 		const float wpo_bound = RendererVirtualMeshStorage::get_record_vertex_offset_bound(record);
 		const float wpo_margin = (wpo_bound + wind_sway) * Math::abs(record.world_aabb_min[3]);
+		const float even_growth = MAX(record.prev_world_aabb_max[3], 0.0f) + wind_sway;
+		const Vector3 box_growth = RendererVirtualMeshStorage::get_record_vertex_offset_growth(record) + Vector3(even_growth, even_growth, even_growth);
 		const Vector3 lo(record.world_aabb_min[0] - wpo_margin, record.world_aabb_min[1] - wpo_margin, record.world_aabb_min[2] - wpo_margin);
 		const Vector3 hi(record.world_aabb_max[0] + wpo_margin, record.world_aabb_max[1] + wpo_margin, record.world_aabb_max[2] + wpo_margin);
 		const uint32_t mesh_index = record.virtual_mesh;
@@ -342,9 +345,8 @@ static uint64_t CPU_cut_hash(const RendererVirtualMeshStorage *p_storage, const 
 			return eff_error * eff_scale * pixel_scale / distance;
 		};
 		auto skin_aabb_visible = [&](const Vector3 &p_lmin, const Vector3 &p_lmax) {
-			const float expand = MAX(record.prev_world_aabb_max[3], 0.0f) + wpo_bound + wind_sway;
-			const Vector3 lmin = p_lmin - Vector3(expand, expand, expand);
-			const Vector3 lmax = p_lmax + Vector3(expand, expand, expand);
+			const Vector3 lmin = p_lmin - box_growth;
+			const Vector3 lmax = p_lmax + box_growth;
 			Vector3 corners[8];
 			for (int c = 0; c < 8; c++) {
 				const Vector3 lp((c & 1) ? lmax.x : lmin.x, (c & 2) ? lmax.y : lmin.y, (c & 4) ? lmax.z : lmin.z);
@@ -371,9 +373,8 @@ static uint64_t CPU_cut_hash(const RendererVirtualMeshStorage *p_storage, const 
 			if (p_lmin.x > p_lmax.x || p_lmin.y > p_lmax.y || p_lmin.z > p_lmax.z) {
 				return true;
 			}
-			const float expand = MAX(record.prev_world_aabb_max[3], 0.0f) + wpo_bound + wind_sway;
-			const Vector3 lmin = p_lmin - Vector3(expand, expand, expand);
-			const Vector3 lmax = p_lmax + Vector3(expand, expand, expand);
+			const Vector3 lmin = p_lmin - box_growth;
+			const Vector3 lmax = p_lmax + box_growth;
 			const Vector3 center = (lmin + lmax) * 0.5f;
 			const Vector3 extent = (lmax - lmin) * 0.5f;
 			const Vector3 wc(
@@ -1832,6 +1833,7 @@ void NextGeoCut::_release_hiz() {
 	hiz_mips = 0;
 	hiz_size = Size2i();
 	hiz_primed = false;
+	hiz_depth = RID();
 }
 
 void NextGeoCut::_ensure_hiz(const Size2i &p_internal_size) {
@@ -1998,7 +2000,7 @@ RID NextGeoCut::_uniform_set(const LocalVector<RD::Uniform> &p_uniforms, int p_v
 	return UniformSetCacheRD::get_singleton()->get_cache_vec(cluster_shader.version_get_shader(cluster_version, p_variant), 0, p_uniforms);
 }
 
-void NextGeoCut::_set_common_uniforms(LocalVector<RD::Uniform> &r_uniforms, RID p_counters, RID p_hiz_tex, RID p_input, RID p_output, RID p_groups, RID p_clusters, RID p_bvh_args_out, RID p_request_buf, bool p_include_splines) {
+void NextGeoCut::_set_common_uniforms(LocalVector<RD::Uniform> &r_uniforms, RID p_counters, RID p_hiz_tex, RID p_input, RID p_output, RID p_groups, RID p_clusters, RID p_bvh_args_out, RID p_request_buf, bool p_include_splines, RID p_deferred) {
 	RID records = RSG::virtual_mesh_storage->get_record_buffer();
 	RID mesh_records = RSG::virtual_mesh_storage->get_mesh_record_buffer();
 	RID dag = RSG::virtual_mesh_storage->get_dag_buffer();
@@ -2010,7 +2012,7 @@ void NextGeoCut::_set_common_uniforms(LocalVector<RD::Uniform> &r_uniforms, RID 
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, params));
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, residency_buf));
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, p_counters));
-	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, dummy_rw_buf));
+	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, p_deferred.is_valid() ? p_deferred : dummy_rw_buf));
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, Vector<RID>({ dummy_sampler, p_hiz_tex.is_valid() ? p_hiz_tex : dummy_hiz })));
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, p_input));
 	r_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, p_output));
@@ -2243,7 +2245,7 @@ void NextGeoCut::_publish_stats(const PackedByteArray &p_data, uint32_t p_ring_s
 		return;
 	}
 	const CutCounters *stats = reinterpret_cast<const CutCounters *>(p_data.ptr());
-	uint32_t max_nodes = MAX(stats->phase1, MAX(stats->phase2, stats->phase2_visible_count));
+	uint32_t max_nodes = MAX(stats->phase1, MAX(stats->pad[1], stats->phase2_visible_count));
 	for (uint32_t lv = 0; lv < 8; lv++) {
 		max_nodes = MAX(max_nodes, MAX(stats->level_counts[lv], stats->phase2_level_counts[lv]));
 	}
@@ -2271,7 +2273,9 @@ void NextGeoCut::_publish_stats(const PackedByteArray &p_data, uint32_t p_ring_s
 	info["adaptive_error_scale"] = double(adaptive_error_scale);
 	const uint64_t cpu_hash = stats_ring_cpu_hash[p_ring_slot];
 	info["phase1_instances"] = int64_t(stats->phase1);
-	info["phase2_instances"] = int64_t(stats->phase2);
+	info["phase2_instances"] = int64_t(MIN(stats->pad[1], NODE_CAPACITY));
+	info["hiz_deferred_children"] = int64_t(MIN(stats->phase2, NODE_CAPACITY)) - int64_t(MIN(stats->pad[1], NODE_CAPACITY));
+	info["phase2_groups"] = int64_t(stats->phase2_group_count);
 	info["groups"] = int64_t(stats->group_count);
 	info["clusters"] = int64_t(stats->cluster_count);
 	info["phase1_clusters"] = int64_t(stats->phase1_clusters);
@@ -3041,7 +3045,7 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 		}
 	}
 
-	const bool use_occlusion = p_is_main_view && p_occlusion;
+	const bool use_occlusion = p_is_main_view && p_occlusion && p_depth.is_valid();
 
 	CutParams cut;
 	const Projection m = p_projection * p_view;
@@ -3180,6 +3184,7 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 		if (!request_ring_pending[ring_slot] && request_ring[ring_slot].is_valid()) {
 			request_buf = request_ring[ring_slot];
 			capture_requests = true;
+			request_ring_frame[ring_slot] = RSG::virtual_mesh_storage->get_frame();
 			const uint32_t req_hdr[4] = { 0u, REQUEST_CAPACITY, 0u, REQUEST_USED_WORDS };
 			rd->buffer_clear(request_buf, 16, REQUEST_USED_WORDS * sizeof(uint32_t));
 			rd->buffer_clear(request_buf, PAGE_REQ_READBACK_BYTES, REQUEST_DEDUP_WORDS * sizeof(uint32_t));
@@ -3191,7 +3196,7 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 	if (build_hiz) {
 		_ensure_hiz(p_internal_size);
 	}
-	const bool have_prev = p_is_main_view && hiz_texture[0].is_valid() && hiz_primed;
+	const bool have_prev = p_is_main_view && hiz_texture[0].is_valid() && hiz_primed && hiz_depth == p_depth;
 	const RID prev_hiz_tex = have_prev ? hiz_texture[0] : dummy_hiz;
 	const RID residency_buf = RSG::virtual_mesh_storage->get_residency_buffer().is_valid() ? RSG::virtual_mesh_storage->get_residency_buffer() : dummy_page_buf;
 	const RID attrs_buf = RSG::virtual_mesh_storage->get_instance_attributes_buffer().is_valid() ? RSG::virtual_mesh_storage->get_instance_attributes_buffer() : dummy_page_buf;
@@ -3239,7 +3244,7 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 		const RID args_in = bvh_args[level & 1u];
 		const RID args_out = bvh_args[(level + 1u) & 1u];
 		LocalVector<RD::Uniform> uniforms;
-		_set_common_uniforms(uniforms, active_counters, prev_hiz_tex, input, output, groups, clusters, args_out, request_buf);
+		_set_common_uniforms(uniforms, active_counters, prev_hiz_tex, input, output, groups, clusters, args_out, request_buf, true, phase2_nodes);
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 24, skin_inst_buf));
 		RID set = _uniform_set(uniforms, 0);
 		if (!set.is_valid()) {
@@ -3307,6 +3312,7 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 		inst_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, attrs_buf));
 		inst_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, wind_params_buf));
 		inst_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 12, wind_meshes_buf));
+		inst_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, groups));
 		RID inst_set = uniform_set_cache->get_cache_vec(instance_shader.version_get_shader(instance_version, 1), 0, inst_uniforms);
 		if (inst_set.is_valid()) {
 			list = rd->compute_list_begin();
@@ -3418,6 +3424,7 @@ bool NextGeoCut::dispatch(RendererVirtualMeshStorage *p_storage, RID p_depth, co
 		if (build_hiz && hiz_texture[1].is_valid()) {
 			_swap_hiz();
 			hiz_primed = true;
+			hiz_depth = p_depth;
 		}
 	}
 	return raster_draws > 0;
@@ -3453,7 +3460,7 @@ void NextGeoCut::_on_page_requests_readback(const PackedByteArray &p_data, uint3
 	const uint32_t used_words = hdr[3];
 	const uint64_t used_end_bytes = 16ull + uint64_t(used_words) * sizeof(uint32_t);
 	if (used_words > 0 && used_end_bytes <= uint64_t(p_data.size())) {
-		RSG::virtual_mesh_storage->touch_used_page_slots(reinterpret_cast<const uint32_t *>(p_data.ptr() + 16), used_words);
+		RSG::virtual_mesh_storage->touch_used_page_slots(reinterpret_cast<const float *>(p_data.ptr() + 16), used_words, p_ring_slot < 3 ? request_ring_frame[p_ring_slot] : UINT32_MAX);
 	}
 	const uint32_t count = MIN(raw_count, cap);
 	if (count == 0 || used_end_bytes + uint64_t(count) * 16ull > uint64_t(p_data.size())) {
@@ -4031,6 +4038,10 @@ void NextGeoCut::invalidate_vsm_hiz() {
 }
 
 void NextGeoCut::_dispatch_vsm_hiz_build(RID p_pool_texture, RID p_dirty_buffer, RID p_alloc_state_buffer, RID p_indirect_buffer, uint32_t p_table_maps, uint32_t p_pool_pages, uint32_t p_grid_width) {
+	// Before the Hi-Z: it must describe the depth the page keeps.
+	if (RendererRD::VirtualShadowMapStorage *vsm = RendererRD::VirtualShadowMapStorage::get_singleton()) {
+		vsm->restore_unfinished_pages();
+	}
 	RenderingDevice *rd = RD::get_singleton();
 	UniformSetCacheRD *uniform_set_cache = UniformSetCacheRD::get_singleton();
 	if (rd == nullptr || uniform_set_cache == nullptr || vsm_hiz_build_pipeline.is_null() || vsm_hiz_texture.is_null() || vsm_hiz_owner.is_null()) {

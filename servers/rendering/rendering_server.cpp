@@ -4541,7 +4541,7 @@ void RenderingServer::init() {
 	// GodotNext: nextgeo_gbuffer_resolve (#322, plan v3.9.27 §5 D7, §7.4).
 	GLOBAL_DEF("rendering/nextgeo/gbuffer_resolve", true);
 	// GodotNext: nextgeo_residency (#78).
-	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/limits/nextgeo/geometry_cache_mb", PROPERTY_HINT_RANGE, "16,2047,1,suffix:MiB"), 512);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/limits/nextgeo/geometry_cache_mb", PROPERTY_HINT_RANGE, "16,4095,1,suffix:MiB"), 512);
 	GLOBAL_DEF_RST(PropertyInfo(Variant::INT, "rendering/limits/nextgeo/max_clusters_per_phase", PROPERTY_HINT_RANGE, "1966080,4194240,1"), 1966080);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/limits/nextgeo/page_upload_kib_per_frame", PROPERTY_HINT_RANGE, "64,65536,64,suffix:KiB"), 4096);
 	GLOBAL_DEF("rendering/nextgeo/streaming/debug_io_delay_ms", Vector2(0, 0));

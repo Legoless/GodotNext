@@ -206,7 +206,8 @@ vec3 mask_shading_normal(uvec2 p_pixel) {
 // 4-neighbor pairs so shadow biasing and receiver-plane slopes track the actual VSM rasterized
 // triangle plane rather than smooth/normal-mapped shading normals. Falls back to shading normal on
 // thin silhouette pixels where both sides cross depth discontinuities.
-vec3 mask_geometric_normal(uvec2 p_pixel, float p_depth, vec3 p_view_pos, vec3 p_shading_normal) {
+vec3 mask_geometric_normal(uvec2 p_pixel, float p_depth, vec3 p_view_pos, vec3 p_shading_normal, out bool r_triangle) {
+	r_triangle = false; // Whether this is the triangle's normal, not the shading normal.
 	uvec2 size = mask_view.data.screen.xy;
 	bool has_l = p_pixel.x > 0u;
 	bool has_r = p_pixel.x + 1u < size.x;
@@ -236,13 +237,15 @@ vec3 mask_geometric_normal(uvec2 p_pixel, float p_depth, vec3 p_view_pos, vec3 p
 		if (abs(dx.z) <= max_dz_x && abs(dy.z) <= max_dz_y) {
 			vec3 vn = cross(dx, dy);
 			float len2 = dot(vn, vn);
-			if (len2 > 1.0e-12) {
+			if (len2 > 1.0e-12 * dot(dx, dx) * dot(dy, dy)) { // Relative: a pixel can be smaller than a millimeter.
 				vn *= inversesqrt(len2);
-				if (dot(vn, -p_view_pos) < 0.0) {
+				vec3 to_camera = vsm_projection.data.footprint.x > 0.0 ? -p_view_pos : vec3(0.0, 0.0, 1.0); // An orthogonal view looks along -Z everywhere.
+				if (dot(vn, to_camera) < 0.0) {
 					vn = -vn;
 				}
 				vec3 wn = mask_view_normal_to_world(vn);
 				if (dot(p_shading_normal, p_shading_normal) <= 1.0e-6 || dot(wn, p_shading_normal) > 0.05) {
+					r_triangle = true;
 					return wn;
 				}
 			}
@@ -252,6 +255,82 @@ vec3 mask_geometric_normal(uvec2 p_pixel, float p_depth, vec3 p_view_pos, vec3 p
 		return p_shading_normal;
 	}
 	return mask_view_normal_to_world(vec3(0.0, 0.0, 1.0));
+}
+
+float mask_depth(ivec2 p_pixel) {
+	bool inside = all(greaterThanEqual(p_pixel, ivec2(0))) && all(lessThan(p_pixel, ivec2(mask_view.data.screen.xy)));
+	return inside ? texelFetch(sampler2D(vsm_depth_tex, vsm_sampler_nearest_clamp), p_pixel, 0).r : 0.0;
+}
+
+// The normal of the triangle under a pixel, and whether to trust it. mask_geometric_normal() can take a neighbor that lies
+// around an edge. On a plane the depth buffer changes evenly from pixel to pixel, so the next two pixels to a side foretell
+// this one. Each side counts by how far it misses or by its first step, whichever is shorter, and the side with the least
+// is taken: on a leaf two pixels wide that is the leaf's other pixel, not the surface behind it. A step that misses may
+// join two surfaces. Most of those are seen nearly edge-on, so such a normal counts only if it faces the camera.
+bool mask_triangle_normal(uvec2 p_pixel, vec3 p_view_pos, out vec3 r_normal) {
+	vec3 edges[2];
+	bool straight = true;
+	for (int axis = 0; axis < 2; axis++) {
+		float best = -1.0; // All of these are squared lengths.
+		bool line = false;
+		for (int side = -1; side <= 1; side += 2) {
+			ivec2 offset = axis == 0 ? ivec2(side, 0) : ivec2(0, side);
+			float near_depth = mask_depth(ivec2(p_pixel) + offset);
+			if (!(near_depth > 0.0)) {
+				continue;
+			}
+			vec3 near_pos = mask_reconstruct_view(uvec2(ivec2(p_pixel) + offset), near_depth);
+			vec3 first = near_pos - p_view_pos;
+			float first2 = dot(first, first);
+			float miss2 = first2;
+			bool side_line = false;
+			float far_depth = mask_depth(ivec2(p_pixel) + 2 * offset);
+			float foretold_depth = 2.0 * near_depth - far_depth;
+			if (far_depth > 0.0 && foretold_depth > 0.0) {
+				vec3 foretold = mask_reconstruct_view(p_pixel, foretold_depth);
+				vec3 miss = foretold - p_view_pos;
+				vec3 second = near_pos - foretold;
+				side_line = dot(miss, miss) < VSM_SMRT_FACET_LINE_MISS * VSM_SMRT_FACET_LINE_MISS * min(first2, dot(second, second));
+				miss2 = min(first2, dot(miss, miss));
+			}
+			if (best < 0.0 || miss2 < best) {
+				best = miss2;
+				line = side_line;
+				edges[axis] = first;
+			}
+		}
+		if (best < 0.0) {
+			return false;
+		}
+		straight = straight && line;
+	}
+	vec3 normal = cross(edges[0], edges[1]);
+	float len2 = dot(normal, normal);
+	if (!(len2 > 1.0e-12 * dot(edges[0], edges[0]) * dot(edges[1], edges[1]))) {
+		return false;
+	}
+	normal *= inversesqrt(len2);
+	vec3 to_camera = vsm_projection.data.footprint.x > 0.0 ? normalize(-p_view_pos) : vec3(0.0, 0.0, 1.0);
+	float facing = dot(normal, to_camera);
+	r_normal = mask_view_normal_to_world(facing < 0.0 ? -normal : normal);
+	return straight || abs(facing) > VSM_SMRT_FACET_FACING_COS;
+}
+
+// The triangle normal of a random pixel at most p_radius pixels away on the same surface (p_noise: 0..1). With temporal
+// antialiasing it is a new pixel every frame, so a pixel's shadow blends across the triangles around it and they do not
+// show. Without it the choice is fixed and leaves some grain where two triangles meet.
+vec3 mask_nearby_normal(uvec2 p_pixel, vec3 p_world, vec3 p_normal, vec2 p_noise, float p_radius, float p_footprint) {
+	ivec2 q = clamp(ivec2(p_pixel) + ivec2(round((p_noise * 2.0 - 1.0) * p_radius)), ivec2(0), ivec2(mask_view.data.screen.xy) - 1);
+	float depth = texelFetch(sampler2D(vsm_depth_tex, vsm_sampler_nearest_clamp), q, 0).r;
+	if (q == ivec2(p_pixel) || !(depth > 0.0)) {
+		return p_normal;
+	}
+	vec3 view_pos = mask_reconstruct_view(uvec2(q), depth);
+	if (abs(dot(mask_view_to_world(view_pos) - p_world, p_normal)) > max(p_radius, 1.0) * p_footprint) {
+		return p_normal; // Another surface: too far from this triangle's plane.
+	}
+	vec3 normal;
+	return mask_triangle_normal(uvec2(q), view_pos, normal) && dot(normal, p_normal) > VSM_SMRT_FACET_EDGE_COS ? normal : p_normal; // Not around a hard edge.
 }
 
 // Short screen-space receiver trace ("smart shadow bias") before VSM/SMRT lookup.
@@ -392,6 +471,7 @@ void main() {
 	bool facing = false;
 	vec3 world_pos = vec3(0.0);
 	vec3 world_normal = vec3(0.0, 1.0, 0.0);
+	bool triangle = false; // Whether world_normal is the triangle's, not the shading normal.
 	float view_depth = 0.0;
 
 	if (in_bounds) {
@@ -421,7 +501,7 @@ void main() {
 
 			if (in_range) {
 				vec3 shading_normal = mask_shading_normal(px);
-				world_normal = mask_geometric_normal(px, depth, view_pos, shading_normal);
+				world_normal = mask_geometric_normal(px, depth, view_pos, shading_normal, triangle);
 				vec3 facing_normal = dot(shading_normal, shading_normal) > 1.0e-6 ? shading_normal : world_normal;
 				if (is_dir) {
 					facing = dot(facing_normal, light.dir_size.xyz) + vsm_dir_horizon_offset(light.dir_size.w) + VSM_MASK_NORMAL_QUANT_EPS > 0.0;
@@ -503,21 +583,52 @@ void main() {
 					smrt_world += light.dir_size.xyz * min(ss_clear * 0.50, footprint * 2.0);
 					bias_scale = 0.45;
 				}
-				if (!vsm_smrt_dir_prepare_ex(light.meta.y, light.meta.z, smrt_world, world_normal, light.dir_size.w, view_depth, noise, false, bias_scale, dir_state, immediate)) {
+				// Picks the clipmap level in the band before a level's border. Not the rays' noise either.
+				float level_noise = vsm_blue_noise_sample(px + uvec2(11u, 23u), mask_view.data.frame_info.x).x;
+				bool smrt = vsm_smrt_dir_prepare_ex(light.meta.y, light.meta.z, smrt_world, world_normal, light.dir_size.w, view_depth, noise, level_noise, false, bias_scale, dir_state, immediate);
+				float facet = smrt ? vsm_smrt_facet_texel_share(dir_state.texel, footprint) : 0.0;
+				// Without a triangle's normal, world_normal is the shading normal.
+				if (smrt && (!triangle || dot(world_normal, light.dir_size.xyz) < (facet > 0.0 ? VSM_SMRT_FACET_NDL_MAX : -VSM_SMRT_FACET_FINE_NDL))) {
+					vec3 own_normal;
+					bool certain = mask_triangle_normal(px, mask_reconstruct_view(px, mask_depth(ivec2(px))), own_normal);
+					own_normal = certain ? own_normal : world_normal;
+					float own_n_dot_l = dot(own_normal, light.dir_size.xyz);
+					// A triangle that faces away counts even where its shading normal is at a right angle to it or more.
+					if (triangle || (certain && own_n_dot_l < 0.0)) {
+						if (own_n_dot_l < 0.0) {
+							smrt_world = world_pos; // The screen trace followed another normal, if any.
+							bias_scale = 1.0;
+						}
+						vec3 normal = own_normal;
+						if (facet > 0.0) {
+							// Not the rays' noise: with few rays, a start that follows the choice of the pixel is off to one side.
+							vec2 pick = vsm_blue_noise_sample(px + uvec2(29u, 47u), mask_view.data.frame_info.x);
+							float radius = facet * min(VSM_SMRT_FACET_NORMAL_TEXELS * dir_state.texel / max(footprint, 1.0e-6), VSM_SMRT_FACET_NORMAL_MAX_PIXELS);
+							normal = mask_nearby_normal(px, world_pos, own_normal, pick, radius, footprint);
+						}
+						vsm_smrt_dir_facet(dir_state, smrt_world, normal, facet, bias_scale);
+						if (certain) {
+							dir_state.light = vsm_smrt_facet_light(dir_state, normal, own_n_dot_l, facet);
+						}
+					}
+				}
+				if (!smrt) {
 					pixel_shadow = immediate;
+				} else if (dir_state.light <= 0.0) {
+					pixel_shadow = 0.0; // No ray needed.
 				} else if (dir_state.rays <= 2u) {
 					for (uint r = 0u; r < dir_state.rays; r++) {
 						probe_lit += vsm_smrt_dir_trace_ray(dir_state, r, noise) ? 1u : 0u;
 					}
 					local_rays = dir_state.rays;
-					pixel_shadow = float(probe_lit) / float(dir_state.rays);
+					pixel_shadow = dir_state.light * float(probe_lit) / float(dir_state.rays);
 				} else {
 					bool p0 = vsm_smrt_dir_trace_ray(dir_state, 0u, noise);
 					bool p1 = vsm_smrt_dir_trace_ray(dir_state, dir_state.rays - 1u, noise);
 					probe_lit = (p0 ? 1u : 0u) + (p1 ? 1u : 0u);
 					local_rays = 2u;
 					needs_refine = true;
-					pixel_shadow = float(probe_lit) * 0.5;
+					pixel_shadow = dir_state.light * float(probe_lit) * 0.5;
 				}
 			}
 		} else {
@@ -622,7 +733,7 @@ void main() {
 				probe_lit += vsm_smrt_dir_trace_ray(dir_state, r, noise) ? 1u : 0u;
 			}
 			local_rays = dir_state.rays;
-			pixel_shadow = float(probe_lit) / float(dir_state.rays);
+			pixel_shadow = dir_state.light * float(probe_lit) / float(dir_state.rays);
 		} else {
 			for (uint r = 1u; r + 1u < local_state.rays; r++) {
 				probe_lit += vsm_smrt_local_trace_ray(local_state, r, noise) ? 1u : 0u;

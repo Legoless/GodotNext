@@ -113,10 +113,30 @@ static GatherParams params;
 static sampler2D depth_tex;
 static vec2 (*nextgi_blue_noise_sample)(ivec2 p_pixel, uint p_frame) = nullptr;
 
+// The depth pyramid of the screen march.
+struct DepthPyramid {
+	LocalVector<LocalVector<float>> levels;
+	LocalVector<ivec2> sizes;
+};
+static DepthPyramid hiz_tex;
+
+static ivec2 textureSize(const DepthPyramid &p_pyramid, int p_level) {
+	return p_pyramid.sizes[p_level];
+}
+static vec4 texelFetch(const DepthPyramid &p_pyramid, const ivec2 &p_texel, int p_level) {
+	const ivec2 size = p_pyramid.sizes[p_level];
+	CRASH_COND_MSG(p_texel.x < 0 || p_texel.y < 0 || p_texel.x >= size.x || p_texel.y >= size.y, "The march reads outside the depth pyramid.");
+	return vec4(p_pyramid.levels[p_level][p_texel.y * size.x + p_texel.x], 0.0, 0.0, 1.0);
+}
+
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_blue_noise_inc.glsl"
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_near_visibility_inc.glsl"
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_probe_gate_inc.glsl"
 #include "servers/rendering/renderer_rd/shaders/environment/nextgi_probe_inc.glsl"
+#include "servers/rendering/renderer_rd/shaders/environment/nextgi_sky_mean_inc.glsl"
+#define NEXTGI_SCREEN_HIZ_TEX hiz_tex
+#include "servers/rendering/renderer_rd/shaders/environment/nextgi_screen_march_inc.glsl"
+#undef NEXTGI_SCREEN_HIZ_TEX
 
 } // namespace GLSL
 
@@ -7942,6 +7962,192 @@ TEST_CASE("[NextGI][Gather] Reference hit-radiance and firefly clamp sanitize no
 	CHECK(mean_src.contains("if (any(isnan(texel_rad)) || any(isinf(texel_rad)))"));
 }
 
+// A probe's rays: how many see the sky or hit something, and with which light.
+struct ClampedRays {
+	bool sky = false;
+	uint32_t count = 0;
+	double light = 0.0;
+};
+
+// The mean light of a probe after nextgi_clamp_main().
+static double clamped_probe_light(const LocalVector<ClampedRays> &p_groups) {
+	GLSL::NextGIProbeRays rays = GLSL::nextgi_probe_rays_none();
+	for (const ClampedRays &group : p_groups) {
+		for (uint32_t i = 0; i < group.count; i++) {
+			rays = group.sky ? GLSL::nextgi_probe_rays_add_sky(rays, group.light) : GLSL::nextgi_probe_rays_add_hit(rays, group.light);
+		}
+	}
+	uint32_t ray_count = 0;
+	for (const ClampedRays &group : p_groups) {
+		ray_count += group.count;
+	}
+	const double limit = GLSL::nextgi_probe_rays_limit(rays, ray_count);
+	double sum = 0.0;
+	for (const ClampedRays &group : p_groups) {
+		sum += group.count * MIN(group.light, group.sky ? 16.0 : limit);
+	}
+	return sum / ray_count;
+}
+
+TEST_CASE("[NextGI][Gather] The firefly clamp keeps the sky light in narrow gaps") {
+	// Rock that glows a little, and a gap that shows the sky, or a sunlit patch, to 3 to 40 of the 64 rays. The bright
+	// rays differ by up to a third.
+	for (uint32_t bright_rays = 3; bright_rays <= 40; bright_rays++) {
+		CAPTURE(bright_rays);
+		for (double rest : { 0.0, 0.05, 0.3 }) {
+			for (bool sky : { false, true }) {
+				LocalVector<ClampedRays> probe = { { false, 64 - bright_rays, rest } };
+				double expected = (64 - bright_rays) * rest / 64.0;
+				for (uint32_t i = 0; i < bright_rays; i++) {
+					probe.push_back({ sky, 1, 4.0 * (1.0 - 0.33 * i / bright_rays) });
+					expected += probe[i + 1].light / 64.0;
+				}
+				CHECK(clamped_probe_light(probe) == doctest::Approx(expected));
+			}
+		}
+	}
+	// Rays that see the sky are not judged by the others: one open ray of 64 between dark walls keeps its light.
+	CHECK(clamped_probe_light({ { true, 1, 4.0 }, { false, 63, 0.05 } }) == doctest::Approx((4.0 + 63 * 0.05) / 64.0));
+	// With few rays, two sunlit ones are a large part of the probe. With 8 they keep all their light.
+	CHECK(clamped_probe_light({ { false, 2, 3.0 }, { false, 6, 0.05 } }) == doctest::Approx((2 * 3.0 + 6 * 0.05) / 8.0));
+	CHECK(clamped_probe_light({ { true, 2, 1.0 }, { false, 2, 3.0 }, { false, 4, 0.05 } }) == doctest::Approx((2.0 + 2 * 3.0 + 4 * 0.05) / 8.0));
+	// Outdoors, sunlit ground next to shade is measured by the sky's light too: 0.6 where the sky would not count.
+	CHECK(clamped_probe_light({ { true, 8, 1.0 }, { false, 6, 0.05 }, { false, 2, 3.0 } }) > 0.76);
+	// The limit has no step where the sky begins to count.
+	for (uint32_t sky_rays = 1; sky_rays < 58; sky_rays++) {
+		CAPTURE(sky_rays);
+		const auto sunlit = [](uint32_t p_sky_rays) {
+			return clamped_probe_light({ { true, p_sky_rays, 1.0 }, { false, 62 - p_sky_rays, 0.05 }, { false, 2, 3.0 } });
+		};
+		CHECK(Math::abs(sunlit(sky_rays + 1) - sunlit(sky_rays)) < 0.03);
+	}
+	// No ray brings more than 16.
+	CHECK_EQ(GLSL::nextgi_probe_ray_limit(10.0, 30.0, 60.0), 16.0f);
+	CHECK(clamped_probe_light({ { true, 64, 60.0 } }) == doctest::Approx(16.0));
+}
+
+TEST_CASE("[NextGI][Gather] The firefly clamp cuts a lone lamp however few rays hit something") {
+	// One or two rays find a lamp in a dim room.
+	CHECK(clamped_probe_light({ { false, 63, 0.2 }, { false, 1, 60.0 } }) < 0.22);
+	CHECK(clamped_probe_light({ { false, 62, 0.2 }, { false, 2, 60.0 } }) < 0.24);
+
+	// Open ground: nearly all rays see the sky, one meets a lamp. The probe must stay near the light of the sky.
+	for (uint32_t ray_count : { 8u, 16u, 64u }) {
+		for (uint32_t dark_rays = 0; dark_rays <= 6; dark_rays++) {
+			CAPTURE(ray_count);
+			CAPTURE(dark_rays);
+			const LocalVector<ClampedRays> probe = { { true, ray_count - dark_rays - 1, 0.1 }, { false, dark_rays, 0.03 }, { false, 1, 16.0 } };
+			CHECK(clamped_probe_light(probe) < 0.1 + 0.8 / ray_count);
+		}
+	}
+	CHECK(clamped_probe_light({ { true, 49, 0.1 }, { false, 13, 0.03 }, { false, 2, 16.0 } }) < 0.11);
+	CHECK(clamped_probe_light({ { false, 7, 0.05 }, { false, 1, 16.0 } }) == doctest::Approx((7 * 0.05 + 0.625) / 8.0));
+
+	// The sky does not raise the limit where enough rays hit something: a gap's lamp stands out from the dark walls.
+	CHECK(clamped_probe_light({ { true, 2, 4.0 }, { false, 13, 0.05 }, { false, 1, 16.0 } }) == doctest::Approx((8.0 + 13 * 0.05 + 0.625) / 16.0));
+	// The order of the rays does not matter.
+	CHECK(clamped_probe_light({ { false, 1, 16.0 }, { false, 13, 0.05 }, { true, 2, 4.0 } }) == doctest::Approx((8.0 + 13 * 0.05 + 0.625) / 16.0));
+
+	// The cache's light counts as the sky's only where its own rays left the scene, and not when a lamp is mixed in.
+	CHECK_EQ(GLSL::nextgi_probe_cached_ray_alpha(1.0f, 1.6f, 1.0f), GLSL::NEXTGI_PROBE_RAY_SKY);
+	CHECK_EQ(GLSL::nextgi_probe_cached_ray_alpha(0.5f, 0.6f, 1.0f), GLSL::NEXTGI_PROBE_RAY_SKY);
+	CHECK_EQ(GLSL::nextgi_probe_cached_ray_alpha(0.4f, 0.6f, 1.0f), 1.0f);
+	CHECK_EQ(GLSL::nextgi_probe_cached_ray_alpha(0.0f, 0.0f, 1.0f), 1.0f);
+	CHECK_EQ(GLSL::nextgi_probe_cached_ray_alpha(1.0f, 60.0f, 1.0f), 1.0f);
+
+	const String clamp_source = RendererRD::NextGIGather::build_shader_source(10);
+	CHECK(clamp_source.contains("const float clamp_limit = nextgi_probe_rays_limit(rays, float(rcount));"));
+	CHECK(clamp_source.contains("const float limit = sample_val.a >= NEXTGI_PROBE_RAY_SKY ? 16.0 : clamp_limit;"));
+	CHECK(clamp_source.contains("confidence_sum += is_hl ? 1.0 : clamp(sample_val.a, 0.0, 1.0);"));
+	const String gather_source = RendererRD::NextGIGather::build_shader_source(0);
+	CHECK(gather_source.contains("ray_confidence = nextgi_probe_cached_ray_alpha(nextgi_wrc_sky_share, "));
+	CHECK(gather_source.contains("nextgi_wrc_sky_share = sky_weight / weight_sum;"));
+}
+
+// The testbed's gap_light check measures the light itself.
+TEST_CASE("[NextGI][Gather] A ray that meets the hidden side of a visible surface asks the world trace") {
+	const String hardware = RendererRD::NextGIGather::build_shader_source(0);
+	const int test = hardware.find("bool hidden_side = screen_hit && nextgi_screen_hit_from_behind(march_end, dir);");
+	const int trace = hardware.find("if (!screen_hit || hidden_side) {");
+	const int screen_color = hardware.find("if (screen_hit && !world_hit) {");
+	REQUIRE(test >= 0);
+	CHECK(trace > test);
+	CHECK(screen_color > trace);
+	// Not past the thickness a screen hit has: behind it, another surface would be the wrong one.
+	CHECK(hardware.contains("hidden_end = length(march_end - screen_origin) + NEXTGI_SCREEN_THICKNESS * length(march_end - params.camera_pos.xyz);"));
+	CHECK(hardware.contains("trace_tmax = min(hidden_end, tmax);"));
+	// Past the end of the world trace the cache has the light, not the picture of the wrong side.
+	const int cache = hardware.find("if (hidden_side && !world_hit && handoff > 0.0 && hidden_end > tmax && nextgi_wrc_covers(");
+	CHECK(cache > trace);
+	CHECK(cache < screen_color);
+}
+
+// The part of the sky's light on a surface that the 64 texels of a world radiance cache probe bring, when each reads the
+// sky at its center or, averaged, as the shader does. p_sky is the sky's light by direction.
+template <typename F>
+static double cached_sky_share(const Vector3 &p_normal, F p_sky, bool p_averaged) {
+	double read = 0.0;
+	double exact = 0.0;
+	for (int y = 0; y < 8; y++) {
+		for (int x = 0; x < 8; x++) {
+			double cosine = 0.0;
+			for (int i = 0; i < 256; i++) {
+				const GLSL::vec3 point = GLSL::nextgi_wrc_oct_point(GLSL::vec2(x + (i % 16 + 0.5f) / 16.0f, y + (i / 16 + 0.5f) / 16.0f));
+				const Vector3 direction(point.x, point.y, point.z);
+				const double weight = MAX(0.0, p_normal.dot(direction.normalized())) / Math::pow(double(direction.length()), 3.0);
+				cosine += weight;
+				exact += weight * p_sky(direction.normalized());
+			}
+			double light = 0.0;
+			if (p_averaged) {
+				double weight_sum = 0.0;
+				for (int i = 0; i < GLSL::NEXTGI_WRC_SKY_TAPS; i++) {
+					const GLSL::vec4 tap = GLSL::nextgi_wrc_sky_tap(GLSL::ivec2(x, y), i);
+					light += tap.w * p_sky(Vector3(tap.x, tap.y, tap.z));
+					weight_sum += tap.w;
+				}
+				light /= weight_sum;
+			} else {
+				const GLSL::vec3 point = GLSL::nextgi_wrc_oct_point(GLSL::vec2(x + 0.5f, y + 0.5f));
+				light = p_sky(Vector3(point.x, point.y, point.z).normalized());
+			}
+			read += light * cosine;
+		}
+	}
+	return read / exact;
+}
+
+TEST_CASE("[NextGI][WorldCache] A probe's rays read the mean of the sky around them") {
+	// A sky with a bright side, as around the sun: ten times the rest within about 12 degrees.
+	double worst_single = 0.0;
+	double worst_averaged = 0.0;
+	for (int azimuth = 0; azimuth < 24; azimuth++) {
+		for (int height = 1; height <= 4; height++) {
+			const double phi = Math::TAU * azimuth / 24.0;
+			const double y = height * 0.2;
+			const Vector3 sun(Math::cos(phi) * Math::sqrt(1.0 - y * y), y, Math::sin(phi) * Math::sqrt(1.0 - y * y));
+			const auto sky = [&](const Vector3 &p_direction) {
+				return p_direction.y < 0.0f ? 0.1 : 1.0 + 9.0 * Math::exp((double(p_direction.dot(sun)) - 1.0) * 45.0);
+			};
+			worst_single = MAX(worst_single, Math::abs(cached_sky_share(Vector3(0, 1, 0), sky, false) - 1.0));
+			worst_averaged = MAX(worst_averaged, Math::abs(cached_sky_share(Vector3(0, 1, 0), sky, true) - 1.0));
+		}
+	}
+	CAPTURE(worst_single);
+	CAPTURE(worst_averaged);
+	CHECK(worst_averaged < 0.04);
+	CHECK(worst_single > 2.0 * worst_averaged); // Why one sample per texel is not enough.
+
+	// The level of the sky map whose texels are as large as a sample: the whole sphere is one texel of a 1 texel map.
+	// The map's border (64 texels a side with 7 levels) shows no direction of its own.
+	CHECK_EQ(GLSL::nextgi_sky_lod(640, 7, 4.0f * float(Math::PI)), doctest::Approx(9.0));
+	CHECK_EQ(GLSL::nextgi_sky_lod(640, 7, 4.0f * float(Math::PI) / 1024.0f), doctest::Approx(4.0));
+	CHECK_EQ(GLSL::nextgi_sky_lod(768, 8, 4.0f * float(Math::PI) / 1024.0f), doctest::Approx(4.0));
+	CHECK_EQ(GLSL::nextgi_sky_lod(640, 7, 1e-6f), doctest::Approx(0.0));
+	// A sky map whose levels are filtered for reflections is read at its first level.
+	CHECK(RendererRD::NextGIGather::build_shader_source(0).contains("params.sky_enabled == NEXTGI_SKY_WITH_MEANS ? nextgi_sky_lod("));
+}
+
 TEST_CASE("[NextGI][Denoise] Diffuse temporal and stabilize passes reject disoccluded history") {
 	const String temporal = RendererRD::NextGIDenoise::build_shader_source(RendererRD::NextGIDenoise::MODE_PROBE_TEMPORAL);
 	const String stabilize = RendererRD::NextGIDenoise::build_shader_source(RendererRD::NextGIDenoise::MODE_STABILIZE);
@@ -8634,6 +8840,298 @@ TEST_CASE("[NextGI][Gather] The near visibility is exactly 1 on planes and darke
 	}
 	view.depth[30 * size.x + 30] = 0.01f;
 	CHECK_EQ(view.mean_near_visibility(Rect2i(30, 30, 1, 1), 4), 1.0f);
+}
+
+// Runs nextgi_screen_march() on the depth image of a few spheres, quads that face the camera and a ground plane.
+struct ScreenMarchView {
+	struct Quad {
+		Rect2 rect;
+		float z = 0.0f;
+	};
+
+	Size2i size = Size2i(321, 181); // Odd, as every other level of a 4K pyramid is.
+	Projection projection;
+	Projection inv_projection;
+	LocalVector<Vector4> spheres; // Center and radius.
+	LocalVector<Quad> quads;
+	float ground = -1.0f;
+
+	Vector3 position(const Vector2 &p_pixel, float p_depth) const {
+		const Vector4 view = inv_projection.xform(Vector4(p_pixel.x / size.x * 2.0f - 1.0f, p_pixel.y / size.y * 2.0f - 1.0f, p_depth, 1.0f));
+		return Vector3(view.x, view.y, view.z) / view.w;
+	}
+
+	Vector3 project(const Vector3 &p_point) const {
+		const Vector4 clip = projection.xform(Vector4(p_point.x, p_point.y, p_point.z, 1.0f));
+		return Vector3((clip.x / clip.w * 0.5f + 0.5f) * size.x, (clip.y / clip.w * 0.5f + 0.5f) * size.y, clip.z / clip.w);
+	}
+
+	float trace(const Vector3 &p_direction) const {
+		float nearest = p_direction.y < 0.0f ? ground / p_direction.y : 1.0e5f;
+		for (const Vector4 &sphere : spheres) {
+			const Vector3 center(sphere.x, sphere.y, sphere.z);
+			const float b = p_direction.dot(center);
+			const float c = center.length_squared() - sphere.w * sphere.w;
+			if (b > 0.0f && b * b > c) {
+				nearest = MIN(nearest, b - Math::sqrt(b * b - c));
+			}
+		}
+		for (const Quad &quad : quads) {
+			const Vector3 point = p_direction * (quad.z / p_direction.z);
+			if (quad.rect.has_point(Vector2(point.x, point.y))) {
+				nearest = MIN(nearest, point.length());
+			}
+		}
+		return nearest;
+	}
+
+	void render() {
+		Projection correction;
+		correction.set_depth_correction();
+		Projection camera;
+		camera.set_perspective(60.0, double(size.x) / size.y, 0.05, 4000.0);
+		projection = correction * camera;
+		inv_projection = projection.inverse();
+		GLSL::hiz_tex.levels.clear();
+		GLSL::hiz_tex.sizes.clear();
+		LocalVector<float> depth;
+		for (int y = 0; y < size.y; y++) {
+			for (int x = 0; x < size.x; x++) {
+				const Vector3 direction = position(Vector2(x + 0.5f, y + 0.5f), 1.0f).normalized();
+				const float distance = trace(direction);
+				depth.push_back(distance < 3000.0f ? project(direction * distance).z : 0.0f);
+			}
+		}
+		GLSL::hiz_tex.levels.push_back(depth);
+		GLSL::hiz_tex.sizes.push_back(GLSL::ivec2(size.x, size.y));
+		// As screen_space_reflection_hiz.glsl: the last texel of an odd size covers three.
+		while (MIN(GLSL::hiz_tex.sizes[GLSL::hiz_tex.sizes.size() - 1].x, GLSL::hiz_tex.sizes[GLSL::hiz_tex.sizes.size() - 1].y) > 1) {
+			const LocalVector<float> &from = GLSL::hiz_tex.levels[GLSL::hiz_tex.levels.size() - 1];
+			const GLSL::ivec2 from_size = GLSL::hiz_tex.sizes[GLSL::hiz_tex.sizes.size() - 1];
+			const GLSL::ivec2 to_size(from_size.x / 2, from_size.y / 2);
+			LocalVector<float> to;
+			to.resize(to_size.x * to_size.y);
+			for (float &value : to) {
+				value = 0.0f;
+			}
+			for (int y = 0; y < from_size.y; y++) {
+				for (int x = 0; x < from_size.x; x++) {
+					float &value = to[MIN(y / 2, to_size.y - 1) * to_size.x + MIN(x / 2, to_size.x - 1)];
+					value = MAX(value, from[y * from_size.x + x]);
+				}
+			}
+			GLSL::hiz_tex.levels.push_back(to);
+			GLSL::hiz_tex.sizes.push_back(to_size);
+		}
+	}
+
+	GLSL::NextGIScreenMarch march(const Vector3 &p_start, const Vector3 &p_end) const {
+		return GLSL::nextgi_screen_march({ projection }, { inv_projection }, GLSL::vec3(0.0), GLSL::vec2(size.x, size.y), GLSL::hiz_tex.levels.size() - 1, GLSL::vec3(p_start), GLSL::vec3(p_end));
+	}
+
+	// How far behind the depth buffer a point is, as a share of the distance to it; negative in front of it. Behind the
+	// pixel's center and, unless p_center_only, behind the surface that slopes through it.
+	float behind(const Vector3 &p_point, bool p_center_only = false) const {
+		const Vector3 on_screen = project(p_point);
+		const GLSL::vec2 pixel(CLAMP(on_screen.x, 0.0f, size.x - 0.01f), CLAMP(on_screen.y, 0.0f, size.y - 0.01f));
+		const float center = GLSL::hiz_tex.levels[0][int(pixel.y) * size.x + int(pixel.x)];
+		const float stored = p_center_only ? center : MIN(center, GLSL::nextgi_screen_march_depth(GLSL::ivec2(pixel), center, pixel, GLSL::ivec2(size.x - 1, size.y - 1)));
+		return stored > 0.0f ? p_point.length() / position(Vector2(pixel.x, pixel.y), stored).length() - 1.0f : -1.0f;
+	}
+};
+
+TEST_CASE("[NextGI][Gather] The screen march passes over nothing the depth buffer shows") {
+	RandomPCG rng(11);
+	ScreenMarchView view;
+	for (int i = 0; i < 160; i++) {
+		const float z = rng.random(4.0f, 60.0f);
+		view.spheres.push_back(Vector4(rng.random(-0.9f, 0.9f) * z, rng.random(-1.2f, 1.5f), -z, rng.random(0.005f, 0.05f) * z));
+	}
+	view.render();
+	int hits = 0;
+	int free = 0;
+	int skipped = 0;
+	int early = 0;
+	for (int i = 0; i < 20000; i++) {
+		// From a visible surface into the half space above it, or from the air.
+		const Vector2 pixel(rng.random(2.0f, view.size.x - 2.0f), rng.random(2.0f, view.size.y - 2.0f));
+		const Vector3 look = view.position(pixel, 1.0f).normalized();
+		const Vector3 start = look * MIN(view.trace(look), 80.0f) * rng.random(0.5f, 0.99f);
+		const Vector3 direction = Vector3(rng.randfn(0.0f, 1.0f), rng.randfn(0.0f, 1.0f), rng.randfn(0.0f, 1.0f)).normalized();
+		const Vector3 end = start + direction * rng.random(1.0f, 60.0f);
+		const GLSL::NextGIScreenMarch march = view.march(start, end);
+		const Vector3 stop(march.end.x, march.end.y, march.end.z);
+		const float marched = start.distance_to(stop);
+		CHECK((start + direction * marched).distance_to(stop) < 0.002f * (stop.length() + 1.0f));
+		// Look at the whole way in steps far smaller than a pixel. The march tests a pixel in its middle, so a ray that
+		// only clips a pixel's corner may pass: allow that much on a silhouette.
+		const Vector3 from = view.project(start);
+		const Vector3 to = view.project(stop);
+		const float length = Vector2(to.x - from.x, to.y - from.y).length();
+		int run = 0;
+		int longest = 0;
+		for (int s = 0; s < 4000; s++) {
+			const float along = marched * (s + 0.5f) / 4000.0f;
+			const Vector3 point = start + direction * along;
+			const Vector3 at = view.project(point);
+			if (Vector2(at.x - from.x, at.y - from.y).length() < 3.0f || Vector2(at.x - to.x, at.y - to.y).length() < 1.5f) {
+				continue;
+			}
+			// Behind the stored depth and behind the scene itself, neither of which the march computes.
+			const float limit = MAX(0.0021f, 0.011f / point.length());
+			run = view.behind(point, true) > limit && point.length() / view.trace(point.normalized()) - 1.0f > limit ? run + 1 : 0;
+			longest = MAX(longest, run);
+		}
+		skipped += longest > 0 && length * longest / 4000.0f > 1.5f;
+		if (march.hit) {
+			hits++;
+			const float depth = view.behind(stop);
+			early += depth < -0.03f;
+			CHECK(depth < 0.12f);
+			CHECK(Vector2(march.uv.x * view.size.x - to.x, march.uv.y * view.size.y - to.y).length() < 0.1f);
+		} else {
+			free++;
+		}
+	}
+	CHECK(hits > 3000);
+	CHECK(free > 3000);
+	CHECK_EQ(skipped, 0);
+	CHECK(early < hits / 100); // A hit is at the depth buffer, not in front of it.
+}
+
+TEST_CASE("[NextGI][Gather] The screen march finds a post a few pixels wide on a long ray, and hands over before one it passes far behind") {
+	ScreenMarchView view;
+	view.ground = -1.5f;
+	ScreenMarchView::Quad post;
+	post.z = -9.95f;
+	for (int i = 0; i < 60; i++) {
+		// 0.12 m at 10 m: about two pixels.
+		const float x = -2.0f + 0.07f * i;
+		post.rect = Rect2(x, -1.5f, 0.12f, 4.0f);
+		view.quads.clear();
+		view.quads.push_back(post);
+		view.render();
+		const GLSL::NextGIScreenMarch near_ray = view.march(Vector3(-4.0f, 0.3f, -10.0f), Vector3(5.0f, 0.5f, -10.0f));
+		CHECK(near_ray.hit);
+		CHECK(near_ray.end.x == doctest::Approx(x).epsilon(0.1).scale(1.0));
+		// 5 m behind the post, beyond the thickness: no hit, and nothing past the post counts as seen.
+		const float far_x = x * 15.0f / 9.95f;
+		const GLSL::NextGIScreenMarch far_ray = view.march(Vector3(-6.0f, 0.3f, -15.0f), Vector3(7.0f, 0.5f, -15.0f));
+		CHECK_FALSE(far_ray.hit);
+		CHECK(far_ray.end.x < far_x + 0.1f);
+		CHECK(far_ray.end.x > far_x - 0.3f);
+	}
+}
+
+TEST_CASE("[NextGI][Gather] The screen march leaves a flat ground at every angle without hitting it") {
+	RandomPCG rng(12);
+	ScreenMarchView view;
+	view.render();
+	int through = 0;
+	for (int i = 0; i < 5000; i++) {
+		const float z = 1.5f * Math::pow(100.0f, rng.randf());
+		const Vector3 ground(rng.random(-0.8f, 0.8f) * z, view.ground, -z);
+		const float height = 0.002f + 0.0002f * z;
+		const float yaw = rng.random(0.0f, float(Math::TAU));
+		const float pitch = Math::asin(rng.random(0.0f, 1.0f));
+		const Vector3 direction(Math::cos(pitch) * Math::cos(yaw), Math::sin(pitch), Math::cos(pitch) * Math::sin(yaw));
+		const Vector3 end = ground + Vector3(0, height, 0) + direction * 100.0f;
+		const GLSL::NextGIScreenMarch march = view.march(ground + Vector3(0, height, 0), end);
+		CHECK_FALSE(march.hit);
+		const Vector3 stop(march.end.x, march.end.y, march.end.z);
+		const Vector3 on_screen = view.project(stop);
+		// Seen free all the way: to its end, or to the edge of the screen.
+		through += stop.distance_to(end) < 0.1f || on_screen.x < 1.0f || on_screen.y < 1.0f || on_screen.x > view.size.x - 1.0f || on_screen.y > view.size.y - 1.0f;
+	}
+	CHECK(through > 4800);
+	// A ray that covers no pixels, one that starts behind the camera and two that start outside the screen, the second on its
+	// way into it, stay where they are.
+	const Vector3 stay[4][2] = {
+		{ Vector3(0.0f, 0.5f, -5.0f), Vector3(0.0f, 0.75f, -7.5f) },
+		{ Vector3(0.0f, 0.5f, 5.0f), Vector3(0.0f, 0.75f, 7.5f) },
+		{ Vector3(0.0f, 50.0f, -5.0f), Vector3(0.0f, 75.0f, -7.5f) },
+		{ Vector3(-8.0f, 0.5f, -5.0f), Vector3(3.0f, 0.5f, -5.0f) },
+	};
+	for (const Vector3(&ray)[2] : stay) {
+		const GLSL::NextGIScreenMarch march = view.march(ray[0], ray[1]);
+		CHECK_FALSE(march.hit);
+		CHECK_EQ(Vector3(march.end.x, march.end.y, march.end.z), ray[0]);
+	}
+}
+
+TEST_CASE("[NextGI][Gather] A screen march toward the horizon never counts what lies behind a wall as seen") {
+	// These rays cross many meters in one pixel, so the pixel's middle says nothing about its end.
+	RandomPCG rng(13);
+	ScreenMarchView view;
+	ScreenMarchView::Quad wall;
+	wall.z = -31.0f;
+	wall.rect = Rect2(-60.0f, -60.0f, 120.0f, 120.0f);
+	view.quads.push_back(wall);
+	view.render();
+	int marched = 0;
+	for (int i = 0; i < 20000; i++) {
+		const Vector3 start(rng.random(-1.0f, 1.0f), rng.random(-0.5f, 0.5f), rng.random(-20.0f, -2.0f));
+		const Vector3 direction = (start.normalized() + Vector3(rng.randfn(0.0f, 0.008f), rng.randfn(0.0f, 0.008f), 0.0f)).normalized();
+		const GLSL::NextGIScreenMarch march = view.march(start, start + direction * 50.0f);
+		marched += march.end.z != start.z;
+		// A miss resumes 8 cm before its end.
+		CHECK((march.hit ? march.end.z > -31.0f * 1.11f : march.end.z > -31.09f));
+	}
+	CHECK(marched > 1000);
+}
+
+TEST_CASE("[NextGI][Gather] The screen march ends at the edge of the screen far from the world's origin") {
+	ScreenMarchView view;
+	view.render();
+	RandomPCG rng(14);
+	const Transform3D camera(Basis(Vector3(0, 1, 0), 0.7), Vector3(2600.0f, 40.0f, -1500.0f));
+	const Projection world_projection = view.projection * Projection(camera.affine_inverse());
+	int clipped = 0;
+	for (int i = 0; i < 4000; i++) {
+		// Rays that pass behind the camera.
+		const Vector3 start(rng.random(-0.5f, 0.5f), rng.random(-0.3f, 0.5f), rng.random(-8.0f, -1.5f));
+		const Vector3 direction = Vector3(rng.randfn(0.0f, 0.5f), rng.random(0.0f, 0.5f), 1.0f).normalized();
+		const GLSL::NextGIScreenMarch march = GLSL::nextgi_screen_march({ world_projection }, { world_projection.inverse() }, GLSL::vec3(camera.origin), GLSL::vec2(view.size.x, view.size.y), GLSL::hiz_tex.levels.size() - 1, GLSL::vec3(camera.xform(start)), GLSL::vec3(camera.xform(start + direction * 16.0f)));
+		if (march.hit) {
+			continue;
+		}
+		clipped++;
+		const Vector3 stop = camera.affine_inverse().xform(Vector3(march.end.x, march.end.y, march.end.z));
+		// 8 cm before its end, where the world trace resumes, the ray was on screen.
+		const float length = start.distance_to(stop);
+		const Vector3 resume = view.project(start + direction * MAX(length - 0.08f, 0.0f));
+		CHECK(resume.x > -1.0f);
+		CHECK(resume.y > -1.0f);
+		CHECK(resume.x < view.size.x + 1.0f);
+		CHECK(resume.y < view.size.y + 1.0f);
+	}
+	CHECK(clipped > 3000);
+}
+
+TEST_CASE("[NextGI][Gather] Kilometers from the world's origin the screen march skips no more than close to it") {
+	ScreenMarchView view;
+	view.render();
+	RandomPCG rng(15);
+	for (const float distance : { 4000.0f, 10000.0f, 16000.0f }) {
+		CAPTURE(distance);
+		const Transform3D camera(Basis(Vector3(0, 1, 0), 0.7), Vector3(0.8f * distance, 40.0f, -0.6f * distance));
+		const Projection world_projection = view.projection * Projection(camera.affine_inverse());
+		int marched = 0;
+		for (int i = 0; i < 4000; i++) {
+			// Rays that pass behind the camera. Its plane is where the point they are clipped to is not exact.
+			const Vector3 start(rng.random(-0.5f, 0.5f), rng.random(-0.3f, 0.5f), rng.random(-8.0f, -1.5f));
+			const Vector3 direction = Vector3(rng.randfn(0.0f, 0.5f), rng.random(0.0f, 0.5f), 1.0f).normalized();
+			const GLSL::NextGIScreenMarch close = view.march(start, start + direction * 16.0f);
+			const GLSL::NextGIScreenMarch march = GLSL::nextgi_screen_march({ world_projection }, { world_projection.inverse() }, GLSL::vec3(camera.origin), GLSL::vec2(view.size.x, view.size.y), GLSL::hiz_tex.levels.size() - 1, GLSL::vec3(camera.xform(start)), GLSL::vec3(camera.xform(start + direction * 16.0f)));
+			if (march.hit || close.hit) {
+				continue;
+			}
+			const float length = camera.xform(start).distance_to(Vector3(march.end.x, march.end.y, march.end.z));
+			marched += length > 0.1f;
+			CHECK(length < start.distance_to(Vector3(close.end.x, close.end.y, close.end.z)) + 0.08f);
+		}
+		CHECK(marched > 2000);
+	}
 }
 
 TEST_CASE("[NextGI][Gather] The multi-bounce lift never goes below the near visibility and keeps open surfaces unchanged") {

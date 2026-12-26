@@ -891,7 +891,7 @@ var _dump := PackedStringArray()
 
 ## Compares one kind of traced ray with physics. Returns its statistics.
 func _check_hits(p_rays: Array, p_camera: Vector3) -> Dictionary:
-	# Screen-trace hits come from the hardware tier's Hi-Z march (24 samples, a 10% thickness
+	# Screen-trace hits come from the hardware tier's Hi-Z march (its bias and 10% thickness
 	# test): they count for hit or miss, not for distance and normal.
 	var stats := { "traced": 0, "agree": 0, "sdf_hits": 0, "on_geometry": 0, "both_hit": 0, "distance_ok": 0, "normal_ok": 0, "exhausted": 0, "screen": 0, "screen_on_geometry": 0, "near": 0, "near_ok": 0 }
 	for ray in p_rays:

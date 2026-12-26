@@ -4,6 +4,7 @@
 
 #VERSION_DEFINES
 
+#include "tsr_filter_inc.glsl"
 #include "tsr_inc.glsl"
 
 layout(local_size_x = TSR_GROUP_SIZE, local_size_y = TSR_GROUP_SIZE, local_size_z = 1) in;
@@ -51,6 +52,7 @@ void main() {
 	ivec2 base_in = ivec2(roundEven(x_in));
 	vec2 subpixel_delta = x_in - vec2(base_in);
 	ivec2 max_in = params.internal_size - ivec2(1);
+	float sharpness = tsr_sharpness(float(params.internal_size.x) / float(params.output_size.x), float(params.history_size.x) / float(params.output_size.x));
 
 	vec3 m1 = vec3(0.0);
 	vec3 m2 = vec3(0.0);
@@ -71,7 +73,7 @@ void main() {
 			vec2 d = vec2(float(dx), float(dy)) - subpixel_delta;
 			float r2 = dot(d, d);
 
-			float w_sharp = exp(-3.0 * r2);
+			float w_sharp = tsr_sample_weight(r2, sharpness);
 			sharp_sum += s_ycocg * w_sharp;
 			sharp_w_sum += w_sharp;
 
@@ -198,11 +200,11 @@ void main() {
 	vec3 clipped_hist = clip_aabb(cmin, cmax, hist_ycocg);
 
 	float eff_conf = prev_conf * (1.0 - rej);
-	float align_w = exp(-2.5 * dot(subpixel_delta, subpixel_delta));
-	float base_alpha = mix(0.04, 0.12, align_w);
+	float align_w = tsr_sample_alignment(dot(subpixel_delta, subpixel_delta), sharpness);
+	float base_alpha = tsr_base_alpha(align_w);
 	float bootstrap_alpha = 1.0 / (1.0 + eff_conf * 16.0);
 	float rej_blend = rej * rej;
-	float alpha = clamp(max(mix(base_alpha, 1.0, rej_blend), bootstrap_alpha * mix(0.35, 1.0, max(align_w, rej))), 0.03, 1.0);
+	float alpha = clamp(max(mix(base_alpha, 1.0, rej_blend), bootstrap_alpha * mix(0.05, 1.0, max(align_w, rej))), 0.0, 1.0);
 
 	vec3 out_ycocg = mix(clipped_hist, curr_ycocg, alpha);
 	vec3 out_rgb = perceptual_ycocg_to_rgb(out_ycocg);

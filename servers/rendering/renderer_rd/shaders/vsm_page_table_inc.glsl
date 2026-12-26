@@ -59,6 +59,21 @@ uvec2 vsm_entry_page(uint entry) {
 	return uvec2(entry & VSM_ENTRY_PAGE_MASK, (entry >> VSM_ENTRY_PAGE_BITS) & VSM_ENTRY_PAGE_MASK);
 }
 
+// CPU model: RendererVirtualShadowMapStorage::dirty_record_saved().
+bool vsm_dirty_record_saved(uint record, uint flags) {
+	return record < VSM_SAVED_PAGES && (flags & (VSM_ENTRY_SCROLLED | VSM_ENTRY_UNCACHED)) == 0u;
+}
+
+// CPU model: RendererVirtualShadowMapStorage::dirty_record_whole().
+bool vsm_dirty_record_whole(uint record, uint flags) {
+	return vsm_dirty_record_saved(record, flags) && (flags & VSM_RECORD_DYNAMIC_SHOWN) == 0u;
+}
+
+// The word of a physical page's static cluster count, past the dynamic-layer bits in VSMDynamicMask.words.
+uint vsm_page_cost_word(uint pool_pages, uint page) {
+	return (max(pool_pages, 1u) + 31u) / 32u + page;
+}
+
 #ifdef VSM_PAGE_TABLE_MARK_PARTIAL
 // GodotNext: vsm_partial_pages (#336). Marks the page of entry index partly rendered: a cull overflow dropped some of its
 // casters while the others rasterize into it. One atomicOr sets VSM_ENTRY_SCROLLED | VSM_ENTRY_OVERFLOW (with

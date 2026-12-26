@@ -483,6 +483,7 @@ public:
 	// none or under the reference match (path_tracer_info_directional_half_angle_degrees()).
 	float directional_half_angle_degrees = -1.0f;
 	uint32_t fog_volume_count = 0;
+	uint32_t record_count = 0; // Instances with a record: all but the ones the GPU wrote.
 	bool sky_importance_active = false;
 	bool volumetric_fog_active = false;
 	bool dof_active = false;

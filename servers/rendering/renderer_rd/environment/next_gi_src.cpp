@@ -1385,7 +1385,7 @@ static constexpr float NEXTGI_SRC_EMISSIVE_MIN_TEXEL_METERS = 0.01f;
 
 static bool _nextgi_src_material_is_emissive(RID p_material) {
 	MaterialStorage *storage = MaterialStorage::get_singleton();
-	if (storage == nullptr || !storage->owns_material(p_material)) {
+	if (storage == nullptr || !storage->owns_material(p_material) || !storage->material_uses_param(p_material, "emission")) {
 		return false;
 	}
 	const Variant emission = storage->material_get_param(p_material, "emission");

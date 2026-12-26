@@ -563,6 +563,11 @@ vec2 vsm_pixel_noise() {
 	return vsm_blue_noise_sample(uvec2(NEXTGEO_FRAG_COORD.xy), scene_data_block.data.taa_frame_count);
 }
 
+// Picks a directional light's clipmap level in the band before a level's border, with the same value as the mask pass.
+float vsm_level_noise() {
+	return vsm_blue_noise_sample(uvec2(NEXTGEO_FRAG_COORD.xy) + uvec2(11u, 23u), scene_data_block.data.taa_frame_count).x;
+}
+
 bool vsm_light_sampled(uint p_vsm_flags) {
 	return sc_use_vsm() && (p_vsm_flags & VSM_LIGHT_FLAGS_SAMPLE) != 0u;
 }

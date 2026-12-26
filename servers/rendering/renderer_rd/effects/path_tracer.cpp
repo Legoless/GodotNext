@@ -980,6 +980,7 @@ void PathTracerView::fill_info(Dictionary &r_info) const {
 	r_info["light_count"] = int64_t(light_count);
 	r_info["directional_half_angle_degrees"] = directional_half_angle_degrees; // GodotNext: sun_angular_size (#337).
 	r_info["fog_volume_count"] = int64_t(fog_volume_count);
+	r_info["record_count"] = int64_t(record_count);
 	r_info["sky_importance_active"] = sky_importance_active;
 	r_info["volumetric_fog_active"] = volumetric_fog_active;
 	r_info["dof_active"] = dof_active;
@@ -1053,6 +1054,12 @@ static RSE::CullMode _path_tracer_cull_mode(RID p_material) {
 	return shader_data != nullptr ? shader_data->get_cull_mode() : RSE::CULL_MODE_BACK;
 }
 
+static bool _path_tracer_uses_burley(RID p_material) {
+	MaterialStorage *storage = MaterialStorage::get_singleton();
+	const MaterialStorage::ShaderData *shader_data = storage != nullptr && storage->owns_material(p_material) ? storage->material_get_shader_data(p_material) : nullptr;
+	return shader_data == nullptr || shader_data->uses_diffuse_burley();
+}
+
 // The D16 table entry of a material (#27): StandardMaterial3D's constant parameters, without textures.
 // Converts sRGB color parameters to linear (p_linear_colors = true) so both the D16 reference and the
 // product path tracer match the Forward+ material shaders and SRC material atlas.
@@ -1063,7 +1070,8 @@ static PathTracerGPUMaterial _path_tracer_table_material(RID p_material, uint32_
 	}
 	if (p_material.is_valid()) {
 		Color albedo = _path_tracer_color_param(p_material, "albedo", Color(0.8, 0.8, 0.8));
-		Color emission = _path_tracer_color_param(p_material, "emission", Color(0, 0, 0));
+		// A StandardMaterial3D keeps its emission color while its emission is off.
+		Color emission = MaterialStorage::get_singleton()->material_uses_param(p_material, "emission") ? _path_tracer_color_param(p_material, "emission", Color(0, 0, 0)) : Color(0, 0, 0);
 		if (p_linear_colors) {
 			albedo = albedo.srgb_to_linear();
 			emission = emission.srgb_to_linear();
@@ -1078,8 +1086,9 @@ static PathTracerGPUMaterial _path_tracer_table_material(RID p_material, uint32_
 		gpu.emission_roughness[2] = emission.b * energy;
 		gpu.emission_roughness[3] = _path_tracer_float_param(p_material, "roughness", 1.0f);
 		gpu.specular_mode[0] = _path_tracer_float_param(p_material, "specular", 0.5f);
-		// Specular 0 and roughness 1 is the Lambertian furnace. Burley is the StandardMaterial3D default otherwise.
-		gpu.specular_mode[1] = (gpu.specular_mode[0] <= 0.0f && gpu.emission_roughness[3] >= 1.0f) ? 0.0f : 1.0f;
+		// The material's own diffuse model. Specular 0 and roughness 1 is the Lambertian furnace with either.
+		const bool furnace = gpu.specular_mode[0] <= 0.0f && gpu.emission_roughness[3] >= 1.0f;
+		gpu.specular_mode[1] = furnace || !_path_tracer_uses_burley(p_material) ? 0.0f : 1.0f;
 	}
 	gpu.specular_mode[2] = float(_path_tracer_cull_mode(p_material));
 	return gpu;
@@ -2488,6 +2497,21 @@ void PathTracer::render(const RenderDataRD *p_render_data, NextGIRTScene *p_rt_s
 		fog_state_hash = path_tracer_hash_bytes(fog_state_hash, fog_scalars, sizeof(fog_scalars));
 		const float fog_scalars2[4] = { fog_legacy_depth_begin, fog_legacy_depth_curve, fog_legacy_sky_affect, float(fog_legacy_depth_mode) };
 		fog_state_hash = path_tracer_hash_bytes(fog_state_hash, fog_scalars2, sizeof(fog_scalars2));
+		if (bg_sky_enabled) {
+			// The sky's map holds the legacy fog (sky.glsl), under volumetric fog too, and its texture stays the same.
+			const Color map_fog_color = scene->environment_get_fog_light_color(env);
+			const float map_fog[8] = {
+				scene->environment_get_fog_enabled(env) ? 1.0f : 0.0f,
+				map_fog_color.r,
+				map_fog_color.g,
+				map_fog_color.b,
+				scene->environment_get_fog_light_energy(env),
+				scene->environment_get_fog_sky_affect(env),
+				scene->environment_get_fog_aerial_perspective(env),
+				scene->environment_get_fog_sun_scatter(env),
+			};
+			fog_state_hash = path_tracer_hash_bytes(fog_state_hash, map_fog, sizeof(map_fog));
+		}
 	}
 
 	const float motion_shutter = settings.reference_match ? 0.0f : CLAMP(float(GLOBAL_GET_CACHED(float, "rendering/global_illumination/nextgi/path_tracing_motion_blur_shutter")), 0.0f, 1.0f);
@@ -2606,7 +2630,8 @@ void PathTracer::render(const RenderDataRD *p_render_data, NextGIRTScene *p_rt_s
 	const bool use_motion_tlas = motion_active_expected && _build_motion_tlas(p_rt_scene, frame, view->samples, motion_shutter, motion_record_count, motion_moving_emitted);
 	const RID trace_tlas = use_motion_tlas ? motion_tlas : p_rt_scene->get_tlas();
 	const RID trace_records = use_motion_tlas ? motion_record_buffer : p_rt_scene->get_instance_record_buffer();
-	const uint32_t trace_record_count = use_motion_tlas ? motion_record_count : p_rt_scene->get_stats().instance_count;
+	// Instances the GPU wrote have no record: their index lies past this count, and a path ends at them.
+	const uint32_t trace_record_count = use_motion_tlas ? motion_record_count : p_rt_scene->get_stats().instance_count - p_rt_scene->get_stats().gpu_written_instances;
 
 	PathTracerGPUParams params;
 	params.camera = cam_block;
@@ -2686,6 +2711,7 @@ void PathTracer::render(const RenderDataRD *p_render_data, NextGIRTScene *p_rt_s
 	view->light_count = tables.light_count;
 	view->directional_half_angle_degrees = path_tracer_info_directional_half_angle_degrees(settings.reference_match, tables.lights.ptr(), tables.light_count); // GodotNext: sun_angular_size (#337).
 	view->fog_volume_count = params.fog_volume_count;
+	view->record_count = params.record_count;
 	view->sky_importance_active = sky_cdf_ready;
 	view->volumetric_fog_active = fog_mode == 1u;
 	view->dof_active = dof.enabled;

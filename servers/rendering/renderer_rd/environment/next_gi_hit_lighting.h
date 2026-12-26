@@ -331,6 +331,7 @@ public:
 		Size2i trace_size;
 		Projection inv_view_proj;
 		Projection view_proj;
+		Projection prev_view_proj;
 		Basis view_to_world;
 		Vector3 camera_pos;
 		float rt_radius = 200.0f;

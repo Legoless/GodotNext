@@ -82,7 +82,7 @@ layout(set = 0, binding = 12, std430) restrict readonly buffer MarkWRCParams {
 	uint page_rect_count;
 	uint fresh_levels;
 	uint pad1;
-	uint pad2;
+	uint sky_enabled; // Unused here.
 }
 nextgi_wrc;
 
@@ -110,6 +110,7 @@ hit_materials;
 layout(set = 0, binding = 13, std430) restrict readonly buffer MarkParams {
 	mat4 inv_view_proj;
 	mat4 view_proj;
+	mat4 prev_view_proj; // Into the last frame's color.
 	vec4 camera_pos_radius; // xyz camera pos, w rt_scene_radius
 	vec4 screen_size_origin; // xy full screen size, z max_origin_offset, w max_trace_roughness
 	vec4 ambient_color_sky; // rgb ambient color, a sky_energy (>0 when sky enabled)
@@ -386,6 +387,16 @@ void main() {
 				world_tmax,
 				screen_color,
 				march_end);
+		if (screen_hit) {
+			// The march runs through this frame's depth, the color is the last frame's.
+			vec3 last_uv = nextgi_view_project(mark_params.prev_view_proj, march_end);
+			if (last_uv.z >= 0.0 && all(greaterThanEqual(last_uv.xy, vec2(0.0))) && all(lessThanEqual(last_uv.xy, vec2(1.0)))) {
+				screen_color = textureLod(last_frame_tex, last_uv.xy, 0.0).rgb;
+			} else {
+				screen_hit = false;
+				march_end = origin;
+			}
+		}
 	}
 	float traveled = length(march_end - origin);
 	if (screen_hit && has_translucent && traveled > 0.005) {
@@ -414,7 +425,7 @@ void main() {
 	vec3 trace_origin = origin;
 	float trace_tmax = world_tmax;
 	float resume = 0.0;
-	if (!mirror_eligible && !front_layer && !has_translucent && traveled > 0.0) {
+	if (!mirror_eligible && !front_layer && !has_translucent && nextgi_screen_march_stopped(traveled, world_tmax)) {
 		resume = nextgi_screen_resume(origin, direction, traveled, world_tmax, mark_params.screen_size_origin.z, trace_origin, trace_tmax);
 	}
 
@@ -476,6 +487,7 @@ void main() {
 		float cam_dist = length(world - mark_params.camera_pos_radius.xyz);
 		float cone_width = max(cam_dist / max(mark_params.screen_size_origin.y, 1.0), 1e-4);
 		float cone_spread = max(roughness * 0.5, 1.0 / max(mark_params.screen_size_origin.y, 1.0));
+		cone_width += cone_spread * resume; // At trace_origin.
 
 		NextGIHitLightRecord rec;
 		rec.origin_t = vec4(trace_origin, hit_t);

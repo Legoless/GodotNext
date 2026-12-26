@@ -54,7 +54,7 @@ layout(set = 0, binding = 28, std430) restrict readonly buffer NextGIGatherWRCPa
 	uint page_rect_count;
 	uint fresh_levels; // GodotNext: nextgi_wrc_shift (#254). Unused here.
 	uint pad1;
-	uint pad2;
+	uint sky_enabled; // Unused here: the gather has its own.
 }
 nextgi_wrc;
 

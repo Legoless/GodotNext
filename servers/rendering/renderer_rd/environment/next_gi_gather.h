@@ -313,6 +313,7 @@ class NextGIGather {
 	RID last_normal_roughness;
 	RID last_velocity;
 	Projection last_inv_projection;
+	Projection last_view_proj;
 	Projection last_prev_view_proj;
 	Projection last_prev_view_proj_same_jitter; // For the probes, which sit on fixed pixels.
 	Vector3 last_camera_pos;

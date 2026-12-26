@@ -168,6 +168,7 @@ func _ready() -> void:
 	# Explicitly verify #164 works with debug_programmable_raster OFF.
 	ProjectSettings.set_setting("rendering/nextgeo/debug_programmable_raster", false)
 	ProjectSettings.set_setting("rendering/nextgeo/debug_stats", true)
+	ProjectSettings.set_setting("rendering/nextgeo/occlusion", false) # Compared with the CPU cut, which has no Hi-Z.
 	ProjectSettings.set_setting("rendering/nextgeo/debug_stats_interval", 1)
 	ProjectSettings.set_setting("rendering/nextgeo/visibility_only", false)
 	ProjectSettings.set_setting("rendering/nextgeo/raster_mode", 0)

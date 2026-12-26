@@ -208,34 +208,7 @@ float nextgi_hl_spot_attenuation(float p_distance, float p_inv_range, float p_de
 	return atten * (1.0 - pow(spot_rim, power));
 }
 
-// Godot PBR direct lighting BRDF (Lambert diffuse + Trowbridge-Reitz GGX specular + Smith-GGX visibility + Schlick Fresnel).
-vec3 nextgi_hl_eval_brdf(vec3 p_albedo, float p_metallic, float p_roughness, vec3 p_n, vec3 p_v, vec3 p_l) {
-	float n_dot_v = max(dot(p_n, p_v), 1e-4);
-	float n_dot_l = max(dot(p_n, p_l), 0.0);
-	if (n_dot_l <= 0.0) {
-		return vec3(0.0);
-	}
-	vec3 diffuse = (p_albedo * (1.0 - p_metallic)) * (1.0 / NEXTGI_HL_PI);
-	vec3 h = normalize(p_v + p_l);
-	float n_dot_h = max(dot(p_n, h), 0.0);
-	float v_dot_h = max(dot(p_v, h), 0.0);
-
-	float r = clamp(p_roughness, 0.045, 1.0);
-	float a = r * r;
-	float a2 = a * a;
-
-	float d_denom = (n_dot_h * n_dot_h) * (a2 - 1.0) + 1.0;
-	float d_term = a2 / max(NEXTGI_HL_PI * d_denom * d_denom, 1e-7);
-
-	float gv = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2);
-	float gl = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
-	float vis = 0.5 / max(gv + gl, 1e-5);
-
-	vec3 f0 = mix(vec3(0.04), p_albedo, p_metallic);
-	vec3 fresnel = f0 + (1.0 - f0) * pow(clamp(1.0 - v_dot_h, 0.0, 1.0), 5.0);
-	vec3 specular = (d_term * vis) * fresnel;
-	return diffuse + specular;
-}
+#include "nextgi_hit_brdf_inc.glsl"
 
 // Area-light shadow ray jitter on the light disc perpendicular to p_to_light.
 // For directional lights (p_is_directional), p_radius is sin(angular_radius) and p_tmax is unchanged.

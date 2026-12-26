@@ -336,6 +336,11 @@ void vsm_mark_directional(uint map_base, uint light_flags, vec3 world, float foo
 		} else if (!vsm_clipmap_in_window(origin, level_texel, mip)) {
 			continue;
 		}
+		// Past the level's border the next level is requested, and in the band before it the pages of both.
+		float share = level + 1u < count && level_mip <= int(level) ? vsm_clipmap_level_share(origin, vsm_maps.data[map].row3.xy, level_texel, mip) : 1.0;
+		if (!(share > 0.0)) {
+			continue;
+		}
 		// The last level's far edge: outside its resident mips' window, and no coarser level holds it.
 		// The page at the coarsest mip whose window holds the point is requested ahead of the fine
 		// requests, so the sample always finds a page.
@@ -350,7 +355,9 @@ void vsm_mark_directional(uint map_base, uint light_flags, vec3 world, float foo
 		if (far_resident && resident != mip) {
 			vsm_request(map, resident, vsm_clipmap_page(level_texel, resident), true);
 		}
-		return;
+		if (share >= 1.0) {
+			return;
+		}
 	}
 }
 

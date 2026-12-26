@@ -230,8 +230,8 @@ void main() {
 
 	// Screen trace first, over the hardware tier's screen range (the handoff
 	// distance, 1.5x the WRC probe spacing at the origin). On a screen miss that
-	// stopped, the SDF trace resumes at the last sample before the stop, pulled
-	// back as on the hardware tier (#186 step 4).
+	// stopped on its way, the SDF trace resumes at the last point in front of the
+	// depth buffer, pulled back as on the hardware tier (#186 step 4).
 	vec3 trace_origin = origin;
 	float trace_tmax = tmax;
 	float resume = 0.0;
@@ -258,7 +258,9 @@ void main() {
 		if (level == SWRT_NO_LEVEL) {
 			level = max(swrt_active_levels(), 1u) - 1u;
 		}
-		resume = nextgi_screen_resume(origin, direction, marched, tmax, swrt_level_voxel(level), trace_origin, trace_tmax);
+		if (nextgi_screen_march_stopped(marched, screen_tmax)) {
+			resume = nextgi_screen_resume(origin, direction, marched, tmax, swrt_level_voxel(level), trace_origin, trace_tmax);
+		}
 	}
 	bool detail = params.trace.z > 0.5 && params.extra.y > 0.5;
 	uint froxel = detail ? swrt_froxel_cell(surface) : 0xffffffffu;

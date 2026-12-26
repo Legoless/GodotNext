@@ -2724,6 +2724,11 @@ MaterialStorage::ShaderData *MaterialStorage::material_get_shader_data(RID p_mat
 	return nullptr;
 }
 
+bool MaterialStorage::material_uses_param(RID p_material, const StringName &p_param) const {
+	const Material *material = material_owner.get_or_null(p_material);
+	return material != nullptr && material->shader != nullptr && material->shader->data != nullptr && material->shader->data->uniforms.has(p_param);
+}
+
 MaterialStorage::MaterialData *MaterialStorage::material_get_material_data(RID p_material) {
 	MaterialStorage::Material *material = get_material(p_material);
 	return material != nullptr ? material->data : nullptr;

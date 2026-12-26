@@ -18,7 +18,8 @@ extends Node3D
 ##   may restart it again on the next frames (its BLAS enters the TLAS, its hit group links); every other
 ##   change settles at once;
 ## - a mesh deformed in place every frame (RenderingServer.mesh_surface_update_vertex_region(), its AABB unchanged)
-##   restarts the history on every frame, also once it is dynamic and its BLAS refits in place;
+##   restarts the history when it leaves the TLAS, when it comes back and on every frame its BLAS refits in place; while
+##   it is out of the TLAS the history goes on;
 ## - the cull-mode rule on camera rays, with emissive quads in front of the camera: a one-sided quad is
 ##   seen from its front only, a cull_front quad from its back only, a cull_disabled quad from both, and
 ##   a mirrored instance keeps its sides;
@@ -27,6 +28,13 @@ extends Node3D
 ## - materials come from the #130 hit groups where they run: an emission texture (black) that the D16
 ##   table cannot hold darkens a white emissive quad;
 ## - the bounce limit (0 bounces is darker than 32) and the firefly clamp (it caps a bright emitter);
+## - direct light is complete with 0 bounces: a flat surface alone under a uniform sky reflects its albedo times the
+##   sky, the same with 0, 1 and 32 bounces (the open_sky line), and an area light close to it gives the same with 0 and
+##   1 bounces and as the light's own sample alone, a glossy surface's highlight included. A light's highlight strength
+##   counts, faces the camera would look through and other geometry stop the light, a light without shadows ignores
+##   them, and what the last ray hits adds no emission (the direct_light line). Fog dims the light by the same amount
+##   on both ways it is found, and the sky as far as its sky affect says. At a grazing angle a Lambert material
+##   reflects the same at any roughness, and a Burley one the more that Burley's formula gives;
 ## - the status without NextGI in the environment (NO_NEXTGI) and under debug/reference_mode
 ##   (REFERENCE_MODE), and the history restarting when path tracing comes back.
 ## - path tracing off and on again within a few frames: the backend comes back (on Direct3D 12 the new hit
@@ -72,6 +80,11 @@ const CULL_SAMPLES := 4
 const BRIGHT := 10.0
 const DARK := 5.0
 const EMISSION_ENERGY := 50.0
+const OPEN_SKY_SAMPLES := 128
+const OPEN_SKY_ALBEDO := 0.5
+const OPEN_SKY_TOLERANCE := 0.02
+const DIRECT_LIGHT_SAMPLES := 128
+const DIRECT_LIGHT_TOLERANCE := 0.02
 const REFERENCE_SAMPLES := 256
 const SMOKE_SAMPLES := 64
 const DIRECT_SAMPLES := 64
@@ -181,6 +194,8 @@ func _run() -> void:
 		await _check_projection()
 		await _check_hit_materials()
 		await _check_bounces_and_clamp()
+		await _check_open_sky()
+		await _check_direct_light()
 		await _check_status()
 		await _check_quick_restart()
 		await _check_resize()
@@ -416,7 +431,8 @@ func _check_deformation() -> void:
 	# faces keep the top corners), so NextGI raises no event. The first updates take the mesh out of the TLAS while
 	# its BLAS is built again (the records change; while it stays out, nothing it draws changes); after 4 updates it
 	# is dynamic and refits in place with the same records (rt_refit_triangles). The first frame and every refit
-	# frame must restart the history, the refit frames for the traced scene.
+	# frame must restart the history, the refit frames for the traced scene. While the mesh stays out, the history
+	# must go on.
 	var arrays := BoxMesh.new().get_mesh_arrays()
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
@@ -427,6 +443,7 @@ func _check_deformation() -> void:
 	deformed.scale = Vector3.ONE * 0.4
 	_room.add_child(deformed)
 	await _settle(HIT_GROUP_WAIT_FRAMES)
+	var instances := int(RenderingServer.nextgi_get_tier_info().get("rt_instance_count", 0))
 	var positions: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
 	var normals: PackedVector3Array = arrays[Mesh.ARRAY_NORMAL]
 	var rows := []
@@ -442,21 +459,24 @@ func _check_deformation() -> void:
 		RenderingServer.mesh_surface_update_vertex_region(mesh.get_rid(), 0, 0, moved.to_byte_array())
 		await _frame()
 		var after := _info()
-		var refit := int(RenderingServer.nextgi_get_tier_info().get("rt_refit_triangles", 0)) > 0
+		var tier := RenderingServer.nextgi_get_tier_info()
+		var refit := int(tier.get("rt_refit_triangles", 0)) > 0
 		var reasons: PackedStringArray = after.get("last_reset_reasons", PackedStringArray())
-		var row := {"resets": int(after.get("resets", 0)) - int(before.get("resets", 0)), "reasons": reasons, "samples": int(after.get("samples", 0)), "status": String(after.get("status", "")), "refit": refit}
+		var row := {"resets": int(after.get("resets", 0)) - int(before.get("resets", 0)), "reasons": reasons, "samples": int(after.get("samples", 0)), "status": String(after.get("status", "")), "refit": refit, "instances": int(tier.get("rt_instance_count", 0))}
+		var stays_out: bool = i > 0 and row.instances < instances and rows[-1].instances < instances
+		var samples := int(rows[-1].samples) + 1 if stays_out else 1
 		rows.push_back(row)
 		if refit and (row.resets < 1 or not reasons.has("scene")):
 			_fail("deformation frame %d (refit in place): %d restarts for %s, expected one for scene" % [i, row.resets, str(reasons)])
 		elif i == 0 and row.resets < 1:
 			_fail("deformation frame 0: no restart (status %s)" % row.status)
-		if row.samples > 1:
-			_fail("deformation frame %d: the history holds %d samples" % [i, row.samples])
+		if row.samples != samples:
+			_fail("deformation frame %d: the history holds %d samples, expected %d" % [i, row.samples, samples])
 	var refits := 0
 	for row in rows:
 		if row.refit:
 			refits += 1
-	_result["deformation"] = {"frames": rows, "refit_frames": refits}
+	_result["deformation"] = {"instances": instances, "frames": rows, "refit_frames": refits}
 	if refits < DEFORM_MIN_REFITS:
 		_fail("deformation: the mesh refit in place on %d frames, expected at least %d" % [refits, DEFORM_MIN_REFITS])
 	deformed.queue_free()
@@ -809,6 +829,319 @@ func _check_bounces_and_clamp() -> void:
 	_result["bounces_and_clamp"] = row
 	if not (direct >= 0.0 and full > direct * 1.05):
 		_fail("bounces: 0 bounces %.4f, 32 bounces %.4f" % [direct, full])
+
+
+# Leaves nothing of the room visible but a 2 m quad that faces the camera, 0.5 m away, without highlights.
+func _show_lone_surface() -> Dictionary:
+	var hidden: Array[Node3D] = []
+	for node in _room.find_children("*", "VisualInstance3D", true, false):
+		if (node as Node3D).visible:
+			(node as Node3D).visible = false
+			hidden.push_back(node)
+	var quad := MeshInstance3D.new()
+	var mesh := QuadMesh.new()
+	mesh.size = Vector2(2.0, 2.0)
+	quad.mesh = mesh
+	var material := StandardMaterial3D.new()
+	# The tint that gives the linear albedo OPEN_SKY_ALBEDO.
+	material.albedo_color = Color(OPEN_SKY_ALBEDO, OPEN_SKY_ALBEDO, OPEN_SKY_ALBEDO).linear_to_srgb()
+	material.diffuse_mode = BaseMaterial3D.DIFFUSE_LAMBERT
+	material.specular_mode = BaseMaterial3D.SPECULAR_DISABLED
+	material.metallic_specular = 0.0
+	material.roughness = 1.0
+	quad.material_override = material
+	add_child(quad)
+	quad.global_transform = _in_front_of_lone_surface(0.0)
+	return {"quad": quad, "material": material, "hidden": hidden, "mode": _environment.background_mode, "color": _environment.background_color,
+		"sky": _environment.sky, "energy": _environment.background_energy_multiplier}
+
+
+# The camera's orientation, on its axis, p_distance in front of the lone surface (the camera is at 0.5).
+func _in_front_of_lone_surface(p_distance: float) -> Transform3D:
+	var basis := _camera.global_transform.basis
+	return Transform3D(basis, _camera.global_position + basis.z * (p_distance - 0.5))
+
+
+func _hide_lone_surface(p_saved: Dictionary) -> void:
+	get_viewport().path_tracing_max_bounces = 32
+	_environment.background_mode = p_saved.mode
+	_environment.background_color = p_saved.color
+	_environment.sky = p_saved.sky
+	_environment.background_energy_multiplier = p_saved.energy
+	(p_saved.quad as Node).queue_free()
+	for node in p_saved.hidden:
+		node.visible = true
+	await _frames(2)
+
+
+func _check_open_sky() -> void:
+	# A flat surface alone under a uniform sky sees nothing but the sky: it reflects albedo * sky however many bounces
+	# a path may take. The ray that follows the last bounce has to be traced for that: next-event estimation counts on
+	# it for its share of the sky.
+	var stage := _show_lone_surface()
+	var quad: MeshInstance3D = stage.quad
+	var sky_shader := Shader.new()
+	sky_shader.code = "shader_type sky;\nvoid sky() {\n\tCOLOR = vec3(1.0);\n}\n"
+	var sky_material := ShaderMaterial.new()
+	sky_material.shader = sky_shader
+	_environment.sky = Sky.new()
+	_environment.sky.sky_material = sky_material
+	_environment.background_mode = Environment.BG_SKY
+	_environment.background_energy_multiplier = 1.0
+	await _frames(8)
+	var row := {}
+	for bounces in [0, 1, 32]:
+		get_viewport().path_tracing_max_bounces = bounces
+		row["bounces_%d" % bounces] = await _center_after(OPEN_SKY_SAMPLES)
+	# Fog that hides the sky by half and is too thin to show on the surface.
+	_environment.fog_light_color = Color.BLACK
+	_environment.fog_density = 0.001
+	_environment.fog_sky_affect = 0.5
+	_environment.fog_enabled = true
+	await _frames(8)
+	get_viewport().path_tracing_max_bounces = 0
+	row["foggy"] = await _center_after(OPEN_SKY_SAMPLES)
+	_environment.fog_enabled = false
+	# A face the path looks through, behind the camera, stops the sky's light as it stops a shadow ray. It is large
+	# enough to leave less than 0.1% of the sky around it.
+	var blocker := MeshInstance3D.new()
+	blocker.mesh = QuadMesh.new()
+	(blocker.mesh as QuadMesh).size = Vector2(60.0, 60.0)
+	add_child(blocker)
+	blocker.global_transform = _in_front_of_lone_surface(0.75)
+	await _frames(8)
+	get_viewport().path_tracing_max_bounces = 1
+	row["behind_culled_face"] = await _center_after(OPEN_SKY_SAMPLES)
+	blocker.queue_free()
+	# The sky itself, with the surface behind the camera: the path tracer does not run on an empty scene (NO_TLAS).
+	# A teleport, or motion blur would still show the surface on its way there.
+	quad.global_position = _camera.global_position + _camera.global_transform.basis.z * 0.5
+	RenderingServer.instance_teleport(quad.get_instance())
+	row["sky"] = await _center_after(CULL_SAMPLES)
+	row["sky_status"] = String(_info().get("status", ""))
+	_environment.fog_enabled = true
+	await _frames(8)
+	get_viewport().path_tracing_max_bounces = 1
+	row["foggy_sky"] = await _center_after(CULL_SAMPLES)
+	# The sky's map holds this fog. Its settings restart the history, also under volumetric fog, and show at once.
+	await _event("sky_fog_sun_scatter", ["scene"], func(): _environment.fog_sun_scatter = 0.5)
+	await _event("sky_fog_aerial_perspective", ["scene"], func(): _environment.fog_aerial_perspective = 1.0)
+	row["aerial_sky"] = await _center_after(CULL_SAMPLES)
+	_environment.volumetric_fog_enabled = true
+	await _frames(8)
+	await _event("sky_fog_under_volumetric_fog", ["scene"], func(): _environment.fog_aerial_perspective = 0.0)
+	_environment.volumetric_fog_enabled = false
+	_environment.fog_sun_scatter = 0.0
+	_environment.fog_enabled = false
+	# Fog without an effect on the sky, a volume of it included.
+	var volume := FogVolume.new()
+	volume.shape = RenderingServer.FOG_VOLUME_SHAPE_WORLD
+	var volume_material := FogMaterial.new()
+	volume_material.density = 0.5
+	volume.material = volume_material
+	add_child(volume)
+	_environment.volumetric_fog_density = 0.5
+	_environment.volumetric_fog_sky_affect = 0.0
+	_environment.volumetric_fog_enabled = true
+	await _frames(8)
+	get_viewport().path_tracing_max_bounces = 0
+	row["sky_without_fog"] = await _center_after(CULL_SAMPLES)
+	row["fog_volumes"] = int(_info().get("fog_volume_count", 0))
+	volume.queue_free()
+	_environment.volumetric_fog_enabled = false
+	_result["open_sky"] = row
+	var expected: float = OPEN_SKY_ALBEDO * float(row["sky"])
+	row["expected"] = expected
+	if float(row["sky"]) <= 0.0:
+		_fail("open sky: the camera sees no sky (%s)" % str(row))
+	for bounces in [0, 1, 32]:
+		var value := float(row["bounces_%d" % bounces])
+		if absf(value - expected) > OPEN_SKY_TOLERANCE * expected:
+			_fail("open sky with %d bounces: %.4f, expected %.4f" % [bounces, value, expected])
+	for pair in [["foggy_sky", 0.5 * float(row["sky"])], ["aerial_sky", float(row["sky"])], ["foggy", 0.5 * expected], ["sky_without_fog", float(row["sky"])]]:
+		if absf(float(row[pair[0]]) - pair[1]) > OPEN_SKY_TOLERANCE * pair[1]:
+			_fail("open sky: %s is %.4f, expected %.4f" % [pair[0], row[pair[0]], pair[1]])
+	if int(row["fog_volumes"]) != 1:
+		_fail("open sky: %d fog volumes, expected 1" % row["fog_volumes"])
+	if float(row["behind_culled_face"]) > 0.01 * expected:
+		_fail("open sky: %.4f behind a face, expected 0" % row["behind_culled_face"])
+	await _hide_lone_surface(stage)
+
+
+func _check_direct_light() -> void:
+	# A 2 m area light 1 m in front of the lone surface, behind the camera. About half of its light reaches a diffuse
+	# surface through the ray that follows the last bounce, more of it in a highlight. Without shadows the light has only
+	# its own sample, which is the reference here.
+	var stage := _show_lone_surface()
+	var material: StandardMaterial3D = stage.material
+	_environment.background_mode = Environment.BG_COLOR
+	_environment.background_color = Color.BLACK
+	var light := AreaLight3D.new()
+	light.area_size = Vector2(2.0, 2.0)
+	light.light_energy = 4.0
+	light.shadow_enabled = true
+	add_child(light)
+	light.global_transform = _in_front_of_lone_surface(1.0)
+	# Between the camera and the light. Its front faces the light, so the surface looks at its back.
+	var blocker := MeshInstance3D.new()
+	var blocker_mesh := QuadMesh.new()
+	blocker_mesh.size = Vector2(6.0, 6.0)
+	blocker.mesh = blocker_mesh
+	var blocker_material := StandardMaterial3D.new()
+	blocker_material.albedo_color = Color.BLACK
+	blocker_material.specular_mode = BaseMaterial3D.SPECULAR_DISABLED
+	blocker_material.metallic_specular = 0.0
+	blocker_material.emission = Color.WHITE
+	blocker.material_override = blocker_material
+	blocker.visible = false
+	add_child(blocker)
+	blocker.global_transform = _in_front_of_lone_surface(0.75)
+	await _frames(8)
+	var row := {}
+	var measure := func(p_name: String, p_bounces: int) -> void:
+		get_viewport().path_tracing_max_bounces = p_bounces
+		row[p_name] = await _center_after(DIRECT_LIGHT_SAMPLES)
+
+	light.shadow_enabled = false
+	await measure.call("diffuse_own_sample", 0)
+	light.shadow_enabled = true
+	await measure.call("diffuse_0", 0)
+	await measure.call("diffuse_1", 1)
+
+	blocker.visible = true
+	await measure.call("behind_culled_face_0", 0)
+	await measure.call("behind_culled_face_1", 1)
+	blocker_material.cull_mode = BaseMaterial3D.CULL_DISABLED
+	await measure.call("behind_face", 0)
+	light.shadow_enabled = false
+	await measure.call("behind_face_without_shadows", 0)
+	light.shadow_enabled = true
+	light.shadow_opacity = 0.5
+	await measure.call("behind_face_half_shadow", 0)
+	light.shadow_opacity = 1.0
+	# A face that holds the light, as a lamp in a ceiling, does not cover it.
+	blocker.global_transform = _in_front_of_lone_surface(1.0)
+	await _frames(8)
+	await measure.call("face_around_light", 1)
+	blocker.visible = false
+
+	# Fog that absorbs only, and leaves the background (black here) alone.
+	_environment.volumetric_fog_albedo = Color.BLACK
+	_environment.volumetric_fog_density = 1.0
+	_environment.volumetric_fog_sky_affect = 0.0
+	_environment.volumetric_fog_enabled = true
+	await _frames(8)
+	await measure.call("foggy", 0)
+	light.shadow_enabled = false
+	await measure.call("foggy_own_sample", 0)
+	light.shadow_enabled = true
+	_environment.volumetric_fog_enabled = false
+
+	# The same blocker written by the GPU: the ray tracing scene has no record of what such an instance is. It is one
+	# as long as it changes, so the history holds a single sample, which is enough for black.
+	var multimesh := MultiMesh.new()
+	multimesh.transform_format = MultiMesh.TRANSFORM_3D
+	multimesh.mesh = blocker_mesh
+	multimesh.instance_count = 1
+	var written := MultiMeshInstance3D.new()
+	written.multimesh = multimesh
+	written.material_override = blocker_material
+	add_child(written)
+	var place := func() -> void: multimesh.set_instance_transform(0, _in_front_of_lone_surface(0.75))
+	place.call()
+	get_tree().process_frame.connect(place)
+	await _frames(30)
+	get_viewport().path_tracing_max_bounces = 0
+	row["behind_gpu_written_face"] = await _center_after(1)
+	var counters := RenderingServer.nextgi_get_counters()
+	row["gpu_written_instances"] = int(counters.get("rt_gpu_written_instances", 0))
+	row["recorded_instances"] = int(counters.get("tlas_instances", 0)) - int(row["gpu_written_instances"])
+	row["records_traced"] = int(_info().get("record_count", 0))
+	get_tree().process_frame.disconnect(place)
+	written.queue_free()
+
+	blocker.visible = true
+	light.visible = false
+	blocker_material.emission_enabled = true
+	await measure.call("emission_0", 0)
+	await measure.call("emission_1", 1)
+	blocker_material.emission_enabled = false
+	blocker.visible = false
+	light.visible = true
+
+	# The material's own diffuse model at 80 degrees: Lambert has no roughness, Burley adds 17% there.
+	light.visible = false
+	var grazing := DirectionalLight3D.new()
+	add_child(grazing)
+	grazing.global_basis = _camera.global_transform.basis * Basis(Vector3.UP, deg_to_rad(80.0))
+	await _frames(8)
+	await measure.call("grazing_lambert_rough", 0)
+	material.roughness = 0.8
+	await measure.call("grazing_lambert", 0)
+	material.diffuse_mode = BaseMaterial3D.DIFFUSE_BURLEY
+	await measure.call("grazing_burley", 0)
+	material.diffuse_mode = BaseMaterial3D.DIFFUSE_LAMBERT
+	grazing.queue_free()
+	light.visible = true
+
+	# A glossy surface: the light's own specular strength scales the highlight and nothing else.
+	material.specular_mode = BaseMaterial3D.SPECULAR_SCHLICK_GGX
+	material.roughness = 0.3
+	await measure.call("glossy_without_highlight", 0)
+	material.metallic_specular = 1.0
+	light.light_specular = 0.0
+	await measure.call("glossy_light_specular_0", 0)
+	light.light_specular = 1.0
+	await measure.call("glossy_light_specular_1", 0)
+	light.shadow_enabled = false
+	await measure.call("glossy_light_specular_1_own_sample", 0)
+	if _expect_backend == "HIT_GROUPS":
+		# The same surface from a shader that writes its specular strength: only the hit group knows it.
+		var shader := Shader.new()
+		shader.code = "shader_type spatial;\nrender_mode diffuse_lambert, specular_schlick_ggx;\nvoid fragment() {\n\tALBEDO = vec3(%f);\n\tROUGHNESS = 0.3;\n\tSPECULAR = 1.0;\n}\n" % OPEN_SKY_ALBEDO
+		var shader_material := ShaderMaterial.new()
+		shader_material.shader = shader
+		(stage.quad as MeshInstance3D).material_override = shader_material
+		var frames := 0
+		while frames < HIT_GROUP_WAIT_FRAMES:
+			await measure.call("glossy_shader", 0)
+			frames += DIRECT_LIGHT_SAMPLES
+			if absf(float(row["glossy_shader"]) - float(row["glossy_light_specular_1"])) <= DIRECT_LIGHT_TOLERANCE * float(row["glossy_light_specular_1"]):
+				break
+	_result["direct_light"] = row
+
+	var open := float(row["diffuse_own_sample"])
+	if open <= 0.0:
+		_fail("direct light: the light does not reach the surface (%s)" % str(row))
+	var pairs := [["diffuse_0", "diffuse_own_sample"], ["diffuse_1", "diffuse_own_sample"], ["behind_face_without_shadows", "diffuse_own_sample"],
+			["face_around_light", "diffuse_own_sample"], ["foggy", "foggy_own_sample"],
+			["grazing_lambert", "grazing_lambert_rough"], ["glossy_light_specular_0", "glossy_without_highlight"], ["glossy_light_specular_1", "glossy_light_specular_1_own_sample"]]
+	if _expect_backend == "HIT_GROUPS":
+		pairs.push_back(["glossy_shader", "glossy_light_specular_1"])
+	for pair in pairs:
+		if absf(float(row[pair[0]]) - float(row[pair[1]])) > DIRECT_LIGHT_TOLERANCE * float(row[pair[1]]):
+			_fail("direct light: %s is %.4f, %s %.4f" % [pair[0], row[pair[0]], pair[1], row[pair[1]]])
+	if absf(float(row["behind_face_half_shadow"]) - 0.5 * open) > DIRECT_LIGHT_TOLERANCE * open:
+		_fail("direct light: %.4f behind a shadow of 50%%, expected %.4f" % [row["behind_face_half_shadow"], 0.5 * open])
+	var burley := 1.17 * float(row["grazing_lambert"])
+	if burley <= 0.0 or absf(float(row["grazing_burley"]) - burley) > DIRECT_LIGHT_TOLERANCE * burley:
+		_fail("direct light: Burley diffuse is %.4f at 80 degrees, expected %.4f" % [row["grazing_burley"], burley])
+	if not (float(row["foggy_own_sample"]) > 0.0 and float(row["foggy_own_sample"]) < 0.5 * open):
+		_fail("direct light: the fog does not dim the light (%s)" % str(row))
+	if int(row["records_traced"]) != int(row["recorded_instances"]):
+		_fail("direct light: %d instance records traced, expected %d" % [row["records_traced"], row["recorded_instances"]])
+	if int(row["gpu_written_instances"]) != 1:
+		_fail("direct light: the GPU wrote %d instances, expected 1" % row["gpu_written_instances"])
+	for dark in ["behind_culled_face_0", "behind_culled_face_1", "behind_face", "behind_gpu_written_face", "emission_0"]:
+		if float(row[dark]) > 0.001 * open:
+			_fail("direct light: %s is %.4f, expected 0" % [dark, row[dark]])
+	if float(row["emission_1"]) < 0.1:
+		_fail("direct light: the emissive quad does not light the surface (%.4f)" % row["emission_1"])
+	if float(row["glossy_light_specular_1"]) < 1.05 * float(row["glossy_light_specular_0"]):
+		_fail("direct light: the glossy surface shows no highlight (%s)" % str(row))
+	light.queue_free()
+	blocker.queue_free()
+	await _hide_lone_surface(stage)
 
 
 func _frame_mean(p_samples: int) -> float:

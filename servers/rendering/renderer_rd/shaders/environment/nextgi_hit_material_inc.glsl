@@ -507,6 +507,6 @@ void main() {
 	payload.shading.y = packSnorm2x16(nextgi_hit_oct_encode(normal));
 	payload.shading.z = uint(round(clamp(roughness_highp, 0.0, 1.0) * 255.0)) | (uint(round(clamp(metallic_highp, 0.0, 1.0) * 255.0)) << 8u) | (uint(round(clamp(ao, 0.0, 1.0) * 255.0)) << 16u) | (flags << 24u);
 	payload.shading.w = nextgi_hit_pack_r11g11b10(packed_w);
-	payload.hit = uvec4(floatBitsToUint(gl_HitTEXT), nextgi_hit_result_ids(material_index, hit_record.shader_slot, uint(gl_GeometryIndexEXT), uint(gl_PrimitiveID)), uint(gl_InstanceCustomIndexEXT));
+	payload.hit = uvec4(floatBitsToUint(gl_HitTEXT), nextgi_hit_result_ids(material_index, hit_record.shader_slot, uint(gl_GeometryIndexEXT), uint(gl_PrimitiveID)), nextgi_hit_pack_instance(uint(gl_InstanceCustomIndexEXT), specular));
 #endif
 }

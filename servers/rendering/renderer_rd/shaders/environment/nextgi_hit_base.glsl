@@ -45,7 +45,7 @@ void nextgi_hit_check_uncovered(uint p_record, vec3 p_origin, vec3 p_direction, 
 	payload.hit = uvec4(floatBitsToUint(p_cone_width), floatBitsToUint(0.0), 0u, 0u);
 	traceRayEXT(hit_tlas, gl_RayFlagsOpaqueEXT, 0x80, 0, 1, 0, p_origin, 0.0, p_direction, p_t_max, 0);
 	uint flags = payload.shading.z >> 24u;
-	if ((flags & NEXTGI_HIT_PAYLOAD_HIT) == 0u || (flags & NEXTGI_HIT_PAYLOAD_DISCARDED) == 0u || payload.hit.w != p_record) {
+	if ((flags & NEXTGI_HIT_PAYLOAD_HIT) == 0u || (flags & NEXTGI_HIT_PAYLOAD_DISCARDED) == 0u || nextgi_hit_payload_instance(payload.hit) != p_record) {
 		return;
 	}
 	count(NEXTGI_HIT_CHECK_DISCARD_CUT_COUNTER);
@@ -229,7 +229,7 @@ void main() {
 	uint probe_flags = payload.shading.z >> 24u;
 	if ((probe_flags & NEXTGI_HIT_PAYLOAD_HIT) != 0u) {
 		count(NEXTGI_HIT_CHECK_PROBE_HITS_COUNTER);
-		if (payload.hit.w >= hit_params.record_count) {
+		if (nextgi_hit_payload_instance(payload.hit) >= hit_params.record_count) {
 			count(NEXTGI_HIT_CHECK_PROBE_GPU_INSTANCES_COUNTER);
 			if ((probe_flags & NEXTGI_HIT_PAYLOAD_FALLBACK) != 0u) {
 				count(NEXTGI_HIT_CHECK_PROBE_GPU_FALLBACK_COUNTER);
@@ -331,13 +331,15 @@ void main() {
 	uint packed_albedo = packUnorm4x8(vec4(0.5, 0.5, 0.5, 1.0));
 	uint packed_rm_ao = 255u | (255u << 16u);
 	uint packed_emission = 0u;
+	float specular = 0.5;
 	if ((hs.flags & NEXTGI_HIT_SURFACE_SIMPLIFIED_COLOR) != 0u) {
 		packed_albedo = hs.attribute_chunk;
 		packed_emission = hs.attribute_offset;
 		uint roughness_u8 = (hs.flags >> 8u) & 0xFFu;
 		uint metallic_u8 = (hs.flags >> 16u) & 0xFFu;
 		packed_rm_ao = roughness_u8 | (metallic_u8 << 8u) | (255u << 16u);
+		specular = float(hs.flags >> 24u) / 254.0;
 	}
 	payload.shading = uvec4(packed_albedo, packSnorm2x16(nextgi_hit_oct_encode(normal)), packed_rm_ao | (flags << 24u), packed_emission);
-	payload.hit = uvec4(floatBitsToUint(gl_HitTEXT), nextgi_hit_result_ids(hs.material_id, hit_record.shader_slot, uint(gl_GeometryIndexEXT), uint(gl_PrimitiveID)), uint(gl_InstanceCustomIndexEXT));
+	payload.hit = uvec4(floatBitsToUint(gl_HitTEXT), nextgi_hit_result_ids(hs.material_id, hit_record.shader_slot, uint(gl_GeometryIndexEXT), uint(gl_PrimitiveID)), nextgi_hit_pack_instance(uint(gl_InstanceCustomIndexEXT), specular));
 }

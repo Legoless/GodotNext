@@ -33,6 +33,7 @@
 TEST_FORCE_LINK(test_nextgeo_cull)
 
 #include "core/io/file_access.h"
+#include "core/math/random_pcg.h"
 #include "servers/rendering/renderer_rd/environment/nextgeo_cull.h"
 #include "servers/rendering/renderer_rd/forward_clustered/nextgeo_sw_raster.h"
 #include "servers/rendering/renderer_rd/forward_clustered/nextgeo_voxels.h"
@@ -391,6 +392,106 @@ TEST_CASE("[NextGeo][Cull] A gradual camera move leaves room for the next cluste
 	CHECK_EQ(nextgeo_update_adaptive_error_scale(31.5f, calm, 0u, 0.98f), 32.0f);
 }
 
+TEST_CASE("[NextGeo][Cull] A box partly off screen is hidden only when no point of it on screen lies in front") {
+	// A model of nextgeo_local_aabb_hiz_occluded() against every pixel its box covers. The depth buffer holds near and far tiles
+	// and single far pixels, which a mip one level too fine misses. The shader itself is compared as text in the next case.
+	RandomPCG rng(20261225);
+	uint32_t hidden_count = 0;
+	uint32_t hidden_off_screen = 0;
+	uint32_t wrong = 0;
+	const Size2i sizes[] = { Size2i(256, 144), Size2i(317, 179), Size2i(131, 233) };
+	for (const Size2i &size : sizes) {
+		for (int ortho = 0; ortho < 2; ortho++) {
+			const real_t aspect = real_t(size.x) / size.y;
+			Projection correction;
+			correction.set_depth_correction(false, true, true); // Reversed Z in 0..1.
+			const Projection proj = correction * (ortho ? Projection::create_orthogonal(-20.0 * aspect, 20.0 * aspect, -20.0, 20.0, 0.1, 200.0) : Projection::create_perspective(60.0, aspect, 0.1, 200.0));
+			auto depth_at = [&](real_t p_distance) {
+				const Vector4 clip = proj.xform(Vector4(0, 0, -p_distance, 1));
+				return float(clip.z / clip.w);
+			};
+			// Mips as hiz_pyramid.glsl builds them: level 0 is half the size and every texel keeps the farthest depth it covers.
+			LocalVector<LocalVector<float>> mips;
+			LocalVector<Size2i> mip_sizes;
+			LocalVector<float> depth;
+			depth.resize(size.x * size.y);
+			for (int y = 0; y < size.y; y++) {
+				for (int x = 0; x < size.x; x++) {
+					depth[y * size.x + x] = depth_at((x / 48 + y / 48) % 5 == 0 || (x % 37 == 5 && y % 41 == 7) ? 120.0 : 12.0);
+				}
+			}
+			Size2i from = size;
+			for (const LocalVector<float> *source = &depth; mips.is_empty() || from.x > 1 || from.y > 1;) {
+				const Size2i to(MAX(from.x / 2, 1), MAX(from.y / 2, 1));
+				LocalVector<float> level;
+				level.resize(to.x * to.y);
+				for (int y = 0; y < to.y; y++) {
+					for (int x = 0; x < to.x; x++) {
+						float farthest = 1.0f;
+						for (int sy = y * from.y / to.y; sy < MIN(((y + 1) * from.y + to.y - 1) / to.y, from.y); sy++) {
+							for (int sx = x * from.x / to.x; sx < MIN(((x + 1) * from.x + to.x - 1) / to.x, from.x); sx++) {
+								farthest = MIN(farthest, (*source)[sy * from.x + sx]);
+							}
+						}
+						level[y * to.x + x] = farthest;
+					}
+				}
+				mips.push_back(level);
+				mip_sizes.push_back(to);
+				source = &mips[mips.size() - 1];
+				from = to;
+			}
+			for (uint32_t i = 0; i < 4000; i++) {
+				const Vector3 center(rng.random(-30.0, 30.0), rng.random(-25.0, 25.0), -rng.random(2.0, 150.0));
+				const Vector3 half(rng.random(0.02, 4.0), rng.random(0.02, 4.0), rng.random(0.02, 4.0));
+				Vector2 uv_min(1e20, 1e20);
+				Vector2 uv_max(-1e20, -1e20);
+				float nearest = 0.0f;
+				bool bounded = true;
+				for (int c = 0; c < 8; c++) {
+					const Vector3 corner = center + half * Vector3(c & 1 ? 1 : -1, c & 2 ? 1 : -1, c & 4 ? 1 : -1);
+					const Vector4 clip = proj.xform(Vector4(corner.x, corner.y, corner.z, 1));
+					bounded = bounded && clip.w > 0.0 && clip.z < clip.w;
+					const Vector2 uv = Vector2(clip.x, clip.y) / clip.w * 0.5 + Vector2(0.5, 0.5);
+					uv_min = uv_min.min(uv);
+					uv_max = uv_max.max(uv);
+					nearest = MAX(nearest, float(clip.z / clip.w));
+				}
+				if (!bounded || uv_max.x <= 0 || uv_max.y <= 0 || uv_min.x >= 1 || uv_min.y >= 1) {
+					continue; // Never hidden.
+				}
+				const bool off_screen = uv_min.x < 0 || uv_min.y < 0 || uv_max.x > 1 || uv_max.y > 1;
+				uv_min = uv_min.max(Vector2());
+				uv_max = uv_max.min(Vector2(1, 1));
+				const Vector2 span = (uv_max - uv_min) * Vector2(size) * 0.5;
+				const uint32_t mip = MIN(uint32_t(Math::ceil(Math::log2(MAX(MAX(span.x, span.y), real_t(1.0))))), mips.size() - 1);
+				float stored = 1.0f;
+				for (int tap = 0; tap < 4; tap++) {
+					const Vector2 uv(tap & 1 ? uv_max.x : uv_min.x, tap & 2 ? uv_max.y : uv_min.y);
+					const int tx = CLAMP(int(uv.x * mip_sizes[mip].x), 0, mip_sizes[mip].x - 1);
+					const int ty = CLAMP(int(uv.y * mip_sizes[mip].y), 0, mip_sizes[mip].y - 1);
+					stored = MIN(stored, mips[mip][ty * mip_sizes[mip].x + tx]);
+				}
+				if (!(nearest * (1.0f + 1e-5f) < stored)) {
+					continue;
+				}
+				hidden_count++;
+				hidden_off_screen += off_screen ? 1 : 0;
+				bool in_front = false;
+				for (int y = int(uv_min.y * size.y); y < MIN(int(Math::ceil(uv_max.y * size.y)), size.y); y++) {
+					for (int x = int(uv_min.x * size.x); x < MIN(int(Math::ceil(uv_max.x * size.x)), size.x); x++) {
+						in_front = in_front || nearest >= depth[y * size.x + x];
+					}
+				}
+				wrong += in_front ? 1 : 0;
+			}
+		}
+	}
+	CHECK_EQ(wrong, 0u);
+	CHECK_GT(hidden_count, 1000u);
+	CHECK_GT(hidden_off_screen, 50u);
+}
+
 TEST_CASE("[NextGeo][Cull] Conservative Hi-Z occlusion keeps near/eye-plane straddling boxes and NPOT mips") {
 	// Verify shader contracts in instance_cull.glsl, cluster_cull.glsl, and hiz_pyramid.glsl.
 	const String instance_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/nextgeo/instance_cull.glsl");
@@ -403,6 +504,22 @@ TEST_CASE("[NextGeo][Cull] Conservative Hi-Z occlusion keeps near/eye-plane stra
 	REQUIRE_FALSE(cluster_src.is_empty());
 	CHECK(cluster_src.contains("if (clip.w <= 0.0 || clip.z >= clip.w)"));
 	CHECK(cluster_src.contains("float mip = ceil(log2(max(max(sz.x, sz.y), 1.0)));"));
+	// Each phase asks a Hi-Z with the transform and the view that Hi-Z was drawn with.
+	CHECK(cluster_src.contains("nextgeo_local_aabb_hiz_occluded(p_record.prev_transform, p_lmin - expand, p_lmax + expand, cull.prev_view_proj)"));
+	CHECK(cluster_src.contains("nextgeo_local_aabb_hiz_occluded(p_record.transform, p_lmin - expand, p_lmax + expand, cull.view_proj)"));
+	// Page requests and the used report follow the same rule, or a still view swaps pages for good.
+	CHECK(cluster_src.contains("!refined_group_shows(record, mesh, child_g)"));
+	CHECK(cluster_src.contains("atomicMax(page_requests.data[4u + page_slot], floatBitsToUint(group_px_err));"));
+
+	const String cull_inc_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/nextgeo/nextgeo_cull_inc.glsl");
+	REQUIRE_FALSE(cull_inc_src.is_empty());
+	CHECK(cull_inc_src.contains("if (clip.w <= 0.0 || clip.z >= clip.w)"));
+	CHECK(cull_inc_src.contains("float mip = ceil(log2(max(max(sz.x, sz.y), 1.0)));"));
+	CHECK(cull_inc_src.contains("if (any(lessThanEqual(uv_max, vec2(0.0))) || any(greaterThanEqual(uv_min, vec2(1.0))))"));
+	CHECK(cull_inc_src.contains("uv_min = max(uv_min, vec2(0.0));"));
+	CHECK(cull_inc_src.contains("uv_max = min(uv_max, vec2(1.0));"));
+	CHECK(cull_inc_src.contains("occ = min(occ, textureLod(hiz_prev, uv, mip).r);"));
+	CHECK(cull_inc_src.contains("return nearest_depth * (1.0 + 1e-5) < occ;"));
 
 	const String hiz_src = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/nextgeo/hiz_pyramid.glsl");
 	REQUIRE_FALSE(hiz_src.is_empty());

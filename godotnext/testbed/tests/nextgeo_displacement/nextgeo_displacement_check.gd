@@ -106,6 +106,7 @@ func _ready() -> void:
 	ProjectSettings.set_setting("rendering/nextgeo/debug_stats", true)
 	ProjectSettings.set_setting("rendering/nextgeo/debug_stats_interval", 1)
 	ProjectSettings.set_setting("rendering/nextgeo/debug_cpu_parity", true)
+	ProjectSettings.set_setting("rendering/nextgeo/occlusion", false) # Compared with the CPU cut, which has no Hi-Z.
 	ProjectSettings.set_setting("rendering/nextgeo/raster_mode", 0)
 	var rd := RenderingServer.get_rendering_device()
 	var image_int64 := rd != null and rd.has_feature(RenderingDevice.SUPPORTS_IMAGE_INT64_ATOMICS)

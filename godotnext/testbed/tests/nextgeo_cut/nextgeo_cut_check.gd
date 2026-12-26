@@ -37,8 +37,8 @@ func _ready() -> void:
 		if args[index].begins_with("--views="):
 			_views = int(args[index].trim_prefix("--views="))
 	if not ResourceLoader.exists(CITY):
-		print("NEXTGEO_CUT skip: %s is missing." % CITY)
-		get_tree().quit(0)
+		print("NEXTGEO_CUT FAIL: %s is missing." % CITY)
+		get_tree().quit(1)
 		return
 	var scene: PackedScene = load(CITY)
 	_city = scene.instantiate()

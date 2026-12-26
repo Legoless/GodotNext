@@ -642,7 +642,7 @@ Color nextgi_hit_unpack_r11g11b10(uint32_t p_packed) {
 }
 
 // GodotNext: nextgi_world_cache (#294, #286).
-void nextgi_hit_pack_simplified_surface(const Color &p_albedo_linear, const Color &p_emission_linear, float p_roughness, float p_metallic, uint32_t &r_packed_albedo, uint32_t &r_packed_emission, uint32_t &r_flags) {
+void nextgi_hit_pack_simplified_surface(const Color &p_albedo_linear, const Color &p_emission_linear, float p_roughness, float p_metallic, float p_specular, uint32_t &r_packed_albedo, uint32_t &r_packed_emission, uint32_t &r_flags) {
 	const uint32_t r = uint32_t(Math::round(CLAMP(p_albedo_linear.r, 0.0f, 1.0f) * 255.0f));
 	const uint32_t g = uint32_t(Math::round(CLAMP(p_albedo_linear.g, 0.0f, 1.0f) * 255.0f));
 	const uint32_t b = uint32_t(Math::round(CLAMP(p_albedo_linear.b, 0.0f, 1.0f) * 255.0f));
@@ -651,15 +651,17 @@ void nextgi_hit_pack_simplified_surface(const Color &p_albedo_linear, const Colo
 	r_packed_emission = nextgi_hit_pack_r11g11b10(p_emission_linear);
 	const uint32_t rough = uint32_t(Math::round(CLAMP(p_roughness, 0.0f, 1.0f) * 255.0f));
 	const uint32_t metal = uint32_t(Math::round(CLAMP(p_metallic, 0.0f, 1.0f) * 255.0f));
-	r_flags = NEXTGI_HIT_SURFACE_SIMPLIFIED_COLOR | (rough << 8u) | (metal << 16u);
+	const uint32_t spec = uint32_t(Math::round(CLAMP(p_specular, 0.0f, 1.0f) * 254.0f));
+	r_flags = NEXTGI_HIT_SURFACE_SIMPLIFIED_COLOR | (rough << 8u) | (metal << 16u) | (spec << 24u);
 }
 
-void nextgi_hit_unpack_simplified_surface(uint32_t p_packed_albedo, uint32_t p_packed_emission, uint32_t p_flags, Color &r_albedo_linear, Color &r_emission_linear, float &r_roughness, float &r_metallic) {
+void nextgi_hit_unpack_simplified_surface(uint32_t p_packed_albedo, uint32_t p_packed_emission, uint32_t p_flags, Color &r_albedo_linear, Color &r_emission_linear, float &r_roughness, float &r_metallic, float &r_specular) {
 	if ((p_flags & NEXTGI_HIT_SURFACE_SIMPLIFIED_COLOR) == 0u) {
 		r_albedo_linear = Color(0.5f, 0.5f, 0.5f, 1.0f);
 		r_emission_linear = Color(0.0f, 0.0f, 0.0f, 1.0f);
 		r_roughness = 1.0f;
 		r_metallic = 0.0f;
+		r_specular = 0.5f;
 		return;
 	}
 	r_albedo_linear = Color(
@@ -670,6 +672,7 @@ void nextgi_hit_unpack_simplified_surface(uint32_t p_packed_albedo, uint32_t p_p
 	r_emission_linear = nextgi_hit_unpack_r11g11b10(p_packed_emission);
 	r_roughness = float((p_flags >> 8u) & 0xFFu) / 255.0f;
 	r_metallic = float((p_flags >> 16u) & 0xFFu) / 255.0f;
+	r_specular = float(p_flags >> 24u) / 254.0f;
 }
 
 const char *nextgi_hit_ineligible_name(NextGIHitIneligible p_reason) {
@@ -1916,13 +1919,14 @@ void NextGIHitMaterials::begin_records() {
 }
 
 // GodotNext: nextgi_world_cache (#294, #286). Extracts constant surface colour (linear albedo/emissive,
-// roughness, metallic) for Simplified Material mode and streamless fallback geometries without compiling
+// roughness, metallic, specular) for Simplified Material mode and streamless fallback geometries without compiling
 // per-material hit shaders or allocating bindless slots.
 static void _nextgi_hit_fill_simplified_surface(RID p_material, uint32_t &r_packed_albedo, uint32_t &r_packed_emission, uint32_t &r_flags) {
 	Color albedo_linear(0.5f, 0.5f, 0.5f, 1.0f);
 	Color emission_linear(0.0f, 0.0f, 0.0f, 1.0f);
 	float roughness = 1.0f;
 	float metallic = 0.0f;
+	float specular = 0.5f;
 	MaterialStorage *storage = MaterialStorage::get_singleton();
 	if (p_material.is_valid() && storage != nullptr && storage->owns_material(p_material)) {
 		const MaterialStorage::ShaderData *shader_data = storage->material_get_shader_data(p_material);
@@ -1939,7 +1943,7 @@ static void _nextgi_hit_fill_simplified_surface(RID p_material, uint32_t &r_pack
 		} else {
 			albedo_linear = Color(0.8f, 0.8f, 0.8f, 1.0f).srgb_to_linear();
 		}
-		const Variant v_emission = get_param("emission");
+		const Variant v_emission = storage->material_uses_param(p_material, "emission") ? get_param("emission") : Variant();
 		if (v_emission.get_type() == Variant::COLOR) {
 			const Variant v_energy = get_param("emission_energy");
 			const float energy = (v_energy.get_type() == Variant::FLOAT || v_energy.get_type() == Variant::INT) ? MAX(float(v_energy), 0.0f) : 1.0f;
@@ -1954,8 +1958,12 @@ static void _nextgi_hit_fill_simplified_surface(RID p_material, uint32_t &r_pack
 		if (v_metallic.get_type() == Variant::FLOAT || v_metallic.get_type() == Variant::INT) {
 			metallic = float(v_metallic);
 		}
+		const Variant v_specular = get_param("specular");
+		if (v_specular.get_type() == Variant::FLOAT || v_specular.get_type() == Variant::INT) {
+			specular = float(v_specular);
+		}
 	}
-	nextgi_hit_pack_simplified_surface(albedo_linear, emission_linear, roughness, metallic, r_packed_albedo, r_packed_emission, r_flags);
+	nextgi_hit_pack_simplified_surface(albedo_linear, emission_linear, roughness, metallic, specular, r_packed_albedo, r_packed_emission, r_flags);
 }
 
 void NextGIHitMaterials::add_geometry(RenderGeometryInstance *p_instance, RID p_mesh, uint32_t p_surface, uint32_t p_arena_chunk, bool p_has_stream, uint32_t p_attribute_chunk, uint32_t p_attribute_offset, bool p_multimesh_element, bool p_static_proxy) {

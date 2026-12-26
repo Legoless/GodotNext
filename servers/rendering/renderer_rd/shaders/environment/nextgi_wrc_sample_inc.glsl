@@ -12,6 +12,8 @@
 bool nextgi_wrc_hit_cache = false;
 // Chebyshev weight of a cache hit, kept below 1 so a screen or SRC hit stays stronger.
 float nextgi_wrc_confidence = 0.0;
+// The part of a cache hit's interpolation weight, not of its light, whose probe rays left the scene.
+float nextgi_wrc_sky_share = 0.0;
 #ifdef NEXTGI_DETAIL_COUNTERS
 // GodotNext: timing_attribution (#310). Visibility rays traced inside the last nextgi_wrc_sample call.
 uint nextgi_wrc_vis_rays_traced = 0u;
@@ -75,6 +77,7 @@ vec2 nextgi_wrc_oct_uv(vec3 direction) {
 vec3 nextgi_wrc_sample(vec3 p, vec3 dir) {
 	nextgi_wrc_hit_cache = false;
 	nextgi_wrc_confidence = 0.0;
+	nextgi_wrc_sky_share = 0.0;
 #ifdef NEXTGI_DETAIL_COUNTERS
 	nextgi_wrc_vis_rays_traced = 0u;
 #endif
@@ -105,6 +108,7 @@ vec3 nextgi_wrc_sample(vec3 p, vec3 dir) {
 	vec2 oct = nextgi_wrc_oct_uv(dir);
 	vec3 accum = vec3(0.0);
 	float weight_sum = 0.0;
+	float sky_weight = 0.0;
 	float max_vis = 0.0;
 	bool any_probe_in_bounds = false;
 #ifdef NEXTGI_TLAS
@@ -221,6 +225,10 @@ vec3 nextgi_wrc_sample(vec3 p, vec3 dir) {
 		float weight = trilinear.x * trilinear.y * trilinear.z * chebyshev;
 		accum += radiance * weight;
 		weight_sum += weight;
+		// The visibility atlas holds the distance that the probe's ray went, and 0 for a ray that hit nothing.
+		if (texelFetch(nextgi_wrc_visibility, ivec2(tile) * 8 + clamp(ivec2(oct * 8.0), ivec2(0), ivec2(7)), 0).r <= 0.0) {
+			sky_weight += weight;
+		}
 	}
 	if (!any_probe_in_bounds) {
 		return vec3(0.0);
@@ -233,6 +241,7 @@ vec3 nextgi_wrc_sample(vec3 p, vec3 dir) {
 	}
 	nextgi_wrc_hit_cache = true;
 	nextgi_wrc_confidence = 0.99;
+	nextgi_wrc_sky_share = sky_weight / weight_sum;
 	return accum / weight_sum;
 }
 #endif // NEXTGI_WRC

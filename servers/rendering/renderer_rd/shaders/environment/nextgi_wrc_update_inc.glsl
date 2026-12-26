@@ -10,6 +10,7 @@
 
 // GodotNext: nextgi_view_math. One reconstruction for every NextGI pass.
 #include "nextgi_sky_inc.glsl"
+#include "nextgi_sky_mean_inc.glsl"
 #include "nextgi_view_inc.glsl"
 #include "nextgi_wrc_grid_inc.glsl"
 
@@ -78,7 +79,7 @@ layout(set = 0, binding = 20, std430) restrict readonly buffer NextGIWRCParams {
 	uint page_rect_count;
 	uint fresh_levels; // GodotNext: nextgi_wrc_shift (#254). Bit L: level L takes its trace without history.
 	uint pad1;
-	uint pad2;
+	uint sky_enabled; // NEXTGI_SKY_WITH_MEANS when the levels of sky_radiance_tex are plain means.
 	mat4 inv_view_proj; // GodotNext: nextgi_translucency_volume (#61).
 	vec4 volume; // x width, y height, z near, w far.
 	vec4 depth_coefficients; // GodotNext: nextgi_view_math. NextGIViewMath::depth_coefficients().
@@ -436,24 +437,22 @@ bool nextgi_src_lookup(NextGIHit hit, out vec3 radiance, out bool uncovered) {
 }
 #endif // !NEXTGI_TRACE_SDF
 
-// GodotNext: ps_lumen_lite (#183). The gather's miss term (nextgi_miss_radiance), octahedral sky.
-vec3 nextgi_wrc_miss_radiance(vec3 direction) {
+// GodotNext: ps_lumen_lite (#183). The light of a texel whose ray leaves the scene: the sky's mean over the texel.
+vec3 nextgi_wrc_miss_radiance(ivec2 texel) {
 	if (params.sky.w <= 0.0) {
 		return params.sky.rgb;
 	}
-	return textureLod(sky_radiance_tex, NEXTGI_SKY_UV(sky_radiance_tex, direction), 0.0).rgb * params.sky.w;
+	float lod = params.sky_enabled == NEXTGI_SKY_WITH_MEANS ? nextgi_sky_lod(textureSize(sky_radiance_tex, 0).x, textureQueryLevels(sky_radiance_tex), 12.56637 / float(64 * NEXTGI_WRC_SKY_TAPS)) : 0.0;
+	vec4 sum = vec4(0.0);
+	for (int i = 0; i < NEXTGI_WRC_SKY_TAPS; i++) {
+		vec4 tap = nextgi_wrc_sky_tap(texel, i);
+		sum += tap.w * vec4(textureLod(sky_radiance_tex, NEXTGI_SKY_UV(sky_radiance_tex, tap.xyz), lod).rgb, 1.0);
+	}
+	return sum.rgb / sum.w * params.sky.w;
 }
 
 vec3 nextgi_wrc_oct_dir(ivec2 texel) {
-	vec2 uv = (vec2(texel) + 0.5) / 8.0 * 2.0 - 1.0;
-	vec3 direction = vec3(uv.x, uv.y, 1.0 - abs(uv.x) - abs(uv.y));
-	if (direction.z < 0.0) {
-		float x = (1.0 - abs(direction.y)) * sign(direction.x);
-		float y = (1.0 - abs(direction.x)) * sign(direction.y);
-		direction.x = x;
-		direction.y = y;
-	}
-	return normalize(direction);
+	return normalize(nextgi_wrc_oct_point(vec2(texel) + 0.5));
 }
 
 ivec2 nextgi_wrc_radiance_texel(uint probe, ivec2 local) {
@@ -636,7 +635,7 @@ void nextgi_wrc_trace() {
 #else
 	atomicAdd(counters.rays, 1u);
 #endif
-	vec3 sample_radiance = nextgi_wrc_miss_radiance(direction);
+	vec3 sample_radiance = nextgi_wrc_miss_radiance(local);
 	bool back_face = false;
 	bool probe_hit = nextgi_trace(probe_pos, direction, 1.0e6, hit);
 #if defined(NEXTGI_TRACE_SDF) && !defined(MODE_TRANSLUCENCY_TRACE)
@@ -763,7 +762,7 @@ void nextgi_wrc_trace() {
 		wrc_pending = false;
 #endif
 		NextGIHit hit2;
-		vec3 sample_rad2 = nextgi_wrc_miss_radiance(direction);
+		vec3 sample_rad2 = nextgi_wrc_miss_radiance(local);
 		bool back_face2 = false;
 		bool probe_hit2 = nextgi_trace(wrc_relocated_pos, direction, 1.0e6, hit2);
 		if (probe_hit2) {

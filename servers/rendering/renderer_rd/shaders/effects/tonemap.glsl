@@ -1136,20 +1136,21 @@ void main() {
 		color.rgb += max(flare, vec3(0.0));
 	}
 
+	// Optical lens vignette (physical cos^4 falloff). The lens darkens the light itself, so this comes before white balance
+	// and grading, and its falloff is round on the screen: 1 is half the longer side of the frame.
+	if ((pp_flags & POST_FLAG_VIGNETTE) != 0u) {
+		vec2 vc = (uv_interp - vec2(0.5)) * 2.0 * min(params.pixel_size.x, params.pixel_size.y) / params.pixel_size;
+		float r2 = dot(vc, vc) * 0.25;
+		float vig = 1.0 / (1.0 + r2 * post.optics.x * 1.4);
+		color.rgb *= vig * vig;
+	}
+
 	// Pre-tonemap White Balance & Tonal Color Grading (linear working space).
 	if ((pp_flags & POST_FLAG_WHITE_BALANCE) != 0u) {
 		color.rgb = apply_white_balance(color.rgb);
 	}
 	if ((pp_flags & POST_FLAG_COLOR_GRADING) != 0u) {
 		color.rgb = apply_color_grading(color.rgb);
-	}
-
-	// Optical lens vignette (physical cos^4 falloff in linear light before tonemapping).
-	if ((pp_flags & POST_FLAG_VIGNETTE) != 0u) {
-		vec2 vc = (uv_interp - vec2(0.5)) * 2.0;
-		float r2 = dot(vc, vc) * 0.25;
-		float vig = 1.0 / (1.0 + r2 * post.optics.x * 1.4);
-		color.rgb *= vig * vig;
 	}
 
 	// Tonemap to lower dynamic range.

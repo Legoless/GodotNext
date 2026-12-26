@@ -1896,21 +1896,17 @@ TEST_CASE("[NextGI][SWRT] Positional lights list the instances inside their rang
 
 TEST_CASE("[NextGI][SWRT] Both tiers resume after the screen march with a pull-back, and two-sided shells hit from either side") {
 	// #186 step 4 (plan §21.2.6): the screen march stops where the ray leaves the screen or passes
-	// behind the depth buffer, and the world trace resumes at the last sample before that, pulled
+	// behind the depth buffer, and the world trace resumes at the last point before that, pulled
 	// back, on both tiers (gather and reflect).
 	for (const bool software : { false, true }) {
 		const String gather = software ? RendererRD::NextGIGather::build_swrt_shader_source(0) : RendererRD::NextGIGather::build_shader_source(0);
 		REQUIRE_FALSE(gather.is_empty());
 		const String what = software ? "software gather" : "hardware gather";
-		CHECK_MESSAGE(gather.contains("if (ray_dist >= scene_dist + 0.1 * scene_dist) {\n\t\t\tstopped = true;"), (what + ": the screen march stops behind a surface").utf8().get_data());
-		CHECK_MESSAGE(gather.contains("float scene_z = texelFetch(NEXTGI_SCREEN_HIZ_TEX, pixel, 0).r;"), (what + ": coarse Hi-Z hits are confirmed against exact mip-0 depth").utf8().get_data());
-		CHECK_MESSAGE(gather.contains("if (!(hiz_z > 0.0) || ray_z > hiz_z) {"), (what + ": coarse Hi-Z skips empty space conservatively in reverse-Z").utf8().get_data());
-		CHECK_MESSAGE(gather.contains("if (step >= 1 || t * px_len >= 4.0) {"), (what + ": step-0 hits past the receiver pixel slab are accepted instead of forcing near-origin world traces").utf8().get_data());
-		CHECK_MESSAGE(gather.contains("for (int refine = 0; refine < 5; refine++) {"), (what + ": confirmed screen hits bisect back to the exact mip-0 surface crossing").utf8().get_data());
-		CHECK_MESSAGE(gather.contains("vec3 sample_pos = mix(origin, far_pos, t * clip0.w / mix(far_w, clip0.w, t));"), (what + ": the sample is the point that projects to the sampled pixel").utf8().get_data());
-		CHECK_MESSAGE(gather.contains("if (stopped) {\n\t\tmarch_end = last_clear;"), (what + ": a stopped miss ends on the last sample in front of the depth buffer").utf8().get_data());
+		// The march itself is tested in test_nextgi.cpp ("The screen march ...").
+		CHECK_MESSAGE(gather.contains("NextGIScreenMarch march = nextgi_screen_march(view_proj, inv_view_proj, camera, screen_size, max_mip, origin, origin + direction * tmax);"), (what + ": the screen march runs the whole ray").utf8().get_data());
+		CHECK_MESSAGE(gather.contains("march_end = march.end;\n\treturn march.hit;"), (what + ": a miss ends on the last point in front of the depth buffer").utf8().get_data());
 		CHECK_MESSAGE(gather.contains("float resume = marched - nextgi_screen_pullback(clearance);"), (what + ": the resume pulls back").utf8().get_data());
-		CHECK_MESSAGE(gather.contains("resume = nextgi_screen_resume_tier(origin, dir, traveled, tmax, trace_origin, trace_tmax);"), (what + ": the gather resumes").utf8().get_data());
+		CHECK_MESSAGE(gather.contains("resume = nextgi_screen_resume_tier(screen_origin, dir, traveled, tmax, trace_origin, trace_tmax);"), (what + ": the gather resumes").utf8().get_data());
 		CHECK_MESSAGE(gather.contains("resume = nextgi_screen_resume_tier(origin, direction, traveled, world_tmax, trace_origin, trace_tmax);"), (what + ": reflections resume").utf8().get_data());
 		CHECK_FALSE_MESSAGE(gather.contains("trace_origin = march_end;"), (what + ": a resume without the pull-back is left").utf8().get_data());
 	}

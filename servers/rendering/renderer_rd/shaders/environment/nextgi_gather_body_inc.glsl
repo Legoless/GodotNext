@@ -6,6 +6,7 @@
 #define NEXTGI_GATHER_BODY_INC_GLSL
 
 #include "nextgi_sky_inc.glsl"
+#include "nextgi_sky_mean_inc.glsl"
 
 #ifdef NEXTGI_DETAIL_COUNTERS
 #define NEXTGI_FLUSH_WRC_VIS_RAYS() \
@@ -430,6 +431,15 @@ vec3 nextgi_miss_radiance(vec3 direction) {
 	return params.ambient_color.rgb;
 }
 
+// The same for one of a probe's rays, which stands for p_solid_angle: the sky's mean light around it.
+vec3 nextgi_probe_miss_radiance(vec3 p_direction, float p_solid_angle) {
+	if (params.sky_enabled != 0u) {
+		float lod = params.sky_enabled == NEXTGI_SKY_WITH_MEANS ? nextgi_sky_lod(textureSize(sky_tex, 0).x, textureQueryLevels(sky_tex), 0.25 * p_solid_angle) : 0.0;
+		return textureLod(sky_tex, NEXTGI_SKY_UV(sky_tex, p_direction), lod).rgb * params.ambient_color.a;
+	}
+	return params.ambient_color.rgb;
+}
+
 #ifdef NEXTGI_TRACE_SDF
 // GodotNext: ps_swrt_trace (#186). The software tier's hit shading (nextgi_sdf_hit_inc.glsl keeps
 // the trace's origin and normal). A detail (mesh-SDF) hit knows its instance, whose record (the
@@ -648,10 +658,18 @@ bool nextgi_screen_trace(vec3 origin, vec3 direction, float tmax, out vec3 color
 	return true;
 }
 
-// GodotNext: ps_swrt_trace (#186 step 4). A screen miss that left the screen or passed
-// behind a surface resumes at march_end (the last sample before it), pulled back toward
-// the origin, on both tiers. Any other miss leaves march_end on the origin, so the world
-// trace starts there. On the software tier the pull-back is at least one voxel of the
+// Whether the surface a screen trace hit at p_world faces away from the ray that goes along p_direction.
+bool nextgi_screen_hit_from_behind(vec3 p_world, vec3 p_direction) {
+	vec2 screen = params.screen_jitter.xy;
+	vec3 projected = nextgi_view_project(params.view_proj, p_world);
+	ivec2 pixel = clamp(ivec2(projected.xy * screen), ivec2(0), ivec2(screen) - ivec2(1));
+	float depth = texelFetch(depth_tex, pixel, 0).r;
+	return depth > 0.0 && dot(nextgi_surface_normal(pixel, depth, nextgi_unproject(vec2(pixel), depth)), p_direction) > 0.0;
+}
+
+// GodotNext: ps_swrt_trace (#186 step 4). A screen miss that stopped on its way resumes
+// at march_end (the last point in front of the depth buffer), pulled back toward the
+// origin, on both tiers. On the software tier the pull-back is at least one voxel of the
 // SDF level at march_end.
 float nextgi_screen_resume_tier(vec3 origin, vec3 direction, float marched, float world_tmax, out vec3 trace_origin, out float trace_tmax) {
 	float clearance = 0.0;
@@ -758,7 +776,7 @@ void nextgi_anchor_main() {
 #endif // MODE_ANCHOR
 
 #ifdef MODE_CLAMP
-// Post-pass (1 thread per probe, HWRT and SWRT): performs the exact per-probe 3-sigma firefly clamp
+// Post-pass (1 thread per probe, HWRT and SWRT): performs the exact per-probe firefly clamp
 // (#54) over the raw ray samples stored in probe_image, writes the probe distance to .a and publishes
 // the probe's mean confidence into confidence_data.
 void nextgi_clamp_main() {
@@ -783,73 +801,39 @@ void nextgi_clamp_main() {
 
 	float lum_sum = 0.0;
 	float confidence_sum = 0.0;
-	float max_lum1 = -1.0;
-	float max_lum2 = -1.0;
-	uint max_idx1 = 0xFFFFFFFFu;
-	uint max_idx2 = 0xFFFFFFFFu;
-	uint non_hl_count = 0u;
+	NextGIProbeRays rays = nextgi_probe_rays_none();
 	for (uint i = 0u; i < rcount; i++) {
-		ivec2 texel = base_texel + ivec2(int(i % rstride), int(i / rstride));
-		vec4 sample_val = imageLoad(probe_image, texel);
+		vec4 sample_val = imageLoad(probe_image, base_texel + ivec2(int(i % rstride), int(i / rstride)));
+		// A ray that still waits for hit lighting has no light yet.
 		bool is_hl = sample_val.a < -0.5;
-		confidence_sum += is_hl ? 1.0 : max(sample_val.a, 0.0);
+		confidence_sum += is_hl ? 1.0 : clamp(sample_val.a, 0.0, 1.0);
 		if (!is_hl) {
 			vec3 safe_rgb = (any(isnan(sample_val.rgb)) || any(isinf(sample_val.rgb))) ? vec3(0.0) : clamp(sample_val.rgb, vec3(0.0), vec3(65504.0));
 			float lum = dot(safe_rgb, luminance_weights);
 			lum_sum += lum;
-			non_hl_count++;
-			if (lum > max_lum1) {
-				max_lum2 = max_lum1;
-				max_idx2 = max_idx1;
-				max_lum1 = lum;
-				max_idx1 = i;
-			} else if (lum > max_lum2) {
-				max_lum2 = lum;
-				max_idx2 = i;
+			if (sample_val.a >= NEXTGI_PROBE_RAY_SKY) {
+				rays = nextgi_probe_rays_add_sky(rays, lum);
+			} else {
+				rays = nextgi_probe_rays_add_hit(rays, lum);
 			}
 		}
 	}
-	// Trim top 1-2 brightest rays when estimating the probe's baseline mean and sigma so a single
-	// blazing lamp or emissive bulb hit cannot drag mean + 3*sigma up with itself and leak through
-	// as a blurred wall blotch after probe denoising.
-	uint trim_k = non_hl_count >= 16u ? 2u : (non_hl_count >= 4u ? 1u : 0u);
-	float trimmed_sum = lum_sum;
-	if (trim_k >= 1u && max_idx1 != 0xFFFFFFFFu) {
-		trimmed_sum -= max_lum1;
-	}
-	if (trim_k >= 2u && max_idx2 != 0xFFFFFFFFu) {
-		trimmed_sum -= max_lum2;
-	}
-	uint stat_count = non_hl_count - trim_k;
-	const float mean_lum = stat_count > 0u ? max(trimmed_sum / float(stat_count), 0.0) : 0.0;
-	float variance = 0.0;
-	for (uint i = 0u; i < rcount; i++) {
-		if ((trim_k >= 1u && i == max_idx1) || (trim_k >= 2u && i == max_idx2)) {
-			continue;
-		}
-		ivec2 texel = base_texel + ivec2(int(i % rstride), int(i / rstride));
-		vec4 sample_val = imageLoad(probe_image, texel);
-		if (!(sample_val.a < -0.5)) {
-			vec3 safe_rgb = (any(isnan(sample_val.rgb)) || any(isinf(sample_val.rgb))) ? vec3(0.0) : clamp(sample_val.rgb, vec3(0.0), vec3(65504.0));
-			const float delta = dot(safe_rgb, luminance_weights) - mean_lum;
-			variance += delta * delta;
-		}
-	}
-	const float sigma = stat_count > 0u ? sqrt(variance / float(stat_count)) : 0.0;
-	const float clamp_limit = stat_count > 0u ? min(max(mean_lum + 3.0 * sigma, mean_lum * 2.5 + 0.5), 16.0) : 16.0;
+	const float clamp_limit = nextgi_probe_rays_limit(rays, float(rcount));
 
 	float removed = 0.0;
 	for (uint i = 0u; i < rcount; i++) {
 		ivec2 texel = base_texel + ivec2(int(i % rstride), int(i / rstride));
-		vec3 radiance = imageLoad(probe_image, texel).rgb;
+		vec4 sample_val = imageLoad(probe_image, texel);
+		vec3 radiance = sample_val.rgb;
 		if (any(isnan(radiance)) || any(isinf(radiance))) {
 			radiance = vec3(0.0);
 		}
 		radiance = max(radiance, vec3(0.0));
+		const float limit = sample_val.a >= NEXTGI_PROBE_RAY_SKY ? 16.0 : clamp_limit;
 		const float luminance = dot(radiance, luminance_weights);
-		if (luminance > clamp_limit && luminance > 0.0) {
-			radiance *= clamp_limit / luminance;
-			removed += luminance - clamp_limit;
+		if (luminance > limit && luminance > 0.0) {
+			radiance *= limit / luminance;
+			removed += luminance - limit;
 		}
 		imageStore(probe_image, texel, vec4(radiance, probe_dist));
 	}
@@ -869,7 +853,7 @@ void nextgi_clamp_main() {
 void nextgi_gather_main() {
 	// 1 thread per probe ray texel (16x/64x higher GPU occupancy than 1 thread per probe, zero
 	// vec3[64] register spill, zero shared memory). MODE_ANCHOR computes per-probe origin_offset
-	// on HWRT; MODE_CLAMP finishes the 3-sigma firefly clamp and confidence reduction.
+	// on HWRT; MODE_CLAMP finishes the firefly clamp and confidence reduction.
 	const uint rstride = max(params.ray_stride, 1u);
 	const uvec2 gid = gl_GlobalInvocationID.xy;
 	const uvec2 probe = gid / rstride;
@@ -944,20 +928,54 @@ void nextgi_gather_main() {
 #else
 	float screen_tmax = max(tmax, min(params.rt_radius, 16.0));
 #endif
-	bool screen_hit = nextgi_screen_trace(origin, dir, screen_tmax, screen_color, march_end);
-	float traveled = min(length(march_end - origin), tmax);
+	// The screen march starts at the surface the depth buffer shows. The world trace's origin may lie meters in
+	// front of it, clear of the coarser mesh in the ray tracing scene (nextgi_anchor_main()): from there a ray
+	// would miss the rock around a gap that only the depth buffer has.
+	vec3 screen_origin = origin;
+#ifndef NEXTGI_TRACE_SDF
+	screen_origin = world + normal * max(0.005, 0.0005 * length(world - params.camera_pos.xyz));
+#endif
+	bool screen_hit = nextgi_screen_trace(screen_origin, dir, screen_tmax, screen_color, march_end);
+	float traveled = min(length(march_end - screen_origin), tmax);
 	vec3 trace_origin = origin;
 	float trace_tmax = tmax;
 	// GodotNext: ps_swrt_trace (#186 step 4). Both tiers resume after the screen march
 	// with the pull-back. A hit keeps the screen color and does not continue.
-	// A ray without a WRC handoff marches its whole length in the same few screen samples, tens of meters
-	// apart in the distance. It keeps their hits, but clear samples say nothing about the gaps between
-	// them, so its world trace starts at the surface.
 	float resume = 0.0;
-	if (!screen_hit && handoff > 0.0) {
-		resume = nextgi_screen_resume_tier(origin, dir, traveled, tmax, trace_origin, trace_tmax);
+	if (!screen_hit && nextgi_screen_march_stopped(traveled, tmax)) {
+		resume = nextgi_screen_resume_tier(screen_origin, dir, traveled, tmax, trace_origin, trace_tmax);
+		// Not from inside the coarser mesh: the ray must have come as far toward the camera as the origin did.
+		// An origin that only stands off the surface needs no such test: that is about a centimeter.
+		vec3 pull = origin - screen_origin;
+		float pulled = length(pull);
+		if (resume <= pulled || ((pulled > 0.1 || dot(pull, normal) > 0.01) && resume * dot(dir, pull) < pulled * pulled)) {
+			resume = 0.0;
+			trace_origin = origin;
+			trace_tmax = tmax;
+		}
 	}
-	if (screen_hit) {
+	// A surface that faces the way the ray goes was met from behind: from the ground of a gap, the rock in front that
+	// hides the gap's near wall. The depth buffer tells where that rock is, but its color is that of the open side.
+	// The world trace shades the side the ray met. If that side is past the trace's end, the world radiance cache has
+	// its light. Only if the trace looked there and found nothing, the color has to do.
+	bool world_hit = false;
+	bool hidden_side = screen_hit && nextgi_screen_hit_from_behind(march_end, dir);
+	float hidden_end = 0.0;
+	if (hidden_side) {
+		hidden_end = length(march_end - screen_origin) + NEXTGI_SCREEN_THICKNESS * length(march_end - params.camera_pos.xyz);
+		trace_tmax = min(hidden_end, tmax);
+	}
+	if (!screen_hit || hidden_side) {
+#ifdef NEXTGI_TRACE_SDF
+		world_hit = nextgi_sdf_trace_noted(trace_origin, dir, trace_tmax, world, false, resume, hit);
+#else
+		world_hit = nextgi_trace(trace_origin, dir, trace_tmax, hit);
+#endif
+	}
+	if (hidden_side && !world_hit && handoff > 0.0 && hidden_end > tmax && nextgi_wrc_covers(trace_origin + dir * trace_tmax)) {
+		screen_hit = false;
+	}
+	if (screen_hit && !world_hit) {
 		if (any(isnan(screen_color)) || any(isinf(screen_color))) {
 			screen_color = vec3(0.0);
 		}
@@ -966,11 +984,7 @@ void nextgi_gather_main() {
 		radiance = clamp(screen_color, vec3(0.0), vec3(16.0));
 		ray_confidence = 1.0;
 		add_screen_hits = 1u;
-#ifdef NEXTGI_TRACE_SDF
-	} else if (nextgi_sdf_trace_noted(trace_origin, dir, trace_tmax, world, false, resume, hit)) {
-#else
-	} else if (nextgi_trace(trace_origin, dir, trace_tmax, hit)) {
-#endif
+	} else if (world_hit) {
 #ifdef MODE_HIT_LIGHTING_GI
 		// GodotNext: nextgi_hit_lighting_gi (#128). Hits before 1.5x WRC handoff write compact hit
 		// records into the shared hit-lighting buffer with keys in [0x8000..0xFFFF].
@@ -991,8 +1005,8 @@ void nextgi_gather_main() {
 				}
 				ivec2 texel = ivec2(gid);
 				uint flags = (hit.front_face ? NEXTGI_HL_RECORD_FLAG_FRONT_FACE : 0u) | NEXTGI_HL_RECORD_FLAG_DIFFUSE_GI;
-				float cone_width = max(probe_depth * 16.0 / max(params.screen_jitter.y, 1.0), 0.01);
 				float cone_spread = 0.18;
+				float cone_width = max(probe_depth * 16.0 / max(params.screen_jitter.y, 1.0), 0.01) + cone_spread * resume; // At trace_origin.
 				NextGIHitLightRecord rec;
 				rec.origin_t = vec4(trace_origin, hit.t);
 				rec.id_pixel = uvec4(
@@ -1026,12 +1040,18 @@ void nextgi_gather_main() {
 	} else {
 		radiance = nextgi_wrc_sample(trace_origin + dir * trace_tmax, dir);
 		NEXTGI_FLUSH_WRC_VIS_RAYS();
+		// The rays are cosine distributed.
+		const vec3 sky_radiance = nextgi_probe_miss_radiance(dir, NEXTGI_PROBE_PI / (float(max(params.ray_count, 1u)) * max(dot(normal, dir), 0.1)));
 		if (!nextgi_wrc_hit_cache) {
-			radiance = nextgi_miss_radiance(dir);
-			ray_confidence = 1.0;
+			radiance = sky_radiance;
+			ray_confidence = NEXTGI_PROBE_RAY_SKY;
 			add_sky = 1u;
 		} else {
-			ray_confidence = 1.0;
+			// The cache's light is a mean over about 2x2 of its texels, 0.8 sr. Beside the bright part of a sky that is far
+			// more than the sky has in the ray's own direction.
+			const vec3 wide_sky_radiance = nextgi_probe_miss_radiance(dir, 3.2);
+			const vec3 luminance_weights = vec3(0.2126, 0.7152, 0.0722);
+			ray_confidence = nextgi_probe_cached_ray_alpha(nextgi_wrc_sky_share, dot(radiance, luminance_weights), max(dot(sky_radiance, luminance_weights), dot(wide_sky_radiance, luminance_weights)));
 			add_wrc = 1u;
 			uncovered_count++;
 		}
@@ -1555,7 +1575,7 @@ void nextgi_reflect_main() {
 		vec3 trace_origin = origin;
 		float trace_tmax = world_tmax;
 		float resume = 0.0;
-		if (!screen_hit && handoff > 0.0) { // As in the gather: no resume past a sparse march.
+		if (!screen_hit && nextgi_screen_march_stopped(traveled, screen_tmax)) {
 			resume = nextgi_screen_resume_tier(origin, direction, traveled, world_tmax, trace_origin, trace_tmax);
 		}
 		NextGIHit hit;

@@ -44,6 +44,7 @@ TEST_FORCE_LINK(test_nextgeo_residency)
 #include "scene/resources/3d/primitive_meshes.h"
 #include "scene/resources/3d/virtual_geometry_data.h"
 #include "scene/resources/mesh.h"
+#include "servers/rendering/renderer_rd/effects/tsr_presets.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_globals.h"
 #include "servers/rendering/storage/virtual_mesh_storage.h"
@@ -62,6 +63,26 @@ public:
 	uint32_t page_uploads = 0;
 	uint32_t residency_uploads = 0;
 	uint32_t cluster_uploads = 0;
+	uint32_t page_resizes = 0;
+	uint32_t largest_arena = UINT32_MAX;
+
+	bool page_is_staged(RID p_mesh, uint32_t p_page_id) const { return staged_pages.has({ p_mesh, p_page_id }); }
+	uint32_t page_read_count() const { return get_recorded_io_delays_usec().size(); }
+	// Reads under way look unfinished until release_reads(). Call it right after the flush() that started them.
+	void hold_reads() {
+		for (IOWorkerBatch *batch : active_batches) {
+			if (batch->task_id != WorkerThreadPool::INVALID_TASK_ID && WorkerThreadPool::get_singleton() != nullptr) {
+				WorkerThreadPool::get_singleton()->wait_for_task_completion(batch->task_id);
+				batch->task_id = WorkerThreadPool::INVALID_TASK_ID;
+			}
+			batch->done.clear();
+		}
+	}
+	void release_reads() {
+		for (IOWorkerBatch *batch : active_batches) {
+			batch->done.set();
+		}
+	}
 
 protected:
 	void _upload_records(uint32_t p_first, uint32_t p_count) override {
@@ -77,8 +98,8 @@ protected:
 		return true;
 	}
 	bool _resize_pages(uint32_t p_bytes) override {
-		(void)p_bytes;
-		return true;
+		page_resizes++;
+		return p_bytes <= largest_arena;
 	}
 	void _upload_pages(uint32_t p_offset, const uint8_t *p_data, uint32_t p_size) override {
 		(void)p_offset;
@@ -241,6 +262,84 @@ static float shader_projected_error_f32(const float p_sphere[4], float p_error, 
 	return p_error * p_scale * 0.5f * p_height * p_p11 / dist * p_lod_bias;
 }
 #endif // MODULE_NEXTGEO_ENABLED
+
+// Root 0 -> leaf 1.
+static void make_pair_mesh(MockVirtualMeshStorage &r_storage, RID p_mesh) {
+	LocalVector<uint32_t> groups;
+	groups.push_back(0u);
+	groups.push_back(1u);
+	Vector<Vector<uint8_t>> pages;
+	pages.push_back(make_synthetic_raw_page(1));
+	pages.push_back(make_synthetic_raw_page(-1, 0.0f));
+	LocalVector<LocalVector<uint32_t>> parents;
+	parents.resize(2u);
+	parents[1].push_back(0u);
+	RenderingServerTypes::VirtualGeometryDesc desc;
+	desc.dag_header = make_synthetic_dag_header(groups);
+	desc.root_pages.push_back(pages[0]);
+	desc.eligible_surface_mask = 1u;
+	desc.vertex_layout = 1u;
+	desc.page_size = 256u;
+	desc.page_count = 2u;
+	r_storage.mesh_set_in_memory_pages(p_mesh, pages);
+	r_storage.mesh_set_virtual_geometry(p_mesh, desc);
+	r_storage.mesh_set_page_parents(p_mesh, parents);
+}
+
+// Root 0 -> leaves 1 to p_pages - 1, or with p_chain root 0 -> page 1 -> page 2 and so on.
+static void make_fan_mesh(MockVirtualMeshStorage &r_storage, RID p_mesh, uint32_t p_pages, bool p_chain = false) {
+	LocalVector<uint32_t> groups;
+	Vector<Vector<uint8_t>> pages;
+	LocalVector<LocalVector<uint32_t>> parents;
+	pages.resize(int(p_pages));
+	parents.resize(p_pages);
+	for (uint32_t p = 0; p < p_pages; p++) {
+		const bool leaf = p_chain ? p + 1u == p_pages : p > 0u;
+		groups.push_back(p);
+		pages.write[int(p)] = leaf ? make_synthetic_raw_page(-1, 0.0f) : make_synthetic_raw_page(int32_t(p) + 1);
+		if (p > 0u) {
+			parents[p].push_back(p_chain ? p - 1u : 0u);
+		}
+	}
+	RenderingServerTypes::VirtualGeometryDesc desc;
+	desc.dag_header = make_synthetic_dag_header(groups);
+	desc.root_pages.push_back(pages[0]);
+	desc.eligible_surface_mask = 1u;
+	desc.vertex_layout = 1u;
+	desc.page_size = 256u;
+	desc.page_count = p_pages;
+	r_storage.mesh_set_in_memory_pages(p_mesh, pages);
+	r_storage.mesh_set_virtual_geometry(p_mesh, desc);
+	r_storage.mesh_set_page_parents(p_mesh, parents);
+}
+
+// One frame of a view that sees each page listed for a mesh at its error: a resident page is reported, a missing one is
+// requested. Meshes are listed in the order they were registered in.
+struct SeenPage {
+	uint32_t mesh_index = 0;
+	uint32_t page_id = 0;
+	float px_error = 0.0f;
+};
+static void view_frame(MockVirtualMeshStorage &r_storage, const LocalVector<RID> &p_meshes, const LocalVector<SeenPage> &p_seen, bool p_finish_reads = true) {
+	LocalVector<float> errors;
+	errors.resize_initialized(r_storage.get_page_slot_count());
+	LocalVector<RendererVirtualMeshStorage::PageRequest> requests;
+	for (const SeenPage &seen : p_seen) {
+		const uint32_t slot = r_storage.mesh_get_page_slot(p_meshes[seen.mesh_index], seen.page_id);
+		if (slot < errors.size()) {
+			errors[slot] = seen.px_error;
+		} else {
+			requests.push_back({ seen.mesh_index, seen.page_id, true, 5.0f, seen.px_error });
+		}
+	}
+	r_storage.begin_frame();
+	r_storage.touch_used_page_slots(errors.ptr(), errors.size());
+	r_storage.submit_page_requests(requests.ptr(), requests.size(), true);
+	r_storage.flush();
+	if (p_finish_reads) {
+		r_storage.wait_for_streaming_tasks();
+	}
+}
 
 } // namespace TestNextGeoResidency
 
@@ -477,6 +576,51 @@ TEST_CASE("[NextGeo][Residency] Parents-first upload ordering, main-view gating,
 	storage.begin_frame();
 	storage.flush();
 	CHECK_EQ(storage.get_residency_changed_records().size(), 0u);
+}
+
+TEST_CASE("[NextGeo][Residency] A page arena that cannot be created is recovered from at a smaller size") {
+	using namespace TestNextGeoResidency;
+
+	LocalVector<uint32_t> groups;
+	groups.push_back(0u);
+	RenderingServerTypes::VirtualGeometryDesc desc;
+	desc.dag_header = make_synthetic_dag_header(groups);
+	desc.root_pages.push_back(make_synthetic_raw_page(-1, 0.0f));
+	desc.eligible_surface_mask = 1u;
+	desc.vertex_layout = 1u;
+	desc.page_size = 256u;
+	desc.page_count = 1u;
+
+	MockVirtualMeshStorage storage;
+	storage.largest_arena = 8u * 256u;
+	storage.set_page_arena_bytes_override(4u * 256u);
+	const RID before = make_test_rid(311);
+	storage.mesh_set_virtual_geometry(before, desc);
+	CHECK_EQ(storage.get_mesh_record(before).page_count, 1u);
+	CHECK_EQ(storage.get_resident_page_count(), 1u);
+
+	// The larger arena fails, after the old buffer was freed. A mesh that loads meanwhile has no pages.
+	ERR_PRINT_OFF;
+	storage.set_page_arena_bytes_override(64u * 256u);
+	const RID during = make_test_rid(312);
+	storage.mesh_set_virtual_geometry(during, desc);
+	ERR_PRINT_ON;
+	CHECK_EQ(storage.get_mesh_record(during).page_count, 0u);
+
+	// Back at the old size the buffer is created again, and both meshes have their root page.
+	const uint32_t resizes = storage.page_resizes;
+	const uint32_t uploads = storage.page_uploads;
+	storage.set_page_arena_bytes_override(4u * 256u);
+	CHECK_EQ(storage.page_resizes, resizes + 1u);
+	CHECK_EQ(storage.page_uploads, uploads + 2u);
+	CHECK_EQ(storage.get_resident_page_count(), 2u);
+	CHECK_EQ(storage.get_mesh_record(before).page_count, 1u);
+	CHECK_EQ(storage.get_mesh_record(during).page_count, 1u);
+	CHECK_NE(storage.get_mesh_record(during).page_table_offset, storage.get_mesh_record(before).page_table_offset);
+
+	// With nothing to repair, the same size creates nothing.
+	storage.set_page_arena_bytes_override(4u * 256u);
+	CHECK_EQ(storage.page_resizes, resizes + 1u);
 }
 
 TEST_CASE("[NextGeo][Residency] Child-first LRU eviction over unused pages and pinned roots") {
@@ -1295,31 +1439,6 @@ TEST_CASE("[NextGeo][Residency] A full arena replaces a drawn low-error leaf onl
 	using namespace TestNextGeoResidency;
 
 	// Mesh A: root 0 -> leaves 1 and 2. Mesh B: root 0 -> leaf 1.
-	auto make_fan_mesh = [](MockVirtualMeshStorage &r_storage, RID p_mesh, uint32_t p_pages) {
-		LocalVector<uint32_t> groups;
-		Vector<Vector<uint8_t>> pages;
-		LocalVector<LocalVector<uint32_t>> parents;
-		pages.resize(int(p_pages));
-		parents.resize(p_pages);
-		for (uint32_t p = 0; p < p_pages; p++) {
-			groups.push_back(p);
-			pages.write[int(p)] = p == 0u ? make_synthetic_raw_page(1) : make_synthetic_raw_page(-1, 0.0f);
-			if (p > 0u) {
-				parents[p].push_back(0u);
-			}
-		}
-		RenderingServerTypes::VirtualGeometryDesc desc;
-		desc.dag_header = make_synthetic_dag_header(groups);
-		desc.root_pages.push_back(pages[0]);
-		desc.eligible_surface_mask = 1u;
-		desc.vertex_layout = 1u;
-		desc.page_size = 256u;
-		desc.page_count = p_pages;
-		r_storage.mesh_set_in_memory_pages(p_mesh, pages);
-		r_storage.mesh_set_virtual_geometry(p_mesh, desc);
-		r_storage.mesh_set_page_parents(p_mesh, parents);
-	};
-
 	MockVirtualMeshStorage storage;
 	// 4 slots: 2 pinned roots and 2 slots for leaves.
 	storage.set_page_arena_bytes_override(4u * 256u);
@@ -1332,10 +1451,14 @@ TEST_CASE("[NextGeo][Residency] A full arena replaces a drawn low-error leaf onl
 	CHECK_EQ(storage.get_pinned_page_count(), 2u);
 
 	// Every slot is drawn every frame, so plain LRU eviction can never free one.
-	const uint32_t all_slots_used = 0xFu;
 	auto drawn_frame = [&]() {
+		LocalVector<float> errors;
+		errors.resize(storage.get_page_slot_count());
+		for (float &error : errors) {
+			error = 1.0f;
+		}
 		storage.begin_frame();
-		storage.touch_used_page_slots(&all_slots_used, 1u);
+		storage.touch_used_page_slots(errors.ptr(), errors.size());
 		storage.flush();
 	};
 
@@ -1383,28 +1506,7 @@ TEST_CASE("[NextGeo][Residency] A full arena replaces a drawn low-error leaf onl
 TEST_CASE("[NextGeo][Residency] A drawn leaf's peak error decays, so a later smaller request can still replace it") {
 	using namespace TestNextGeoResidency;
 
-	// Mesh A: root 0 -> leaf 1. Mesh B: root 0 -> leaf 1. 3 slots: 2 pinned roots and one leaf slot.
-	auto make_pair_mesh = [](MockVirtualMeshStorage &r_storage, RID p_mesh) {
-		LocalVector<uint32_t> groups;
-		groups.push_back(0u);
-		groups.push_back(1u);
-		Vector<Vector<uint8_t>> pages;
-		pages.push_back(make_synthetic_raw_page(1));
-		pages.push_back(make_synthetic_raw_page(-1, 0.0f));
-		LocalVector<LocalVector<uint32_t>> parents;
-		parents.resize(2u);
-		parents[1].push_back(0u);
-		RenderingServerTypes::VirtualGeometryDesc desc;
-		desc.dag_header = make_synthetic_dag_header(groups);
-		desc.root_pages.push_back(pages[0]);
-		desc.eligible_surface_mask = 1u;
-		desc.vertex_layout = 1u;
-		desc.page_size = 256u;
-		desc.page_count = 2u;
-		r_storage.mesh_set_in_memory_pages(p_mesh, pages);
-		r_storage.mesh_set_virtual_geometry(p_mesh, desc);
-		r_storage.mesh_set_page_parents(p_mesh, parents);
-	};
+	// 3 slots: 2 pinned roots and one leaf slot.
 
 	MockVirtualMeshStorage storage;
 	storage.set_page_arena_bytes_override(3u * 256u);
@@ -1416,10 +1518,14 @@ TEST_CASE("[NextGeo][Residency] A drawn leaf's peak error decays, so a later sma
 	CHECK_EQ(storage.get_page_slot_count(), 3u);
 	CHECK_EQ(storage.get_pinned_page_count(), 2u);
 
-	const uint32_t all_slots_used = 0x7u;
 	auto drawn_frame = [&]() {
+		LocalVector<float> errors;
+		errors.resize(storage.get_page_slot_count());
+		for (float &error : errors) {
+			error = 2.0f;
+		}
 		storage.begin_frame();
-		storage.touch_used_page_slots(&all_slots_used, 1u);
+		storage.touch_used_page_slots(errors.ptr(), errors.size());
 		storage.flush();
 	};
 
@@ -1458,6 +1564,617 @@ TEST_CASE("[NextGeo][Residency] A drawn leaf's peak error decays, so a later sma
 	CHECK(storage.mesh_is_page_resident(mesh_b, 1u));
 	CHECK_FALSE(storage.mesh_is_page_resident(mesh_a, 1u));
 	CHECK_EQ(storage.get_total_page_replacements(), 1u);
+	CHECK_EQ(storage.get_evictions_with_resident_child_count(), 0u);
+	CHECK_EQ(storage.get_child_resident_without_parent_count(), 0u);
+}
+
+TEST_CASE("[NextGeo][Residency] A still view with a full arena stops swapping pages") {
+	using namespace TestNextGeoResidency;
+	MockVirtualMeshStorage storage;
+	storage.set_page_arena_bytes_override(3u * 256u); // 2 pinned roots and one leaf slot.
+	storage.set_page_upload_bytes_per_frame_override(4096u);
+	const RID mesh_a = make_test_rid(8701);
+	const RID mesh_b = make_test_rid(8702);
+	make_pair_mesh(storage, mesh_a);
+	make_pair_mesh(storage, mesh_b);
+
+	// One still frame: the resident leaf is reported at its error, the missing one is requested at its error.
+	auto still_frame = [&](float p_a, float p_b, bool p_report) {
+		if (p_report) {
+			const RendererVirtualMeshStorage::PageRequest a = { 0u, 1u, true, 5.0f, p_a };
+			const RendererVirtualMeshStorage::PageRequest b = { 1u, 1u, true, 5.0f, p_b };
+			LocalVector<float> errors;
+			errors.resize(storage.get_page_slot_count());
+			for (float &error : errors) {
+				error = 0.0f;
+			}
+			const uint32_t slot_a = storage.mesh_get_page_slot(mesh_a, 1u);
+			const uint32_t slot_b = storage.mesh_get_page_slot(mesh_b, 1u);
+			if (slot_a < errors.size()) {
+				errors[slot_a] = p_a;
+			}
+			if (slot_b < errors.size()) {
+				errors[slot_b] = p_b;
+			}
+			storage.touch_used_page_slots(errors.ptr(), errors.size());
+			if (p_a > 0.0f && !storage.mesh_is_page_resident(mesh_a, 1u)) {
+				storage.submit_page_requests(&a, 1u, true);
+			}
+			if (p_b > 0.0f && !storage.mesh_is_page_resident(mesh_b, 1u)) {
+				storage.submit_page_requests(&b, 1u, true);
+			}
+		}
+		storage.begin_frame();
+		storage.flush();
+		storage.wait_for_streaming_tasks();
+	};
+	const uint32_t half_life = RendererVirtualMeshStorage::PAGE_PRIORITY_HALF_LIFE_FRAMES;
+	const uint32_t grace = RendererVirtualMeshStorage::PAGE_UNUSED_GRACE_FRAMES;
+
+	// A.1 fixes 8 px and loads first.
+	for (uint32_t i = 0; i < 4u; i++) {
+		still_frame(8.0f, 0.0f, true);
+	}
+	REQUIRE(storage.mesh_is_page_resident(mesh_a, 1u));
+
+	// B.1 at 15 px is under twice 8 px: A.1 stays however long the camera holds still.
+	const uint64_t uploads = storage.get_total_page_uploads();
+	for (uint32_t i = 0; i < 5u * half_life; i++) {
+		still_frame(8.0f, 15.0f, true);
+	}
+	CHECK(storage.mesh_is_page_resident(mesh_a, 1u));
+	CHECK_EQ(storage.get_total_page_uploads(), uploads);
+	CHECK_EQ(storage.get_total_page_replacements(), 0u);
+	CHECK_EQ(storage.get_staged_page_count(), 1u); // Repeated requests merge into one staged page.
+
+	// Frames without a GPU report neither make the drawn page look unused nor lower its priority under the waiting one's.
+	for (uint32_t i = 0; i < 3u * half_life; i++) {
+		still_frame(8.0f, 15.0f, false);
+	}
+	CHECK(storage.mesh_is_page_resident(mesh_a, 1u));
+	CHECK_EQ(storage.get_total_page_uploads(), uploads);
+
+	// B.1 at 17 px replaces it once, and A.1 at 8 px never comes back.
+	for (uint32_t i = 0; i < 3u * half_life; i++) {
+		still_frame(8.0f, 17.0f, true);
+	}
+	CHECK(storage.mesh_is_page_resident(mesh_b, 1u));
+	CHECK_EQ(storage.get_total_page_uploads(), uploads + 1u);
+	CHECK_EQ(storage.get_total_page_replacements(), 1u);
+
+	// Once reports stop reaching B.1 for longer than the grace window, A.1 takes the slot.
+	for (uint32_t i = 0; i < 2u * grace + 4u; i++) {
+		still_frame(8.0f, 0.0f, true);
+	}
+	CHECK(storage.mesh_is_page_resident(mesh_a, 1u));
+	CHECK_EQ(storage.get_total_page_replacements(), 1u);
+
+	// Camera jitter shows a group at the edge of an occluder in only some frames of its cycle. Its page must neither look
+	// unused in between nor fall to its error in the other frames.
+	for (uint32_t phases : { 16u, 18u, 32u }) {
+		CAPTURE(phases);
+		still_frame(60.0f, 25.0f, true);
+		const uint64_t settled = storage.get_total_page_uploads();
+		for (uint32_t i = 1; i <= 12u * phases; i++) {
+			still_frame(i % phases == 0u ? 60.0f : 0.0f, 25.0f, true);
+		}
+		CHECK_EQ(storage.get_total_page_uploads(), settled);
+		for (uint32_t i = 1; i <= 12u * phases; i++) {
+			still_frame(i % phases < 3u ? 45.0f : 8.0f, 20.0f, true);
+		}
+		CHECK_EQ(storage.get_total_page_uploads(), settled);
+		CHECK(storage.mesh_is_page_resident(mesh_a, 1u));
+	}
+	CHECK_EQ(storage.get_evictions_with_resident_child_count(), 0u);
+	CHECK_EQ(storage.get_child_resident_without_parent_count(), 0u);
+}
+
+TEST_CASE("[NextGeo][Residency] A drawn child's error protects its parent, and a cleared mesh drops only its own staged pages") {
+	using namespace TestNextGeoResidency;
+
+	// Mesh A: root 0 -> page 1 -> page 2. Meshes B and C: root 0 -> leaf 1.
+	LocalVector<uint32_t> groups;
+	Vector<Vector<uint8_t>> pages;
+	LocalVector<LocalVector<uint32_t>> parents;
+	pages.resize(3);
+	parents.resize(3u);
+	for (uint32_t p = 0; p < 3u; p++) {
+		groups.push_back(p);
+		pages.write[int(p)] = p < 2u ? make_synthetic_raw_page(int32_t(p) + 1) : make_synthetic_raw_page(-1, 0.0f);
+		if (p > 0u) {
+			parents[p].push_back(p - 1u);
+		}
+	}
+	RenderingServerTypes::VirtualGeometryDesc desc;
+	desc.dag_header = make_synthetic_dag_header(groups);
+	desc.root_pages.push_back(pages[0]);
+	desc.eligible_surface_mask = 1u;
+	desc.vertex_layout = 1u;
+	desc.page_size = 256u;
+	desc.page_count = 3u;
+
+	MockVirtualMeshStorage storage;
+	storage.set_page_arena_bytes_override(5u * 256u); // 3 pinned roots and 2 slots for mesh A's chain.
+	storage.set_page_upload_bytes_per_frame_override(4096u);
+	const RID mesh_a = make_test_rid(8801);
+	const RID mesh_b = make_test_rid(8802);
+	const RID mesh_c = make_test_rid(8803);
+	storage.mesh_set_in_memory_pages(mesh_a, pages);
+	storage.mesh_set_virtual_geometry(mesh_a, desc);
+	storage.mesh_set_page_parents(mesh_a, parents);
+	make_pair_mesh(storage, mesh_b);
+	make_pair_mesh(storage, mesh_c);
+
+	auto frame = [&](float p_leaf_error) {
+		LocalVector<float> errors;
+		errors.resize(storage.get_page_slot_count());
+		for (float &error : errors) {
+			error = 0.0f;
+		}
+		const uint32_t slot = storage.mesh_get_page_slot(mesh_a, 2u);
+		if (slot < errors.size()) {
+			errors[slot] = p_leaf_error;
+		}
+		storage.begin_frame();
+		storage.touch_used_page_slots(errors.ptr(), errors.size());
+		storage.flush();
+		storage.wait_for_streaming_tasks();
+	};
+	const RendererVirtualMeshStorage::PageRequest chain[2] = { { 0u, 1u, true, 5.0f, 8.0f }, { 0u, 2u, true, 5.0f, 8.0f } };
+	storage.submit_page_requests(chain, 2u, true);
+	for (uint32_t i = 0; i < 6u; i++) {
+		frame(8.0f);
+	}
+	REQUIRE(storage.mesh_is_page_resident(mesh_a, 1u));
+	REQUIRE(storage.mesh_is_page_resident(mesh_a, 2u));
+
+	// Only the leaf is reported, at 8 px. B.1 and C.1 at 12 px wait, and neither the leaf nor its parent goes.
+	const RendererVirtualMeshStorage::PageRequest other[2] = { { 1u, 1u, true, 5.0f, 12.0f }, { 2u, 1u, true, 5.0f, 12.0f } };
+	const uint32_t half_life = RendererVirtualMeshStorage::PAGE_PRIORITY_HALF_LIFE_FRAMES;
+	for (uint32_t i = 0; i < 3u * half_life; i++) {
+		storage.submit_page_requests(other, 2u, true);
+		frame(8.0f);
+	}
+	CHECK(storage.mesh_is_page_resident(mesh_a, 1u));
+	CHECK(storage.mesh_is_page_resident(mesh_a, 2u));
+	CHECK_EQ(storage.get_total_page_replacements(), 0u);
+	CHECK_EQ(storage.get_staged_page_count(), 2u);
+
+	// The leaf's 8 px also went to its parent: once the leaf is gone, the parent still holds its slot against 12 px.
+	for (uint32_t i = 0; i < RendererVirtualMeshStorage::PAGE_UNUSED_GRACE_FRAMES + 8u; i++) {
+		LocalVector<float> errors;
+		errors.resize(storage.get_page_slot_count());
+		for (float &error : errors) {
+			error = 0.0f;
+		}
+		const uint32_t slot = storage.mesh_get_page_slot(mesh_a, 1u);
+		if (slot < errors.size()) {
+			errors[slot] = 1.0f;
+		}
+		storage.submit_page_requests(other, 2u, true);
+		storage.begin_frame();
+		storage.touch_used_page_slots(errors.ptr(), errors.size());
+		storage.flush();
+		storage.wait_for_streaming_tasks();
+	}
+	CHECK_FALSE(storage.mesh_is_page_resident(mesh_a, 2u));
+	CHECK(storage.mesh_is_page_resident(mesh_a, 1u));
+	CHECK_EQ(storage.get_total_page_replacements(), 0u);
+
+	const uint32_t waiting = storage.get_staged_page_count();
+	storage.mesh_clear_virtual_geometry(storage.mesh_is_page_resident(mesh_b, 1u) ? mesh_c : mesh_b, 0u);
+	CHECK_EQ(storage.get_staged_page_count(), waiting - 1u);
+	CHECK(storage.mesh_is_page_resident(mesh_a, 1u));
+	CHECK_EQ(storage.get_evictions_with_resident_child_count(), 0u);
+	CHECK_EQ(storage.get_child_resident_without_parent_count(), 0u);
+}
+
+TEST_CASE("[NextGeo][Residency] A late GPU report does not credit the page that took over a slot") {
+	using namespace TestNextGeoResidency;
+	MockVirtualMeshStorage storage;
+	storage.set_page_arena_bytes_override(3u * 256u); // 2 pinned roots and one leaf slot.
+	storage.set_page_upload_bytes_per_frame_override(4096u);
+	const RID mesh_a = make_test_rid(8901);
+	const RID mesh_b = make_test_rid(8902);
+	make_pair_mesh(storage, mesh_a);
+	make_pair_mesh(storage, mesh_b);
+	auto frame = [&](const LocalVector<float> &p_errors, uint32_t p_report_frame) {
+		storage.begin_frame();
+		storage.touch_used_page_slots(p_errors.ptr(), p_errors.size(), p_report_frame);
+		storage.flush();
+		storage.wait_for_streaming_tasks();
+	};
+	LocalVector<float> none;
+	none.resize_initialized(storage.get_page_slot_count());
+
+	// A.1 is drawn from inside its LOD sphere, and the GPU report of that frame is still on its way.
+	const RendererVirtualMeshStorage::PageRequest a = { 0u, 1u, true, 0.0f, 100000.0f };
+	storage.submit_page_requests(&a, 1u, true);
+	for (uint32_t i = 0; i < 4u; i++) {
+		frame(none, storage.get_frame());
+	}
+	REQUIRE(storage.mesh_is_page_resident(mesh_a, 1u));
+	const uint32_t slot = storage.mesh_get_page_slot(mesh_a, 1u);
+	LocalVector<float> late;
+	late.resize_initialized(storage.get_page_slot_count());
+	late[slot] = 100000.0f;
+	const uint32_t late_frame = storage.get_frame();
+
+	// The camera leaves, and B.1 at 5 px takes the slot once A.1 is out of the view: its 100,000 px do not hold it for longer.
+	const uint32_t out_of_view = RendererVirtualMeshStorage::PAGE_OUT_OF_VIEW_FRAMES;
+	for (uint32_t i = 0; i < out_of_view - 8u; i++) {
+		const RendererVirtualMeshStorage::PageRequest b = { 1u, 1u, true, 5.0f, 5.0f };
+		storage.submit_page_requests(&b, 1u, true);
+		frame(none, storage.get_frame());
+	}
+	REQUIRE(storage.mesh_is_page_resident(mesh_a, 1u));
+	for (uint32_t i = 0; i < 16u; i++) {
+		const RendererVirtualMeshStorage::PageRequest b = { 1u, 1u, true, 5.0f, 5.0f };
+		storage.submit_page_requests(&b, 1u, true);
+		frame(none, storage.get_frame());
+	}
+	REQUIRE(storage.mesh_is_page_resident(mesh_b, 1u));
+	REQUIRE_EQ(storage.mesh_get_page_slot(mesh_b, 1u), slot);
+
+	// The old report arrives. A.1 at 12 px must still be able to take the slot back.
+	frame(late, late_frame);
+	const RendererVirtualMeshStorage::PageRequest a_far = { 0u, 1u, true, 5.0f, 12.0f };
+	storage.submit_page_requests(&a_far, 1u, true);
+	LocalVector<float> now;
+	now.resize_initialized(storage.get_page_slot_count());
+	now[slot] = 5.0f;
+	for (uint32_t i = 0; i < 4u; i++) {
+		frame(now, storage.get_frame());
+	}
+	CHECK(storage.mesh_is_page_resident(mesh_a, 1u));
+	CHECK_EQ(storage.get_total_page_replacements(), 1u);
+}
+
+TEST_CASE("[NextGeo][Residency] A full arena gives up the unseen page worth least, not the oldest") {
+	using namespace TestNextGeoResidency;
+	const uint32_t grace = RendererVirtualMeshStorage::PAGE_UNUSED_GRACE_FRAMES;
+	{
+		MockVirtualMeshStorage storage;
+		storage.set_page_arena_bytes_override(3u * 256u); // The pinned root and two leaf slots.
+		storage.set_page_upload_bytes_per_frame_override(4096u);
+		LocalVector<RID> meshes;
+		meshes.push_back(make_test_rid(9001));
+		make_fan_mesh(storage, meshes[0], 5u);
+		auto run_frames = [&](uint32_t p_frames, const LocalVector<SeenPage> &p_seen) {
+			for (uint32_t i = 0; i < p_frames; i++) {
+				view_frame(storage, meshes, p_seen);
+			}
+		};
+
+		// Leaf 1 fixes 3 px and leaf 2 fixes 2000 px. Leaf 2 leaves the view first.
+		run_frames(4u, { { 0u, 1u, 3.0f }, { 0u, 2u, 2000.0f } });
+		REQUIRE(storage.mesh_is_page_resident(meshes[0], 1u));
+		REQUIRE(storage.mesh_is_page_resident(meshes[0], 2u));
+		run_frames(2u, { { 0u, 1u, 3.0f } });
+
+		// Leaf 3 at 5 px waits until both count as unseen, and takes the 3 px page although the other is older.
+		run_frames(grace - 2u, { { 0u, 3u, 5.0f } });
+		CHECK(storage.mesh_is_page_resident(meshes[0], 1u));
+		run_frames(6u, { { 0u, 3u, 5.0f } });
+		CHECK(storage.mesh_is_page_resident(meshes[0], 3u));
+		CHECK_FALSE(storage.mesh_is_page_resident(meshes[0], 1u));
+		CHECK(storage.mesh_is_page_resident(meshes[0], 2u));
+
+		// Leaf 4 at 5 px cannot have leaf 3, which is drawn. The unseen 2000 px page is not free either while it may still
+		// come back in the jitter cycle: its value would fall below 2.5 px only 179 frames after its last use.
+		const uint32_t out_of_view = RendererVirtualMeshStorage::PAGE_OUT_OF_VIEW_FRAMES;
+		run_frames(out_of_view - grace - 10u, { { 0u, 3u, 5.0f }, { 0u, 4u, 5.0f } });
+		CHECK(storage.mesh_is_page_resident(meshes[0], 2u));
+		CHECK_FALSE(storage.mesh_is_page_resident(meshes[0], 4u));
+		run_frames(12u, { { 0u, 3u, 5.0f }, { 0u, 4u, 5.0f } });
+		CHECK(storage.mesh_is_page_resident(meshes[0], 4u));
+		CHECK(storage.mesh_is_page_resident(meshes[0], 3u));
+		CHECK_FALSE(storage.mesh_is_page_resident(meshes[0], 2u));
+		CHECK_EQ(storage.get_total_page_evictions(), 2u);
+		CHECK_EQ(storage.get_total_page_replacements(), 0u); // Neither of them was drawn.
+	}
+	{
+		// Before the first GPU report nothing is known about what is drawn: the page used last stays, whatever its error.
+		MockVirtualMeshStorage storage;
+		storage.set_page_arena_bytes_override(3u * 256u);
+		storage.set_page_upload_bytes_per_frame_override(4096u);
+		const RID mesh = make_test_rid(9002);
+		make_fan_mesh(storage, mesh, 4u);
+		auto request = [&](uint32_t p_page, float p_px_error) {
+			const RendererVirtualMeshStorage::PageRequest req = { 0u, p_page, true, 5.0f, p_px_error };
+			storage.submit_page_requests(&req, 1u, true);
+			for (uint32_t i = 0; i < 3u; i++) {
+				storage.begin_frame();
+				storage.flush();
+				storage.wait_for_streaming_tasks();
+			}
+		};
+		request(1u, 2.0f);
+		request(2u, 100.0f);
+		REQUIRE_LT(storage.mesh_get_page_slot(mesh, 1u), storage.mesh_get_page_slot(mesh, 2u));
+		request(1u, 2.0f);
+		request(3u, 5.0f);
+		CHECK(storage.mesh_is_page_resident(mesh, 1u));
+		CHECK_FALSE(storage.mesh_is_page_resident(mesh, 2u));
+		CHECK(storage.mesh_is_page_resident(mesh, 3u));
+	}
+}
+
+TEST_CASE("[NextGeo][Residency] A page the view stops asking for leaves the staging and lets its ancestors go") {
+	using namespace TestNextGeoResidency;
+	const uint32_t out_of_view = RendererVirtualMeshStorage::PAGE_OUT_OF_VIEW_FRAMES;
+	for (bool reported : { true, false }) {
+		CAPTURE(reported);
+		MockVirtualMeshStorage storage;
+		storage.set_page_arena_bytes_override(3u * 256u); // Two pinned roots and one slot.
+		storage.set_page_upload_bytes_per_frame_override(4096u);
+		LocalVector<RID> meshes;
+		meshes.push_back(make_test_rid(9101));
+		meshes.push_back(make_test_rid(9102));
+		make_fan_mesh(storage, meshes[0], 3u, true); // Mesh A: root 0 -> page 1 -> page 2.
+		make_pair_mesh(storage, meshes[1]);
+
+		// A.1 takes the slot, and A.2 waits: it cannot replace its own parent.
+		auto frame = [&](uint32_t p_mesh_index, uint32_t p_page_id, float p_px_error) {
+			if (reported) {
+				view_frame(storage, meshes, { { p_mesh_index, p_page_id, p_px_error } });
+				return;
+			}
+			const RendererVirtualMeshStorage::PageRequest req = { p_mesh_index, p_page_id, true, 5.0f, p_px_error };
+			storage.submit_page_requests(&req, 1u, true);
+			storage.begin_frame();
+			storage.flush();
+			storage.wait_for_streaming_tasks();
+		};
+		for (uint32_t i = 0; i < 5u; i++) {
+			frame(0u, 2u, 50.0f);
+		}
+		REQUIRE(storage.mesh_is_page_resident(meshes[0], 1u));
+		REQUIRE(storage.page_is_staged(meshes[0], 2u));
+
+		// The camera turns to B.1 at 5 px. A.2 still waits for as long as a page of the view may stay away.
+		for (uint32_t i = 0; i < out_of_view; i++) {
+			frame(1u, 1u, 5.0f);
+		}
+		CHECK(storage.page_is_staged(meshes[0], 2u));
+		CHECK(storage.page_is_staged(meshes[1], 1u));
+		for (uint32_t i = 0; i < 3u; i++) {
+			frame(1u, 1u, 5.0f);
+		}
+		// Without a GPU report nothing is known about the view, so nothing expires.
+		CHECK_EQ(storage.page_is_staged(meshes[0], 2u), !reported);
+		CHECK(storage.page_is_staged(meshes[1], 1u));
+
+		// Nothing holds A.1 any more. It counts as unseen from the frame A.2 went, and its 50 px yield to B.1 80 frames later.
+		for (uint32_t i = 0; i < 100u; i++) {
+			frame(1u, 1u, 5.0f);
+		}
+		CHECK_EQ(storage.mesh_is_page_resident(meshes[1], 1u), reported);
+		CHECK_EQ(storage.mesh_is_page_resident(meshes[0], 1u), !reported);
+		CHECK_EQ(storage.page_is_staged(meshes[0], 2u), !reported);
+		CHECK_EQ(storage.page_read_count(), 3u);
+	}
+
+	// Frames without a report count for nothing after the first report either: the view could not ask. Nor do they count all at
+	// once when reports come again and the first of them misses a page (another jitter phase): the drawn page keeps its
+	// worth, and the waiting one its time.
+	{
+		MockVirtualMeshStorage storage;
+		storage.set_page_arena_bytes_override(2u * 256u);
+		storage.set_page_upload_bytes_per_frame_override(4096u);
+		LocalVector<RID> meshes;
+		meshes.push_back(make_test_rid(9103));
+		make_fan_mesh(storage, meshes[0], 3u);
+		for (uint32_t i = 0; i < 4u; i++) {
+			view_frame(storage, meshes, { { 0u, 1u, 8.0f }, { 0u, 2u, 6.0f } });
+		}
+		REQUIRE(storage.page_is_staged(meshes[0], 2u));
+		const uint32_t reads = storage.page_read_count();
+		for (uint32_t i = 0; i < 3u * out_of_view; i++) {
+			storage.begin_frame();
+			storage.flush();
+		}
+		CHECK(storage.page_is_staged(meshes[0], 2u));
+		view_frame(storage, meshes, {});
+		view_frame(storage, meshes, {});
+		CHECK(storage.mesh_is_page_resident(meshes[0], 1u));
+		CHECK(storage.page_is_staged(meshes[0], 2u));
+		for (uint32_t i = 2; i < out_of_view; i++) {
+			view_frame(storage, meshes, { { 0u, 1u, 8.0f } });
+		}
+		CHECK(storage.page_is_staged(meshes[0], 2u));
+		for (uint32_t i = 0; i < 3u; i++) {
+			view_frame(storage, meshes, { { 0u, 1u, 8.0f } });
+		}
+		CHECK_FALSE(storage.page_is_staged(meshes[0], 2u));
+		CHECK(storage.mesh_is_page_resident(meshes[0], 1u));
+		CHECK_EQ(storage.page_read_count(), reads);
+	}
+}
+
+TEST_CASE("[NextGeo][Residency] A waiting page that shows in one frame of the jitter cycle is read once") {
+	using namespace TestNextGeoResidency;
+	const uint32_t longest = nextgi_tsr_jitter_phase_count(Size2i(3840, 2160), Size2i(960, 540)); // At NEXTGI_TSR_MIN_SCALE.
+	CHECK_GT(RendererVirtualMeshStorage::PAGE_OUT_OF_VIEW_FRAMES, longest);
+	for (uint32_t phases : { 32u, 72u, longest }) {
+		CAPTURE(phases);
+		MockVirtualMeshStorage storage;
+		storage.set_page_arena_bytes_override(2u * 256u); // The pinned root and one leaf slot.
+		storage.set_page_upload_bytes_per_frame_override(4096u);
+		LocalVector<RID> meshes;
+		meshes.push_back(make_test_rid(9151));
+		make_fan_mesh(storage, meshes[0], 3u);
+		for (uint32_t i = 0; i < 4u; i++) {
+			view_frame(storage, meshes, { { 0u, 1u, 8.0f }, { 0u, 2u, 6.0f } });
+		}
+		REQUIRE(storage.mesh_is_page_resident(meshes[0], 1u));
+		REQUIRE(storage.page_is_staged(meshes[0], 2u));
+
+		// Leaf 2 at the edge of an occluder waits for a slot it cannot have.
+		const uint32_t reads = storage.page_read_count();
+		for (uint32_t i = 1; i <= 10u * phases; i++) {
+			if (i % phases == 0u) {
+				view_frame(storage, meshes, { { 0u, 1u, 8.0f }, { 0u, 2u, 6.0f } });
+			} else {
+				view_frame(storage, meshes, { { 0u, 1u, 8.0f } });
+			}
+		}
+		CHECK_EQ(storage.page_read_count(), reads);
+		CHECK(storage.page_is_staged(meshes[0], 2u));
+		CHECK_EQ(storage.get_total_page_evictions(), 0u);
+	}
+}
+
+TEST_CASE("[NextGeo][Residency] A waiting page follows its newest request, and a slow read is not dropped on arrival") {
+	using namespace TestNextGeoResidency;
+	const uint32_t half_life = RendererVirtualMeshStorage::PAGE_PRIORITY_HALF_LIFE_FRAMES;
+	MockVirtualMeshStorage storage;
+	storage.set_page_arena_bytes_override(2u * 256u); // The pinned root and one leaf slot.
+	storage.set_page_upload_bytes_per_frame_override(4096u);
+	LocalVector<RID> meshes;
+	meshes.push_back(make_test_rid(9201));
+	make_fan_mesh(storage, meshes[0], 4u);
+	for (uint32_t i = 0; i < 4u; i++) {
+		view_frame(storage, meshes, { { 0u, 1u, 8.0f } });
+	}
+	REQUIRE(storage.mesh_is_page_resident(meshes[0], 1u));
+
+	// Leaf 2 peaks at 15 px, too little for leaf 1's 8 px, and then falls to 5 px while leaf 1 falls to 3 px. Leaf 1's value
+	// decays to those 3 px, but leaf 2 no longer has 15 px to offer.
+	for (uint32_t i = 0; i < 3u; i++) {
+		view_frame(storage, meshes, { { 0u, 1u, 8.0f }, { 0u, 2u, 15.0f } });
+	}
+	REQUIRE(storage.page_is_staged(meshes[0], 2u));
+	for (uint32_t i = 0; i < 3u * half_life; i++) {
+		view_frame(storage, meshes, { { 0u, 1u, 3.0f }, { 0u, 2u, 5.0f } });
+	}
+	CHECK(storage.mesh_is_page_resident(meshes[0], 1u));
+	CHECK(storage.page_is_staged(meshes[0], 2u));
+
+	// Several requests of one frame count as the largest, whatever their order: 7 px beat 3 px.
+	view_frame(storage, meshes, { { 0u, 1u, 3.0f }, { 0u, 2u, 7.0f }, { 0u, 2u, 1.0f } });
+	CHECK(storage.mesh_is_page_resident(meshes[0], 2u));
+	CHECK_EQ(storage.get_total_page_replacements(), 1u);
+
+	// Leaf 3 is wanted in every frame, but its read takes far longer than a request lives.
+	const uint32_t reads = storage.page_read_count();
+	view_frame(storage, meshes, { { 0u, 2u, 7.0f }, { 0u, 3u, 20.0f } }, false);
+	storage.hold_reads();
+	for (uint32_t i = 0; i < 2u * RendererVirtualMeshStorage::PAGE_OUT_OF_VIEW_FRAMES; i++) {
+		view_frame(storage, meshes, { { 0u, 2u, 7.0f }, { 0u, 3u, 20.0f } }, false);
+	}
+	CHECK_FALSE(storage.mesh_is_page_resident(meshes[0], 3u));
+	storage.release_reads();
+	view_frame(storage, meshes, { { 0u, 2u, 7.0f }, { 0u, 3u, 20.0f } }, false);
+	CHECK(storage.mesh_is_page_resident(meshes[0], 3u));
+	CHECK_EQ(storage.page_read_count(), reads + 1u);
+}
+
+TEST_CASE("[NextGeo][Residency] A full staging keeps the best pages and does not read the others again and again") {
+	using namespace TestNextGeoResidency;
+	MockVirtualMeshStorage storage;
+	storage.set_page_arena_bytes_override(2u * 256u); // The pinned root and one leaf slot.
+	storage.set_page_upload_bytes_per_frame_override(4096u);
+	storage.set_max_staged_pages_override(4u);
+	LocalVector<RID> meshes;
+	meshes.push_back(make_test_rid(9301));
+	make_fan_mesh(storage, meshes[0], 14u);
+	for (uint32_t i = 0; i < 4u; i++) {
+		view_frame(storage, meshes, { { 0u, 1u, 100.0f } });
+	}
+	REQUIRE(storage.mesh_is_page_resident(meshes[0], 1u));
+
+	// Leaves 2 to 11 at 3 to 12 px cannot replace leaf 1's 100 px. The best four are read, and nothing after them.
+	LocalVector<SeenPage> still;
+	still.push_back({ 0u, 1u, 100.0f });
+	for (uint32_t p = 2; p < 12u; p++) {
+		still.push_back({ 0u, p, float(p) + 1.0f });
+	}
+	const uint32_t reads = storage.page_read_count();
+	for (uint32_t i = 0; i < 100u; i++) {
+		view_frame(storage, meshes, still);
+	}
+	CHECK_EQ(storage.get_staged_page_count(), 4u);
+	for (uint32_t p = 2; p < 12u; p++) {
+		CHECK_EQ(storage.page_is_staged(meshes[0], p), p >= 8u);
+	}
+	CHECK_EQ(storage.page_read_count(), reads + 4u);
+
+	// The GPU keeps one request of several instances of a page, not always the one with the largest error, so errors vary in a
+	// still view. The pages now rank differently in every frame, and still nothing is read.
+	RandomPCG rng(0x57A6EDULL);
+	for (uint32_t i = 0; i < 200u; i++) {
+		LocalVector<SeenPage> varying(still);
+		for (uint32_t s = 1; s < varying.size(); s++) {
+			varying[s].px_error *= rng.random(0.5f, 1.0f);
+		}
+		view_frame(storage, meshes, varying);
+	}
+	CHECK_EQ(storage.get_staged_page_count(), 4u);
+	CHECK_EQ(storage.page_read_count(), reads + 4u);
+
+	// Leaf 12 at 150 px ranks above every staged page. It is read once it could have the slot: at over twice leaf 1's error.
+	still.push_back({ 0u, 12u, 150.0f });
+	for (uint32_t i = 0; i < 20u; i++) {
+		view_frame(storage, meshes, still);
+	}
+	CHECK_EQ(storage.page_read_count(), reads + 4u);
+	still[still.size() - 1].px_error = 250.0f;
+	for (uint32_t i = 0; i < 3u; i++) {
+		view_frame(storage, meshes, still);
+	}
+	CHECK(storage.mesh_is_page_resident(meshes[0], 12u));
+	CHECK_FALSE(storage.mesh_is_page_resident(meshes[0], 1u));
+
+	// Leaf 1 is now the best page that waits. It is no use to read it, and the view settles again.
+	const uint32_t settled = storage.page_read_count();
+	CHECK_EQ(settled, reads + 5u);
+	for (uint32_t i = 0; i < 100u; i++) {
+		view_frame(storage, meshes, still);
+	}
+	CHECK_EQ(storage.page_read_count(), settled);
+	CHECK_EQ(storage.get_total_page_replacements(), 1u);
+}
+
+TEST_CASE("[NextGeo][Residency] A staging full of pages that wait for their parents still reads the parents") {
+	using namespace TestNextGeoResidency;
+	MockVirtualMeshStorage storage;
+	storage.set_page_arena_bytes_override(3u * 256u); // Two pinned roots and one slot.
+	storage.set_page_upload_bytes_per_frame_override(4096u);
+	storage.set_max_staged_pages_override(1u);
+	LocalVector<RID> meshes;
+	meshes.push_back(make_test_rid(9401));
+	meshes.push_back(make_test_rid(9402));
+	make_fan_mesh(storage, meshes[0], 3u, true); // Mesh A: root 0 -> page 1 -> page 2.
+	make_pair_mesh(storage, meshes[1]);
+	for (uint32_t i = 0; i < 6u; i++) {
+		view_frame(storage, meshes, { { 0u, 2u, 10.0f } });
+	}
+	REQUIRE(storage.mesh_is_page_resident(meshes[0], 1u));
+	REQUIRE(storage.page_is_staged(meshes[0], 2u));
+
+	// B.1 at 50 px takes A.1's slot, so A.2 fills the staging and waits for a page that is gone.
+	for (uint32_t i = 0; i < 2u; i++) {
+		view_frame(storage, meshes, { { 0u, 2u, 10.0f }, { 1u, 1u, 50.0f } });
+	}
+	REQUIRE(storage.mesh_is_page_resident(meshes[1], 1u));
+	REQUIRE_FALSE(storage.mesh_is_page_resident(meshes[0], 1u));
+	REQUIRE(storage.page_is_staged(meshes[0], 2u));
+
+	// B.1 leaves the view, and its 50 px yield to A.1 62 frames later.
+	for (uint32_t i = 0; i < 70u; i++) {
+		view_frame(storage, meshes, { { 0u, 2u, 10.0f } });
+	}
+	CHECK(storage.mesh_is_page_resident(meshes[0], 1u));
+	CHECK(storage.page_is_staged(meshes[0], 2u));
+
+	const uint32_t reads = storage.page_read_count();
+	const uint64_t uploads = storage.get_total_page_uploads();
+	for (uint32_t i = 0; i < 100u; i++) {
+		view_frame(storage, meshes, { { 0u, 2u, 10.0f } });
+	}
+	CHECK_EQ(storage.page_read_count(), reads);
+	CHECK_EQ(storage.get_total_page_uploads(), uploads);
 	CHECK_EQ(storage.get_evictions_with_resident_child_count(), 0u);
 	CHECK_EQ(storage.get_child_resident_without_parent_count(), 0u);
 }

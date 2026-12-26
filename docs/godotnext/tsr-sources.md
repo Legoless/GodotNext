@@ -56,7 +56,7 @@ console variables. GodotNext's values are its own and provisional until the PQ s
 - The persistent-frame count (2) and size (1/3 of the output per axis at 100% history,
   1/2 at 200% history) come from the T6 budget. Two is the smallest count that always
   holds one frame at least one capture interval old.
-- The capture interval (35 frames) is above two history convergence times (2 x 16 frames)
+- The capture interval (35 frames) is above two confidence ramps (2 x 16 frames)
   and shares no factor with the jitter phase counts at the T-line scales (8, 18 and 32).
 - The match test reuses GodotNext's own shading-rejection box measure
   (`tsr_shading_rejection.glsl`).
@@ -252,6 +252,30 @@ for GodotNext's `RenderingDevice` compute pipeline:
   rejected pixels into the retired `history_color[read_idx]` buffer for Pass 6 (`Resolve`),
   avoiding both an extra history-sized scratch allocation and recursive blur in the
   persistent temporal history.
+
+### Detail filters, 2026-12-25
+
+`tsr_filter_inc.glsl` holds the four weights that decide how much fine detail survives. They
+are GodotNext's own, chosen by computing which share of a still wave of each frequency reaches
+the output, frame by frame, over the jitter cycle. `test_upscalers.cpp` runs the same
+computation on the shader file itself.
+
+- A sample's weight is `exp(-k d^2)` with `d` in rendered pixels: `k` is 8 with a 200% history
+  and 4 with a 100% one, which reaches the output without another filter and has to smooth the
+  edges itself. Above 100% render scale `k` falls with the cube (200%) or the square (100%) of
+  the scale, so the weight covers all the pixels rendered for one output pixel.
+- How much a frame changes the history follows how close its nearest sample lies to the texel:
+  `exp(-0.5625 k d^2)`, from 0.5% to 15%. In a still picture a 90% change takes at most 32
+  frames at every scale; with a 200% history, the worst steady pans take up to about 45.
+- The 200% history is reduced with a 4x4 filter (-0.12, 0.62, 0.62, -0.12 per axis) on
+  tone-mapped colors, clamped to the range of its texels in that color space and in RGB.
+
+At 100% scale with a 200% history, a still picture keeps 96%, 90% and 78% of its contrast at
+0.3, 0.4 and 0.5 cycles per output pixel, the mean of the two axes (the wider weights before
+kept 68%, 50% and 35%). At
+200% scale with a 100% history, 6% instead of 41% of a wave of 1 cycle per pixel is left to
+turn into stair steps. In exchange, noise that differs from frame to frame averages out less:
+0.22 instead of 0.13 of its strength remains.
 
 ## Forbidden inputs
 

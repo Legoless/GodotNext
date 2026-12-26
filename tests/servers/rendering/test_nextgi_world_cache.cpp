@@ -301,24 +301,25 @@ TEST_CASE("[NextGI][WorldCache] Consumer bit belongs to NEXTGI_HIT_SIMPLIFIED_CO
 	}
 }
 
-TEST_CASE("[NextGI][WorldCache] Simplified Material surface colour payload round-trips albedo, HDR emission, roughness, and metallic") {
+TEST_CASE("[NextGI][WorldCache] Simplified Material surface colour payload round-trips albedo, HDR emission, roughness, metallic, and specular") {
 	struct Sample {
 		Color albedo;
 		Color emission;
 		float roughness;
 		float metallic;
+		float specular;
 	};
 	const Sample samples[] = {
-		{ Color(0.85f, 0.12f, 0.08f, 1.0f), Color(0.0f, 0.0f, 0.0f, 1.0f), 0.75f, 0.0f },
-		{ Color(0.10f, 0.90f, 0.25f, 1.0f), Color(6.5f, 1.25f, 0.25f, 1.0f), 0.20f, 0.85f },
-		{ Color(1.0f, 1.0f, 1.0f, 1.0f), Color(0.0f, 14.0f, 3.5f, 1.0f), 1.0f, 1.0f },
-		{ Color(0.0f, 0.0f, 0.0f, 1.0f), Color(0.0f, 0.0f, 0.0f, 1.0f), 0.0f, 0.0f },
+		{ Color(0.85f, 0.12f, 0.08f, 1.0f), Color(0.0f, 0.0f, 0.0f, 1.0f), 0.75f, 0.0f, 0.2f },
+		{ Color(0.10f, 0.90f, 0.25f, 1.0f), Color(6.5f, 1.25f, 0.25f, 1.0f), 0.20f, 0.85f, 0.5f },
+		{ Color(1.0f, 1.0f, 1.0f, 1.0f), Color(0.0f, 14.0f, 3.5f, 1.0f), 1.0f, 1.0f, 1.0f },
+		{ Color(0.0f, 0.0f, 0.0f, 1.0f), Color(0.0f, 0.0f, 0.0f, 1.0f), 0.0f, 0.0f, 0.0f },
 	};
 	for (const Sample &s : samples) {
 		uint32_t word_albedo = 0;
 		uint32_t word_emission = 0;
 		uint32_t flags = 0;
-		nextgi_hit_pack_simplified_surface(s.albedo, s.emission, s.roughness, s.metallic, word_albedo, word_emission, flags);
+		nextgi_hit_pack_simplified_surface(s.albedo, s.emission, s.roughness, s.metallic, s.specular, word_albedo, word_emission, flags);
 		CHECK((flags & NEXTGI_HIT_SURFACE_SIMPLIFIED_COLOR) != 0u);
 		CHECK((flags & NEXTGI_HIT_SURFACE_HAS_STREAM) == 0u);
 
@@ -326,12 +327,14 @@ TEST_CASE("[NextGI][WorldCache] Simplified Material surface colour payload round
 		Color out_emission;
 		float out_roughness = -1.0f;
 		float out_metallic = -1.0f;
-		nextgi_hit_unpack_simplified_surface(word_albedo, word_emission, flags, out_albedo, out_emission, out_roughness, out_metallic);
+		float out_specular = -1.0f;
+		nextgi_hit_unpack_simplified_surface(word_albedo, word_emission, flags, out_albedo, out_emission, out_roughness, out_metallic, out_specular);
 		CHECK(Math::is_equal_approx(out_albedo.r, s.albedo.r, 1.0f / 254.0f));
 		CHECK(Math::is_equal_approx(out_albedo.g, s.albedo.g, 1.0f / 254.0f));
 		CHECK(Math::is_equal_approx(out_albedo.b, s.albedo.b, 1.0f / 254.0f));
 		CHECK(Math::is_equal_approx(out_roughness, s.roughness, 1.0f / 254.0f));
 		CHECK(Math::is_equal_approx(out_metallic, s.metallic, 1.0f / 254.0f));
+		CHECK(Math::is_equal_approx(out_specular, s.specular, 1.0f / 254.0f));
 		// RGB9E5 shared-exponent HDR emission stays within 1% relative (or 1e-3 absolute for zero).
 		CHECK(Math::abs(out_emission.r - s.emission.r) <= MAX(0.01f * s.emission.r, 0.002f));
 		CHECK(Math::abs(out_emission.g - s.emission.g) <= MAX(0.01f * s.emission.g, 0.002f));
@@ -340,12 +343,13 @@ TEST_CASE("[NextGI][WorldCache] Simplified Material surface colour payload round
 
 	// Unflagged record unpacks neutral fallback defaults.
 	Color a, e;
-	float r = -1.0f, m = -1.0f;
-	nextgi_hit_unpack_simplified_surface(0u, 0u, 0u, a, e, r, m);
+	float r = -1.0f, m = -1.0f, s = -1.0f;
+	nextgi_hit_unpack_simplified_surface(0u, 0u, 0u, a, e, r, m, s);
 	CHECK(Math::is_equal_approx(a.r, 0.5f, 0.01f));
 	CHECK(Math::is_equal_approx(e.r, 0.0f, 0.001f));
 	CHECK(Math::is_equal_approx(r, 1.0f, 0.01f));
 	CHECK(Math::is_equal_approx(m, 0.0f, 0.01f));
+	CHECK(Math::is_equal_approx(s, 0.5f, 0.01f));
 }
 
 TEST_CASE("[NextGI][WorldCache] Sparse world-space grid cascades, non-zero keys, temporal blending, aging, and eviction-hole safety") {

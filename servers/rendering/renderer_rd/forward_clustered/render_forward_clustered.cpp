@@ -2900,6 +2900,9 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 		vsm_debug_view_marked = vsm_storage != nullptr && vsm_storage->get_marked_view_count() != vsm_marked_before;
 		_vsm_raster_non_nanite(p_render_data);
 		_vsm_raster_nanite(p_render_data);
+		if (vsm_storage != nullptr) {
+			vsm_storage->restore_unfinished_pages(); // For the views that build no Hi-Z, which restores them first.
+		}
 		// GodotNext: timing_attribution (#310). Close the VSM block so work after VSM does not bill to VSM Nanite Raster.
 		RENDER_TIMESTAMP("Post VSM");
 	}
@@ -4386,6 +4389,7 @@ void RenderForwardClustered::_vsm_mark_pages(RenderDataRD *p_render_data) {
 		input.max_texel_error = nextgeo_cut.get_vsm_coupled_max_texel_error();
 		if (nextgeo_virtual_active) {
 			input.nanite_static_defer_budget = nextgeo_cut.get_vsm_static_invalidation_budget();
+			input.nanite_cluster_capacity = nextgeo_cut.get_vsm_cluster_capacity();
 		}
 	}
 
@@ -8772,14 +8776,12 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			const Transform3D cur_view = scene_data->cam_transform.affine_inverse();
 			const Transform3D prev_view = scene_data->prev_cam_transform.affine_inverse();
 			const Projection projection = scene_data->get_view_projection(0);
-			Projection prev_correction;
-			prev_correction.set_depth_correction(scene_data->flip_y);
-			const Projection prev_view_projection = (prev_correction * scene_data->prev_view_projection[0]) * prev_view;
 
 			Projection prev_proj_jittered;
 			prev_proj_jittered.set_depth_correction(scene_data->flip_y);
 			prev_proj_jittered.add_jitter_offset(scene_data->prev_taa_jitter);
 			prev_proj_jittered = prev_proj_jittered * scene_data->prev_cam_projection;
+			const Projection prev_view_projection = prev_proj_jittered * Projection(prev_view); // The view the last Hi-Z was drawn with, jitter included.
 
 			NextGeoRasterInputs raster_inputs;
 			raster_inputs.visibility = rb->get_nextgeo_visibility();
@@ -13434,6 +13436,11 @@ void RenderForwardClustered::GeometryInstanceForwardClustered::set_transform(con
 	}
 
 	RenderGeometryInstanceBase::set_transform(p_transform, p_aabb, p_transformed_aabb);
+}
+
+bool RenderForwardClustered::GeometryInstanceForwardClustered::has_prev_transform() const {
+	// A move can also be stored between two draws, with the number of the last one (RendererSceneCull::free() flushes the moves).
+	return transform_status == TransformStatus::MOVED && prev_transform_change_frame + 1 >= RSG::rasterizer->get_frame_number() && prev_transform != transform;
 }
 
 void RenderForwardClustered::GeometryInstanceForwardClustered::reset_motion_vectors() {

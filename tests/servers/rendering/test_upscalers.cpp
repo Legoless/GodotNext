@@ -49,6 +49,13 @@ TEST_FORCE_LINK(test_upscalers)
 #include "servers/rendering/rendering_server_enums.h"
 #include "servers/rendering/storage/render_scene_buffers.h"
 #include "servers/rendering/storage/temporal_upscaler_extension.h"
+#include "tests/servers/rendering/glsl_shim.h"
+
+namespace GLSL {
+
+#include "servers/rendering/renderer_rd/shaders/effects/tsr/tsr_filter_inc.glsl"
+
+} // namespace GLSL
 
 namespace {
 
@@ -476,6 +483,136 @@ TEST_CASE("[Upscalers][TSR] Jitter phase count at scales 0.5, 0.667, 1.0 and 2.0
 	CHECK((bias == -1.0f || bias == -0.5f || bias == 0.0f));
 	CHECK(Math::is_equal_approx(nextgi_temporal_mip_bias(0.5f, 0.0f, bias), -1.0f + bias));
 	CHECK(Math::is_equal_approx(nextgi_temporal_mip_bias(2.0f, 0.0f, bias), bias));
+}
+
+// tsr_history_update.glsl and tsr_resolve.glsl on a still picture: every sample that ends up in an output pixel.
+struct TSRPixelFilter {
+	struct Tap {
+		Vector2 offset; // From the output pixel's center, in output pixels.
+		double weight = 0.0;
+	};
+	LocalVector<Tap> taps;
+	int frames_to_replace = 0; // Frames until 90% of the slowest history texel is new.
+
+	double kept_contrast(const Vector2 &p_frequency) const { // Of a wave, in cycles per output pixel along each axis.
+		double re = 0.0;
+		double im = 0.0;
+		for (const Tap &tap : taps) {
+			const double phase = Math::TAU * p_frequency.dot(tap.offset);
+			re += tap.weight * Math::cos(phase);
+			im += tap.weight * Math::sin(phase);
+		}
+		return Math::sqrt(re * re + im * im);
+	}
+};
+
+TSRPixelFilter tsr_pixel_filter(int p_render_width, int p_history_scale, const Vector2i &p_pixel) {
+	const int output_width = 1200;
+	const double scale = double(p_render_width) / output_width;
+	const double sharpness = GLSL::tsr_sharpness(scale, p_history_scale);
+	const int phases = nextgi_tsr_jitter_phase_count(Size2i(output_width, output_width), Size2i(p_render_width, p_render_width));
+	const int frames = 12 * phases;
+	const auto halton = [](int p_index, int p_base) {
+		double fraction = 1.0;
+		double value = 0.0;
+		for (int i = p_index; i > 0; i /= p_base) {
+			fraction /= p_base;
+			value += fraction * (i % p_base);
+		}
+		return value;
+	};
+	TSRPixelFilter filter;
+	const int taps = p_history_scale == 2 ? 4 : 1;
+	for (int texel = 0; texel < taps * taps; texel++) {
+		const Vector2 offset = p_history_scale == 2 ? Vector2(texel % 4 * 0.5 - 0.75, texel / 4 * 0.5 - 0.75) : Vector2();
+		const double texel_weight = p_history_scale == 2 ? GLSL::tsr_resolve_weight(texel % 4) * GLSL::tsr_resolve_weight(texel / 4) : 1.0;
+		LocalVector<TSRPixelFilter::Tap> samples;
+		double total = 0.0;
+		double kept = 1.0;
+		int replaced = 0;
+		for (int frame = 0; frame < frames; frame++) {
+			const Vector2 jitter(halton(frame % phases, 2) - 0.5, halton(frame % phases, 3) - 0.5);
+			const Vector2 position = (Vector2(p_pixel) + Vector2(0.5, 0.5) + offset) * scale + jitter - Vector2(0.5, 0.5);
+			const Vector2 nearest = position.round();
+			const double alpha = GLSL::tsr_base_alpha(GLSL::tsr_sample_alignment((position - nearest).length_squared(), sharpness));
+			double norm = 0.0;
+			for (int j = 0; j < 9; j++) {
+				norm += GLSL::tsr_sample_weight((nearest + Vector2(j % 3 - 1, j / 3 - 1) - position).length_squared(), sharpness);
+			}
+			for (TSRPixelFilter::Tap &sample : samples) {
+				sample.weight *= 1.0 - alpha;
+			}
+			for (int j = 0; j < 9; j++) {
+				const Vector2 sample = nearest + Vector2(j % 3 - 1, j / 3 - 1);
+				const double weight = alpha * GLSL::tsr_sample_weight((sample - position).length_squared(), sharpness) / norm;
+				samples.push_back({ (sample - jitter + Vector2(0.5, 0.5)) / scale - Vector2(p_pixel) - Vector2(0.5, 0.5), weight });
+			}
+			kept *= 1.0 - alpha;
+			replaced += kept > 0.1 ? 1 : 0;
+		}
+		for (const TSRPixelFilter::Tap &sample : samples) {
+			total += sample.weight;
+		}
+		for (const TSRPixelFilter::Tap &sample : samples) {
+			filter.taps.push_back({ sample.offset, sample.weight / total * texel_weight });
+		}
+		filter.frames_to_replace = MAX(filter.frames_to_replace, replaced + 1);
+	}
+	return filter;
+}
+
+TEST_CASE("[Upscalers][TSR] The filters keep fine detail, smooth edges and follow changes at every scale") {
+	double resolve_sum = 0.0;
+	for (int tap = 0; tap < 4; tap++) {
+		resolve_sum += GLSL::tsr_resolve_weight(tap);
+	}
+	CHECK(Math::is_equal_approx(resolve_sum, 1.0, 1e-6));
+
+	for (int render_width : { 600, 800, 1200, 1800, 2400 }) {
+		for (int history_scale : { 1, 2 }) {
+			CAPTURE(render_width);
+			CAPTURE(history_scale);
+			// The rendered pixels lie differently in each output pixel at 67% and 150%: the mean over a period of them.
+			LocalVector<TSRPixelFilter> pixels;
+			for (int i = 0; i < 9; i++) {
+				pixels.push_back(tsr_pixel_filter(render_width, history_scale, Vector2i(i % 3, i / 3)));
+				CHECK(pixels[i].frames_to_replace > 12);
+				CHECK(pixels[i].frames_to_replace <= 32);
+			}
+			const auto kept_contrast = [&](const Vector2 &p_frequency) {
+				double sum = 0.0;
+				for (const TSRPixelFilter &pixel : pixels) {
+					sum += pixel.kept_contrast(p_frequency);
+				}
+				return sum / pixels.size();
+			};
+			// The jitter differs between the axes, and so does the filter.
+			for (const Vector2 &axis : { Vector2(1, 0), Vector2(0, 1) }) {
+				CAPTURE(axis);
+				for (int i = 0; i <= 50; i++) {
+					CHECK_MESSAGE(kept_contrast(axis * (i * 0.01)) < 1.03, "No frequency is sharpened beyond the picture itself.");
+				}
+				// 0.5 cycles per output pixel is the finest an output pixel grid holds, 0.5 per rendered pixel the finest a
+				// frame holds. Half of that comes through.
+				CHECK(kept_contrast(axis * (0.25 * MIN(1.0, render_width / 1200.0))) > 0.8);
+				if (render_width >= 1200) {
+					CHECK(kept_contrast(axis * 0.4) > (history_scale == 2 ? 0.75 : 0.65));
+					// What a rendered picture holds beyond that turns into stair steps on edges: 1 cycle per pixel into a flat
+					// tone, 1.5 cycles into the finest pattern.
+					CHECK(kept_contrast(axis * 1.0) < 0.25);
+					CHECK(kept_contrast(axis * 1.5) < 0.22);
+				}
+			}
+		}
+	}
+	// The default: 100% scale with a 200% history. A plain average of the texels kept 0.68, 0.50 and 0.35.
+	const TSRPixelFilter pixel = tsr_pixel_filter(1200, 2, Vector2i());
+	for (const Vector2 &axis : { Vector2(1, 0), Vector2(0, 1) }) {
+		CAPTURE(axis);
+		CHECK(pixel.kept_contrast(axis * 0.3) > 0.92);
+		CHECK(pixel.kept_contrast(axis * 0.4) > 0.8);
+		CHECK(pixel.kept_contrast(axis * 0.5) > 0.7);
+	}
 }
 
 TEST_CASE("[Upscalers][TSR] One-shot history reset on creation, explicit reset, and history resize") {

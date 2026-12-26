@@ -644,3 +644,49 @@ uses it, for reflections too. The integrate and reflection passes of both ray tr
 Metal container, and the scene shader compiles with glslang in ten variants that read it (ubershader, lightmap,
 multiview, visibility resolve and G-buffer lighting among them), the two compute forms also with the Metal container.
 Nothing has been rendered or timed on a GPU yet, and the Direct3D 12 container was not run.
+
+## The specular of a hit, 2026-12-25
+
+A hit now reflects what its material says. Until then every hit used a head-on reflectance (F0) of 4%, the value of the
+default `specular` of 0.5, for the light that bounces off it and for its mirror bounces. Rock with a specular of 0.25
+reflects 1%, so its bounced light came out too strong and too white.
+
+- `nextgi_hit_brdf_inc.glsl` holds the BRDF. Its F0 and its Fresnel term, with F90 falling below 1 when F0 is under 2%, are
+  those of the rasterizer (`F0()` and `light_compute()` in `scene_forward_lights_inc.glsl`) and of the path tracer
+  (`nextgi_reference_pt_inc.glsl`). No outside input was read.
+- The specular travels in the upper 8 bits of the payload's instance word, because an instance custom index has 24 bits.
+  Steps of 1/254 hold the default of 0.5 exactly, so materials with the default specular are shaded as before.
+- Simplified materials carry it in the free upper 8 bits of `NextGIHitSurface.flags`.
+- For the red rock of a canyon (albedo 0.30, 0.17, 0.12, roughness 0.9, specular 0.25, sun at 45 degrees) the constant
+  4% added 0.020 of white to the albedo; the material's own value adds 0.005.
+
+A doctest in `test_nextgi_hit_lighting.cpp` runs the shader's own functions on the CPU.
+
+## Sky light in narrow gaps, 2026-12-25
+
+`tests/gap_light` compares the light between walls with the path tracer, in groups by how much of the sky a pixel sees.
+Five changes came from it. All are this project's own; no outside input was read.
+
+- **The firefly clamp left the sky out.** In a gap a few of a probe's 64 rays see the sky and the others see dark rock, so
+  the clamp (mean plus 3 sigma, without the two brightest rays) cut the sky's rays: ground that sees 5% to 35% of the sky
+  lost 12% to 22% of its direct sky light. A ray that sees the sky is now marked (`NEXTGI_PROBE_RAY_SKY`), stays out of the
+  clamp's statistics, and is limited only at 16. A ray that reads the world radiance cache gets the mark when cache rays
+  that left the scene (the visibility atlas holds 0 for those) make up at least half of the interpolation weight and the
+  light is at most twice as bright as the sky. Everything else is a surface or a lamp and goes through the clamp.
+- **The two brightest hits never judge themselves.** The clamp leaves them out of its mean and spread however few rays hit
+  something (with 8 rays per probe only the brightest: two of eight are no accident). The sky's rays count as usual light
+  where they are more than an eighth of the probe, in full from three eighths on, and always when under four hits are
+  left. So a lone lamp over open ground still has something to stand out from, and sunlit ground beside shade is not cut
+  for being brighter than the shade alone (`NextGIProbeRays`).
+- **Three or more bright rays are no accident.** For the rays that hit something the limit is now at least twice the third
+  brightest ray (`nextgi_probe_ray_limit()`), so a sunlit patch in a dark place keeps its light.
+- **The sky is read at the width of the ray.** The world radiance cache read the sky once per texel, always in the same 64
+  directions, though a texel covers 25 degrees. A sky with a bright side came out up to 11% too bright or too dark,
+  depending on where that side was. A texel now holds the mean of 4x4 directions weighted by solid angle, and a gather ray
+  reads the sky map's level that matches the angle between two rays (`nextgi_sky_mean_inc.glsl`). That needs the default
+  `rendering/reflections/sky_reflections/texture_array_reflections`: without it the map's levels are filtered for
+  roughness, and both read its first level. A sky shader's NaN or infinite texels are removed when the map is drawn.
+- **A screen hit on a hidden side is not used blindly.** See the screen march in `nextgi-swrt-trace.md`.
+
+What remains: the cache blurs the sky over its 25 degree texels, which costs open ground about 5% under the check's very
+uneven sky and at most 4% under the Valley sky, and thin dark lines stay where a wall meets the floor.

@@ -38,6 +38,7 @@
 #include "servers/rendering/renderer_rd/environment/next_gi_shadow_policy.h"
 #include "servers/rendering/renderer_rd/environment/next_gi_wrc.h"
 #include "servers/rendering/rendering_server.h"
+#include "tests/servers/rendering/glsl_shim.h"
 #include "tests/test_macros.h"
 
 #include "modules/modules_enabled.gen.h"
@@ -47,6 +48,14 @@
 #endif
 
 TEST_FORCE_LINK(test_nextgi_hit_lighting)
+
+namespace GLSL {
+
+#define NEXTGI_HL_PI 3.14159265358979323846
+#include "servers/rendering/renderer_rd/shaders/environment/nextgi_hit_brdf_inc.glsl"
+#undef NEXTGI_HL_PI
+
+} // namespace GLSL
 
 namespace TestNextGIHitLighting {
 
@@ -204,6 +213,67 @@ TEST_CASE("[NextGI][HitLighting][WRC] A probe hit's record keeps its flag, scrat
 
 	const String common = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/environment/nextgi_hit_lighting_common_inc.glsl");
 	CHECK(common.contains("NEXTGI_HL_RECORD_FLAG_WRC = 1u << 28u;"));
+}
+
+TEST_CASE("[NextGI][HitLighting] A hit reflects as much as its material's specular says") {
+	// The share of a light that a surface sends back, over all directions.
+	const auto reflectance = [](const GLSL::vec3 &p_albedo, float p_metallic, float p_specular, float p_roughness) {
+		const int steps = 64;
+		const GLSL::vec3 normal(0.0, 0.0, 1.0);
+		const GLSL::vec3 light = GLSL::normalize(GLSL::vec3(1.0, 0.0, 1.0));
+		GLSL::vec3 sum;
+		for (int i = 0; i < steps; i++) {
+			// Directions spread evenly in cos^2, so each stands for the same share of the reflected light.
+			const double cos_theta = Math::sqrt((i + 0.5) / steps);
+			const double sin_theta = Math::sqrt(1.0 - cos_theta * cos_theta);
+			for (int j = 0; j < steps; j++) {
+				const double phi = Math::TAU * (j + 0.5) / steps;
+				sum += GLSL::nextgi_hl_eval_brdf(p_albedo, p_metallic, p_specular, p_roughness, normal, GLSL::vec3(sin_theta * Math::cos(phi), sin_theta * Math::sin(phi), cos_theta), light);
+			}
+		}
+		return sum * (Math::PI / (steps * steps));
+	};
+
+	// Dull red rock, as in canyon scenes. Head-on it reflects 1%, not the 4% of the default material.
+	const GLSL::vec3 rock(0.30, 0.17, 0.12);
+	const GLSL::vec3 matte = reflectance(rock, 0.0, 0.0, 0.9);
+	const GLSL::vec3 dull = reflectance(rock, 0.0, 0.25, 0.9);
+	const GLSL::vec3 standard = reflectance(rock, 0.0, 0.5, 0.9);
+	CHECK_MESSAGE(Math::is_equal_approx(matte.x, 0.30f, 1e-4f), "Without specular, only the albedo is left.");
+	CHECK(Math::is_equal_approx(matte.z, 0.12f, 1e-4f));
+	// Rough surfaces send less than their head-on share back, because GGX counts a single scattering only.
+	CHECK(standard.z - matte.z > 0.01);
+	CHECK(standard.z - matte.z < 0.04);
+	const float ratio = (standard.z - matte.z) / (dull.z - matte.z);
+	CHECK_MESSAGE(ratio > 3.5f, "A quarter of the head-on reflectance gives about a quarter of the light.");
+	CHECK(ratio < 4.5f);
+	CHECK_MESSAGE(Math::is_equal_approx(standard.x - matte.x, standard.z - matte.z, 1e-4f), "A dielectric's specular is white.");
+
+	// A metal's specular is its albedo, whatever its specular setting.
+	const GLSL::vec3 gold = reflectance(GLSL::vec3(1.0, 0.77, 0.34), 1.0, 0.0, 0.3);
+	const GLSL::vec3 gold_shiny = reflectance(GLSL::vec3(1.0, 0.77, 0.34), 1.0, 1.0, 0.3);
+	CHECK(gold.x > 0.8);
+	CHECK(gold.x <= 1.0);
+	CHECK(gold.z < 0.45);
+	CHECK(Math::is_equal_approx(gold.z, gold_shiny.z, 1e-5f));
+
+	// The default specular keeps its value on the way through the payload, 127 of 254 steps, and through a simplified surface.
+	const String layout = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/environment/nextgi_hit_layout_inc.glsl");
+	CHECK(layout.contains("return (p_custom_index & 0xFFFFFFu) | (uint(round(clamp(p_specular, 0.0, 1.0) * 254.0)) << 24u);"));
+	CHECK(layout.contains("return p_hit.w & 0xFFFFFFu;"));
+	CHECK(layout.contains("return min(float(p_hit.w >> 24u) / 254.0, 1.0);"));
+	uint32_t packed_albedo = 0;
+	uint32_t packed_emission = 0;
+	uint32_t surface_flags = 0;
+	nextgi_hit_pack_simplified_surface(Color(0.3f, 0.3f, 0.3f), Color(0, 0, 0), 0.5f, 0.0f, 0.5f, packed_albedo, packed_emission, surface_flags);
+	Color surface_albedo;
+	Color surface_emission;
+	float surface_roughness = 0.0f;
+	float surface_metallic = 0.0f;
+	float surface_specular = 0.0f;
+	nextgi_hit_unpack_simplified_surface(packed_albedo, packed_emission, surface_flags, surface_albedo, surface_emission, surface_roughness, surface_metallic, surface_specular);
+	CHECK_EQ(surface_specular, 0.5f);
+	CHECK(Math::is_equal_approx(GLSL::nextgi_hl_f0(rock, 0.0, 0.5).x, 0.04f, 1e-6f));
 }
 
 TEST_CASE("[NextGI][HitLighting][WRC] Every queued probe ray has its own scratch texel") {
@@ -887,8 +957,8 @@ TEST_CASE("[NextGI][HitLighting][GI] Gather MODE_CLAMP trims outliers and compil
 	const String source = RendererRD::NextGIGather::build_shader_source(10);
 	REQUIRE_FALSE(source.is_empty());
 	CHECK(source.contains("#define MODE_CLAMP"));
-	CHECK(source.contains("max_lum1"));
-	CHECK(source.contains("max_lum2"));
+	CHECK(source.contains("rays = nextgi_probe_rays_add_hit(rays, lum);"));
+	CHECK(source.contains("nextgi_probe_rays_limit(rays, float(rcount))"));
 	CHECK(source.contains("clamp(screen_color, vec3(0.0), vec3(16.0))"));
 	CHECK_FALSE(source.contains("while"));
 #ifdef MODULE_GLSLANG_ENABLED
@@ -979,6 +1049,15 @@ TEST_CASE("[NextGI][HitLighting] Two-sided foliage backlight BRDF and payload fl
 		REQUIRE_FALSE(source.is_empty());
 		CHECK(source.contains("nextgi_hit_payload_emission(payload.shading)"));
 		CHECK_FALSE(source.contains("nextgi_hit_unpack_r11g11b10(payload.shading.w)"));
+	}
+
+	// The payload's instance index shares its word with the material's specular: every reader goes through
+	// nextgi_hit_payload_instance() or nextgi_hit_payload_specular().
+	for (const char *file : { "nextgi_hit_base.glsl", "nextgi_hit_lighting.glsl", "nextgi_world_cache_trace.glsl", "path_tracer_inc.glsl" }) {
+		const String source = FileAccess::get_file_as_string(String("servers/rendering/renderer_rd/shaders/environment/") + file);
+		REQUIRE_FALSE(source.is_empty());
+		CHECK_FALSE(source.contains("payload.hit.w"));
+		CHECK_FALSE(source.contains("payload.hit.yzw"));
 	}
 }
 
@@ -1311,9 +1390,23 @@ TEST_CASE("[NextGI][HitLighting] Rays past the world radiance cache trace their 
 	CHECK(gather.contains("#ifdef MODE_HIT_LIGHTING_GI\n\tfloat handoff = nextgi_wrc_handoff(origin, dir, 1.5);\n#else\n\tfloat handoff = nextgi_wrc_handoff(origin, dir, 1.0);\n#endif"));
 	CHECK(gather.contains("min(1.5 * handoff, params.rt_radius)"));
 	CHECK_FALSE(gather.contains("nextgi_wrc_handoff(origin);"));
-	// Their screen march is too sparse to skip anything, in the gather and in reflections.
-	CHECK_EQ(gather.count("if (!screen_hit && handoff > 0.0) {"), 2);
-	CHECK_FALSE(gather.contains("if (!screen_hit) {"));
+	// The screen march looks at every pixel on the way (test_nextgi.cpp), so where it stops they too skip what it saw to be
+	// free. A ray that is free to its end on screen is traced whole: the ray tracing scene also holds what the camera does
+	// not draw.
+	CHECK(gather.contains("if (!screen_hit && nextgi_screen_march_stopped(traveled, tmax)) {"));
+	CHECK(gather.contains("if (!screen_hit && nextgi_screen_march_stopped(traveled, screen_tmax)) {"));
+	CHECK_FALSE(gather.contains("if (!screen_hit && handoff > 0.0) {"));
+	// The march starts at the visible surface. The world trace starts there only past the gap to its own, coarser mesh.
+	CHECK(gather.contains("bool screen_hit = nextgi_screen_trace(screen_origin, dir, screen_tmax, screen_color, march_end);"));
+	CHECK(gather.contains("if (resume <= pulled || ((pulled > 0.1 || dot(pull, normal) > 0.01) && resume * dot(dir, pull) < pulled * pulled)) {"));
+	// Reflections march through this frame's depth with this frame's matrix and read the last frame's color with its own.
+	const String reflect = FileAccess::get_file_as_string(dir + "nextgi_reflect.glsl");
+	CHECK(reflect.contains("vec3 last_uv = nextgi_view_project(mark_params.prev_view_proj, march_end);"));
+	const String owner = FileAccess::get_file_as_string("servers/rendering/renderer_rd/environment/next_gi_gather.cpp");
+	CHECK(owner.contains("ep.view_proj = last_view_proj;\n\t\tep.prev_view_proj = last_prev_view_proj;"));
+	// The texture footprint of a resumed hit counts the distance the march covered.
+	CHECK(gather.contains("+ cone_spread * resume;"));
+	CHECK(reflect.contains("cone_width += cone_spread * resume;"));
 	// A far hit no cache knows sees the sky only through a visibility ray.
 	CHECK(gather.contains("return nextgi_uncached_hit_sky(rec, world, missed_normal, ray_dir, hit.primitive);"));
 }
