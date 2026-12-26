@@ -622,7 +622,19 @@ TEST_CASE("[NextGI] RenderingServer round-trips nextgi energy and sky light on t
 
 	CHECK(Math::is_equal_approx(rs->environment_get_nextgi_max_roughness_to_trace(env), 0.4f));
 
+	// All of a surface's light by default. The other setters keep the value, and it stays a share.
+	CHECK_EQ(rs->environment_get_nextgi_bounce_strength(env), 1.0f);
+	rs->environment_set_nextgi_bounce_strength(env, 0.7f);
+	CHECK(Math::is_equal_approx(rs->environment_get_nextgi_bounce_strength(env), 0.7f));
+
 	rs->environment_set_nextgi(env, true, 0.35f, false, 0.25f, false);
+	CHECK(Math::is_equal_approx(rs->environment_get_nextgi_bounce_strength(env), 0.7f));
+	for (float not_a_share : { 1.5f, float(Math::NaN), float(Math::INF) }) {
+		rs->environment_set_nextgi_bounce_strength(env, not_a_share);
+		CHECK_EQ(rs->environment_get_nextgi_bounce_strength(env), 1.0f);
+	}
+	rs->environment_set_nextgi_bounce_strength(env, -0.5f);
+	CHECK_EQ(rs->environment_get_nextgi_bounce_strength(env), 0.0f);
 	CHECK(rs->environment_get_nextgi_enabled(env));
 	CHECK(Math::is_equal_approx(rs->environment_get_nextgi_energy(env), 0.35f));
 	CHECK_FALSE(rs->environment_get_nextgi_read_sky_light(env));
@@ -637,10 +649,18 @@ TEST_CASE("[NextGI] RenderingServer round-trips nextgi energy and sky light on t
 
 	Ref<Environment> resource;
 	resource.instantiate();
+	CHECK_EQ(resource->get_nextgi_bounce_strength(), 1.0f);
+	for (float not_a_share : { 2.0f, float(Math::NaN) }) {
+		resource->set_nextgi_bounce_strength(not_a_share);
+		CHECK_EQ(resource->get_nextgi_bounce_strength(), 1.0f);
+	}
+	resource->set_nextgi_bounce_strength(0.7f);
 	resource->set_nextgi_energy(2.5f);
 	resource->set_nextgi_read_sky_light(false);
 	resource->set_nextgi_enabled(true);
 	CHECK(Math::is_equal_approx(resource->get_nextgi_energy(), 2.5f));
+	CHECK(Math::is_equal_approx(resource->get_nextgi_bounce_strength(), 0.7f));
+	CHECK(Math::is_equal_approx(rs->environment_get_nextgi_bounce_strength(resource->get_rid()), 0.7f));
 	CHECK_FALSE(resource->is_nextgi_reading_sky_light());
 	CHECK(rs->environment_get_nextgi_enabled(resource->get_rid()));
 	CHECK(Math::is_equal_approx(rs->environment_get_nextgi_energy(resource->get_rid()), 2.5f));
@@ -8051,9 +8071,9 @@ TEST_CASE("[NextGI][Gather] The firefly clamp cuts a lone lamp however few rays 
 	// The cache's light counts as the sky's only where its own rays left the scene, and not when a lamp is mixed in.
 	CHECK_EQ(GLSL::nextgi_probe_cached_ray_alpha(1.0f, 1.6f, 1.0f), GLSL::NEXTGI_PROBE_RAY_SKY);
 	CHECK_EQ(GLSL::nextgi_probe_cached_ray_alpha(0.5f, 0.6f, 1.0f), GLSL::NEXTGI_PROBE_RAY_SKY);
-	CHECK_EQ(GLSL::nextgi_probe_cached_ray_alpha(0.4f, 0.6f, 1.0f), 1.0f);
-	CHECK_EQ(GLSL::nextgi_probe_cached_ray_alpha(0.0f, 0.0f, 1.0f), 1.0f);
-	CHECK_EQ(GLSL::nextgi_probe_cached_ray_alpha(1.0f, 60.0f, 1.0f), 1.0f);
+	CHECK_EQ(GLSL::nextgi_probe_cached_ray_alpha(0.4f, 0.6f, 1.0f), GLSL::NEXTGI_PROBE_RAY_CACHED);
+	CHECK_EQ(GLSL::nextgi_probe_cached_ray_alpha(0.0f, 0.0f, 1.0f), GLSL::NEXTGI_PROBE_RAY_CACHED);
+	CHECK_EQ(GLSL::nextgi_probe_cached_ray_alpha(1.0f, 60.0f, 1.0f), GLSL::NEXTGI_PROBE_RAY_CACHED);
 
 	const String clamp_source = RendererRD::NextGIGather::build_shader_source(10);
 	CHECK(clamp_source.contains("const float clamp_limit = nextgi_probe_rays_limit(rays, float(rcount));"));
@@ -8062,6 +8082,52 @@ TEST_CASE("[NextGI][Gather] The firefly clamp cuts a lone lamp however few rays 
 	const String gather_source = RendererRD::NextGIGather::build_shader_source(0);
 	CHECK(gather_source.contains("ray_confidence = nextgi_probe_cached_ray_alpha(nextgi_wrc_sky_share, "));
 	CHECK(gather_source.contains("nextgi_wrc_sky_share = sky_weight / weight_sum;"));
+}
+
+// The testbed's bounce_strength check measures the light itself.
+TEST_CASE("[NextGI][Gather][WRC] The bounce strength scales a surface's light once") {
+	// A ray that hit something. The clamp pass reads the alpha back from a half float.
+	CHECK_EQ(GLSL::nextgi_probe_ray_strength(1.0f, 0.7f), 0.7f);
+	CHECK_EQ(GLSL::nextgi_probe_ray_strength(0.0f, 0.7f), 0.7f);
+	CHECK_EQ(GLSL::nextgi_probe_ray_strength(1.0f, 1.0f), 1.0f);
+	// The cache's rays have applied it, and the sky is no surface.
+	CHECK_EQ(GLSL::nextgi_probe_ray_strength(GLSL::NEXTGI_PROBE_RAY_CACHED, 0.7f), 1.0f);
+	CHECK_EQ(GLSL::nextgi_probe_ray_strength(GLSL::NEXTGI_PROBE_RAY_SKY, 0.7f), 1.0f);
+	CHECK_EQ(Math::half_to_float(Math::make_half_float(GLSL::NEXTGI_PROBE_RAY_CACHED)), GLSL::NEXTGI_PROBE_RAY_CACHED);
+	CHECK_LT(GLSL::NEXTGI_PROBE_RAY_CACHED, GLSL::NEXTGI_PROBE_RAY_SKY);
+
+	// The clamp's limit and the light that it cuts have the same scale.
+	const String clamp_source = RendererRD::NextGIGather::build_shader_source(10);
+	CHECK_EQ(clamp_source.count("nextgi_probe_ray_strength(sample_val.a, params.bounce_strength)"), 2);
+	// The surface cache's own gather is a bounce like any other.
+	const String gather_source = RendererRD::NextGIGather::build_shader_source(0);
+	CHECK(gather_source.contains("radiance = nextgi_shade_hit(hit, dir, uncovered_count, ignored_confidence) * params.bounce_strength;"));
+	// A hit that takes the cache's light for its own passes it on like any surface: only a ray that meets nothing is
+	// marked as read from the cache.
+	CHECK_EQ(gather_source.count("return cached;"), 3);
+	CHECK_FALSE(gather_source.contains("confidence = NEXTGI_PROBE_RAY_CACHED;"));
+	// Traced reflections show all of a surface's light, which the cache does not hold.
+	CHECK(gather_source.contains("float handoff = params.bounce_strength < 1.0 ? -1.0 : nextgi_wrc_handoff(origin, direction, 1.0);"));
+	for (const String &update_source : { RendererRD::NextGIWRC::build_update_shader_source(0), RendererRD::NextGIWRC::build_update_swrt_shader_source(0) }) {
+		CHECK_EQ(update_source.count("looked_up *= params.bounce_strength;"), 2);
+		CHECK(update_source.contains("sample_rad2 = looked_up2 * params.bounce_strength;"));
+	}
+
+	// Hit lighting: the light behind a blocked sky ray, not the sky, and a retrace that finds nothing keeps its light.
+	const String hit_source = RendererRD::NextGIHitMaterials::build_hit_lighting_shader_source();
+	const int64_t bounce = hit_source.find("vec3 hl_sky_bounce(");
+	REQUIRE(bounce >= 0);
+	const String bounce_body = hit_source.substr(bounce, hit_source.find("\n}\n", bounce) - bounce);
+	CHECK_EQ(bounce_body.count("* hit_light_params.wrc_origin_bounce.w;"), 2);
+	CHECK(bounce_body.contains("return hl_open_sky(dir);"));
+	CHECK(hit_source.contains("indirect = diffuse_color * wc_rad * hit_light_params.wrc_origin_bounce.w * p_ao;"));
+	CHECK(hit_source.contains("ray_alpha = NEXTGI_PROBE_RAY_CACHED;"));
+
+	// The world cache: a cell keeps all of its surface's light, and each step to the next surface scales it.
+	const String world_cache = FileAccess::get_file_as_string("servers/rendering/renderer_rd/shaders/environment/nextgi_world_cache_trace.glsl");
+	for (const char *step : { "bounce2_indirect = p2_diffuse * (prev_rad2 * bounce_strength);", "bounce1_incoming = rad2 * bounce_strength;", "bounce0_incoming = rad1 * bounce_strength;", "wc_insert_and_accum(p2_pos, p2_normal, rad2);", "wc_insert_and_accum(p1_pos, p1_normal, rad1);" }) {
+		CHECK_MESSAGE(world_cache.contains(step), step);
+	}
 }
 
 // The testbed's gap_light check measures the light itself.
@@ -9154,6 +9220,12 @@ TEST_CASE("[NextGI][Gather] The multi-bounce lift never goes below the near visi
 			}
 		}
 	}
+	// Each bounce between the walls of a crevice takes the bounce strength. Without bounces only the visibility is left.
+	for (float visibility : { 0.1f, 0.5f, 0.9f }) {
+		CHECK_EQ(RendererRD::nextgi_near_occlusion(visibility, 0.5f, 1.0f), RendererRD::nextgi_near_occlusion(visibility, 0.5f));
+		CHECK_EQ(RendererRD::nextgi_near_occlusion(visibility, 0.5f, 0.7f), RendererRD::nextgi_near_occlusion(visibility, 0.35f));
+		CHECK_EQ(RendererRD::nextgi_near_occlusion(visibility, 0.5f, 0.0f), visibility);
+	}
 	// Dark rock keeps its crevices, a bright wall gets some light back.
 	CHECK(RendererRD::nextgi_near_occlusion(0.5f, 0.05f) == doctest::Approx(0.5f).epsilon(0.02));
 	CHECK(RendererRD::nextgi_near_occlusion(0.5f, 0.5f) > 0.66f);
@@ -9361,7 +9433,8 @@ TEST_CASE("[NextGI][Forward] The opaque pass takes the near visibility only with
 		}
 		CHECK(src.contains("layout(set = 1, binding = 81) uniform texture2D nextgi_near_visibility_buffer;"));
 		CHECK(src.contains("layout(set = 1, binding = 81) uniform texture2DArray nextgi_near_visibility_buffer;"));
-		CHECK(src.contains("vec3 rho = min(p_albedo, vec3(0.5));"));
+		CHECK(src.contains("vec3 rho = min(p_albedo, vec3(0.5)) * p_bounce_strength;"));
+		CHECK(src.contains("nextgi_near_ambient_occlusion = nextgi_near_occlusion(near_visibility, albedo, implementation_data.nextgi_bounce_strength);"));
 		CHECK(src.contains("vec3 a = 2.0404 * rho - 0.3324;"));
 		CHECK(src.contains("vec3 b = -4.7951 * rho + 0.6417;"));
 		CHECK(src.contains("vec3 c = 2.7552 * rho + 0.6903;"));
@@ -9380,6 +9453,10 @@ TEST_CASE("[NextGI][Forward] The opaque pass takes the near visibility only with
 		CHECK(src.contains("nextgi_near_ambient_loss = buffer_ambient.rgb * (1.0 - nextgi_near_ambient_occlusion) * buffer_ambient.a;"));
 		CHECK_EQ(src.count("nextgi_near_ambient_loss ="), 2);
 		CHECK(src.contains("vec3 open_ambient_light = ambient_light + nextgi_near_ambient_loss;"));
+		// Taking away bounced light cannot occlude a mirror. Keep the material's own occlusion.
+		CHECK(src.contains("float nextgi_specular_floor = 0.0;"));
+		CHECK(src.contains("nextgi_specular_floor = buffer_reflection.a * (1.0 - implementation_data.nextgi_bounce_strength);"));
+		CHECK(src.contains("specular_occlusion = max(specular_occlusion, nextgi_specular_floor * ao);"));
 		CHECK(src.contains("float specular_occlusion = (open_ambient_light.r * 0.3 + open_ambient_light.g * 0.59 + open_ambient_light.b * 0.11) * 2.0;"));
 		CHECK(src.contains("ambient_light *= bounce_occlusion;\n\t\t\topen_ambient_light *= bounce_occlusion;"));
 		CHECK(src.contains("ambient_light *= ao;\n\t\topen_ambient_light *= ao;"));

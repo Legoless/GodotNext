@@ -355,6 +355,9 @@ vec3 nextgi_pt_radiance_at(vec3 position, vec3 normal, vec3 wo, uint material, i
 		if (!nextgi_pt_hit_surface(hit, position, normal, material)) {
 			break;
 		}
+#ifdef MODE_HIT_RADIANCE_REFERENCE
+		throughput *= params.bounce_strength; // The gather's diagnostic, not the reference view.
+#endif
 		view = -direction;
 		accumulated += throughput * NEXTGI_PT_MATERIAL(material).emission_roughness.rgb;
 		accumulated += throughput * nextgi_pt_next_event(position, normal, view, material);

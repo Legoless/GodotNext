@@ -1202,6 +1202,7 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 	scene_state.ubo.gi_upscale_for_msaa = false;
 	scene_state.ubo.volumetric_fog_enabled = false;
 	scene_state.ubo.nextgi_max_trace_roughness = 1.0f;
+	scene_state.ubo.nextgi_bounce_strength = 1.0f;
 
 	if (rd.is_valid()) {
 		if (rd->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED) {
@@ -1251,6 +1252,7 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 			if (RendererRD::NextGI::view_uses_near_visibility(nextgi_view, RendererRD::NextGI::is_lumen_lite(), RendererRD::NextGI::is_reflections_only(), rd.is_valid() && rd->has_texture(RB_SCOPE_GI, RB_TEX_NEAR_VISIBILITY))) {
 				ss_flags |= SCREEN_SPACE_EFFECTS_FLAGS_NEXTGI_NEAR_VISIBILITY;
 				scene_state.ubo.nextgi_max_trace_roughness = RendererRD::NextGI::nextgi_effective_max_roughness(RendererRD::NextGI::get_quality_params(next_gi.get_quality_setting()).max_trace_roughness, environment_get_nextgi_max_roughness_to_trace(p_render_data->environment));
+				scene_state.ubo.nextgi_bounce_strength = environment_get_nextgi_bounce_strength(p_render_data->environment);
 			}
 			ss_flags |= environment_get_ssr_enabled(p_render_data->environment) ? SCREEN_SPACE_EFFECTS_FLAGS_USE_SSR : 0;
 			// GodotNext: light_source_parity (#140). Only enable SSCS when at least one visible light has active contact shadows.

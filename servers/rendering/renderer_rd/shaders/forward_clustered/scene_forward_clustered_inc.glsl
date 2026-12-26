@@ -496,7 +496,7 @@ struct ImplementationData {
 	mat4 sdf_to_bounds;
 
 	ivec3 sdf_offset;
-	uint pad2;
+	float nextgi_bounce_strength; // GodotNext: nextgi_near_visibility. Environment.nextgi_bounce_strength.
 
 	ivec3 sdf_size;
 	bool gi_upscale_for_msaa;

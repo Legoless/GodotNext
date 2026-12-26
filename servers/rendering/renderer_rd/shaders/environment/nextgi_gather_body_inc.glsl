@@ -809,6 +809,7 @@ void nextgi_clamp_main() {
 		confidence_sum += is_hl ? 1.0 : clamp(sample_val.a, 0.0, 1.0);
 		if (!is_hl) {
 			vec3 safe_rgb = (any(isnan(sample_val.rgb)) || any(isinf(sample_val.rgb))) ? vec3(0.0) : clamp(sample_val.rgb, vec3(0.0), vec3(65504.0));
+			safe_rgb *= nextgi_probe_ray_strength(sample_val.a, params.bounce_strength);
 			float lum = dot(safe_rgb, luminance_weights);
 			lum_sum += lum;
 			if (sample_val.a >= NEXTGI_PROBE_RAY_SKY) {
@@ -828,7 +829,7 @@ void nextgi_clamp_main() {
 		if (any(isnan(radiance)) || any(isinf(radiance))) {
 			radiance = vec3(0.0);
 		}
-		radiance = max(radiance, vec3(0.0));
+		radiance = max(radiance, vec3(0.0)) * nextgi_probe_ray_strength(sample_val.a, params.bounce_strength);
 		const float limit = sample_val.a >= NEXTGI_PROBE_RAY_SKY ? 16.0 : clamp_limit;
 		const float luminance = dot(radiance, luminance_weights);
 		if (luminance > limit && luminance > 0.0) {
@@ -1331,7 +1332,7 @@ void nextgi_feedback_main() {
 		} else if (nextgi_trace(origin, dir, tmax, hit)) {
 			traced++;
 			float ignored_confidence = 0.0;
-			radiance = nextgi_shade_hit(hit, dir, uncovered_count, ignored_confidence);
+			radiance = nextgi_shade_hit(hit, dir, uncovered_count, ignored_confidence) * params.bounce_strength;
 		} else {
 			traced++;
 			escaped++;
@@ -1560,7 +1561,9 @@ void nextgi_reflect_main() {
 		float world_tmax = handoff > 0.0 ? min(handoff, params.rt_radius) : params.rt_radius;
 		float screen_tmax = min(world_tmax, swrt_screen_range(origin));
 #else
-		float handoff = nextgi_wrc_handoff(origin, direction, 1.0);
+		// The cache holds less than the full light of surfaces when the bounce strength is below 1, and a mirror shows all
+		// of it: the ray then looks for the surface itself.
+		float handoff = params.bounce_strength < 1.0 ? -1.0 : nextgi_wrc_handoff(origin, direction, 1.0);
 		float world_tmax = handoff > 0.0 ? handoff : params.rt_radius;
 		float screen_tmax = world_tmax;
 #endif

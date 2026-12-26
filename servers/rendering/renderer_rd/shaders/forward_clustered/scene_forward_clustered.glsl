@@ -1572,9 +1572,9 @@ layout(location = 4) out vec4 rr_specular_albedo_buffer;
 // GodotNext: nextgi_near_visibility. The share of its ambient light a surface keeps in a crevice. The light that bounces
 // between the crevice's walls lifts bright materials more than dark ones: the multi-bounce fit of Jimenez et al.,
 // "Practical Real-Time Strategies for Accurate Indirect Occlusion" (2016), never below the visibility itself.
-// Surfaces count as at most .5 bright, so white crevices keep their shape.
-vec3 nextgi_near_occlusion(float p_visibility, vec3 p_albedo) {
-	vec3 rho = min(p_albedo, vec3(0.5));
+// Surfaces count as at most .5 bright, so white crevices keep their shape. The bounce strength scales each bounce.
+vec3 nextgi_near_occlusion(float p_visibility, vec3 p_albedo, float p_bounce_strength) {
+	vec3 rho = min(p_albedo, vec3(0.5)) * p_bounce_strength;
 	vec3 a = 2.0404 * rho - 0.3324;
 	vec3 b = -4.7951 * rho + 0.6417;
 	vec3 c = 2.7552 * rho + 0.6903;
@@ -3079,6 +3079,7 @@ void fragment_shader(in SceneData scene_data) {
 	vec4 nextgi_buffer_reflection = vec4(0.0);
 	vec3 nextgi_near_ambient_occlusion = vec3(1.0);
 	vec3 nextgi_near_ambient_loss = vec3(0.0); // What the near visibility takes from ambient_light.
+	float nextgi_specular_floor = 0.0;
 	if (!sc_use_forward_gi() && (bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_GI_BUFFERS) || (bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_USE_NEXTGI) && bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)))) { //use GI buffers
 
 		vec2 coord;
@@ -3129,7 +3130,7 @@ void fragment_shader(in SceneData scene_data) {
 			float near_visibility = textureLod(sampler2D(nextgi_near_visibility_buffer, SAMPLER_LINEAR_CLAMP), coord, 0.0).r;
 			float prepass_roughness = textureLod(sampler2D(normal_roughness_buffer, SAMPLER_NEAREST_CLAMP), coord, 0.0).a;
 #endif // USE_MULTIVIEW
-			nextgi_near_ambient_occlusion = nextgi_near_occlusion(near_visibility, albedo);
+			nextgi_near_ambient_occlusion = nextgi_near_occlusion(near_visibility, albedo, implementation_data.nextgi_bounce_strength);
 			if (!bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
 				nextgi_near_ambient_loss = buffer_ambient.rgb * (1.0 - nextgi_near_ambient_occlusion) * buffer_ambient.a;
 			}
@@ -3139,6 +3140,10 @@ void fragment_shader(in SceneData scene_data) {
 			// of the prepass. The one here can be higher, from the roughness limiter or a decal.
 			if (nextgi_reflect_decode_roughness(prepass_roughness) > implementation_data.nextgi_max_trace_roughness) {
 				buffer_reflection.rgb *= nextgi_near_ambient_occlusion;
+			} else if (!bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_NEXTGI_ROUGH_REFLECTION) && !bool(instances.data[instance_index].flags & INSTANCE_FLAGS_USE_LIGHTMAP)) {
+				// Less bounced light does not mean more occlusion. Limit the ambient-based estimate below
+				// on the traced part of the reflection, or a mirror goes black at zero bounce strength.
+				nextgi_specular_floor = buffer_reflection.a * (1.0 - implementation_data.nextgi_bounce_strength);
 			}
 		}
 
@@ -3388,6 +3393,7 @@ void fragment_shader(in SceneData scene_data) {
 		// 10.0 is a magic number, it gives the intended effect in most scenarios.
 		// Low enough for occlusion, high enough for reaction to lights and shadows.
 		specular_occlusion = max(min(reflective_f * specular_occlusion * 10.0, 1.0), specular_occlusion);
+		specular_occlusion = max(specular_occlusion, nextgi_specular_floor * ao);
 		indirect_specular_light *= specular_occlusion;
 #endif // BENT_NORMAL_MAP_USED
 #endif // SPECULAR_OCCLUSION_DISABLED

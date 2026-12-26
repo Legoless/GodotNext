@@ -878,7 +878,8 @@ bool NextGIWorldCache::update(RenderDataRD *p_render_data, NextGIRTScene *p_rt_s
 	params.counts1[0] = frame;
 	params.counts1[1] = light_count;
 	params.counts1[2] = probe_stride;
-	params.counts1[3] = 0u;
+	const float bounce_strength = p_render_data->environment.is_valid() ? scene->environment_get_nextgi_bounce_strength(p_render_data->environment) : 1.0f;
+	memcpy(&params.counts1[3], &bounce_strength, sizeof(float));
 	rd->buffer_update(params_buffer, 0, sizeof(params), &params);
 
 	NextGIWorldCacheCountersGPU zero_counters;

@@ -682,7 +682,9 @@ TEST_CASE("[NextGI][View] The forward pass's copy of the WRC params matches the 
 	const Vector<uint8_t> update_spirv = compile_glslang_shader(RenderingDeviceCommons::SHADER_STAGE_COMPUTE, update_source, RenderingDeviceCommons::SHADER_LANGUAGE_VULKAN_VERSION_1_1, RenderingDeviceCommons::SHADER_SPIRV_VERSION_1_3, &error);
 	REQUIRE_MESSAGE(!update_spirv.is_empty(), ("glslang failed to compile the WRC update shader:\n" + error));
 	const HashMap<String, uint32_t> update_offsets = _spirv_struct_offsets(update_spirv, "previous_view_proj");
-	REQUIRE_EQ(update_offsets.size(), 13u);
+	REQUIRE_EQ(update_offsets.size(), 14u);
+	const uint32_t *strength = update_offsets.getptr("bounce_strength");
+	CHECK_EQ(strength != nullptr ? *strength : UINT32_MAX, 256u);
 
 	// The block as the forward shader declares it, cut out of its expanded source and compiled
 	// on its own: the forward shader needs a material to compile.
@@ -714,7 +716,7 @@ TEST_CASE("[NextGI][View] The forward pass's copy of the WRC params matches the 
 	const HashMap<String, uint32_t> forward_offsets = _spirv_struct_offsets(forward_spirv, "volume");
 
 	// Every member the forward copy declares sits where the update shader has it, and the copy
-	// runs through history, the last member.
+	// runs through history. The forward pass does not need bounce_strength, the one member after it.
 	REQUIRE_FALSE(forward_offsets.is_empty());
 	for (const KeyValue<String, uint32_t> &member : forward_offsets) {
 		const uint32_t *update_offset = update_offsets.getptr(member.key);
@@ -723,7 +725,7 @@ TEST_CASE("[NextGI][View] The forward pass's copy of the WRC params matches the 
 			CHECK_MESSAGE(member.value == *update_offset, vformat("NextGIWRCForward.%s is at offset %d, NextGIWRCParams has it at %d.", member.key, member.value, *update_offset));
 		}
 	}
-	CHECK_EQ(forward_offsets.size(), update_offsets.size());
+	CHECK_EQ(forward_offsets.size() + 1u, update_offsets.size());
 	const uint32_t *history = forward_offsets.getptr("history");
 	CHECK_EQ(history != nullptr ? *history : UINT32_MAX, 240u);
 }

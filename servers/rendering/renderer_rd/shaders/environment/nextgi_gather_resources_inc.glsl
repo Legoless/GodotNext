@@ -147,6 +147,7 @@ layout(set = 0, binding = 18, std430) restrict readonly buffer NextGIGatherParam
 	mat4 view_proj; // Precomputed view-projection (avoids per-ray inverse(inv_view_proj) in screen trace).
 	mat4 inv_projection; // GodotNext: nextgi_near_visibility. Depth to view space.
 	uint near_noise_frame; // Runs only under camera jitter, for noise that a temporal upscaler or TAA averages.
+	float bounce_strength; // The share of a surface's light that reaches other surfaces.
 }
 params;
 

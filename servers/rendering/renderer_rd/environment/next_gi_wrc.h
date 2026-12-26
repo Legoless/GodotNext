@@ -265,6 +265,7 @@ class NextGIWRC {
 	bool volume_history_valid = false;
 	bool has_previous_camera = false;
 	bool previous_sky_read = false;
+	float previous_bounce_strength = 1.0f;
 	// GodotNext: ps_lumen_lite (#183). The camera the probe grid snapped to at the last params
 	// upload: this view's camera, since each view keeps its own WRC (#253).
 	Vector3 grid_camera;

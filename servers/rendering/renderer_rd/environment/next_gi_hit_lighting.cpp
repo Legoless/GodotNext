@@ -542,7 +542,7 @@ struct NextGIHitLightParamsGPU {
 	float fog_params1[4] = {};
 	float fog_light_color[4] = {};
 	float wrc_camera[4] = {};
-	float wrc_origin_spacing[4] = {};
+	float wrc_origin_bounce[4] = {};
 	uint32_t counts0[4] = {};
 	uint32_t counts1[4] = {};
 };
@@ -1251,11 +1251,13 @@ void NextGIHitLighting::_upload_hl_params(const ExecuteParams &p_params, uint32_
 		hp.wrc_camera[1] = wrc_cam.y;
 		hp.wrc_camera[2] = wrc_cam.z;
 		hp.wrc_camera[3] = 1.0f;
-		hp.wrc_origin_spacing[0] = wrc_origin.x;
-		hp.wrc_origin_spacing[1] = wrc_origin.y;
-		hp.wrc_origin_spacing[2] = wrc_origin.z;
-		hp.wrc_origin_spacing[3] = 1.0f;
+		hp.wrc_origin_bounce[0] = wrc_origin.x;
+		hp.wrc_origin_bounce[1] = wrc_origin.y;
+		hp.wrc_origin_bounce[2] = wrc_origin.z;
 	}
+	const RendererSceneRenderRD *scene = RendererSceneRenderRD::get_singleton();
+	const bool has_environment = scene != nullptr && p_params.render_data != nullptr && p_params.render_data->environment.is_valid();
+	hp.wrc_origin_bounce[3] = has_environment ? scene->environment_get_nextgi_bounce_strength(p_params.render_data->environment) : 1.0f;
 	const bool has_src_indirect = p_params.src != nullptr && p_params.relight != nullptr &&
 			p_params.relight->get_indirect_texture().is_valid() && p_params.relight->get_page_rect_buffer().is_valid() &&
 			p_params.src->get_card_buffer().is_valid() && p_params.src->get_card_set_buffer().is_valid();

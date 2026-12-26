@@ -225,7 +225,7 @@ layout(set = 0, binding = 37, std430) restrict readonly buffer HitLightParams {
 	vec4 fog_params1; // x height_density, y depth_begin, z depth_end, w depth_curve
 	vec4 fog_light_color; // rgb color, a energy
 	vec4 wrc_camera; // xyz camera, w valid (0/1)
-	vec4 wrc_origin_spacing; // xyz origin, w spacing
+	vec4 wrc_origin_bounce; // xyz WRC origin, w bounce strength
 	uvec4 counts0; // x max_rays, y light_count, z max_reflection_bounces, w frame
 	uvec4 counts1; // x trace_w, y trace_h, z page_rect_count, w flags (NEXTGI_HL_PARAM_FLAG_*)
 }

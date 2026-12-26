@@ -50,6 +50,7 @@
 
 #include "nextgi_blue_noise_inc.glsl"
 #include "nextgi_hit_layout_inc.glsl"
+#include "nextgi_probe_inc.glsl"
 #include "nextgi_sky_inc.glsl"
 
 layout(set = 2, binding = 0, std430) restrict readonly buffer HitMaterialParams {
@@ -143,11 +144,11 @@ vec3 hl_wrc_lookup(vec3 p_world, vec3 p_dir, bool p_irradiance, out bool r_hit_c
 	}
 	uint level = 3u;
 	float spacing = 8.0;
-	vec3 level_origin = floor(hit_light_params.wrc_origin_spacing.xyz / 8.0) * 8.0;
+	vec3 level_origin = floor(hit_light_params.wrc_origin_bounce.xyz / 8.0) * 8.0;
 	vec3 local = (p_world - level_origin) / 8.0 + vec3(7.5);
 	for (uint l = 0u; l < 4u; l++) {
 		float s = float(1u << l);
-		vec3 lo = floor(hit_light_params.wrc_origin_spacing.xyz / s) * s;
+		vec3 lo = floor(hit_light_params.wrc_origin_bounce.xyz / s) * s;
 		vec3 lc = (p_world - lo) / s + vec3(7.5);
 		if (all(greaterThanEqual(lc, vec3(0.0))) && all(lessThanEqual(lc, vec3(15.0)))) {
 			level = l;
@@ -157,7 +158,7 @@ vec3 hl_wrc_lookup(vec3 p_world, vec3 p_dir, bool p_irradiance, out bool r_hit_c
 			break;
 		}
 	}
-	ivec3 origin_cell = ivec3(floor(hit_light_params.wrc_origin_spacing.xyz / spacing));
+	ivec3 origin_cell = ivec3(floor(hit_light_params.wrc_origin_bounce.xyz / spacing));
 	vec3 base = floor(local);
 	vec3 frac = local - base;
 	vec2 oct = hl_wrc_oct_uv(p_dir);
@@ -486,7 +487,7 @@ vec3 hl_blocker_radiance(vec3 p_pos, vec3 p_normal, vec3 p_diffuse_color, float 
 }
 
 // One cosine-weighted ray: its mean is E / PI at the hit, and the probe filter averages it. A clear ray returns the
-// sky, a blocked one the light that the blocker reflects.
+// sky, a blocked one the light that the blocker reflects, times the bounce strength.
 vec3 hl_sky_bounce(vec3 p_origin, vec3 p_normal, ivec2 p_pixel, uint p_seed) {
 	vec2 u = hl_blue_noise(p_pixel, hit_light_params.counts0.w + 101u + p_seed * 53u);
 	float radius = sqrt(u.x);
@@ -507,13 +508,13 @@ vec3 hl_sky_bounce(vec3 p_origin, vec3 p_normal, ivec2 p_pixel, uint p_seed) {
 	// A world cache entry is the light that the surface there sends out, with its emission: use it instead of the lights.
 	vec3 wc_rad;
 	if (hl_world_cache_lookup(pos, normal, wc_rad)) {
-		return max(wc_rad - nextgi_hit_payload_emission(payload.shading), vec3(0.0));
+		return max(wc_rad - nextgi_hit_payload_emission(payload.shading), vec3(0.0)) * hit_light_params.wrc_origin_bounce.w;
 	}
 	float metallic = float((payload.shading.z >> 8u) & 0xFFu) / 255.0;
 	float ao = float((payload.shading.z >> 16u) & 0xFFu) / 255.0;
 	uint hit_custom = nextgi_hit_payload_instance(payload.hit);
 	float hit_eps = hit_custom < hit_params.record_count ? hit_records.data[hit_custom].origin_offset : 0.005;
-	return hl_blocker_radiance(pos, normal, unpackUnorm4x8(payload.shading.x).rgb * (1.0 - metallic), ao, uvec3(payload.hit.yz, hit_custom), hit_eps, p_pixel, p_seed);
+	return hl_blocker_radiance(pos, normal, unpackUnorm4x8(payload.shading.x).rgb * (1.0 - metallic), ao, uvec3(payload.hit.yz, hit_custom), hit_eps, p_pixel, p_seed) * hit_light_params.wrc_origin_bounce.w;
 }
 
 // Shades a hit payload (direct lighting from 64^3 world light grid + up to p_max_shadowed_lights area
@@ -706,7 +707,7 @@ vec3 hl_shade_surface(
 		} else {
 			vec3 wc_rad;
 			if (hl_world_cache_lookup(p_hit_pos, p_normal, wc_rad)) {
-				indirect = diffuse_color * wc_rad * p_ao;
+				indirect = diffuse_color * wc_rad * hit_light_params.wrc_origin_bounce.w * p_ao;
 			} else {
 				indirect = diffuse_color * hl_sky_bounce(front_origin, p_normal, p_pixel, p_bounce) * p_ao;
 			}
@@ -785,11 +786,13 @@ void main() {
 		hl_trace_primary(cur_origin, ray_dir, primary_tmax, NEXTGI_HL_MASK_GI, gl_RayFlagsOpaqueEXT, material_key, cone);
 		uint pflags = payload.shading.z >> 24u;
 		vec3 gi_radiance;
+		float ray_alpha = 1.0;
 		if ((pflags & NEXTGI_HIT_PAYLOAD_HIT) == 0u) {
 			if (wrc_texel) {
 				return; // The scratch texel's alpha stays 0, so the cache keeps its provisional value.
 			}
 			gi_radiance = hl_miss_radiance(cur_origin + ray_dir * mark_t, ray_dir);
+			ray_alpha = NEXTGI_PROBE_RAY_CACHED;
 		} else {
 			float hit_t = uintBitsToFloat(payload.hit.x);
 			uint hit_custom = nextgi_hit_payload_instance(payload.hit);
@@ -849,9 +852,10 @@ void main() {
 		// Cache texels keep this cap too, below the 64 of SRC radiance: one light sample per hit is noisier than a card.
 		gi_radiance = clamp(gi_radiance, vec3(0.0), vec3(16.0));
 		// Store full confidence (1.0) in .a so MODE_CLAMP (run after GI hit lighting) counts it among the rays that hit
-		// something, before replacing .a with probe_dist. A retrace that finds nothing (rare) stores the sky the same way.
+		// something, before replacing .a with probe_dist. A retrace that finds nothing (rare) stores the light of the cache
+		// or the sky, which the bounce strength does not scale (again).
 		// A cache texel stores its blend weight there (packed_geom.w), above 0 for a lit hit.
-		imageStore(hit_light_reflection_out, pixel, vec4(gi_radiance, wrc_texel ? resume_dist : 1.0));
+		imageStore(hit_light_reflection_out, pixel, vec4(gi_radiance, wrc_texel ? resume_dist : ray_alpha));
 		uint gi_prev = atomicAdd(hit_light_counters.data.gi_shaded_hits, 1u);
 		if (gi_prev == 0xFFFFFFFFu) {
 			hit_light_counters.data.sink = gi_prev;

@@ -355,6 +355,8 @@ void main() {
 	vec3 p1_diffuse;
 	vec3 p1_emission;
 	float p1_eps;
+	// The light that a surface passes on. The cells keep all of its light.
+	float bounce_strength = uintBitsToFloat(hit_wc_params.counts1.w);
 	vec3 bounce0_incoming;
 
 	if (wc_trace_hit(origin1, dir1, rt_radius, vec2(0.02, 0.12), p1_pos, p1_normal, p1_diffuse, p1_emission, p1_eps)) {
@@ -384,20 +386,20 @@ void main() {
 			vec3 prev_rad2;
 			vec3 bounce2_indirect = vec3(0.0);
 			if (wc_lookup_previous(p2_pos, p2_normal, prev_rad2)) {
-				bounce2_indirect = p2_diffuse * prev_rad2;
+				bounce2_indirect = p2_diffuse * (prev_rad2 * bounce_strength);
 			} else {
 				bounce2_indirect = p2_diffuse * hit_wc_params.ambient_color_sky.rgb;
 			}
 			vec3 rad2 = p2_emission + direct2 + bounce2_indirect;
 			wc_insert_and_accum(p2_pos, p2_normal, rad2);
-			bounce1_incoming = rad2;
+			bounce1_incoming = rad2 * bounce_strength;
 		} else {
 			bounce1_incoming = wc_miss_radiance(dir2);
 		}
 
 		vec3 rad1 = p1_emission + direct1 + p1_diffuse * bounce1_incoming;
 		wc_insert_and_accum(p1_pos, p1_normal, rad1);
-		bounce0_incoming = rad1;
+		bounce0_incoming = rad1 * bounce_strength;
 	} else {
 		bounce0_incoming = wc_miss_radiance(dir1);
 	}

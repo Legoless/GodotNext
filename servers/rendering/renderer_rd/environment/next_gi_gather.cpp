@@ -131,7 +131,8 @@ struct GatherParamsGPU {
 	float view_proj[16];
 	float inv_projection[16]; // GodotNext: nextgi_near_visibility.
 	uint32_t near_noise_frame;
-	uint32_t near_pad[3];
+	float bounce_strength; // Environment.nextgi_bounce_strength.
+	uint32_t near_pad[2];
 };
 static_assert(sizeof(GatherParamsGPU) == 544, "Gather params must match nextgi_gather.glsl.");
 static_assert(offsetof(GatherParamsGPU, fog_light_color) == 320, "std430 aligns fog_light_color to 16 bytes.");
@@ -139,6 +140,7 @@ static_assert(offsetof(GatherParamsGPU, view_to_world) == 352, "view_to_world mu
 static_assert(offsetof(GatherParamsGPU, view_proj) == 400, "view_proj must follow view_to_world.");
 static_assert(offsetof(GatherParamsGPU, inv_projection) == 464, "inv_projection must follow view_proj.");
 static_assert(offsetof(GatherParamsGPU, near_noise_frame) == 528, "near_noise_frame must follow inv_projection.");
+static_assert(offsetof(GatherParamsGPU, bounce_strength) == 532, "bounce_strength must follow near_noise_frame.");
 static_assert(offsetof(GatherParamsGPU, record_count) == 224, "record_count must follow feedback_stride.");
 static_assert(offsetof(GatherParamsGPU, page_rect_count) == 232, "page_rect_count must follow velocity_enabled.");
 
@@ -1085,9 +1087,9 @@ bool NextGIGather::_bind(RenderDataRD *p_render_data, uint32_t p_feedback_count,
 	_store_projection(view.view_proj, params.view_proj);
 	_store_projection(view.inv_projection, params.inv_projection);
 	params.near_noise_frame = nextgi_near_noise_frame(scene_data->taa_jitter, frame);
+	params.bounce_strength = p_render_data->environment.is_valid() ? scene->environment_get_nextgi_bounce_strength(p_render_data->environment) : 1.0f;
 	params.near_pad[0] = 0u;
 	params.near_pad[1] = 0u;
-	params.near_pad[2] = 0u;
 	rd->buffer_update(params_buffer, 0, sizeof(params), &params);
 
 	// GodotNext: nextgi_hit_lighting (#129). Snapshot view parameters for hit lighting if active this frame.

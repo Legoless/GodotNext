@@ -59,12 +59,20 @@ vec4 nextgi_probe_ray_stratum(uvec2 p_stratum, vec2 p_jitter, uvec2 p_strata) {
 // so the firefly clamp leaves it alone: in a narrow gap the few rays that see the sky are far brighter than the others,
 // and right.
 const float NEXTGI_PROBE_RAY_SKY = 2.0;
+// The alpha of a ray that meets nothing and reads the light that arrives along it from the world radiance cache. That
+// light already holds the bounce strength. A hit that takes the cache's light for its own is one more bounce: 1.0.
+const float NEXTGI_PROBE_RAY_CACHED = 1.5;
+
+// How much of a ray's light counts. The bounce strength scales the light of surfaces once per bounce, never the sky's.
+float nextgi_probe_ray_strength(float p_alpha, float p_bounce_strength) {
+	return p_alpha >= NEXTGI_PROBE_RAY_CACHED ? 1.0 : p_bounce_strength;
+}
 
 // The alpha of a ray that reads the world radiance cache. p_sky_share is the part of its interpolation weight whose
 // cache rays left the scene. The rest comes from surfaces, lamps among them, and the firefly clamp has to look at those. The
 // cache's texels blend into each other, so light that is much brighter than the sky is a lamp's too.
 float nextgi_probe_cached_ray_alpha(float p_sky_share, float p_luminance, float p_sky_luminance) {
-	return p_sky_share >= 0.5 && p_luminance <= 2.0 * p_sky_luminance ? NEXTGI_PROBE_RAY_SKY : 1.0;
+	return p_sky_share >= 0.5 && p_luminance <= 2.0 * p_sky_luminance ? NEXTGI_PROBE_RAY_SKY : NEXTGI_PROBE_RAY_CACHED;
 }
 
 // The most light one of a probe's rays that hit something may bring, against single rays that find a small, very bright

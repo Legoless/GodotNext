@@ -1039,6 +1039,8 @@ public:
 	// GodotNext: nextgi_hit_lighting (#129).
 	FUNC2(environment_set_nextgi_ray_lighting_mode, RID, int)
 	FUNC1RC(int, environment_get_nextgi_ray_lighting_mode, RID)
+	FUNC2(environment_set_nextgi_bounce_strength, RID, float)
+	FUNC1RC(float, environment_get_nextgi_bounce_strength, RID)
 	FUNC1(nextgi_set_hardware_ray_tracing, int)
 	FUNC0RC(Dictionary, nextgi_get_tier_info)
 

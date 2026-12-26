@@ -1288,6 +1288,13 @@
 				[b]Note:[/b] The equivalent resource is [Environment].
 			</description>
 		</method>
+		<method name="environment_get_nextgi_bounce_strength" qualifiers="const">
+			<return type="float" />
+			<param index="0" name="env" type="RID" />
+			<description>
+				Returns the share of the light that NextGI passes on from one surface to the next in the environment RID. See [member Environment.nextgi_bounce_strength].
+			</description>
+		</method>
 		<method name="environment_get_nextgi_enabled" qualifiers="const">
 			<return type="bool" />
 			<param index="0" name="env" type="RID" />
@@ -1531,6 +1538,14 @@
 			<param index="7" name="front_layer_reflections" type="bool" />
 			<description>
 				Sets whether the environment RID uses NextGI, its energy multiplier, whether it reads sky light, the maximum roughness it traces a reflection for and the global distance-field view distance. See [member Environment.nextgi_enabled], [member Environment.nextgi_energy], [member Environment.nextgi_read_sky_light], [member Environment.nextgi_max_roughness_to_trace] and [member Environment.nextgi_scene_view_distance].
+			</description>
+		</method>
+		<method name="environment_set_nextgi_bounce_strength">
+			<return type="void" />
+			<param index="0" name="env" type="RID" />
+			<param index="1" name="strength" type="float" />
+			<description>
+				Sets the share of the light that NextGI passes on from one surface to the next in the environment RID, from [code]0.0[/code] to [code]1.0[/code]. See [member Environment.nextgi_bounce_strength].
 			</description>
 		</method>
 		<method name="environment_set_nextgi_enabled">

@@ -83,8 +83,8 @@ _FORCE_INLINE_ float nextgi_screen_probe_directional_scale(const Vector3 &p_dipo
 
 // GodotNext: nextgi_near_visibility. CPU model of nextgi_near_occlusion() in scene_forward_clustered.glsl, for one color channel: the share of its ambient
 // light a surface keeps, with the light that bounces between the surfaces of a crevice.
-_FORCE_INLINE_ float nextgi_near_occlusion(float p_visibility, float p_albedo) {
-	const float rho = MIN(p_albedo, 0.5f);
+_FORCE_INLINE_ float nextgi_near_occlusion(float p_visibility, float p_albedo, float p_bounce_strength = 1.0f) {
+	const float rho = MIN(p_albedo, 0.5f) * p_bounce_strength;
 	const float a = 2.0404f * rho - 0.3324f;
 	const float b = -4.7951f * rho + 0.6417f;
 	const float c = 2.7552f * rho + 0.6903f;

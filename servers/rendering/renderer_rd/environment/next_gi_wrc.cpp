@@ -148,13 +148,16 @@ struct NextGIWRCParamsGPU {
 	float depth_coefficients[4] = {};
 	float previous_view_proj[16] = {};
 	float history[4] = {}; // blend, Lite, valid, sky lighting enabled.
+	float bounce_strength = 1.0f; // Environment.nextgi_bounce_strength.
+	float pad2[3] = {};
 };
-static_assert(sizeof(NextGIWRCParamsGPU) == 256, "WRC params must match nextgi_wrc_update.glsl.");
+static_assert(sizeof(NextGIWRCParamsGPU) == 272, "WRC params must match nextgi_wrc_update.glsl.");
 // GodotNext: nextgi_view_math. The std430 offsets nextgi_wrc_update.glsl reads them at.
 static_assert(offsetof(NextGIWRCParamsGPU, volume) == 144, "WRC params: volume must sit at std430 offset 144.");
 static_assert(offsetof(NextGIWRCParamsGPU, depth_coefficients) == 160, "WRC params: depth_coefficients must sit at std430 offset 160.");
 static_assert(offsetof(NextGIWRCParamsGPU, previous_view_proj) == 176, "WRC params: previous_view_proj must sit at std430 offset 176.");
 static_assert(offsetof(NextGIWRCParamsGPU, history) == 240, "WRC params: history must sit at std430 offset 240.");
+static_assert(offsetof(NextGIWRCParamsGPU, bounce_strength) == 256, "WRC params: bounce_strength must sit at std430 offset 256.");
 
 struct NextGIWRCCountersGPU {
 	uint32_t rays = 0;
@@ -549,6 +552,7 @@ void NextGIWRC::free_resources() {
 	}
 	settle_sweeps_remaining = 0;
 	previous_sky_read = false;
+	previous_bounce_strength = 1.0f;
 	grid_camera_valid = false;
 	translucency_marked = 0;
 	translucency_rays = 0;
@@ -1043,6 +1047,10 @@ void NextGIWRC::update(RenderDataRD *p_render_data) {
 	params.origin_spacing[1] = origin.y;
 	params.origin_spacing[2] = origin.z;
 	params.origin_spacing[3] = 1.0f;
+	RendererSceneRenderRD *scene = RendererSceneRenderRD::get_singleton();
+	if (scene != nullptr && p_render_data->environment.is_valid()) {
+		params.bounce_strength = scene->environment_get_nextgi_bounce_strength(p_render_data->environment);
+	}
 	// When SRC newly captures cards or HWRT still has newly placed/re-cut pages awaiting their
 	// initial relight, keep WRC probes settling (blend=1, keeping offsets) so multi-bounce
 	// SRC<->WRC converges cleanly before steady-state temporal blending (blend=0.1) resumes.
@@ -1059,7 +1067,10 @@ void NextGIWRC::update(RenderDataRD *p_render_data) {
 	NextGIRelight *relight_check = NextGIRelight::get_singleton();
 	const bool src_streaming = (src_check != nullptr && src_check->get_stats().capture_texels > 0) ||
 			(!swrt && relight_check != nullptr && relight_check->get_unrelit_page_count() > 0);
-	if (src_streaming) {
+	// A strength change needs the same three sweeps. Light travels back and forth between the caches,
+	// so one sweep would still gather light at the old strength from the surface cache.
+	const bool strength_changed = params.bounce_strength != previous_bounce_strength;
+	if (src_streaming || strength_changed) {
 		mark_settle_levels(0xFu);
 		settle_sweeps_remaining = 2u;
 	} else if (fresh_frames[0] == 0u && settle_sweeps_remaining > 0u) {
@@ -1108,7 +1119,6 @@ void NextGIWRC::update(RenderDataRD *p_render_data) {
 	params.volume[1] = float(volume_size.y);
 	params.volume[2] = 0.05f;
 	params.volume[3] = 64.0f;
-	RendererSceneRenderRD *scene = RendererSceneRenderRD::get_singleton();
 	// GodotNext: ps_lumen_lite (#183). A miss reads the sky radiance, as the gather's misses do;
 	// the background color is only the fallback without a sky. Lite gets all of its GI from here.
 	RID sky_radiance;
@@ -1134,7 +1144,7 @@ void NextGIWRC::update(RenderDataRD *p_render_data) {
 	params.sky[3] = sky_radiance.is_valid() && sky_read ? sky_rad_scale : 0.0f;
 	params.sky_enabled = params.sky[3] > 0.0f ? (scene->get_sky()->sky_radiance_mipmaps_are_means() ? 2 : 1) : 0;
 	const Vector3 forward = -p_render_data->scene_data->cam_transform.basis.get_column(2).normalized();
-	if (!has_previous_camera || camera.distance_to(previous_camera_position) > 16.0f || forward.dot(previous_camera_forward) < 0.5f || previous_sky_read != sky_read) {
+	if (!has_previous_camera || camera.distance_to(previous_camera_position) > 16.0f || forward.dot(previous_camera_forward) < 0.5f || previous_sky_read != sky_read || strength_changed) {
 		volume_history_valid = false;
 	}
 	params.history[0] = 0.9f;
@@ -1446,6 +1456,7 @@ void NextGIWRC::update(RenderDataRD *p_render_data) {
 	previous_camera_position = camera;
 	previous_camera_forward = forward;
 	previous_sky_read = sky_read;
+	previous_bounce_strength = params.bounce_strength;
 	has_previous_camera = true;
 	cursor = (cursor + trace_probes) % NEXTGI_WRC_PROBE_COUNT;
 	// GodotNext: nextgi_wrc_shift (#254)

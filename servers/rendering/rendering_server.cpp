@@ -3687,6 +3687,8 @@ void RenderingServer::_bind_methods() {
 	// GodotNext: nextgi_hit_lighting (#129).
 	ClassDB::bind_method(D_METHOD("environment_set_nextgi_ray_lighting_mode", "env", "mode"), &RenderingServer::environment_set_nextgi_ray_lighting_mode);
 	ClassDB::bind_method(D_METHOD("environment_get_nextgi_ray_lighting_mode", "env"), &RenderingServer::environment_get_nextgi_ray_lighting_mode);
+	ClassDB::bind_method(D_METHOD("environment_set_nextgi_bounce_strength", "env", "strength"), &RenderingServer::environment_set_nextgi_bounce_strength);
+	ClassDB::bind_method(D_METHOD("environment_get_nextgi_bounce_strength", "env"), &RenderingServer::environment_get_nextgi_bounce_strength);
 	ClassDB::bind_method(D_METHOD("environment_get_nextgi_enabled", "env"), &RenderingServer::environment_get_nextgi_enabled);
 	ClassDB::bind_method(D_METHOD("environment_get_nextgi_energy", "env"), &RenderingServer::environment_get_nextgi_energy);
 	ClassDB::bind_method(D_METHOD("environment_get_nextgi_read_sky_light", "env"), &RenderingServer::environment_get_nextgi_read_sky_light);

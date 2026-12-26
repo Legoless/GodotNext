@@ -2,6 +2,53 @@
 
 The current state of the build and what to do next. It is written for any agent: Claude, Gemini or another. Update this file whenever work stops and after each landing, in the same change set as the landing or the tracker refresh. Machine-specific details (exact local paths, VM names and zones, private library folders, saved lane results) are in the git-ignored companion `local/handoff-private.md`.
 
+## 2026-12-26 · NextGI bounce strength
+
+**The lead approved 100% by default and 70% for the comparison scenes.** These are pre-PQ comparisons against
+black-box UE 5.9. **UE 5.9 parity unverified.**
+
+- `Environment.nextgi_bounce_strength` (0 to 1, default 1) scales the light that surfaces pass to each other once
+  per bounce. Direct light and light coming straight from the sky keep their full strength. Changing the setting
+  refreshes cached lighting. See [the implementation notes](godotnext/source-log/nextgi-hit-lighting.md#bounce-strength-2026-12-26).
+- **Default check.** With the setting left at 1.0, 13 of 18 views were pixel-identical across four
+  baseline runs and the candidate. The two closed-room views with hit lighting and software ray tracing, and
+  the software mirror, varied on the earlier build as well. Across these runs, mean brightness changed by
+  at most 0.061% between the candidate and the baseline, and 0.080% between baseline runs. With two more
+  runs of each build on the software tier, the largest difference in mean brightness there was 0.108%
+  across builds and 0.140% within the baseline.
+- **Verification.** All 2,620 doctests passed with zero skips, including the shader compilation and buffer layout
+  checks. The new `tests/bounce_strength` Metal test passed with hit lighting, surface cache lighting and
+  software ray tracing. The wall lit from the floor kept 48.7% to 49.7% of its light at half strength and
+  none at zero. After a strength change, the closed room came within 1.2% of a view started at the lower
+  strength. The hardware mirror kept the direct light even at zero. The 50,000-instance NextGI Perf smoke
+  render passed with Metal API and GPU validation enabled. All 21 lighting, reflection, path tracing and
+  geometry integration checks passed. The sky lookup and volume history checks were rerun with the test
+  copy linked to the shader directory after the first sky lookup could not find its source.
+- **Style check.** The full-file GLSL formatter also reindents more than 2,000 existing lines on the parent
+  version of `scene_forward_clustered.glsl`. The functional diff is the same before and after formatting.
+  The new lines follow the surrounding indentation.
+- **Canyon stills at frame 47.** These use a stationary camera. Compare strengths within this table, separately
+  from the moving flights.
+
+  | Strength | Overlook MAE / FLIP | Drone MAE / FLIP | Drone shade, red against UE (levels) |
+  |---|---|---|---|
+  | 100% | 6.94 / 0.151 | 10.22 / 0.197 | +10.5 |
+  | 80% | 6.51 / 0.140 | 9.74 / 0.186 | +7.0 |
+  | **70%** | **6.40 / 0.137** | 9.62 / 0.181 | +5.2 |
+  | 60% | 6.44 / 0.137 | 9.55 / 0.179 | +3.5 |
+  | 50% | 6.57 / 0.139 | **9.53 / 0.178** | +1.8 |
+  | 40% | 6.78 / 0.143 | 9.62 / 0.179 | +0.2 |
+
+- All eight comparison presets use `nextgi_bounce_strength = 0.7`. The canyon uses `light_indirect_energy = 1.0`
+  on the sun and `limits/nextgeo/geometry_cache_mb = 4095`. The forest keeps its existing per-camera sun settings.
+  Packed geometry and the distant rock prototype remain outside master.
+- **Capture settings.** At the earlier 6 GiB ray tracing budget the two moving canyon controls reached
+  the acceleration structure limit on 146 of 180 frames in Overlook and all 180 in Drone. The trailer
+  uses the forest's 16 GiB comparison allowance for all eight flights, without changing the engine's
+  default budget or the 200 m scene radius. The control flights remain separate from the trailer.
+- Separate finding outside this change. `Environment.nextgi_energy` is stored and passed on, but no renderer
+  code reads it. No issue filed yet.
+
 ## 2026-12-26 · Sun shadow edges, map hand-over and finer rock (landed)
 
 **The lead approved it on 2026-12-26 and it is on master, in one commit** ("VSM, NextGeo & NextGI: steady shadows in motion, …"). It holds the changes of this section and the next one, without the distant rock prototype and without packed geometry pages. All 2,618 doctests pass. On Metal with API validation the 10 `vsm` checks, `facets`, the lighting, MegaLights, path tracer and TSR checks pass; `swrt_trace` fails only its 5 µs sanity limit in some runs: 2 of 10 with the candidate, 3 of 10 with the build of the day before (values from 1 to 1,384 µs), so it is noise on a busy machine. 13 of the 14 NextGeo checks pass; the 14th, the tessellation-off comparison, fails the same way without these changes. The changes of this section replace the next section's notes on finer geometry, toothed shadow edges and shadow jumps in the Drone. Pre-PQ comparisons against black-box UE 5.9; **UE 5.9 parity unverified**.
@@ -60,14 +107,14 @@ The current state of the build and what to do next. It is written for any agent:
   | Overlook | 1.38 / 1.10 / 1.05 | **1.07 / 1.01 / 1.01** | 3.40 | **2.57** |
   | Drone | 1.10 / 0.95 / 0.95 | 0.98 / 0.90 / 0.92 | 5.34 | **5.01** |
 
-  **Whole flights, landed build against the same build with all bounced light at 70%:** Overlook MAE 6.35 to **6.16**, FLIP 0.145 to **0.139**; Drone 8.48 to **8.28**, 0.180 to **0.174**; no new jumps or flicker. In frame 47 the red excess in the shade (levels 25 to 45 of 255) falls from +9.1 to +1.9 in the Overlook and from +9.7 to +6.8 in the Drone. Left over in both: sunlit rock is 3 to 7 levels too dark, most in blue. There is no engine setting for it yet; the runs used a test build. The path tracer says 100% is physically closer, so this would be a look setting for the comparison scenes.
+  **Whole flights, landed build against the same build with all bounced light at 70%:** Overlook MAE 6.35 to **6.16**, FLIP 0.145 to **0.139**; Drone 8.48 to **8.28**, 0.180 to **0.174**; no new jumps or flicker. In frame 47 the red excess in the shade (levels 25 to 45 of 255) falls from +9.1 to +1.9 in the Overlook and from +9.7 to +6.8 in the Drone. Left over in both: sunlit rock is 3 to 7 levels too dark, most in blue. These runs used a test build; the engine setting is in the section above. The path tracer says 100% is physically closer, so it is a look setting for the comparison scenes.
 - **Explained: small dark gaps between sunlit rocks in the Drone** (20 to 30% darker than UE in finished frames, 7 to 15% in linear light). Most of it is texture detail that UE does not show:
   - Shadow, bounced light, tone curve and rock shape agree. Surface direction at 1080p has 1.00 to 1.08 times UE's fine contrast on nearly every rock.
   - UE shows some rocks with blurred colour textures. Four materials (rock 023, 045, 046, sandstone 014; 9% of the Drone) have 1.4 to 2.2 times UE's fine colour contrast in ours, and blurring our image makes them agree better with UE's. The same rocks are soft in the reference video.
   - In the finished 4K stills UE blurs about 17% (Drone) and 20% (Overlook) of the shaded rock blocks, but only 2 to 4% of the sunlit ones, where shape dominates.
-  - Likely cause, not proven: the sample's virtual texture pools are small (36 MB for BC1 colour, 8 to 71 MB for the others). A capture with larger pools needs UE's derived data cache of about 120 GB on the render machine, more than the checkout limit leaves.
+  - Likely cause, not proven: the sample's virtual texture pools are small (36 MB for BC1 colour, 8 to 71 MB for the others). A capture with larger pools needs about 120 GB of additional free space for derived data on the render machine.
 - **Rare fault, cause unknown:** in 1 of about 100 logged runs with ray-traced bounce light, every bounce ray missed the scene (`wrc_hits` 0) for the rest of the session, although the top-level structure was rebuilt each frame. The still came out too bright in the shade; a rerun with the same settings was fine. Check `wrc_hits` before using a run. Best explanation, not proven: one bottom-level structure was damaged while the scene was filling, and nothing rebuilds or checks it afterwards. A read-only review ruled out the level fences, the compacted-size readback, residency and stale bindings. It found a blind spot worth closing on its own: the Metal driver checks only the last command buffer of a frame for errors, and the ray tracing work is in an earlier one (`fence_wait()` and `_execute_and_present_barriers()` in `rendering_device_driver_metal3.cpp`). The system log shows no GPU restart during that run. Note: `source-log/rhi-metal.md` says no source states what a fence wait covers when several encoders update it; Apple's article "Synchronizing passes with a fence" does (all of them).
-- **Decided by the lead on 2026-12-26:** commit the shadow and light fixes (yes), packed pages (no), a bounce strength setting with a default of 100% and 70% in the UE comparison scenes (yes, next to be built).
+- **Decided by the lead on 2026-12-26:** commit the shadow and light fixes (yes), packed pages (no), a bounce strength setting with a default of 100% and 70% in the UE comparison scenes (yes), and a checkout limit of 650 GB (yes).
 - **Waiting on the lead, besides the next section's list:** whether the UE reference is recorded again with larger virtual texture pools or stays as the sample ships.
 
 ## 2026-12-25 · Sky light in crevices, path tracer, TSR sharpness and vignette (landed 2026-12-26)
@@ -200,7 +247,7 @@ The current state of the build and what to do next. It is written for any agent:
 
 ## 2026-12-19 · Metal shadow investigation
 
-The lead raised the Studio checkout limit to **500 GB**. This supersedes older space holds. Preserve the only converted meshes, original samples and selected masters. The local reservation check uses decimal bytes and still checks free volume space separately.
+The lead raised the Studio checkout limit to **500 GB** (**650 GB** since 2026-12-26). This supersedes older space holds. Preserve the only converted meshes, original samples and selected masters. The local reservation check uses decimal bytes and still checks free volume space separately.
 
 - On unmodified `dbb8ed5a`, the editor passed 2,537 tests with zero skips. Metal validation reported no errors in the 4K Overlook control. The view settled after 381 extra frames with 44,586 ray-traced instances. RGB mean absolute error against the UE 5.9 master was 12.4094 at frame 47 and 12.4099 at frame 50. The difference from the earlier take exceeds the previous repeat spread, so use a fresh paired baseline for small deltas.
 - The proposed constant lift after tone mapping increased error in dark regions from 6.74 to 9.28 levels on 272 lossless crops from all eight paths. Both images had to be below 45 levels to enter the mask. Clamping to a minimum reduced this error to 6.55 but flattened detail. These are offline diagnostics. No rendering defaults changed.
@@ -254,7 +301,7 @@ The current target is the closest possible visual match to black-box UE 5.9 for 
 - **Persistent light leak.** The one-frame checks missed a stripe on the left wall of Canyon Canopy. The surface track on the earlier lossless recording found 508 excess contrasts in 679 observations, and the matched `4e7ba0c7c03b` control showed 493. At each of seven points, ray intersections with the imported rock showed multiple blockers between the wall and the sun. An isolated test of two overlapping slabs reproduced the leak, with peak light 16.4% at six steps and 22.7% at 16. A lower-blocker check brought the Metal peak down from 34.5% to zero. The optional distant filter still leaked 11.8%. Bounding its estimate by the farthest valid sample brought the measured leak to zero across all three Metal modes. On the full Canyon Canopy flight with `f09e7a4de7e8`, flagged stripe contrasts dropped from **493 to zero** across all 679 observations (mean stripe contrast 33.72 to 1.73, peak point-2 contrast 85.90 to 10.36, whole-clip RGB error 26.147 to 25.936, tracked blocks 327 to 256; diffuse foliage flashes shifted from 14,728 to 15,013 across frames 65–94).
 - **Reflection fog.** Reflections used the displayed fog color directly in a linear-light calculation. They also treated a zero depth end as a point 1 mm beyond the start. The primary view and reflection lighting now share the linear color conversion and far-plane fallback. Six assertions reproduced the previous mismatch. The current `f09e7a4de7e8` editor passed 2,537 engine tests with no skips, all 13 Metal regressions, and the moving-edge tests at native and upscaled resolution. On Metal, fog color and depth readbacks passed on 56,861 matched surface-cache hits and 120,115 matched hit-lighting samples. The mean error between a default fog end and an explicit camera far plane fell below 0.000001 in linear light on both paths. All eight full-scene recordings and five atmosphere/exposure A/B controls completed with zero validation errors, zero incomplete shadow pages and zero ray-geometry allocation refusals.
 - **Atmosphere and exposure controls.** Five camera-wide trials on `f09e7a4de7e8` tested fixed exposure and fog settings held constant across each 180-frame flight. Three improved all 180/180 frames, RGB error, LDR-FLIP and visual agreement with UE 5.9 and are retained: Hillside Vista (`25.160 -> 24.563` RGB, `0.43455 -> 0.42834` FLIP, flashes `12 -> 0`), Canyon Gorge (`15.804 -> 15.396` RGB, `0.29072 -> 0.28593` FLIP, blocks `12 -> 9`, flashes `166 -> 136`, bias `+2.43 -> +0.44`) and Balancing Boulder (`12.772 -> 12.487` RGB, `0.23304 -> 0.23162` FLIP, dark clipping `1.07% -> 0.25%`, channel flicker `1 -> 0`). Two are rejected and kept as controls: Canyon Canopy lowered mean error (`25.936 -> 25.163` across 99/180 frames, 0/679 cliff stripe leaks) but its 0.35 depth fog washed out distant cliffs into milky haze in frames 0–89 (`+8.74` brightness bias vs UE); Cliff Approach regressed on all 180 frames (`11.744 -> 11.985` RGB, `0.23360 -> 0.23579` FLIP).
-- **Storage policy.** Keep the entire Studio checkout within 500 GB on disk (raised on 2026-12-19). Preserve the converted geometry, original samples and 16 selected lossless masters. Reclaim reproducible staging output after each pass. New comparisons measure all native frame pairs in memory and retain frame hashes, lossless event windows, synchronized 1080p previews and 4K playback videos. See the private handoff for the ledger, recovery checks and capture procedure.
+- **Storage policy.** Keep the entire Studio checkout within 650 GB on disk (raised on 2026-12-26). Preserve the converted geometry, original samples and 16 selected lossless masters. Reclaim reproducible staging output after each pass. New comparisons measure all native frame pairs in memory and retain frame hashes, lossless event windows, synchronized 1080p previews and 4K playback videos. See the private handoff for the ledger, recovery checks and capture procedure.
 
 ### Earlier experiments and controls
 
@@ -287,7 +334,7 @@ The current target is the closest possible visual match to black-box UE 5.9 for 
 - **Canopy geometry control.** Keeping 374 pages of the original tree on 430 placements cut tracked changes from 422 to 275 and isolated color jumps from 20,686 to 14,762. The brightness step at frame 159 fell from 86.36 levels to 0.2. The neighboring tree still showed a 26-level change at 81. Use the complete visible trajectory alongside each native close-up.
 - **Far Ridge terrain.** The 4× landscape detail control held all 755,881 placements and increased detail on 196 ground tiles. At frames 41 and 56 the brightness steps on the two trail patches fell from 87 and 101 levels to under one each. The complete recording showed 899 large tracked changes against 1,163 in the previous take. Mean RGB error was 27.25 against 27.23. A vine still passed the camera too abruptly at 71, changing by 152 levels against 43 in UE. Keep the full movement visible when reviewing the ground improvement.
 - **Rift replay.** The updated atmosphere, surface response, shutter and lens reduced mean RGB error from 13.98 to 13.15. The final eight frames still contain a small pulse in the red channel. It ranges over 11.5 levels vs 8.2 in the previous take and 2.5 in UE.
-- **Local storage.** The Studio checkout has a 500 GB limit (raised on 2026-12-19). Preserve runtime assets, the only converted meshes, active tests and non-reproducible inputs. Retire obsolete comparison outputs after each pass. The local review labels decoded video previews separately from native images. The selected lossless recordings use verified RGB masters with per-frame hashes. All scores refer to the unaltered native captures.
+- **Local storage.** The Studio checkout has a 650 GB limit (raised on 2026-12-26). Preserve runtime assets, the only converted meshes, active tests and non-reproducible inputs. Retire obsolete comparison outputs after each pass. The local review labels decoded video previews separately from native images. The selected lossless recordings use verified RGB masters with per-frame hashes. All scores refer to the unaltered native captures.
 - **Cliff Approach lighting.** A synchronized readback traced a small disturbance at frame 151 to an abrupt change of probe coverage on the ledge. At frame 150 all four sampled probes were at unrelated depths. One near probe dominated the next frame and two contributed at 152. The same camera showed a dip in the full flight and a spike in the short diagnostic, so the shorter run cannot stand in for the full recording. Keep these cases in the motion review.
 - **Lens effects.** Measurements in all eight recordings showed opposite directions of color separation. Keeping blue steady, moving red outward and shifting green half as far reduced median separation error in 633 common Cliff Approach patches from 0.91 to 0.12 px for red and 0.45 to 0.04 px for green. The 4K line test passes. On Far Ridge, 791 common patches over eight frames showed a median red–blue separation error reduction from 2.39 to 0.08 pixels and green–blue from 1.12 to 0.07. The same 180-frame test kept hardware lighting active throughout. The previous nine tracked trouble spots away from the opening each changed by less than 5.2 brightness levels. A different shadow still moves on the trail.
 - **Missing rock faces.** The Cliff Approach trace dropped 999, 1,645 and 2,017 clusters on frames 72, 96 and 128. NextGeo now adjusts detail when its cluster list reaches 95% of capacity and reports the last GPU cut with debug statistics off. Both the matched control and a separate instrumented replay had zero overflows over 180 frames. The original holes covered 29, 266 and 338 connected pixels. None remained. At frame 128 the measured depth remained about 405 m away, where it had briefly reached the sky at 2,500 m.

@@ -977,6 +977,19 @@ int RendererEnvironmentStorage::environment_get_nextgi_ray_lighting_mode(RID p_e
 	return env->nextgi_ray_lighting_mode;
 }
 
+// A share of the light, so more than 1 has no meaning: every bounce would add light.
+void RendererEnvironmentStorage::environment_set_nextgi_bounce_strength(RID p_env, float p_strength) {
+	Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL(env);
+	env->nextgi_bounce_strength = Math::is_finite(p_strength) ? CLAMP(p_strength, 0.0f, 1.0f) : 1.0f;
+}
+
+float RendererEnvironmentStorage::environment_get_nextgi_bounce_strength(RID p_env) const {
+	const Environment *env = environment_owner.get_or_null(p_env);
+	ERR_FAIL_NULL_V(env, 1.0f);
+	return env->nextgi_bounce_strength;
+}
+
 // Adjustments
 
 void RendererEnvironmentStorage::environment_set_adjustment(RID p_env, bool p_enable, float p_brightness, float p_contrast, float p_saturation, bool p_use_1d_color_correction, RID p_color_correction) {

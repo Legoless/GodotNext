@@ -634,6 +634,14 @@ int RendererSceneRender::environment_get_nextgi_ray_lighting_mode(RID p_env) con
 	return environment_storage.environment_get_nextgi_ray_lighting_mode(p_env);
 }
 
+void RendererSceneRender::environment_set_nextgi_bounce_strength(RID p_env, float p_strength) {
+	environment_storage.environment_set_nextgi_bounce_strength(p_env, p_strength);
+}
+
+float RendererSceneRender::environment_get_nextgi_bounce_strength(RID p_env) const {
+	return environment_storage.environment_get_nextgi_bounce_strength(p_env);
+}
+
 Dictionary RendererSceneRender::nextgi_get_tier_info() const {
 	// NextGI runs only on the Forward+ RD renderer (plan §3.1, tier matrix row 14).
 	Dictionary info;

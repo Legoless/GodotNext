@@ -690,3 +690,32 @@ Five changes came from it. All are this project's own; no outside input was read
 
 What remains: the cache blurs the sky over its 25 degree texels, which costs open ground about 5% under the check's very
 uneven sky and at most 4% under the Valley sky, and thin dark lines stay where a wall meets the floor.
+
+## Bounce strength, 2026-12-26
+
+`Environment.nextgi_bounce_strength` (0 to 1, default 1) controls how much light NextGI transfers from one surface
+to another. In the canyon, black-box UE 5.9 captures show less bounce light than a path-traced reference. The comparison
+scenes use 0.7. The renderer defaults to full transfer after accounting for the material. The implementation uses this
+project's own measurements and code.
+
+- **Each bounce scales the incoming light once.** A camera or a mirror sees the full light leaving the surface. The
+  surface cache gather, world radiance cache, screen probes, blocked sky rays in hit lighting, the multi-bounce term
+  in `nextgi_near_occlusion()` and each step of the optional world cache scale light arriving from surfaces. Light
+  arriving directly from the sky keeps its full strength.
+- **The world radiance cache stores scaled light.** Each texel can mix the sky with several surfaces. A probe ray that
+  misses and reads the cache records `NEXTGI_PROBE_RAY_CACHED` in its alpha so the clamp pass leaves that light alone.
+  The first experiment applied 70% twice, passing only 49% of the cached light. A hit on a surface with no cache page
+  uses the light arriving there as a fallback. Passing it on to another surface counts as one more bounce.
+- **Traced reflections.** Below full strength a hardware ray continues to the surface, even past the usual cache
+  handoff. The final shading pass limits the occlusion it infers from dark ambient light on the traced part of a
+  reflection. At zero strength this prevents a sunlit floor from disappearing in a mirror. Material occlusion still
+  applies. Uncached surfaces and distant software ray hits can use the dimmer cache value.
+- **Changing the strength** restarts the same settling sequence as streaming surface cache pages. One sweep can
+  still gather light at the old strength from the other cache. The translucency volume also drops its old history.
+- **At the default** the scale factors are 1, the usual reflection handoff applies and the specular floor is zero.
+
+The Metal check in `tests/bounce_strength` measures a wall facing a sunlit floor, a dark wall under an even sky,
+a closed room lit through several bounces and a mirror looking behind the camera. It compares a running view after
+a change with one that started at the lower strength. The software tier waits for the voxel lighting to finish tracing
+before measuring. Two deliberate errors failed the wall check at half strength. Scaling cached light twice yielded
+0.27 of the original light, while leaving the rays unscaled yielded 0.92.

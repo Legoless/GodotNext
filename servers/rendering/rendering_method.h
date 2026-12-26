@@ -350,6 +350,8 @@ public:
 	// GodotNext: nextgi_hit_lighting (#129).
 	virtual void environment_set_nextgi_ray_lighting_mode(RID p_env, int p_mode) = 0;
 	virtual int environment_get_nextgi_ray_lighting_mode(RID p_env) const = 0;
+	virtual void environment_set_nextgi_bounce_strength(RID p_env, float p_strength) = 0;
+	virtual float environment_get_nextgi_bounce_strength(RID p_env) const = 0;
 	virtual void nextgi_set_hardware_ray_tracing(int p_mode) = 0;
 	virtual Dictionary nextgi_get_tier_info() const = 0;
 

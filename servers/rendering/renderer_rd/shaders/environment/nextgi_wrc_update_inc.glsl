@@ -85,6 +85,7 @@ layout(set = 0, binding = 20, std430) restrict readonly buffer NextGIWRCParams {
 	vec4 depth_coefficients; // GodotNext: nextgi_view_math. NextGIViewMath::depth_coefficients().
 	mat4 previous_view_proj;
 	vec4 history; // blend, Lite, valid, sky lighting enabled.
+	float bounce_strength; // The share of a surface's light that reaches other surfaces.
 }
 params;
 
@@ -677,6 +678,8 @@ void nextgi_wrc_trace() {
 			atomicAdd(counters.uncached_hits, 1u);
 #endif
 			looked_up = history ? previous : vec3(0.0);
+		} else {
+			looked_up *= params.bounce_strength;
 		}
 #else
 		if (!nextgi_src_lookup(hit, looked_up, uncovered)) {
@@ -689,6 +692,8 @@ void nextgi_wrc_trace() {
 			wrc_pending_hit = hit;
 			wrc_pending_origin = probe_pos;
 #endif
+		} else {
+			looked_up *= params.bounce_strength;
 		}
 #endif
 		sample_radiance = looked_up;
@@ -798,7 +803,7 @@ void nextgi_wrc_trace() {
 #endif
 			}
 #endif
-			sample_rad2 = looked_up2;
+			sample_rad2 = looked_up2 * params.bounce_strength; // 0 when the lookup failed.
 #ifdef NEXTGI_TRACE_SDF
 			back_face2 = !hit2.front_face && hit2.t < 0.5 * spacing;
 #else
@@ -846,7 +851,7 @@ void nextgi_wrc_resolve_hits() {
 	imageStore(hit_scratch_image, scratch_texel, vec4(0.0));
 	ivec2 radiance_texel = nextgi_wrc_radiance_texel(probe_worklist.data[work_slot] & 0xFFFFu, local);
 	vec3 provisional = imageLoad(radiance_image, radiance_texel).rgb;
-	vec3 resolved = mix(provisional, lit.rgb, min(lit.a, 1.0));
+	vec3 resolved = mix(provisional, lit.rgb * params.bounce_strength, min(lit.a, 1.0));
 	imageStore(radiance_image, radiance_texel, vec4(resolved, 1.0));
 	// The trace counted the provisional energy. The difference wraps when it is negative, and the total
 	// is the sum over the stored texels again, plus what the trace counted for rays a relocation replaced.

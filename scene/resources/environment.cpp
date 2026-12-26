@@ -623,6 +623,15 @@ float Environment::get_nextgi_energy() const {
 	return nextgi_energy;
 }
 
+void Environment::set_nextgi_bounce_strength(float p_strength) {
+	nextgi_bounce_strength = Math::is_finite(p_strength) ? CLAMP(p_strength, 0.0f, 1.0f) : 1.0f;
+	_update_nextgi();
+}
+
+float Environment::get_nextgi_bounce_strength() const {
+	return nextgi_bounce_strength;
+}
+
 void Environment::set_nextgi_read_sky_light(bool p_enabled) {
 	nextgi_read_sky_light = p_enabled;
 	_update_nextgi();
@@ -644,6 +653,7 @@ bool Environment::get_nextgi_translucency_front_layer_reflections() const {
 void Environment::_update_nextgi() {
 	RS::get_singleton()->environment_set_nextgi(environment, nextgi_enabled, nextgi_energy, nextgi_read_sky_light, nextgi_max_roughness_to_trace, nextgi_fog_on_reflection_hits, nextgi_scene_view_distance, nextgi_translucency_front_layer_reflections);
 	RS::get_singleton()->environment_set_nextgi_ray_lighting_mode(environment, int(nextgi_ray_lighting_mode));
+	RS::get_singleton()->environment_set_nextgi_bounce_strength(environment, nextgi_bounce_strength);
 }
 
 void Environment::set_nextgi_ray_lighting_mode(NextGIRayLightingMode p_mode) {
@@ -1979,6 +1989,8 @@ void Environment::_bind_methods() {
 	// GodotNext: nextgi_user_surface
 	ClassDB::bind_method(D_METHOD("set_nextgi_energy", "energy"), &Environment::set_nextgi_energy);
 	ClassDB::bind_method(D_METHOD("get_nextgi_energy"), &Environment::get_nextgi_energy);
+	ClassDB::bind_method(D_METHOD("set_nextgi_bounce_strength", "strength"), &Environment::set_nextgi_bounce_strength);
+	ClassDB::bind_method(D_METHOD("get_nextgi_bounce_strength"), &Environment::get_nextgi_bounce_strength);
 	ClassDB::bind_method(D_METHOD("set_nextgi_read_sky_light", "enabled"), &Environment::set_nextgi_read_sky_light);
 	// GodotNext: nextgi_reflection_behaviours (#132).
 	ClassDB::bind_method(D_METHOD("set_nextgi_max_roughness_to_trace", "roughness"), &Environment::set_nextgi_max_roughness_to_trace);
@@ -1996,6 +2008,7 @@ void Environment::_bind_methods() {
 	ADD_GROUP("NextGI", "nextgi_");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "nextgi_enabled", PROPERTY_HINT_GROUP_ENABLE), "set_nextgi_enabled", "is_nextgi_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "nextgi_energy", PROPERTY_HINT_RANGE, "0,16,0.01,or_greater"), "set_nextgi_energy", "get_nextgi_energy");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "nextgi_bounce_strength", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_nextgi_bounce_strength", "get_nextgi_bounce_strength");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "nextgi_read_sky_light"), "set_nextgi_read_sky_light", "is_nextgi_reading_sky_light");
 	// GodotNext: nextgi_reflection_behaviours (#132).
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "nextgi_max_roughness_to_trace", PROPERTY_HINT_RANGE, "0,1,0.01"), "set_nextgi_max_roughness_to_trace", "get_nextgi_max_roughness_to_trace");

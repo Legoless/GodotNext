@@ -277,6 +277,8 @@ public:
 	// GodotNext: nextgi_hit_lighting (#129).
 	void environment_set_nextgi_ray_lighting_mode(RID p_env, int p_mode);
 	int environment_get_nextgi_ray_lighting_mode(RID p_env) const;
+	void environment_set_nextgi_bounce_strength(RID p_env, float p_strength);
+	float environment_get_nextgi_bounce_strength(RID p_env) const;
 	// GLES3 and the dummy renderer keep these defaults: no NextGI tier and no software trace.
 	virtual void nextgi_set_hardware_ray_tracing(int p_mode) {}
 	virtual Dictionary nextgi_get_tier_info() const;

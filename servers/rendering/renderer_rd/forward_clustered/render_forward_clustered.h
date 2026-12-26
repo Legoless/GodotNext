@@ -476,7 +476,7 @@ private:
 			float sdf_to_bounds[16];
 
 			int32_t sdf_offset[3];
-			uint32_t pad2;
+			float nextgi_bounce_strength; // GodotNext: nextgi_near_visibility. Environment.nextgi_bounce_strength.
 
 			int32_t sdf_size[3];
 			uint32_t gi_upscale_for_msaa;

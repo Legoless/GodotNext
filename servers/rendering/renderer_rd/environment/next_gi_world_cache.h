@@ -163,7 +163,7 @@ struct NextGIWorldCacheParamsGPU {
 	float ambient_color_sky[4] = {};
 	float view_to_world[12] = {};
 	uint32_t counts0[4] = {}; // screen_w, screen_h, probe_grid_w, probe_grid_h
-	uint32_t counts1[4] = {}; // frame, light_count, probe_stride, flags
+	uint32_t counts1[4] = {}; // frame, light_count, probe_stride, bounce strength (a float's bits)
 };
 static_assert(sizeof(NextGIWorldCacheParamsGPU) == 192, "NextGIWorldCacheParamsGPU must be 192 bytes (nextgi_world_cache_common_inc.glsl).");
 

@@ -61,7 +61,7 @@ struct NextGIWorldCacheParams {
 	vec4 ambient_color_sky; // rgb ambient color, w sky_enabled (0/1)
 	vec4 view_to_world[3]; // Camera basis (view-space normal -> world-space normal)
 	uvec4 counts0; // x screen_w, y screen_h, z probe_grid_w, w probe_grid_h
-	uvec4 counts1; // x frame, y light_count, z probe_stride, w flags
+	uvec4 counts1; // x frame, y light_count, z probe_stride, w bounce strength (a float's bits)
 };
 
 // World Cache GPU counters (64 bytes, std430). Matches NextGIWorldCacheCountersGPU.

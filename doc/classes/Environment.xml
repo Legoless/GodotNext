@@ -413,6 +413,11 @@
 		<member name="motion_blur_target_fps" type="float" setter="set_motion_blur_target_fps" getter="get_motion_blur_target_fps" default="30.0">
 			Reference frame rate used to normalize shutter duration across variable frame rates. Set to [code]0.0[/code] to disable frame-rate normalization.
 		</member>
+		<member name="nextgi_bounce_strength" type="float" setter="set_nextgi_bounce_strength" getter="get_nextgi_bounce_strength" default="1.0">
+			The share of the light that NextGI passes on from one surface to the next, from [code]0.0[/code] (none) to [code]1.0[/code] (all of it, as in reality). It applies at every bounce and to the light of emissive surfaces. Direct light and the light that comes straight from the sky keep their full strength. Lower values darken shaded areas and make them take on less of the color of the surfaces around them.
+			Traced reflections show the surfaces that they meet at full brightness, except surfaces that are missing from NextGI's surface cache: unless hit lighting shades the reflections, those follow this property. With software ray tracing, so do surfaces more than about 1.5 meters away from the reflecting surface, or up to 12 meters if that surface is far from the camera. The path-traced reference view ignores this property.
+			[b]Note:[/b] Views of the same world share NextGI's surface cache. If they use different strengths, the light stored there follows the view that is drawn last.
+		</member>
 		<member name="nextgi_enabled" type="bool" setter="set_nextgi_enabled" getter="is_nextgi_enabled" default="false">
 			If [code]true[/code], this environment uses NextGI global illumination when [member ProjectSettings.rendering/global_illumination/nextgi/enabled] is also [code]true[/code]. The project-wide NextGI tier decides what runs; see [method RenderingServer.nextgi_get_tier_info]. On the [code]HWRT[/code] and [code]SWRT[/code] tiers this environment does not run SDFGI. When NextGI is disabled for the project or not supported by the rendering method, [member sdfgi_enabled] works as usual.
 			[b]Note:[/b] NextGI is only available when using the Forward+ rendering method.

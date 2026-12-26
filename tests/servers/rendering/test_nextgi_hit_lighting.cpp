@@ -359,7 +359,7 @@ TEST_CASE("[NextGI][HitLighting][WRC] Resolving a lit hit equals a successful lo
 	CHECK(trace.contains("looked_up2 = vec3(0.0);\n#ifdef MODE_HIT_LIGHTING_GI\n\t\t\t\twrc_pending = true;"));
 	CHECK(trace.contains("wrc_pending_blend = 1.0;\n#endif"));
 	CHECK(trace.contains("floatBitsToUint(wrc_pending_blend));"));
-	CHECK(NextGIWRC::build_update_shader_source(9).contains("vec3 resolved = mix(provisional, lit.rgb, min(lit.a, 1.0));"));
+	CHECK(NextGIWRC::build_update_shader_source(9).contains("vec3 resolved = mix(provisional, lit.rgb * params.bounce_strength, min(lit.a, 1.0));"));
 
 	// With those, the texel ends up with what a successful lookup stores.
 	const float previous = 0.8f;
@@ -425,7 +425,7 @@ TEST_CASE("[NextGI][HitLighting][WRC] The raygen lights a probe hit as bounded d
 	const int64_t miss = source.find("if (wrc_texel) {\n\t\t\t\treturn;", tmax);
 	const int64_t scale = source.find("float gain_scale = min(1.0, 0.95 / max(max(gain.r, max(gain.g, gain.b)), 1e-4));", gi_pass);
 	const int64_t shade = source.find("hl_shade_surface(", gi_pass);
-	const int64_t store = source.find("imageStore(hit_light_reflection_out, pixel, vec4(gi_radiance, wrc_texel ? resume_dist : 1.0));", gi_pass);
+	const int64_t store = source.find("imageStore(hit_light_reflection_out, pixel, vec4(gi_radiance, wrc_texel ? resume_dist : ray_alpha));", gi_pass);
 	CHECK(tmax > gi_pass);
 	CHECK(miss > tmax);
 	CHECK(scale > miss);
@@ -1367,7 +1367,7 @@ TEST_CASE("[NextGI][HitLighting] A blocked sky ray returns at most the light its
 	CHECK(blocker_body.find("vec3 wrc_irr = hl_wrc_irradiance(origin, p_normal, wrc_ok);") > src_lookup);
 	CHECK(blocker_body.contains("return open_light + picked_light + p_diffuse_color * indirect * p_ao;"));
 	// A world cache entry is outgoing light already: it replaces the estimate instead of adding to it.
-	const int64_t wc_lookup = bounce_body.find("if (hl_world_cache_lookup(pos, normal, wc_rad)) {\n\t\treturn max(wc_rad - nextgi_hit_payload_emission(payload.shading), vec3(0.0));");
+	const int64_t wc_lookup = bounce_body.find("if (hl_world_cache_lookup(pos, normal, wc_rad)) {\n\t\treturn max(wc_rad - nextgi_hit_payload_emission(payload.shading), vec3(0.0)) * hit_light_params.wrc_origin_bounce.w;");
 	REQUIRE(wc_lookup >= 0);
 	CHECK(bounce_body.find("return hl_blocker_radiance(pos, normal,") > wc_lookup);
 	// Emission is not reflected light, and a metal has no diffuse reflection.

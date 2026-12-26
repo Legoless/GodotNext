@@ -176,6 +176,7 @@ private:
 		bool nextgi_enabled = false;
 		// GodotNext: nextgi_user_surface
 		float nextgi_energy = 1.0;
+		float nextgi_bounce_strength = 1.0;
 		bool nextgi_read_sky_light = true;
 		// GodotNext: nextgi_reflection_behaviours (#132).
 		float nextgi_max_roughness_to_trace = 0.4f;
@@ -418,6 +419,8 @@ public:
 	// GodotNext: nextgi_hit_lighting (#129).
 	void environment_set_nextgi_ray_lighting_mode(RID p_env, int p_mode);
 	int environment_get_nextgi_ray_lighting_mode(RID p_env) const;
+	void environment_set_nextgi_bounce_strength(RID p_env, float p_strength);
+	float environment_get_nextgi_bounce_strength(RID p_env) const;
 
 	// Adjustment
 	void environment_set_adjustment(RID p_env, bool p_enable, float p_brightness, float p_contrast, float p_saturation, bool p_use_1d_color_correction, RID p_color_correction);
