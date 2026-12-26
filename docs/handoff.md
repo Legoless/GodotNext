@@ -51,8 +51,31 @@ comparisons against black-box UE 5.9. **UE 5.9 parity unverified.**
 - **Moving camera controls.** All 180 frames followed the same paths as before. At 6 GiB, mean RGB error
   against UE 5.9 went from 6.35 to 6.14 in Overlook and from 8.48 to 8.25 in Drone. The number of jumping
   blocks stayed at 0 and 3. Drone's isolated color changes rose from 47 to 58 pixels across the flight.
-  Most occurred on the moving foreground edge at the left of the frame. The 16 GiB Overlook recording
-  passed all 180 camera and image checks with no admission refusals or Metal validation errors.
+  Most occurred on the moving foreground edge at the left of the frame.
+- **Completed comparison.** All eight flights used the same GodotNext renderer build against the black-box
+  UE 5.9.0-61469031 Metal references. Each has 180 matched 3840 × 2160 frame pairs at 30 fps. Actual camera
+  positions stayed within 0.0032 cm of the requested paths. The 1,440 pairs passed their image and camera
+  checks with zero Metal API validation errors, ray tracing admission refusals or unfinished shadow pages.
+  At frame 64 of Canyon Canopy, the shadow cull retried 239 pages and finished them within the frame.
+
+  | Camera | RGB MAE | FLIP | Excess 8 × 8 blocks | Excess single-frame pixels |
+  |---|---:|---:|---:|---:|
+  | Balancing Boulder | 6.14 | 0.139 | 0 | 1 |
+  | Canyon Gorge | 8.25 | 0.173 | 7 | 66 |
+  | Cliff Approach | 8.00 | 0.165 | 7,749 | 12,995 |
+  | Rift Canyon | 11.28 | 0.220 | 8 | 3,691 |
+  | Forest Floor | 15.78 | 0.277 | 3,570 | 17,577 |
+  | Canyon Canopy | 26.06 | 0.412 | 132 | 32,633 |
+  | Hillside Vista | 26.13 | 0.464 | 0 | 0 |
+  | Far Ridge | 27.77 | 0.441 | 1,549 | 15,777 |
+
+  The averages use the original frames before compression. The motion counters also pick up moving
+  silhouettes. All of Cliff Approach's flags occur during the first 20 frames as the camera passes the grass.
+  The canyon averaged 8.42 RGB levels of error against 23.94 for the forest. The largest differences visible
+  in the forest include leaf color, light between fronds and haze on distant cliffs. In a separate frame-47
+  still from each forest camera, 70% bounce reduced error in dark areas in three of four views but raised
+  whole-frame MAE by 0.17 to 0.55 compared with 100%. The trailer retains the approved 70% in all eight.
+  These are review measurements only. **UE 5.9 parity unverified.**
 - Separate finding outside this change. `Environment.nextgi_energy` is stored and passed on, but no renderer
   code reads it. No issue filed yet.
 
