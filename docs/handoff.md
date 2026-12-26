@@ -4,8 +4,10 @@ The current state of the build and what to do next. It is written for any agent:
 
 ## 2026-12-26 · NextGI bounce strength
 
-**The lead approved 100% by default and 70% for the comparison scenes.** These are pre-PQ comparisons against
-black-box UE 5.9. **UE 5.9 parity unverified.**
+**Landed on master in `d5469eb3`, following the shadow and light fixes in `2adb3d96`.** The lead approved 100% by
+default and 70% for the comparison scenes. The capture build used the same renderer sources as `d5469eb3` on
+the previous commit. Both checkouts are on master and the temporary build trees are gone. These are pre-PQ
+comparisons against black-box UE 5.9. **UE 5.9 parity unverified.**
 
 - `Environment.nextgi_bounce_strength` (0 to 1, default 1) scales the light that surfaces pass to each other once
   per bounce. Direct light and light coming straight from the sky keep their full strength. Changing the setting
@@ -46,6 +48,11 @@ black-box UE 5.9. **UE 5.9 parity unverified.**
   the acceleration structure limit on 146 of 180 frames in Overlook and all 180 in Drone. The trailer
   uses the forest's 16 GiB comparison allowance for all eight flights, without changing the engine's
   default budget or the 200 m scene radius. The control flights remain separate from the trailer.
+- **Moving camera controls.** All 180 frames followed the same paths as before. At 6 GiB, mean RGB error
+  against UE 5.9 went from 6.35 to 6.14 in Overlook and from 8.48 to 8.25 in Drone. The number of jumping
+  blocks stayed at 0 and 3. Drone's isolated color changes rose from 47 to 58 pixels across the flight.
+  Most occurred on the moving foreground edge at the left of the frame. The 16 GiB Overlook recording
+  passed all 180 camera and image checks with no admission refusals or Metal validation errors.
 - Separate finding outside this change. `Environment.nextgi_energy` is stored and passed on, but no renderer
   code reads it. No issue filed yet.
 
